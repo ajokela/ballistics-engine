@@ -812,8 +812,8 @@ fn every_subcommand_flies_the_typed_air_at_its_zero_too() {
                 z,
             ]),
             // `--sight-height 1.5` keeps the geometry these pins were captured at: compare's
-            // default (1.5 in imperial) flew as 1.5 mm in metric until its metric default became
-            // 50 mm, and the pins measure the air, not that fix.
+            // default was a bare 1.5 (1.5 in imperial, 1.5 mm metric) until it became 2 in /
+            // 50 mm like every other command's, and the pins measure the air, not that fix.
             "compare" => cat(&[
                 &[
                     "compare",

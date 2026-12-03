@@ -1059,15 +1059,6 @@ pub fn parse_compare_load_spec(
     })
 }
 
-/// `compare`'s sight height when `--sight-height` is not given: 1.5 in imperial, 50 mm metric
-/// (the metric default every other command uses; before, the bare 1.5 flew as 1.5 mm).
-pub fn compare_default_sight_height(units: UnitSystem) -> f64 {
-    match units {
-        UnitSystem::Imperial => 1.5,
-        UnitSystem::Metric => 50.0,
-    }
-}
-
 /// The shape every `compare` run must have before anything is solved: 2 to 8 loads and a
 /// `--start` short of `--end`. `saved_profiles` says whether the terminal takes a load from a
 /// saved profile (the CLI's `--profile`), so a refusal names only the flags it has.

@@ -141,11 +141,12 @@ use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirecti
 use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
     card_truncation_json, check_compare_loads, check_twist_rate, come_ups, compare,
-    compare_default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
+    default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
     resolve_click_values, resolve_tracking_cf, resolve_windage_unit,
-    sight_offset_display_to_metric, stability, windage_click_value_noop_warning,
-    zero_poi_display_to_metric, ComeUpsRequest, CommandFormat, CommandOutput, CompareLoad,
-    CompareRequest, FlownStation, RangeTableRequest, StabilityRequest, UnitConverter,
+    sight_offset_display_to_metric, stability, trajectory_default_velocity,
+    windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
+    CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, StabilityRequest,
+    UnitConverter, TRAJECTORY_DEFAULT_BC,
 };
 // MBA-1349: robust hold corridors over named segmented-wind scenarios.
 use ballistics_engine::wind_scenarios::{
@@ -3568,8 +3569,8 @@ enum Commands {
         #[arg(long, value_name = "FACTOR")]
         windage_cf: Option<f64>,
 
-        /// Sight height above bore (inches for imperial, mm for metric) [default: 1.5 in /
-        /// 50 mm]
+        /// Sight height above bore (inches for imperial, mm for metric) [default: 2 in /
+        /// 50 mm, as every command]
         #[arg(long)]
         sight_height: Option<f64>,
 
@@ -4567,10 +4568,7 @@ impl InverseSolverLoadArgs {
         let sight_height = self
             .sight_height
             .or_else(|| profile.as_ref().and_then(|p| p.sight_height))
-            .unwrap_or(match units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            });
+            .unwrap_or(default_sight_height(units));
         // The air flown: each reading typed, else stored in the profile, else the default; a
         // declared QNH reduces at the altitude flown (MBA-1416).
         let station =
@@ -7931,10 +7929,7 @@ fn solve_profile_for_dsf(
 
     // Same default `trajectory --saved-profile`/`come-ups --profile` fall back to when a
     // profile doesn't carry the field.
-    let sight_height_default = match units {
-        UnitSystem::Imperial => 2.0,
-        UnitSystem::Metric => 50.0,
-    };
+    let sight_height_default = default_sight_height(units);
     let sight_height_m = UnitConverter::sight_height_to_metric(
         profile.sight_height.unwrap_or(sight_height_default),
         units,
@@ -8588,11 +8583,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_velocity = velocity
                 .or_else(|| profile_csv.velocity.filter(|v| *v > 0.0))
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.velocity))
-                // 2800 fps in either unit system (it used to fly as 2800 m/s in metric).
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2800.0,
-                    UnitSystem::Metric => 2800.0 * 0.3048,
-                });
+                // 2800 fps in either unit system (it used to fly as 2800 m/s in metric), the
+                // browser terminal's fallback too.
+                .unwrap_or_else(|| trajectory_default_velocity(cli.units));
             let final_velocity_adj = if velocity_adjustment != 0.0 {
                 velocity_adjustment
             } else {
@@ -8606,7 +8599,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_bc = bc
                 .or_else(|| profile_csv.bc.filter(|v| *v > 0.0))
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.bc))
-                .unwrap_or(0.5);
+                .unwrap_or(TRAJECTORY_DEFAULT_BC);
             // MBA-1365 + whole-branch review (I1): an explicit --bc-reference always wins.
             // Otherwise inherit the profile's stored reference ONLY when this run is also using
             // the profile's BC. A reference standard qualifies one specific BC number; applying
@@ -9444,10 +9437,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let pressure_metric = UnitConverter::pressure_to_metric(final_pressure, cli.units);
             let altitude_metric = UnitConverter::altitude_to_metric(final_altitude, cli.units);
             // Default sight height: 2 inches for imperial, 50mm for metric
-            let sight_height_default = match cli.units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(cli.units);
             let sight_height_value = sight_height.unwrap_or(sight_height_default);
             let sight_height_metric =
                 UnitConverter::sight_height_to_metric(sight_height_value, cli.units);
@@ -10830,10 +10820,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let diameter_metric = UnitConverter::diameter_to_metric(bullet_diameter, cli.units);
             let target_height_metric = UnitConverter::distance_to_metric(target_height, cli.units);
             // Default sight height: 2 inches for imperial, 50mm for metric
-            let sight_height_default = match cli.units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(cli.units);
             let sight_height_value = sight_height.unwrap_or(sight_height_default);
             let sight_height_metric =
                 UnitConverter::sight_height_to_metric(sight_height_value, cli.units);
@@ -11346,10 +11333,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 UnitSystem::Imperial => zero_distance,
                 UnitSystem::Metric => zero_distance / 0.9144,
             };
-            let sight_height_default = match units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(units);
             let sight_height = sight_height.unwrap_or(sight_height_default);
             let sight_in = match units {
                 UnitSystem::Imperial => sight_height,
@@ -11924,10 +11908,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 UnitSystem::Imperial => zero_distance,
                 UnitSystem::Metric => zero_distance / 0.9144,
             };
-            let sight_height_default = match units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(units);
             let sight_height = sight_height.unwrap_or(sight_height_default);
             let sight_in = match units {
                 UnitSystem::Imperial => sight_height,
@@ -12142,10 +12123,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         .as_ref()
                         .and_then(|profile| profile.sight_height)
                 })
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             // 0.50.0: the station through the one resolver every command that takes a saved
             // profile uses: each field a typed flag, else the profile's stored value, else the
             // default. A stored density altitude is honoured, exactly as `trajectory
@@ -12309,10 +12287,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             let final_drag_model = match (profile_data.as_ref(), velocity) {
                 (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
                 _ => drag_model,
@@ -12468,10 +12443,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             let final_drag_model = match (profile_data.as_ref(), velocity) {
                 (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
                 _ => drag_model,
@@ -12830,10 +12802,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             let final_drag_model = match (&profile_data, velocity) {
                 (Some(p), None) => parse_drag_model_arg(&p.drag_model),
                 _ => drag_model,
@@ -13059,10 +13028,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             let final_drag_model = match (profile_data.as_ref(), velocity) {
                 (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
                 _ => drag_model,
@@ -13346,10 +13312,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             let final_drag_model = match (profile_data.as_ref(), velocity) {
                 (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
                 _ => drag_model,
@@ -13551,7 +13514,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 windage_click,
                 elevation_cf,
                 windage_cf,
-                sight_height.unwrap_or_else(|| compare_default_sight_height(cli.units)),
+                sight_height.unwrap_or_else(|| default_sight_height(cli.units)),
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -24725,10 +24688,7 @@ fn handle_hold_corridor(
     // Same fallback `trajectory --saved-profile`/`come-ups --profile` use.
     let sight_height = sight_height
         .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-        .unwrap_or(match units {
-            UnitSystem::Imperial => 2.0,
-            UnitSystem::Metric => 50.0,
-        });
+        .unwrap_or(default_sight_height(units));
     // The air flown: each reading typed, else stored in the profile, else the default; a
     // declared QNH reduces at the altitude flown (MBA-1416).
     let station = flown_profile_station(&typed, profile.as_deref(), profile_data.as_ref(), units)?;
@@ -25854,10 +25814,7 @@ fn handle_reticle(
                     // Same fallback `trajectory --saved-profile`/`come-ups --profile` use.
                     let sight_height = sight_height
                         .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                        .unwrap_or(match units {
-                            UnitSystem::Imperial => 2.0,
-                            UnitSystem::Metric => 50.0,
-                        });
+                        .unwrap_or(default_sight_height(units));
                     // The air flown: each reading typed, else stored in the profile, else the
                     // default; a declared QNH reduces at the altitude flown (MBA-1416).
                     let station = flown_profile_station(
@@ -28572,5 +28529,41 @@ mod flag_value_rule_tests {
                 assert!(probe(arg, &["--value", "1219"]).is_ok(), "{path}");
             }
         });
+    }
+}
+
+/// The defaults the CLI and the browser terminal share are the CLI's own: the clap default of
+/// `trajectory --max-range` is [`ballistics_engine::terminal_commands::TRAJECTORY_DEFAULT_MAX_RANGE`],
+/// which the browser terminal flies when the flag is omitted.
+#[cfg(test)]
+mod shared_default_tests {
+    use super::*;
+
+    #[test]
+    fn trajectory_max_range_default_is_the_shared_one() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let command = Cli::command();
+                let trajectory = command
+                    .find_subcommand("trajectory")
+                    .expect("trajectory exists");
+                let max_range = trajectory
+                    .get_arguments()
+                    .find(|arg| arg.get_id().as_str() == "max_range")
+                    .expect("trajectory takes --max-range");
+                let default: f64 = max_range.get_default_values()[0]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(
+                    default,
+                    ballistics_engine::terminal_commands::TRAJECTORY_DEFAULT_MAX_RANGE
+                );
+            })
+            .expect("spawn")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     }
 }

@@ -797,8 +797,8 @@ Each row is that feature's marginal cost, measured by dropping it from the full 
 commands share little, so the rows are close to additive: they sum to 420 KB raw / 159 KB gzip
 against a measured all-removed saving of 439 KB / 159 KB. The gap is mostly the card code that
 `come-ups`, `range-table` and `compare` share, which leaves only with the last of them. A
-trajectory-only module is **1,303,139 bytes raw, 481,690 gzip, 367,496 brotli**, against
-1,741,663 / 640,719 / 486,150 for the full build — 25% off the wire. (At 0.33.2 the same
+trajectory-only module is **1,303,234 bytes raw, 481,738 gzip, 367,059 brotli**, against
+1,741,757 / 640,747 / 486,189 for the full build — 25% off the wire. (At 0.33.2 the same
 measurement gave 918 KB raw / 345 KB gzip for the full build and 483 KB / 191 KB for a
 trajectory-only one; the engine both builds on has grown since, the terminal much less.)
 

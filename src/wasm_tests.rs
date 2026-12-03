@@ -5395,8 +5395,8 @@ Impact Velocity: 2510 fps\n";
             .is_ok());
     }
 
-    /// `compare`'s default sight height is 50 mm in metric, as every other command's is; it
-    /// used to fly the imperial 1.5 as 1.5 mm.
+    /// `compare`'s default sight height is 2 in / 50 mm, as every other command's is; it used to
+    /// be a bare 1.5, flown as 1.5 in or 1.5 mm.
     #[wasm_bindgen_test]
     fn compare_defaults_to_fifty_millimetres_in_metric() {
         let out = WasmBallistics::new()
@@ -5407,6 +5407,34 @@ Impact Velocity: 2510 fps\n";
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(json["compare"]["conditions"]["sight_height"], 50.0);
+        let imperial = WasmBallistics::new()
+            .run_command(
+                "compare --load a:g7:0.243:175:2650 --load b:g7:0.523:168:2700 \
+                 --zero-distance 100 --end 300 -o json",
+            )
+            .unwrap();
+        let imperial: serde_json::Value = serde_json::from_str(&imperial).unwrap();
+        assert_eq!(imperial["compare"]["conditions"]["sight_height"], 2.0);
+    }
+
+    /// `trajectory`'s fallback load is the native CLI's: 2800 fps (853.44 m/s), BC 0.5, out to
+    /// 1000 yd or 1000 m. It used to be 2700 fps / 823 m/s, 0.475 and 914.4 m.
+    #[wasm_bindgen_test]
+    fn trajectory_falls_back_to_the_native_load() {
+        let wasm = WasmBallistics::new();
+        let omitted = wasm
+            .run_command("trajectory -m 168 -d 0.308 --max-range 300 -o json")
+            .unwrap();
+        let typed = wasm
+            .run_command("trajectory -v 2800 -b 0.5 -m 168 -d 0.308 --max-range 300 -o json")
+            .unwrap();
+        assert_eq!(omitted, typed);
+        let metric = wasm
+            .run_command("--units metric trajectory -m 10.9 -d 7.82 --ignore-ground-impact -o json")
+            .unwrap();
+        let metric: serde_json::Value = serde_json::from_str(&metric).unwrap();
+        assert_eq!(metric["summary"]["max_range_meters"], 1000.0);
+        assert_eq!(metric["trajectory"][0]["velocity_mps"], 853.44);
     }
 }
 

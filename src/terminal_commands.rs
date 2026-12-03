@@ -27,9 +27,9 @@ mod stability;
 pub use cards::{
     card_distance_unit, card_no_rows_error, card_row_sample, card_truncation, card_truncation_json,
     check_compare_loads, come_up_drop_label_width, come_up_header_line, come_up_row_line, come_ups,
-    compare, compare_default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
-    range_table_row_line, windage_click_value_noop_warning, ComeUpsRequest, CompareLoad,
-    CompareRequest, RangeTableRequest,
+    compare, dsf_table_summary, parse_compare_load_spec, range_table, range_table_row_line,
+    windage_click_value_noop_warning, ComeUpsRequest, CompareLoad, CompareRequest,
+    RangeTableRequest,
 };
 pub use stability::{stability, StabilityRequest};
 
@@ -349,6 +349,38 @@ pub fn resolve_windage_unit(
     }
     Ok(resolved)
 }
+
+/// The sight height above bore every command flies when none is given (no flag, no saved
+/// profile): 2 in imperial, 50 mm metric. One value for every command on both surfaces, so a
+/// load gives the same answer on `compare` as on `trajectory` (`compare` used to default to a
+/// bare 1.5, which flew as 1.5 in imperial and 1.5 mm metric).
+pub fn default_sight_height(units: UnitSystem) -> f64 {
+    match units {
+        UnitSystem::Imperial => 2.0,
+        UnitSystem::Metric => 50.0,
+    }
+}
+
+/// `trajectory`'s muzzle velocity when nothing supplies one (no `-v`, CSV profile or saved
+/// profile): [`TRAJECTORY_DEFAULT_VELOCITY_FPS`] in either unit system, 853.44 m/s in metric.
+/// The CLI and the browser terminal both fly it.
+pub fn trajectory_default_velocity(units: UnitSystem) -> f64 {
+    match units {
+        UnitSystem::Imperial => TRAJECTORY_DEFAULT_VELOCITY_FPS,
+        UnitSystem::Metric => TRAJECTORY_DEFAULT_VELOCITY_FPS * 0.3048,
+    }
+}
+
+/// `trajectory`'s fallback muzzle velocity, fps.
+pub const TRAJECTORY_DEFAULT_VELOCITY_FPS: f64 = 2800.0;
+
+/// `trajectory`'s ballistic coefficient when nothing supplies one (no `-b`, CSV profile or saved
+/// profile), on both surfaces.
+pub const TRAJECTORY_DEFAULT_BC: f64 = 0.5;
+
+/// `trajectory`'s `--max-range` when not given: 1000 yards imperial, 1000 metres metric, on
+/// both surfaces (the CLI's clap default; its tests hold the two equal).
+pub const TRAJECTORY_DEFAULT_MAX_RANGE: f64 = 1000.0;
 
 /// MBA-1359: convert a `--zero-poi-up`/`--zero-poi-right` value (inches for imperial,
 /// centimeters for metric — Kestrel-style small POI offsets) to meters.
@@ -808,6 +840,14 @@ mod tests {
             piped.ends_with("https://ballistics.zip/install.sh"),
             "{piped}"
         );
+    }
+
+    #[test]
+    fn the_shared_defaults_are_one_load_in_either_unit_system() {
+        assert_eq!(default_sight_height(UnitSystem::Imperial), 2.0);
+        assert_eq!(default_sight_height(UnitSystem::Metric), 50.0);
+        assert_eq!(trajectory_default_velocity(UnitSystem::Imperial), 2800.0);
+        assert_eq!(trajectory_default_velocity(UnitSystem::Metric), 853.44);
     }
 
     #[test]

@@ -45,20 +45,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The CLI's `come-ups`, `range-table`, `compare` and `stability` now print through the shared
-  library code. Their output is unchanged, byte for byte, apart from `compare`'s metric default
-  under Fixed.
+  library code. Their output is unchanged, byte for byte, apart from `compare`'s default sight
+  height under Fixed.
 
 ### Fixed
 
-- **`compare`'s metric output changes: its default sight height is now 50 mm.** Without
-  `--sight-height`, `compare` used the bare number 1.5 in both unit systems, so a metric run flew
-  a 1.5 mm sight height. It now flies 50 mm, the metric default every other command uses (the
-  imperial default stays 1.5 in). Every metric `compare` that does not type `--sight-height`
-  moves: the conditions line reads `Sight: 50 mm`, JSON's `conditions.sight_height` is `50.0`, and
-  the zero angles, drops and drop dials change. For a G7 0.243, 11.3 g load at 808 m/s zeroed at
-  100 m, the 600 m drop goes from 5.64 to 5.24 mil, and the 300 m drop from 1.86 to 1.53 mil.
-  Drift, velocity and energy move only in digits the table does not print (the 100 m velocity,
-  746.5262 m/s before, is 746.5257 m/s after).
+- **`compare`'s output changes: its default sight height is now 2 in / 50 mm, as every other
+  command's.** Without `--sight-height`, `compare` used the bare number 1.5 in both unit systems:
+  1.5 in in imperial, where every other command defaults to 2 in, and 1.5 mm in metric. It now
+  flies 2 in / 50 mm, so one load gives the same answer on `compare` as on `come-ups`,
+  `range-table` or `trajectory`. Every `compare` that does not type `--sight-height` moves: the
+  conditions line reads `Sight: 2 in` or `Sight: 50 mm`, JSON's `conditions.sight_height` is
+  `2.0` or `50.0`, and the zero angles, drops and drop dials change. Imperial, zeroed at 100 yd:
+  a G7 0.243, 175 gr load at 2650 fps drops 1.31 mil at 300 yd (was 1.40) and 0.52 at 200 yd
+  (was 0.59); a G7 0.523, 168 gr load at 2700 fps 1.08 at 300 yd (was 1.17). Metric: a G7
+  0.243, 11.3 g load at 808 m/s zeroed at 100 m drops 5.24 mil at 600 m (was 5.64) and 1.53 at
+  300 m (was 1.86). Drift, velocity and energy move only in digits the table does not print (the
+  metric 100 m velocity, 746.5262 m/s before, is 746.5257 m/s after). Type `--sight-height 1.5`
+  for the old imperial result.
 - **`mpbr`'s metric default vital zone is now 20 cm.** Without `--vital-zone`, `mpbr` used 8 in
   both unit systems, so a metric run solved for an 8 cm vital zone instead of the intended
   8 in. Metric `mpbr` without `--vital-zone` now solves for 20 cm: for a 10.9 g load at 823 m/s,
@@ -66,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`trajectory`'s fallback velocity is 2800 fps in metric too.** With no `-v` from the flags, a
   CSV profile or a saved profile, `trajectory` used 2800 in both unit systems, so a metric run
   flew 2800 m/s. It now flies 853.44 m/s, which is 2800 fps.
+- **The browser terminal's `trajectory` falls back to the CLI's load.** With no `-v`, `-b` or
+  `--max-range`, the browser flew 2700 fps / 823 m/s, a BC of 0.475 and 914.4 m in metric, where
+  the CLI flies 2800 fps / 853.44 m/s, 0.5 and 1000 yd / 1000 m. Both now use one shared set of
+  fallbacks. In the browser, `trajectory --max-range 300` (its default 168 gr .308) now reaches
+  300 yd at 2268 fps in 0.36 s (was 2154 fps, 0.37 s), the CLI's answer for the same load;
+  metric at 300 m, 677 m/s (was 642 m/s).
 - **A negative value can be typed as its own token on every command.** `--temperature -10`,
   `--shooting-angle -5`, `--latitude -33.9`, `--zero-poi-up -0.5`, `--altitude -200` and every
   other flag that takes a number now read the number as the value, exactly as `--flag=-10` does.

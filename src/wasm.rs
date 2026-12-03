@@ -1838,17 +1838,20 @@ impl WasmBallistics {
         args: &[&str],
         units: UnitSystem,
     ) -> Result<String, JsValue> {
-        // Default values based on unit system
-        let (default_velocity, default_mass, default_diameter, default_temp, default_pressure) =
-            match units {
-                UnitSystem::Imperial => (2700.0, 168.0, 0.308, 59.0, 29.92),
-                UnitSystem::Metric => (823.0, 10.9, 7.82, 15.0, 1013.25),
-            };
+        // Default values based on unit system. The velocity, BC and maximum range are the
+        // native CLI's own fallbacks (`terminal_commands`), so an omitted flag flies the same
+        // load on both surfaces; they used to be 2700 fps / 823 m/s, 0.475 and 914.4 m.
+        let (default_mass, default_diameter, default_temp, default_pressure) = match units {
+            UnitSystem::Imperial => (168.0, 0.308, 59.0, 29.92),
+            UnitSystem::Metric => (10.9, 7.82, 15.0, 1013.25),
+        };
+        let default_velocity =
+            crate::terminal_commands::trajectory_default_velocity(units.engine());
 
         // Initialize all parameters with defaults
         let mut velocity = default_velocity;
         let mut angle = 0.0;
-        let mut bc = 0.475;
+        let mut bc = crate::terminal_commands::TRAJECTORY_DEFAULT_BC;
         // MBA-1365: which standard atmosphere `bc` is referenced to. `Icao` is a no-op —
         // applied exactly once, in `TrajectorySolver::new`, byte-identical to today when
         // this flag is never passed.
@@ -1860,11 +1863,7 @@ impl WasmBallistics {
         // / CD_SCALE_REQUIRES_DRAG_TABLE above). None until parsed; resolved against
         // self.drag_table once the arg-parse loop is done.
         let mut cd_scale: Option<f64> = None;
-        let mut max_range = if units == UnitSystem::Imperial {
-            1000.0
-        } else {
-            914.4
-        };
+        let mut max_range = crate::terminal_commands::TRAJECTORY_DEFAULT_MAX_RANGE;
         let mut time_step = 0.001;
         let mut wind_speed = 0.0;
         // f64 is required: `wind_direction.to_radians()` below needs a known receiver
@@ -1920,11 +1919,7 @@ impl WasmBallistics {
         // two terminal charts after the table, exactly like the native CLI.
         let mut plot: Option<crate::terminal_plot::CanvasStyle> = None;
         let mut auto_zero: Option<f64> = None;
-        let mut sight_height = if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            50.0
-        }; // inches or mm
+        let mut sight_height = crate::terminal_commands::default_sight_height(units.engine()); // inches or mm
         let mut muzzle_height = if units == UnitSystem::Imperial {
             60.0
         } else {
@@ -3791,11 +3786,7 @@ impl WasmBallistics {
         } else {
             100.0
         };
-        let mut sight_height = if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            50.0
-        };
+        let mut sight_height = crate::terminal_commands::default_sight_height(units.engine());
         // Heights above GROUND (--muzzle-height / --target-height) do NOT change the zero ANGLE —
         // for a same-elevation target they cancel — so they are intentionally not parsed here
         // (silently ignored by the catch-all arm below). The SIGHT height IS honored: the zero
@@ -4339,11 +4330,7 @@ impl WasmBallistics {
         let mut mass = default_mass;
         let mut diameter = default_diameter;
         let mut drag_model = "G1";
-        let mut sight_height = if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            50.0
-        };
+        let mut sight_height = crate::terminal_commands::default_sight_height(units.engine());
         let mut target_speed: Option<f64> = None;
         let mut target_angle = 90.0;
         let mut range = 500.0;
@@ -5927,10 +5914,7 @@ impl WasmBallistics {
             UnitSystem::Imperial => zero_distance,
             UnitSystem::Metric => zero_distance / 0.9144,
         };
-        let sight_height_default = match units {
-            UnitSystem::Imperial => 2.0,
-            UnitSystem::Metric => 50.0,
-        };
+        let sight_height_default = crate::terminal_commands::default_sight_height(units.engine());
         let sight_height = sight_height.unwrap_or(sight_height_default);
         let sight_in = match units {
             UnitSystem::Imperial => sight_height,
@@ -6417,10 +6401,7 @@ impl WasmBallistics {
             UnitSystem::Imperial => zero_distance,
             UnitSystem::Metric => zero_distance / 0.9144,
         };
-        let sight_height_default = match units {
-            UnitSystem::Imperial => 2.0,
-            UnitSystem::Metric => 50.0,
-        };
+        let sight_height_default = crate::terminal_commands::default_sight_height(units.engine());
         let sight_height = sight_height.unwrap_or(sight_height_default);
         let sight_in = match units {
             UnitSystem::Imperial => sight_height,
@@ -9243,10 +9224,9 @@ impl WasmBallistics {
                 elevation_click,
                 elevation_cf,
                 zero_set_elevation_bias_mil: 0.0,
-                sight_height: sight_height.unwrap_or(match units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                }),
+                sight_height: sight_height.unwrap_or(
+                    crate::terminal_commands::default_sight_height(units.engine()),
+                ),
                 zero_poi_vertical_m: zero_poi_up
                     .map(|v| zero_poi_display_to_metric(v, engine_units))
                     .unwrap_or(0.0),
@@ -9487,10 +9467,9 @@ impl WasmBallistics {
                 windage_cf,
                 zero_set_elevation_bias_mil: 0.0,
                 zero_set_windage_bias_mil: 0.0,
-                sight_height: sight_height.unwrap_or(match units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                }),
+                sight_height: sight_height.unwrap_or(
+                    crate::terminal_commands::default_sight_height(units.engine()),
+                ),
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -9514,7 +9493,7 @@ impl WasmBallistics {
     #[cfg(feature = "wasm-compare")]
     fn handle_compare_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
         use crate::terminal_commands::{
-            check_compare_loads, compare, compare_default_sight_height, parse_compare_load_spec,
+            check_compare_loads, compare, default_sight_height, parse_compare_load_spec,
             resolve_click_flags, resolve_tracking_cf, resolve_windage_unit,
             sight_offset_display_to_metric, zero_poi_display_to_metric, CompareRequest,
         };
@@ -9700,8 +9679,7 @@ impl WasmBallistics {
                 windage_click,
                 elevation_cf,
                 windage_cf,
-                sight_height: sight_height
-                    .unwrap_or_else(|| compare_default_sight_height(engine_units)),
+                sight_height: sight_height.unwrap_or_else(|| default_sight_height(engine_units)),
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -9950,8 +9928,9 @@ Trajectory Command:
   ballistics trajectory [OPTIONS]
   
   Basic Options:
-    -v, --velocity <VEL>         Muzzle velocity (fps/m/s)
-    -b, --bc <BC>                Ballistic coefficient
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2800 fps /
+                                 853.44 m/s]
+    -b, --bc <BC>                Ballistic coefficient [default: 0.5]
     --bc-reference <REF>         BC reference standard: icao (default) or
                                  army-standard-metro (an Army Standard Metro BC,
                                  converted to ICAO before the solve)
@@ -9962,7 +9941,7 @@ Trajectory Command:
     --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
                                  drag table (loadDragTable)
-    --max-range <RANGE>          Maximum range (yards/meters)
+    --max-range <RANGE>          Maximum range (yards/meters) [default: 1000]
     -z, --auto-zero <DIST>       Auto-zero at distance
     --zero-poi-up <OFFSET>       Deliberate POI offset AT the zero range (in/cm, signed;
                                  positive = zeroed to impact HIGH). Angular zero-state
@@ -10701,8 +10680,8 @@ Compare Command:
     --elevation-cf <FACTOR>      Elevation tracking correction factor, every load
                                  (actual/dialed, strictly between 0.5 and 1.5)
     --windage-cf <FACTOR>        Windage tracking correction factor, every load
-    --sight-height <HEIGHT>      Sight height above bore (inches/mm) [default: 1.5 in
-                                 / 50 mm]
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm) [default: 2 in /
+                                 50 mm]
     --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
                                  positive = high), every load
     --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,

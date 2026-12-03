@@ -10,9 +10,9 @@
 //!   rule's words. `stability -t 0` used to print an Sg of 0.00, a negative twist an Sg from its
 //!   magnitude, and `trajectory` flew either silently with no spin drift.
 //! - A default that only made sense in imperial no longer flies its bare number in metric:
-//!   `compare --sight-height` (1.5 in, flown as 1.5 mm; now 50 mm), `mpbr --vital-zone` (8 in,
-//!   flown as 8 cm; now 20 cm) and `trajectory`'s fallback velocity (2800 fps, flown as 2800 m/s;
-//!   now 853.44 m/s).
+//!   `compare --sight-height` (a bare 1.5, flown as 1.5 in or 1.5 mm; now 2 in / 50 mm, as every
+//!   other command), `mpbr --vital-zone` (8 in, flown as 8 cm; now 20 cm) and `trajectory`'s
+//!   fallback velocity (2800 fps, flown as 2800 m/s; now 853.44 m/s).
 
 use std::process::{Command, Output};
 
@@ -250,7 +250,7 @@ fn a_metric_default_is_a_metric_value() {
         "json",
     ]))
     .unwrap();
-    assert_eq!(imperial["compare"]["conditions"]["sight_height"], 1.5);
+    assert_eq!(imperial["compare"]["conditions"]["sight_height"], 2.0);
 
     let mpbr: serde_json::Value = serde_json::from_str(&stdout(&[
         "--units", "metric", "mpbr", "-v", "823", "-b", "0.475", "-m", "10.9", "-d", "7.82", "-o",
