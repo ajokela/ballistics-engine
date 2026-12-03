@@ -1,0 +1,813 @@
+//! Commands both terminals run through one implementation: the installed `ballistics` CLI
+//! (`src/main.rs`) and the browser terminal (`WasmBallistics::run_command` in `src/wasm.rs`,
+//! which powers ballistics.sh and ballistics.rs).
+//!
+//! Each command here takes its arguments already resolved and returns the text the CLI prints
+//! to stdout, plus the warnings it prints to stderr. Resolving the arguments stays with each
+//! surface: the CLI parses its flags with clap and may read a saved profile from disk; the
+//! browser terminal parses its own argv and has no disk. The solve and every printed byte are
+//! shared, so the same flags give the same table, CSV and JSON on both surfaces by
+//! construction:
+//!
+//! - `come-ups`: [`come_ups`]
+//! - `range-table`: [`range_table`]
+//! - `compare`: [`compare`]
+//! - `stability`: [`stability`]
+//!
+//! [`CLI_COMMANDS`] lists every `ballistics` subcommand and whether the browser terminal runs
+//! it, so a command that exists only in the installed CLI is answered as one, never as an
+//! unknown word.
+//!
+//! No feature gate: this module compiles for `wasm32-unknown-unknown` with no default features
+//! (no `fs`, no `clap`, no `pdf`).
+
+mod cards;
+mod stability;
+
+pub use cards::{
+    card_distance_unit, card_no_rows_error, card_row_sample, card_truncation, card_truncation_json,
+    check_compare_loads, come_up_drop_label_width, come_up_header_line, come_up_row_line, come_ups,
+    compare, dsf_table_summary, parse_compare_load_spec, range_table, range_table_row_line,
+    windage_click_value_noop_warning, ComeUpsRequest, CompareLoad, CompareRequest,
+    RangeTableRequest,
+};
+pub use stability::{stability, StabilityRequest};
+
+use crate::adjustment::{parse_click_value, AdjustmentUnit, ClickValue};
+use crate::atmosphere::{
+    check_altitude_flag, check_pressure_flag, check_temperature_flag, AirField, AirUnits,
+    AtmosphereError, PressureReferenceMode, StationAtmospherePresence, StationOrigin,
+    DEFAULT_HUMIDITY_PERCENT,
+};
+use crate::cli_api::{AtmosphericConditions, BallisticsError, UnitSystem};
+use crate::constants::GRAINS_TO_KG;
+use crate::profile::{validate_tracking_cf, ProfileData};
+use std::error::Error;
+
+/// The flags a terminal reads the shot day's station air from, in the order the air refusals
+/// take them: humidity, temperature, pressure, altitude.
+const SHOT_AIR_FLAGS: [&str; 4] = ["--humidity", "--temperature", "--pressure", "--altitude"];
+
+/// Conversions between a terminal's display units (`--units imperial|metric`) and the SI units
+/// the solvers take. The one set of factors the CLI and the browser terminal's shared commands
+/// use, so a value converts to the same bits on both.
+pub struct UnitConverter;
+
+impl UnitConverter {
+    /// fps or m/s to m/s.
+    pub fn velocity_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 0.3048, // fps to m/s
+        }
+    }
+
+    /// Grains or grams to kg.
+    pub fn mass_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val * 0.001,          // grams to kg
+            UnitSystem::Imperial => val * GRAINS_TO_KG, // grains to kg
+        }
+    }
+
+    /// Yards or metres to metres.
+    pub fn distance_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 0.9144, // yards to meters
+        }
+    }
+
+    /// Inches or mm to metres.
+    pub fn diameter_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val * 0.001,    // mm to meters
+            UnitSystem::Imperial => val * 0.0254, // inches to meters
+        }
+    }
+
+    /// Inches or mm to metres.
+    pub fn sight_height_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val * 0.001,    // mm to meters
+            UnitSystem::Imperial => val * 0.0254, // inches to meters
+        }
+    }
+
+    /// mph or m/s to m/s.
+    pub fn wind_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 0.44704, // mph to m/s
+        }
+    }
+
+    /// °F or °C to °C.
+    pub fn temperature_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => (val - 32.0) * 5.0 / 9.0, // Fahrenheit to Celsius
+        }
+    }
+
+    /// Convert a temperature *difference* (delta), not an absolute point.
+    /// A 1 F delta equals a 5/9 C delta (no -32 offset). Used to convert
+    /// per-degree quantities such as powder temperature sensitivity (MBA-963).
+    pub fn temperature_delta_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 5.0 / 9.0, // Fahrenheit delta to Celsius delta
+        }
+    }
+
+    /// inHg or hPa to hPa.
+    pub fn pressure_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 33.8639, // inHg to hPa
+        }
+    }
+
+    /// Resolve the pressure CLI argument AFTER --units is known.
+    ///
+    /// `None` -> the per-unit standard atmosphere (29.92 inHg / 1013.25 hPa).
+    /// `Some(v)` -> checked by the one station-pressure rule every surface applies (finite and
+    /// above 0, [`check_pressure_flag`]; a near vacuum and twice sea level fly) and returned IN
+    /// USER UNITS (the caller still applies `pressure_to_metric`).
+    pub fn resolve_pressure(val: Option<f64>, units: UnitSystem) -> Result<f64, String> {
+        match (val, units) {
+            (None, UnitSystem::Imperial) => Ok(29.92),
+            (None, UnitSystem::Metric) => Ok(1013.25),
+            (Some(v), units) => {
+                check_pressure_flag("--pressure", v, matches!(units, UnitSystem::Imperial))
+                    .map(|()| v)
+            }
+        }
+    }
+
+    /// Resolve the temperature CLI argument AFTER --units is known.
+    ///
+    /// `None` -> the per-unit standard temperature (59 F / 15 C).
+    /// `Some(v)` -> checked by the one station-temperature rule every surface applies (finite
+    /// and above absolute zero, [`check_temperature_flag`]; outside -100..100 C the humidity
+    /// terms are extrapolated, never refused) and returned IN USER UNITS (the caller still
+    /// applies `temperature_to_metric`).
+    pub fn resolve_temperature(val: Option<f64>, units: UnitSystem) -> Result<f64, String> {
+        match (val, units) {
+            (None, UnitSystem::Imperial) => Ok(59.0),
+            (None, UnitSystem::Metric) => Ok(15.0),
+            (Some(v), units) => {
+                check_temperature_flag("--temperature", v, matches!(units, UnitSystem::Imperial))
+                    .map(|()| v)
+            }
+        }
+    }
+
+    /// Feet or metres to metres.
+    pub fn altitude_to_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 0.3048, // feet to meters
+        }
+    }
+
+    /// m/s to fps or m/s.
+    pub fn velocity_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val / 0.3048, // m/s to fps
+        }
+    }
+
+    /// kg to grains or grams.
+    pub fn mass_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val * 1000.0,         // kg to grams
+            UnitSystem::Imperial => val / GRAINS_TO_KG, // kg to grains
+        }
+    }
+
+    /// Metres to inches or mm.
+    pub fn diameter_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val * 1000.0,   // meters to mm
+            UnitSystem::Imperial => val / 0.0254, // meters to inches
+        }
+    }
+
+    /// Metres to inches or mm.
+    pub fn sight_height_from_metric(val: f64, units: UnitSystem) -> f64 {
+        Self::diameter_from_metric(val, units)
+    }
+
+    /// Metres to yards or metres.
+    pub fn distance_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val / 0.9144, // meters to yards
+        }
+    }
+
+    /// m/s to mph or m/s.
+    pub fn wind_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val / 0.44704, // m/s to mph
+        }
+    }
+
+    /// °C to °F or °C.
+    pub fn temperature_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 9.0 / 5.0 + 32.0, // Celsius to Fahrenheit
+        }
+    }
+
+    /// hPa to inHg or hPa.
+    pub fn pressure_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val / 33.8639, // hPa to inHg
+        }
+    }
+
+    /// Metres to feet or metres.
+    pub fn altitude_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val / 0.3048, // meters to feet
+        }
+    }
+
+    /// Joules to ft-lb or J.
+    pub fn energy_from_metric(val: f64, units: UnitSystem) -> f64 {
+        match units {
+            UnitSystem::Metric => val,
+            UnitSystem::Imperial => val * 0.737562, // Joules to ft-lbs
+        }
+    }
+}
+
+/// MBA-1358: resolve one axis's tracking CF — an explicit flag beats the saved
+/// profile's field, default 1.0 (no correction). The flag value is validated here
+/// (profile values were already validated on load, but re-validating is harmless and
+/// keeps this the single resolution point).
+pub fn resolve_tracking_cf(
+    flag: Option<f64>,
+    profile_value: Option<f64>,
+    flag_name: &str,
+) -> Result<f64, String> {
+    let value = flag.or(profile_value).unwrap_or(1.0);
+    validate_tracking_cf(value, flag_name)?;
+    Ok(value)
+}
+
+/// Resolves the per-axis turret click graduations for `--adjustment-unit clicks` (MBA-1355).
+///
+/// Precedence per axis: an explicit CLI flag beats the saved profile's field. Windage
+/// falls back to the resolved elevation graduation when neither `flag_wind` nor
+/// `profile.windage_click` is set (most turrets share one graduation between the two
+/// knobs). Elevation MUST resolve from at least one source — clicks output has nowhere
+/// else to get a graduation from — so a missing elevation source is the only failure
+/// mode, and the error names `--elevation-click-value` so the fix is obvious from the
+/// message alone.
+///
+/// The browser terminal, which has no saved profiles, passes `None` and so refuses a
+/// missing graduation in the CLI's own words.
+pub fn resolve_click_values(
+    flag_elev: Option<&str>,
+    flag_wind: Option<&str>,
+    profile: Option<&ProfileData>,
+) -> Result<Option<(ClickValue, ClickValue)>, String> {
+    let elev_str = flag_elev
+        .map(str::to_string)
+        .or_else(|| profile.and_then(|p| p.elevation_click.clone()));
+    let Some(elev_str) = elev_str else {
+        return Err(
+            "--adjustment-unit clicks requires a turret elevation graduation: pass \
+             --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil), or save one on \
+             the profile with `profile save --elevation-click`"
+                .to_string(),
+        );
+    };
+    let elevation = parse_click_value(&elev_str)?;
+
+    let wind_str = flag_wind
+        .map(str::to_string)
+        .or_else(|| profile.and_then(|p| p.windage_click.clone()));
+    let windage = match wind_str {
+        Some(s) => parse_click_value(&s)?,
+        None => elevation,
+    };
+
+    Ok(Some((elevation, windage)))
+}
+
+/// Resolves an independent windage-axis unit (MBA-1410) against the elevation axis
+/// (`--adjustment-unit`): an explicit `--windage-unit` wins, otherwise windage falls back
+/// to the elevation unit -- the same shape `resolve_click_values` already uses for the
+/// click GRADUATIONS. `clicks` is only reachable on the windage axis when the elevation
+/// axis is ALSO `clicks`: turret click output needs a resolved elevation graduation
+/// (`resolve_click_values`'s own precondition), so an explicit `--windage-unit clicks`
+/// paired with a non-clicks `--adjustment-unit` has no graduation to resolve against and
+/// is rejected here rather than silently displaying a raw angle.
+pub fn resolve_windage_unit(
+    elevation_unit: AdjustmentUnit,
+    windage_unit: Option<AdjustmentUnit>,
+) -> Result<AdjustmentUnit, String> {
+    let resolved = windage_unit.unwrap_or(elevation_unit);
+    if matches!(resolved, AdjustmentUnit::Clicks)
+        && !matches!(elevation_unit, AdjustmentUnit::Clicks)
+    {
+        return Err(
+            "--windage-unit clicks requires --adjustment-unit clicks (turret click output \
+             needs the resolved elevation graduation)"
+                .to_string(),
+        );
+    }
+    Ok(resolved)
+}
+
+/// MBA-1359: convert a `--zero-poi-up`/`--zero-poi-right` value (inches for imperial,
+/// centimeters for metric — Kestrel-style small POI offsets) to meters.
+pub fn zero_poi_display_to_metric(value: f64, units: UnitSystem) -> f64 {
+    match units {
+        UnitSystem::Imperial => value * 0.0254, // inches -> meters
+        UnitSystem::Metric => value * 0.01,     // centimeters -> meters
+    }
+}
+
+/// MBA-1396: convert a `--sight-offset` value (inches for imperial, millimeters for metric —
+/// mount geometry, same units as `--sight-height`) to meters.
+pub fn sight_offset_display_to_metric(value: f64, units: UnitSystem) -> f64 {
+    match units {
+        UnitSystem::Imperial => value * 0.0254, // inches -> meters
+        UnitSystem::Metric => value * 0.001,    // millimeters -> meters
+    }
+}
+
+/// Apply a command's `--pressure-type` to its `--pressure` (MBA-1416).
+///
+/// The calculator subcommands (`mpbr`, `come-ups`, `range-table`, and the rest) do not run
+/// `trajectory`'s full station-conditions resolution — they take `--pressure` as given and hand
+/// it straight to `AtmosphericConditions`. Before this, that meant they silently treated every
+/// pressure as absolute station pressure, so a weather-report barometer value entered at
+/// elevation was wrong by the ISA reduction on every command except `trajectory` and `zero`.
+///
+/// This applies just the QNH reduction, keyed off the command's own `--altitude`, so `qnh` means
+/// the same thing everywhere it is accepted. `Absolute` (and an omitted flag) returns the
+/// pressure untouched, which keeps every existing invocation byte-identical.
+///
+/// `pressure_display` and the returned pressure are in the command's display units (inHg
+/// imperial / hPa metric), the units [`UnitConverter::resolve_pressure`] returns. The reduction
+/// itself takes hPa: since MBA-1605 it is the altimeter-setting relation, which is not a plain
+/// ratio, so an inHg value fed to it directly would come out badly wrong. The reduction runs on
+/// the hPa value, and the display value is then scaled by the station/QNH ratio it found rather
+/// than converted back from hPa: at sea level that ratio is exactly 1, so the reading comes back
+/// bit-exact (an inHg value converted to hPa and back is not; 30.31 became 30.309999999999995),
+/// and in metric the result is exactly the library's station pressure. `altitude_display` is
+/// likewise in display units (feet imperial / meters metric) and is converted here, because
+/// feeding feet to a reduction expecting meters would be a large and completely silent error.
+pub fn apply_pressure_mode(
+    pressure_display: f64,
+    altitude_display: f64,
+    mode: Option<PressureReferenceMode>,
+    units: UnitSystem,
+) -> f64 {
+    match mode.unwrap_or(PressureReferenceMode::Absolute) {
+        PressureReferenceMode::Absolute => pressure_display,
+        PressureReferenceMode::Qnh => {
+            let altitude_m = UnitConverter::altitude_to_metric(altitude_display, units);
+            let qnh_hpa = UnitConverter::pressure_to_metric(pressure_display, units);
+            let station_hpa =
+                crate::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, altitude_m);
+            pressure_display * (station_hpa / qnh_hpa)
+        }
+    }
+}
+
+/// A failed command's error as a terminal states it: a refusal of air that cannot exist aloft
+/// names the temperature by `temperature_label`, in the run's `units`
+/// ([`BallisticsError::in_terminal_words`]); any other error, and one already stated so,
+/// unchanged.
+pub fn in_terminal_words(
+    error: Box<dyn Error>,
+    units: UnitSystem,
+    temperature_label: &str,
+) -> Box<dyn Error> {
+    // An inner solve may already have applied its own station (notably the zero day).
+    if let Some(named) = error.downcast_ref::<BallisticsError>() {
+        if named
+            .atmosphere_error()
+            .is_some_and(|air| named.to_string() != air.to_string())
+        {
+            return error;
+        }
+    }
+    match AtmosphereError::in_error(&*error) {
+        Some(air) => {
+            Box::new(air.temperature_refusal(AirField::named(temperature_label), air_units(units)))
+        }
+        None => error,
+    }
+}
+
+/// A terminal's units for an air refusal.
+fn air_units(units: UnitSystem) -> AirUnits {
+    match units {
+        UnitSystem::Imperial => AirUnits::IMPERIAL,
+        UnitSystem::Metric => AirUnits::METRIC,
+    }
+}
+
+/// The station a calculator command flies, in the run's display units, with the presence of
+/// each reading and the name of each one the way the user can see it.
+///
+/// The CLI builds one from what was typed, a saved profile's stored weather and the command's
+/// defaults; the browser terminal, which has no saved profiles, from what was typed and the
+/// defaults alone ([`Self::from_flags`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlownStation {
+    /// Temperature, °F / °C.
+    pub temperature: f64,
+    /// Station pressure, inHg / hPa: a QNH already reduced at `altitude`.
+    pub pressure: f64,
+    /// Relative humidity, percent, as the flight flies it: a sensor reading within 5 points of
+    /// 0-100 % (`HUMIDITY_SENSOR_TOLERANCE_PERCENT`) has already been read as 0 or 100.
+    pub humidity: f64,
+    /// Altitude, feet / meters.
+    pub altitude: f64,
+    /// Which readings fly as given.
+    pub presence: StationAtmospherePresence,
+    /// Where each reading came from, in the order humidity, temperature, pressure, altitude:
+    /// the flag, the profile field, or the density altitude that gave it.
+    pub labels: [String; 4],
+    /// Where the readings came from: a density altitude's station
+    /// ([`StationOrigin::density_altitude`]), or the pressure as entered, a QNH before its
+    /// reduction ([`StationOrigin::resolving`]), so a refusal quotes the QNH as typed.
+    pub origin: Option<StationOrigin>,
+}
+
+impl FlownStation {
+    /// The station a command flies from its typed station flags alone, each `None` when not
+    /// typed, in the run's display units: a typed temperature, pressure or altitude flies as
+    /// typed, checked by the one rule every surface applies and refused in the flag's words;
+    /// an omitted one is the command's default (59 °F / 15 °C, 29.92 inHg / 1013.25 hPa,
+    /// 50 %, 0). A declared QNH is reduced at the altitude ([`apply_pressure_mode`]).
+    ///
+    /// This is the station the CLI's commands resolve when no saved profile is loaded and no
+    /// density altitude is given (`come-ups`, `range-table`, `compare`, `stability`), reading
+    /// for reading.
+    pub fn from_flags(
+        temperature: Option<f64>,
+        pressure: Option<f64>,
+        pressure_type: Option<PressureReferenceMode>,
+        humidity: Option<f64>,
+        altitude: Option<f64>,
+        units: UnitSystem,
+    ) -> Result<Self, String> {
+        let imperial = matches!(units, UnitSystem::Imperial);
+        let temperature_value = UnitConverter::resolve_temperature(temperature, units)?;
+        let pressure_value = UnitConverter::resolve_pressure(pressure, units)?;
+        if let Some(value) = altitude {
+            check_altitude_flag("--altitude", value, imperial)?;
+        }
+        let altitude_value = altitude.unwrap_or(0.0);
+        let presence = StationAtmospherePresence::new(temperature.is_some(), pressure.is_some());
+        Ok(Self {
+            temperature: temperature_value,
+            pressure: apply_pressure_mode(pressure_value, altitude_value, pressure_type, units),
+            humidity: humidity.unwrap_or(DEFAULT_HUMIDITY_PERCENT),
+            altitude: altitude_value,
+            presence,
+            labels: SHOT_AIR_FLAGS.map(String::from),
+            // From the pressure as entered, a QNH before its reduction.
+            origin: Some(StationOrigin::resolving(
+                UnitConverter::pressure_to_metric(pressure_value, units),
+                UnitConverter::altitude_to_metric(altitude_value, units),
+                pressure_type.unwrap_or(PressureReferenceMode::Absolute),
+                presence,
+            )),
+        })
+    }
+
+    /// The labels as the refusals take them.
+    pub fn label_refs(&self) -> [&str; 4] {
+        self.labels.each_ref().map(String::as_str)
+    }
+
+    /// The same air in metric (°C, hPa, percent, m), as the solvers take it.
+    pub fn metric(&self, units: UnitSystem) -> AtmosphericConditions {
+        AtmosphericConditions {
+            temperature: UnitConverter::temperature_to_metric(self.temperature, units),
+            pressure: UnitConverter::pressure_to_metric(self.pressure, units),
+            humidity: self.humidity,
+            altitude: UnitConverter::altitude_to_metric(self.altitude, units),
+        }
+    }
+
+    /// Whether a solve of this air and one of `other` fly the same air.
+    pub fn same_air(&self, other: &Self) -> bool {
+        [
+            (self.temperature, other.temperature),
+            (self.pressure, other.pressure),
+            (self.humidity, other.humidity),
+            (self.altitude, other.altitude),
+        ]
+        .iter()
+        .all(|(a, b)| a.to_bits() == b.to_bits())
+            && self.presence == other.presence
+    }
+
+    /// Refuse `atmosphere` (this station's air as the command hands it to its solver) before
+    /// any work, in a terminal's words: a humidity outside the sensor band, a temperature at
+    /// or below absolute zero, a pressure at or below 0, a reading that is not finite, air that
+    /// cannot exist. Each reading is named by [`Self::labels`], the temperature and pressure
+    /// are the station values in the run's `units`.
+    pub fn refuse(
+        &self,
+        atmosphere: &AtmosphericConditions,
+        units: UnitSystem,
+    ) -> Result<(), String> {
+        let origin = self
+            .origin
+            .unwrap_or_else(|| atmosphere.station_origin(self.presence));
+        match atmosphere.air_refusal_named_from(self.presence, origin, units, self.label_refs()) {
+            Some(refusal) => Err(refusal.message().to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// An error a flight or a search of this air found after the station check, with its
+    /// temperature named the same way: air that cannot exist aloft names the temperature by
+    /// this station's temperature label, and a density altitude's temperature as that density
+    /// altitude's.
+    pub fn flight_error(
+        &self,
+        error: impl Into<Box<dyn Error>>,
+        units: UnitSystem,
+    ) -> Box<dyn Error> {
+        let error = error.into();
+        if let (Some(origin), Some(air)) = (self.origin, AtmosphereError::in_error(&*error)) {
+            return Box::new(air.temperature_refusal_from(
+                AirField::named(&self.labels[1]),
+                air_units(units),
+                origin.temperature,
+            ));
+        }
+        in_terminal_words(error, units, &self.labels[1])
+    }
+
+    /// This air for a note, in the run's units: `95.0 °F, 25.50 inHg, 90.0 %, 5000 ft`.
+    pub fn summary(&self, units: UnitSystem) -> String {
+        let (temperature_unit, pressure_unit, pressure_digits, altitude_unit) = match units {
+            UnitSystem::Imperial => ("°F", "inHg", 2, "ft"),
+            UnitSystem::Metric => ("°C", "hPa", 1, "m"),
+        };
+        format!(
+            "{:.1} {temperature_unit}, {:.*} {pressure_unit}, {:.1} %, {:.0} {altitude_unit}",
+            self.temperature, pressure_digits, self.pressure, self.humidity, self.altitude
+        )
+    }
+}
+
+/// The output a command was asked for (`-o`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandFormat {
+    /// The human-readable table.
+    Table,
+    /// One pretty-printed JSON document.
+    Json,
+    /// A header line and one line per row.
+    Csv,
+    /// The CLI's `-o pdf`: `come-ups`, `range-table` and `stability` print their table for it
+    /// (only the dope card commands make a PDF), and `compare` refuses it.
+    Pdf,
+}
+
+impl CommandFormat {
+    /// Parse a `-o` value as the CLI spells it (`table`, `json`, `csv`, `pdf`), `None` for
+    /// anything else.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "table" => Some(Self::Table),
+            "json" => Some(Self::Json),
+            "csv" => Some(Self::Csv),
+            "pdf" => Some(Self::Pdf),
+            _ => None,
+        }
+    }
+}
+
+/// What a command prints: `stdout` is the CLI's standard output, byte for byte (the browser
+/// terminal returns it), and `warnings` are the lines the CLI then prints to standard error,
+/// each without its newline (a card that stopped short of its `--end`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// The card in the requested format, every line ending in a newline.
+    pub stdout: String,
+    /// What the CLI writes to stderr after the card, one line each.
+    pub warnings: Vec<String>,
+}
+
+/// Where a `ballistics` subcommand runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandAvailability {
+    /// In the installed CLI and the browser terminal. `feature` names the Cargo feature that
+    /// builds the command into the browser terminal (all of them are in `wasm-terminal`);
+    /// `None` for a command that is always built in.
+    Browser {
+        /// The `wasm-*` feature, or `None` when the command is never gated.
+        feature: Option<&'static str>,
+    },
+    /// In the installed CLI only.
+    CliOnly,
+}
+
+/// One `ballistics` subcommand, by the name the CLI takes it under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliCommand {
+    /// The subcommand as typed: `come-ups`, `wind-card`.
+    pub name: &'static str,
+    /// Whether the browser terminal runs it.
+    pub availability: CommandAvailability,
+}
+
+const fn browser(name: &'static str, feature: &'static str) -> CliCommand {
+    CliCommand {
+        name,
+        availability: CommandAvailability::Browser {
+            feature: Some(feature),
+        },
+    }
+}
+
+const fn cli_only(name: &'static str) -> CliCommand {
+    CliCommand {
+        name,
+        availability: CommandAvailability::CliOnly,
+    }
+}
+
+/// Every subcommand of the installed `ballistics` CLI, in the order its help lists them, and
+/// whether the browser terminal runs it. The CLI's own tests hold this list to its command
+/// enum, so a subcommand added later is listed here or the build's tests fail; the browser
+/// terminal answers a [`CommandAvailability::CliOnly`] command by pointing at the installed CLI
+/// ([`not_in_browser_message`]) rather than calling it unknown.
+pub const CLI_COMMANDS: &[CliCommand] = &[
+    cli_only("solve-json"),
+    cli_only("mcp"),
+    cli_only("login"),
+    cli_only("logout"),
+    cli_only("recommend-powder"),
+    cli_only("recommend-twist"),
+    cli_only("recommend-col"),
+    cli_only("calibrate-bc"),
+    CliCommand {
+        name: "trajectory",
+        availability: CommandAvailability::Browser { feature: None },
+    },
+    browser("monte-carlo", "wasm-monte-carlo"),
+    browser("zero", "wasm-zero"),
+    browser("estimate-bc", "wasm-estimate-bc"),
+    browser("bc-convert", "wasm-bc-convert"),
+    cli_only("generate-bc-segments"),
+    browser("true-velocity", "wasm-truing"),
+    browser("true-wind", "wasm-truing"),
+    cli_only("plan-truing"),
+    cli_only("tall-target"),
+    cli_only("mpbr"),
+    browser("come-ups", "wasm-come-ups"),
+    cli_only("dsf"),
+    browser("lead", "wasm-lead"),
+    browser("powder", "wasm-powder"),
+    browser("recoil", "wasm-recoil"),
+    browser("power-factor", "wasm-power-factor"),
+    cli_only("wind-card"),
+    browser("stability", "wasm-stability"),
+    browser("range-table", "wasm-range-table"),
+    browser("compare", "wasm-compare"),
+    cli_only("profile"),
+    browser("drag-curve", "wasm-drag-curve"),
+    cli_only("hold-corridor"),
+    cli_only("mark-to-range"),
+    cli_only("bdc-match"),
+    cli_only("optimal-zero"),
+    cli_only("explain"),
+    cli_only("tolerance"),
+    cli_only("error-budget"),
+    browser("reticle", "wasm-reticle"),
+    cli_only("dial-plan"),
+    cli_only("adaptive-card"),
+    cli_only("completions"),
+];
+
+/// The listed subcommand named `name`, if the CLI has one.
+pub fn cli_command(name: &str) -> Option<&'static CliCommand> {
+    CLI_COMMANDS.iter().find(|command| command.name == name)
+}
+
+/// How to get the installed CLI, as the README gives it.
+const CLI_INSTALL_HINT: &str = "Install it with `cargo install ballistics-engine`, or build it \
+     from source: https://github.com/ajokela/ballistics-engine";
+
+/// What the browser terminal says for a CLI subcommand it does not run: a
+/// [`CommandAvailability::CliOnly`] command, or a browser command this build of the terminal
+/// was built without (its `wasm-*` feature off). Ends in a newline.
+pub fn not_in_browser_message(command: &CliCommand) -> String {
+    match command.availability {
+        CommandAvailability::CliOnly => format!(
+            "'{}' runs in the installed `ballistics` CLI, not in the browser terminal.\n\
+             {CLI_INSTALL_HINT}\n",
+            command.name
+        ),
+        CommandAvailability::Browser { feature } => format!(
+            "'{}' is not built into this browser terminal{}. It also runs in the installed \
+             `ballistics` CLI.\n{CLI_INSTALL_HINT}\n",
+            command.name,
+            feature
+                .map(|feature| format!(" (it needs the `{feature}` feature)"))
+                .unwrap_or_default()
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_listed_name_is_unique() {
+        let mut names: Vec<&str> = CLI_COMMANDS.iter().map(|command| command.name).collect();
+        names.sort_unstable();
+        let before = names.len();
+        names.dedup();
+        assert_eq!(names.len(), before, "a CLI command is listed twice");
+    }
+
+    #[test]
+    fn the_cli_only_message_names_the_command_and_how_to_install_the_cli() {
+        let message = not_in_browser_message(cli_command("mpbr").expect("mpbr is listed"));
+        assert_eq!(
+            message,
+            "'mpbr' runs in the installed `ballistics` CLI, not in the browser terminal.\n\
+             Install it with `cargo install ballistics-engine`, or build it from source: \
+             https://github.com/ajokela/ballistics-engine\n"
+        );
+        assert!(cli_command("no-such-command").is_none());
+    }
+
+    #[test]
+    fn a_gated_out_browser_command_names_its_feature() {
+        let message = not_in_browser_message(cli_command("come-ups").expect("come-ups is listed"));
+        assert!(
+            message.starts_with(
+                "'come-ups' is not built into this browser terminal (it needs the \
+                 `wasm-come-ups` feature)."
+            ),
+            "{message}"
+        );
+    }
+
+    /// The station the browser terminal flies from flags alone: defaults where nothing was
+    /// typed, a typed reading checked in the flag's words, a QNH reduced at the altitude.
+    #[test]
+    fn a_station_from_flags_defaults_checks_and_reduces() {
+        let omitted =
+            FlownStation::from_flags(None, None, None, None, None, UnitSystem::Imperial).unwrap();
+        assert_eq!(
+            (
+                omitted.temperature,
+                omitted.pressure,
+                omitted.humidity,
+                omitted.altitude
+            ),
+            (59.0, 29.92, 50.0, 0.0)
+        );
+        assert_eq!(omitted.presence, StationAtmospherePresence::NEITHER);
+        let metric =
+            FlownStation::from_flags(None, None, None, None, None, UnitSystem::Metric).unwrap();
+        assert_eq!((metric.temperature, metric.pressure), (15.0, 1013.25));
+
+        let qnh = FlownStation::from_flags(
+            Some(20.0),
+            Some(1013.25),
+            Some(PressureReferenceMode::Qnh),
+            Some(30.0),
+            Some(1500.0),
+            UnitSystem::Metric,
+        )
+        .unwrap();
+        assert_eq!(
+            qnh.pressure.to_bits(),
+            crate::atmosphere::reduce_qnh_to_station_pressure(1013.25, 1500.0).to_bits()
+        );
+        assert_eq!(qnh.presence, StationAtmospherePresence::BOTH);
+
+        let refused =
+            FlownStation::from_flags(None, Some(-1.0), None, None, None, UnitSystem::Imperial)
+                .unwrap_err();
+        assert!(refused.starts_with("--pressure"), "{refused}");
+    }
+}
