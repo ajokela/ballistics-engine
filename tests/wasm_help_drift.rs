@@ -53,6 +53,36 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "--range",
         "native-only; the help says so and the arm refuses it",
     ),
+    (
+        "come_ups",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "come_ups",
+        "--zero-set",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "range_table",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "range_table",
+        "--zero-set",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "compare",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "stability",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
 ];
 
 /// The help title of each handler.
@@ -70,6 +100,10 @@ const TITLES: &[(&str, &str)] = &[
     ("powder", "Powder"),
     ("recoil", "Recoil"),
     ("power_factor", "Power Factor"),
+    ("come_ups", "Come-Ups"),
+    ("range_table", "Range Table"),
+    ("compare", "Compare"),
+    ("stability", "Stability"),
 ];
 
 /// The flags of every `"--flag" =>` (or `"--a" | "--b" =>`) match arm in `body`.

@@ -31,6 +31,19 @@ use crate::moving_target::mover_ring;
 use crate::power_factor::{evaluate_all as pf_evaluate_all, scored_power_factor};
 #[cfg(feature = "wasm-recoil")]
 use crate::recoil::{free_recoil, FirearmType, FreeRecoilInputs, GasVelocityModel, POUNDS_TO_KG};
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+use crate::terminal_commands::CommandOutput;
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+use crate::terminal_commands::{CommandFormat, FlownStation};
 use crate::truing_dsf::{apply_dsf, DsfPoint, DsfTable};
 use std::cell::RefCell;
 
@@ -310,6 +323,253 @@ fn qnh_display_to_station_display(pressure: f64, altitude: f64, units: UnitSyste
     let qnh_hpa = display_pressure_hpa(pressure, units);
     let station_hpa = crate::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, altitude_m);
     pressure * (station_hpa / qnh_hpa)
+}
+
+// ============================================================================
+// Argument helpers of the commands whose solve and output the library shares with the native
+// CLI (`come-ups`, `range-table`, `compare`, `stability`; `crate::terminal_commands`)
+// ============================================================================
+
+/// The station flags one of those commands typed, each `None` when not typed, in the
+/// terminal's display units: the station they fly is the library's
+/// [`FlownStation::from_flags`], the station the native CLI flies for the same flags with no
+/// saved profile (the CLI's tests hold the two equal), refused in the same words.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+#[derive(Debug, Default)]
+struct TypedAirFlags {
+    temperature: Option<f64>,
+    pressure: Option<f64>,
+    pressure_type: Option<PressureReferenceMode>,
+    humidity: Option<f64>,
+    altitude: Option<f64>,
+}
+
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+impl TypedAirFlags {
+    /// The station these flags fly, or the refusal of a typed reading in its flag's words.
+    fn station(&self, units: UnitSystem) -> Result<FlownStation, JsValue> {
+        FlownStation::from_flags(
+            self.temperature,
+            self.pressure,
+            self.pressure_type,
+            self.humidity,
+            self.altitude,
+            units.engine(),
+        )
+        .map_err(|refusal| JsValue::from_str(&refusal))
+    }
+}
+
+/// The CLI's `--flag=value` spelling split into `--flag value`, so a command line copied from
+/// the CLI runs here unchanged: clap takes both spellings, and only the `=` one for a negative
+/// value (`--temperature=-10`), so that one is what a CLI user types.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn split_flag_values<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut split = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => {
+                split.push(flag);
+                split.push(value);
+            }
+            _ => split.push(arg),
+        }
+    }
+    split
+}
+
+/// The number typed after the flag at `args[i]`, naming the flag when it is missing or no
+/// number.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn number(args: &[&str], i: usize) -> Result<f64, JsValue> {
+    parse_f64_arg(require_value(args, i)?, args[i])
+}
+
+/// [`number`] held to the native flag's own bounds (its clap `f64_range`), refused in that
+/// parser's words.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn bounded_number(args: &[&str], i: usize, min: f64, max: f64) -> Result<f64, JsValue> {
+    let value = number(args, i)?;
+    if !value.is_finite() || value < min || value > max {
+        return Err(JsValue::from_str(&format!(
+            "Invalid value '{}' for {}: {value} is not in range {min:.6}..={max:.6}",
+            args[i + 1],
+            args[i]
+        )));
+    }
+    Ok(value)
+}
+
+/// The `--drag-model` typed after `args[i]`.
+#[cfg(any(feature = "wasm-come-ups", feature = "wasm-range-table"))]
+fn drag_model_value(args: &[&str], i: usize) -> Result<DragModel, JsValue> {
+    let value = require_value(args, i)?;
+    DragModel::from_str(value).ok_or_else(|| {
+        JsValue::from_str(&format!(
+            "'{value}' is not a recognized drag model (g1, g2, g5, g6, g7, g8, gi, gs, ra4)"
+        ))
+    })
+}
+
+/// The `--adjustment-unit` / `--windage-unit` typed after `args[i]`.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn adjustment_unit_value(
+    args: &[&str],
+    i: usize,
+) -> Result<crate::adjustment::AdjustmentUnit, JsValue> {
+    use crate::adjustment::AdjustmentUnit;
+    let value = require_value(args, i)?;
+    match value.to_ascii_lowercase().as_str() {
+        "mil" => Ok(AdjustmentUnit::Mil),
+        "moa" => Ok(AdjustmentUnit::Moa),
+        "smoa" => Ok(AdjustmentUnit::Smoa),
+        "iphy" => Ok(AdjustmentUnit::Iphy),
+        "clicks" => Ok(AdjustmentUnit::Clicks),
+        _ => Err(JsValue::from_str(&format!(
+            "Invalid {} '{value}' (expected mil, moa, smoa, iphy, or clicks)",
+            args[i]
+        ))),
+    }
+}
+
+/// The `--wind-direction` typed after `args[i]`, in degrees: degrees or a clock position,
+/// through the native flag's own parser (MBA-1367).
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn wind_direction_value(args: &[&str], i: usize) -> Result<f64, JsValue> {
+    let value = require_value(args, i)?;
+    crate::wind::parse_wind_direction_standalone(value)
+        .map(|parsed| parsed.degrees)
+        .map_err(|e| JsValue::from_str(&format!("Invalid value '{value}' for {}: {e}", args[i])))
+}
+
+/// The `-o` typed after `args[i]`: table, json or csv, and pdf, which `command` answers as the
+/// native CLI does (its table, or for `compare` the native refusal).
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn command_format_value(args: &[&str], i: usize, command: &str) -> Result<CommandFormat, JsValue> {
+    let value = require_value(args, i)?;
+    CommandFormat::parse(&value.to_ascii_lowercase()).ok_or_else(|| {
+        JsValue::from_str(&format!(
+            "Invalid output format '{value}' for {command} (expected table, json, or csv)"
+        ))
+    })
+}
+
+/// A flag (or word) `command` does not take.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn unknown_argument(command: &str, argument: &str) -> JsValue {
+    JsValue::from_str(&format!("Unknown {command} argument '{argument}'"))
+}
+
+/// A flag the command cannot run without.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn required(flag: &str) -> JsValue {
+    JsValue::from_str(&format!("{flag} is required"))
+}
+
+/// A load flag the command cannot run without, in the native CLI's words (which name its
+/// `--profile` alternative; here that flag says where saved profiles are).
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-stability"
+))]
+fn required_load(flag: &str) -> JsValue {
+    JsValue::from_str(&format!("{flag} is required (or use --profile)"))
+}
+
+/// The refusal of a flag that reads a saved profile from disk: the browser terminal has no
+/// disk, and saved profiles are in the installed CLI. `instead` says what to type.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn no_saved_profiles(flag: &str, instead: &str) -> JsValue {
+    JsValue::from_str(&format!(
+        "{flag} reads a saved profile from disk, which the browser terminal cannot do: saved \
+         profiles are in the installed `ballistics` CLI. Type {instead} instead"
+    ))
+}
+
+/// The refusal of `--zero-set`, which picks a zero set out of a saved profile.
+#[cfg(any(feature = "wasm-come-ups", feature = "wasm-range-table"))]
+fn no_saved_zero_sets() -> JsValue {
+    JsValue::from_str(
+        "--zero-set picks a zero set out of a saved profile, which the browser terminal cannot \
+         read: saved profiles and their zero sets are in the installed `ballistics` CLI",
+    )
+}
+
+/// What a card command returns: its stdout, exactly the native CLI's. For the table (and
+/// native's `-o pdf`, the same table) the lines the native CLI writes to stderr ride along
+/// where its terminal shows them: `before` ahead of the card, the card's warnings after it.
+/// JSON and CSV stay pure; JSON carries a truncation as its `truncated` block.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn terminal_text(format: CommandFormat, before: &str, output: CommandOutput) -> String {
+    match format {
+        CommandFormat::Table | CommandFormat::Pdf => {
+            let mut text = before.to_string();
+            text.push_str(&output.stdout);
+            for warning in &output.warnings {
+                text.push_str(warning);
+                text.push('\n');
+            }
+            text
+        }
+        CommandFormat::Json | CommandFormat::Csv => output.stdout,
+    }
 }
 
 #[wasm_bindgen]
@@ -734,7 +994,14 @@ fn humidity_value(flag: &str, raw: &str) -> Result<f64, JsValue> {
 /// The house convention elsewhere in this file is a per-flag `.parse().map_err(...)` with a
 /// hand-written message; this is the same thing factored out, for handlers with enough
 /// numeric flags that repeating it would be the larger risk.
-#[cfg(any(feature = "wasm-bc-convert", feature = "wasm-reticle"))]
+#[cfg(any(
+    feature = "wasm-bc-convert",
+    feature = "wasm-reticle",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
 fn parse_f64_arg(value: &str, flag: &str) -> Result<f64, JsValue> {
     value
         .trim()
@@ -765,16 +1032,10 @@ fn cd_scale_range_warning(value: f64) -> Option<String> {
     }
 }
 
-/// `"{n} points, Mach {lo:.2}-{hi:.2}"` summary of a DSF table's points — mirrors native
-/// `main.rs`'s `dsf_table_summary` exactly (byte-identical wording), so the WASM
-/// terminal's "DSF table active (...)" note reads the same as the native CLI's
-/// (MBA-1411). Kept as a local copy since the native version is private to the binary
-/// crate. `points` empty reports Mach 0.00-0.00 rather than panicking.
-fn dsf_table_summary(points: &[DsfPoint]) -> String {
-    let lo = points.first().map(|p| p.mach).unwrap_or(0.0);
-    let hi = points.last().map(|p| p.mach).unwrap_or(0.0);
-    format!("{} points, Mach {:.2}-{:.2}", points.len(), lo, hi)
-}
+/// `"{n} points, Mach {lo:.2}-{hi:.2}"` summary of a DSF table's points: the library's, which
+/// the native CLI prints too, so the terminal's "DSF table active (...)" note reads the same as
+/// the native CLI's (MBA-1411).
+use crate::terminal_commands::dsf_table_summary;
 
 /// Parse every `--dsf-point MACH:DSF` occurrence into a validated [`DsfTable`] (MBA-1411:
 /// WASM has no saved-profile storage, so the DSF table is a per-call argument, mirroring
@@ -1549,11 +1810,26 @@ impl WasmBallistics {
             "reticle" => Self::handle_reticle_command(&args[1..]),
             #[cfg(feature = "wasm-power-factor")]
             "power-factor" => self.handle_power_factor_command(&args[1..], units),
-            _ => Ok(format!(
-                "Error: Unknown command '{}'\n\n{}",
-                args[0],
-                self.show_help()
-            )),
+            #[cfg(feature = "wasm-come-ups")]
+            "come-ups" => self.handle_come_ups_command(&args[1..], units),
+            #[cfg(feature = "wasm-range-table")]
+            "range-table" => self.handle_range_table_command(&args[1..], units),
+            #[cfg(feature = "wasm-compare")]
+            "compare" => self.handle_compare_command(&args[1..], units),
+            #[cfg(feature = "wasm-stability")]
+            "stability" => self.handle_stability_command(&args[1..], units),
+            // A command of the installed CLI this terminal does not run (or was built
+            // without) says so and where to get the CLI; only a word the CLI does not know
+            // either is unknown. `terminal_commands::CLI_COMMANDS` is held to the CLI's own
+            // command enum by the CLI's tests, so a command added there is never "unknown" here.
+            other => match crate::terminal_commands::cli_command(other) {
+                Some(command) => Ok(crate::terminal_commands::not_in_browser_message(command)),
+                None => Ok(format!(
+                    "Error: Unknown command '{}'\n\n{}",
+                    other,
+                    self.show_help()
+                )),
+            },
         }
     }
 
@@ -8784,6 +9060,798 @@ impl WasmBallistics {
         Ok(out)
     }
 
+    /// `come-ups` in the browser terminal: the come-up (elevation adjustment) table.
+    ///
+    /// Parses the native CLI's flags and hands the resolved values to the library's
+    /// [`crate::terminal_commands::come_ups`], which the native CLI runs too, so the same flags
+    /// print the same table, CSV and JSON on both surfaces, byte for byte. The steps between
+    /// mirror the native dispatch, in its order and its words: the station flags (typed, else
+    /// the defaults), the inert `--windage-click-value` warning, the tracking CF, the click
+    /// graduation, the load. `--profile` and `--zero-set` read a saved profile from disk and are
+    /// refused; native come-ups takes a drag curve, BC segments or a DSF table only from a saved
+    /// profile, so none applies here (a table loaded with `loadDragTable` included).
+    ///
+    /// A warning the native CLI writes to stderr rides the table output, where the native
+    /// terminal shows it (the inert-flag warning before the table, a truncation after it); JSON
+    /// and CSV stay pure, and JSON carries a truncation as its `truncated` block.
+    #[cfg(feature = "wasm-come-ups")]
+    fn handle_come_ups_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
+        use crate::terminal_commands::{
+            come_ups, resolve_click_values, resolve_tracking_cf, sight_offset_display_to_metric,
+            windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest,
+        };
+
+        let split = split_flag_values(args);
+        let args = split.as_slice();
+        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+            return Ok(self.show_help());
+        }
+        let mut velocity: Option<f64> = None;
+        let mut bc: Option<f64> = None;
+        let mut mass: Option<f64> = None;
+        let mut diameter: Option<f64> = None;
+        let mut drag_model = DragModel::G1;
+        let mut zero_distance: Option<f64> = None;
+        let mut start = 100.0;
+        let mut end = 1200.0;
+        let mut step = 50.0;
+        let mut adjustment_unit = crate::adjustment::AdjustmentUnit::Mil;
+        let mut elevation_click_value: Option<&str> = None;
+        let mut windage_click_value: Option<&str> = None;
+        let mut elevation_cf: Option<f64> = None;
+        let mut sight_height: Option<f64> = None;
+        let mut zero_poi_up: Option<f64> = None;
+        let mut zero_poi_right: Option<f64> = None;
+        let mut sight_offset: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut wind_speed = 0.0;
+        let mut wind_direction = 0.0;
+        let mut format = CommandFormat::Table;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
+                "--zero-set" => return Err(no_saved_zero_sets()),
+                "-v" | "--velocity" => {
+                    velocity = Some(bounded_number(args, i, 0.0, 6000.0)?);
+                    i += 1;
+                }
+                "-b" | "--bc" => {
+                    bc = Some(bounded_number(args, i, 0.001, 2.0)?);
+                    i += 1;
+                }
+                "-m" | "--mass" => {
+                    mass = Some(bounded_number(args, i, 0.1, 2000.0)?);
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    diameter = Some(bounded_number(args, i, 0.01, 60.0)?);
+                    i += 1;
+                }
+                "--drag-model" => {
+                    drag_model = drag_model_value(args, i)?;
+                    i += 1;
+                }
+                "--zero-distance" => {
+                    zero_distance = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--start" => {
+                    start = number(args, i)?;
+                    i += 1;
+                }
+                "--end" => {
+                    end = number(args, i)?;
+                    i += 1;
+                }
+                "--step" => {
+                    step = bounded_number(args, i, 0.001, 100000.0)?;
+                    i += 1;
+                }
+                "--adjustment-unit" => {
+                    adjustment_unit = adjustment_unit_value(args, i)?;
+                    i += 1;
+                }
+                "--elevation-click-value" => {
+                    elevation_click_value = Some(require_value(args, i)?);
+                    i += 1;
+                }
+                "--windage-click-value" => {
+                    windage_click_value = Some(require_value(args, i)?);
+                    i += 1;
+                }
+                "--elevation-cf" => {
+                    elevation_cf = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    sight_height = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-up" => {
+                    zero_poi_up = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-right" => {
+                    zero_poi_right = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    sight_offset = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--humidity" => {
+                    air.humidity = Some(humidity_value("--humidity", require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    wind_speed = number(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    wind_direction = wind_direction_value(args, i)?;
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "come-ups")?;
+                    i += 1;
+                }
+                other => return Err(unknown_argument("come-ups", other)),
+            }
+            i += 1;
+        }
+        let zero_distance = zero_distance.ok_or_else(|| required("--zero-distance"))?;
+        let station = air.station(units)?;
+
+        let mut before = String::new();
+        if let Some(warning) = windage_click_value_noop_warning(windage_click_value) {
+            before.push_str(&warning);
+            before.push('\n');
+        }
+        let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        // come-ups has no windage column, so the resolved windage graduation is discarded
+        // (a typo'd one is still refused, as native resolves it).
+        let elevation_click = if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+            resolve_click_values(elevation_click_value, windage_click_value, None)
+                .map_err(|e| JsValue::from_str(&e))?
+                .map(|(elevation, _windage)| elevation)
+        } else {
+            None
+        };
+        let velocity = velocity.ok_or_else(|| required_load("--velocity"))?;
+        let bc = bc.ok_or_else(|| required_load("--bc"))?;
+        let mass = mass.ok_or_else(|| required_load("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required_load("--diameter"))?;
+        let engine_units = units.engine();
+
+        let output = come_ups(
+            ComeUpsRequest {
+                velocity,
+                bc,
+                mass,
+                diameter,
+                drag_model,
+                zero_distance,
+                start,
+                end,
+                step,
+                adjustment_unit,
+                elevation_click,
+                elevation_cf,
+                zero_set_elevation_bias_mil: 0.0,
+                sight_height: sight_height.unwrap_or(match units {
+                    UnitSystem::Imperial => 2.0,
+                    UnitSystem::Metric => 50.0,
+                }),
+                zero_poi_vertical_m: zero_poi_up
+                    .map(|v| zero_poi_display_to_metric(v, engine_units))
+                    .unwrap_or(0.0),
+                zero_poi_horizontal_m: zero_poi_right
+                    .map(|v| zero_poi_display_to_metric(v, engine_units))
+                    .unwrap_or(0.0),
+                sight_offset_lateral_m: sight_offset
+                    .map(|v| sight_offset_display_to_metric(v, engine_units))
+                    .unwrap_or(0.0),
+                wind_speed,
+                wind_direction,
+                bc_segments_data: None,
+                custom_drag_table: None,
+                dsf_table: None,
+            },
+            &station,
+            engine_units,
+            format,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(terminal_text(format, &before, output))
+    }
+
+    /// `range-table` in the browser terminal: drop, wind, velocity, energy and time of flight
+    /// at each range.
+    ///
+    /// Parses the native CLI's flags and hands the resolved values to the library's
+    /// [`crate::terminal_commands::range_table`], which the native CLI runs too, so the same
+    /// flags print the same bytes on both surfaces; the steps between mirror the native
+    /// dispatch, in its order and its words. `--profile` and `--zero-set` read a saved profile
+    /// and are refused. Warnings ride the table output as for `come-ups`.
+    #[cfg(feature = "wasm-range-table")]
+    fn handle_range_table_command(
+        &self,
+        args: &[&str],
+        units: UnitSystem,
+    ) -> Result<String, JsValue> {
+        use crate::terminal_commands::{
+            range_table, resolve_click_values, resolve_tracking_cf, resolve_windage_unit,
+            sight_offset_display_to_metric, zero_poi_display_to_metric, RangeTableRequest,
+        };
+
+        let split = split_flag_values(args);
+        let args = split.as_slice();
+        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+            return Ok(self.show_help());
+        }
+        let mut velocity: Option<f64> = None;
+        let mut bc: Option<f64> = None;
+        let mut mass: Option<f64> = None;
+        let mut diameter: Option<f64> = None;
+        let mut drag_model = DragModel::G1;
+        let mut zero_distance: Option<f64> = None;
+        let mut start = 100.0;
+        let mut end = 1200.0;
+        let mut step = 50.0;
+        let mut wind_speed = 10.0;
+        let mut wind_direction = 90.0;
+        let mut adjustment_unit = crate::adjustment::AdjustmentUnit::Mil;
+        let mut windage_unit: Option<crate::adjustment::AdjustmentUnit> = None;
+        let mut elevation_click_value: Option<&str> = None;
+        let mut windage_click_value: Option<&str> = None;
+        let mut elevation_cf: Option<f64> = None;
+        let mut windage_cf: Option<f64> = None;
+        let mut sight_height: Option<f64> = None;
+        let mut zero_poi_up: Option<f64> = None;
+        let mut zero_poi_right: Option<f64> = None;
+        let mut sight_offset: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut format = CommandFormat::Table;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
+                "--zero-set" => return Err(no_saved_zero_sets()),
+                "-v" | "--velocity" => {
+                    velocity = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-b" | "--bc" => {
+                    bc = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-m" | "--mass" => {
+                    mass = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    diameter = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--drag-model" => {
+                    drag_model = drag_model_value(args, i)?;
+                    i += 1;
+                }
+                "--zero-distance" => {
+                    zero_distance = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--start" => {
+                    start = number(args, i)?;
+                    i += 1;
+                }
+                "--end" => {
+                    end = number(args, i)?;
+                    i += 1;
+                }
+                "--step" => {
+                    step = bounded_number(args, i, 0.001, 100000.0)?;
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    wind_speed = number(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    wind_direction = wind_direction_value(args, i)?;
+                    i += 1;
+                }
+                "--adjustment-unit" => {
+                    adjustment_unit = adjustment_unit_value(args, i)?;
+                    i += 1;
+                }
+                "--windage-unit" => {
+                    windage_unit = Some(adjustment_unit_value(args, i)?);
+                    i += 1;
+                }
+                "--elevation-click-value" => {
+                    elevation_click_value = Some(require_value(args, i)?);
+                    i += 1;
+                }
+                "--windage-click-value" => {
+                    windage_click_value = Some(require_value(args, i)?);
+                    i += 1;
+                }
+                "--elevation-cf" => {
+                    elevation_cf = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--windage-cf" => {
+                    windage_cf = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    sight_height = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-up" => {
+                    zero_poi_up = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-right" => {
+                    zero_poi_right = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    sight_offset = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--humidity" => {
+                    air.humidity = Some(humidity_value("--humidity", require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "range-table")?;
+                    i += 1;
+                }
+                other => return Err(unknown_argument("range-table", other)),
+            }
+            i += 1;
+        }
+        let zero_distance = zero_distance.ok_or_else(|| required("--zero-distance"))?;
+        let station = air.station(units)?;
+
+        let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let (elevation_click, windage_click) =
+            if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+                match resolve_click_values(elevation_click_value, windage_click_value, None)
+                    .map_err(|e| JsValue::from_str(&e))?
+                {
+                    Some((elevation, windage)) => (Some(elevation), Some(windage)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+        let velocity = velocity.ok_or_else(|| required_load("--velocity"))?;
+        let bc = bc.ok_or_else(|| required_load("--bc"))?;
+        let mass = mass.ok_or_else(|| required_load("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required_load("--diameter"))?;
+        let engine_units = units.engine();
+        let zero_poi_vertical_m = zero_poi_up
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let zero_poi_horizontal_m = zero_poi_right
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let sight_offset_lateral_m = sight_offset
+            .map(|v| sight_offset_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        let windage_cf = resolve_tracking_cf(windage_cf, None, "--windage-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        let output = range_table(
+            RangeTableRequest {
+                velocity,
+                bc,
+                mass,
+                diameter,
+                drag_model,
+                zero_distance,
+                start,
+                end,
+                step,
+                wind_speed,
+                wind_direction,
+                adjustment_unit,
+                windage_unit,
+                elevation_click,
+                windage_click,
+                elevation_cf,
+                windage_cf,
+                zero_set_elevation_bias_mil: 0.0,
+                zero_set_windage_bias_mil: 0.0,
+                sight_height: sight_height.unwrap_or(match units {
+                    UnitSystem::Imperial => 2.0,
+                    UnitSystem::Metric => 50.0,
+                }),
+                zero_poi_vertical_m,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+            },
+            &station,
+            engine_units,
+            format,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(terminal_text(format, "", output))
+    }
+
+    /// `compare` in the browser terminal: 2 to 8 loads side by side at the same conditions.
+    ///
+    /// Parses the native CLI's flags and hands the resolved loads to the library's
+    /// [`crate::terminal_commands::compare`], which the native CLI runs too, so the same flags
+    /// print the same bytes on both surfaces; the steps between mirror the native dispatch, in
+    /// its order and its words. Loads come from `--load NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER]`;
+    /// `--profile` reads a saved profile and is refused. Every load flies the typed station
+    /// flags, else the defaults. Warnings ride the table output as for `come-ups`.
+    #[cfg(feature = "wasm-compare")]
+    fn handle_compare_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
+        use crate::terminal_commands::{
+            check_compare_loads, compare, parse_compare_load_spec, resolve_click_values,
+            resolve_tracking_cf, resolve_windage_unit, sight_offset_display_to_metric,
+            zero_poi_display_to_metric, CompareRequest,
+        };
+
+        let split = split_flag_values(args);
+        let args = split.as_slice();
+        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+            return Ok(self.show_help());
+        }
+        let mut load_specs: Vec<&str> = Vec::new();
+        let mut zero_distance: Option<f64> = None;
+        let mut start = 100.0;
+        let mut end = 500.0;
+        let mut step = 100.0;
+        let mut wind_speed = 10.0;
+        let mut wind_direction = 90.0;
+        let mut adjustment_unit = crate::adjustment::AdjustmentUnit::Mil;
+        let mut windage_unit: Option<crate::adjustment::AdjustmentUnit> = None;
+        let mut elevation_click_value: Option<&str> = None;
+        let mut windage_click_value: Option<&str> = None;
+        let mut elevation_cf: Option<f64> = None;
+        let mut windage_cf: Option<f64> = None;
+        // Native's clap default, the same 1.5 in either unit system.
+        let mut sight_height = 1.5;
+        let mut zero_poi_up: Option<f64> = None;
+        let mut zero_poi_right: Option<f64> = None;
+        let mut sight_offset: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut format = CommandFormat::Table;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--profile" => {
+                    return Err(no_saved_profiles(
+                        "--profile",
+                        "--load NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER] for each load",
+                    ))
+                }
+                "--load" => {
+                    load_specs.push(require_value(args, i)?);
+                    i += 1;
+                }
+                "--zero-distance" => {
+                    zero_distance = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--start" => {
+                    start = number(args, i)?;
+                    i += 1;
+                }
+                "--end" => {
+                    end = number(args, i)?;
+                    i += 1;
+                }
+                "--step" => {
+                    step = bounded_number(args, i, 0.001, 100000.0)?;
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    wind_speed = number(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    wind_direction = wind_direction_value(args, i)?;
+                    i += 1;
+                }
+                "--adjustment-unit" => {
+                    adjustment_unit = adjustment_unit_value(args, i)?;
+                    i += 1;
+                }
+                "--windage-unit" => {
+                    windage_unit = Some(adjustment_unit_value(args, i)?);
+                    i += 1;
+                }
+                "--elevation-click-value" => {
+                    elevation_click_value = Some(require_value(args, i)?);
+                    i += 1;
+                }
+                "--windage-click-value" => {
+                    windage_click_value = Some(require_value(args, i)?);
+                    i += 1;
+                }
+                "--elevation-cf" => {
+                    elevation_cf = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--windage-cf" => {
+                    windage_cf = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    sight_height = number(args, i)?;
+                    i += 1;
+                }
+                "--zero-poi-up" => {
+                    zero_poi_up = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-right" => {
+                    zero_poi_right = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    sight_offset = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--humidity" => {
+                    air.humidity = Some(humidity_value("--humidity", require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "compare")?;
+                    i += 1;
+                }
+                other => return Err(unknown_argument("compare", other)),
+            }
+            i += 1;
+        }
+        let zero_distance = zero_distance.ok_or_else(|| required("--zero-distance"))?;
+        let shared_air = air.station(units)?;
+        let engine_units = units.engine();
+
+        let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let (elevation_click, windage_click) =
+            if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+                match resolve_click_values(elevation_click_value, windage_click_value, None)
+                    .map_err(|e| JsValue::from_str(&e))?
+                {
+                    Some((elevation, windage)) => (Some(elevation), Some(windage)),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+        let loads = load_specs
+            .iter()
+            .map(|spec| parse_compare_load_spec(spec, engine_units))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        check_compare_loads(loads.len(), start, end).map_err(|e| JsValue::from_str(&e))?;
+        let zero_poi_vertical_m = zero_poi_up
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let zero_poi_horizontal_m = zero_poi_right
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let sight_offset_lateral_m = sight_offset
+            .map(|v| sight_offset_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        let windage_cf = resolve_tracking_cf(windage_cf, None, "--windage-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        // A note that the loads fly different air needs saved profiles, which this surface
+        // has none of; one would ride the table output ahead of the card.
+        let mut notes = Vec::new();
+        let output = compare(
+            CompareRequest {
+                loads,
+                zero_distance,
+                start,
+                end,
+                step,
+                wind_speed,
+                wind_direction,
+                adjustment_unit,
+                windage_unit,
+                elevation_click,
+                windage_click,
+                elevation_cf,
+                windage_cf,
+                sight_height,
+                zero_poi_vertical_m,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+            },
+            &shared_air,
+            engine_units,
+            format,
+            &mut notes,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let before: String = notes.iter().map(|note| format!("{note}\n")).collect();
+        Ok(terminal_text(format, &before, output))
+    }
+
+    /// `stability` in the browser terminal: the Miller gyroscopic stability factor.
+    ///
+    /// Parses the native CLI's flags and hands the resolved values to the library's
+    /// [`crate::terminal_commands::stability`], which the native CLI runs too, so the same
+    /// flags print the same bytes on both surfaces. The air is checked first, as native checks
+    /// it: dry, since the Miller correction is. `--profile` reads a saved profile and is
+    /// refused.
+    #[cfg(feature = "wasm-stability")]
+    fn handle_stability_command(
+        &self,
+        args: &[&str],
+        units: UnitSystem,
+    ) -> Result<String, JsValue> {
+        use crate::terminal_commands::{stability, StabilityRequest};
+
+        let split = split_flag_values(args);
+        let args = split.as_slice();
+        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
+            return Ok(self.show_help());
+        }
+        let mut mass: Option<f64> = None;
+        let mut diameter: Option<f64> = None;
+        let mut length: Option<f64> = None;
+        let mut twist_rate: Option<f64> = None;
+        let mut velocity: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut format = CommandFormat::Table;
+
+        let mut i = 0;
+        while i < args.len() {
+            match args[i] {
+                "--profile" => return Err(no_saved_profiles("--profile", "-m and -d")),
+                "-m" | "--mass" => {
+                    mass = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    diameter = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-l" | "--length" => {
+                    length = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-t" | "--twist-rate" => {
+                    twist_rate = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-v" | "--velocity" => {
+                    velocity = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number(args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number(args, i)?);
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "stability")?;
+                    i += 1;
+                }
+                other => return Err(unknown_argument("stability", other)),
+            }
+            i += 1;
+        }
+        let length = length.ok_or_else(|| required("--length"))?;
+        let twist_rate = twist_rate.ok_or_else(|| required("--twist-rate"))?;
+        let engine_units = units.engine();
+        // The Miller correction is dry, so no humidity is read and the air is checked dry.
+        let station = air.station(units)?;
+        station
+            .refuse(
+                &AtmosphericConditions {
+                    humidity: 0.0,
+                    ..station.metric(engine_units)
+                },
+                engine_units,
+            )
+            .map_err(|e| JsValue::from_str(&e))?;
+        let mass = mass.ok_or_else(|| required_load("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required_load("--diameter"))?;
+        let velocity = velocity.unwrap_or(match units {
+            UnitSystem::Imperial => 2700.0,
+            UnitSystem::Metric => 823.0,
+        });
+
+        stability(
+            StabilityRequest {
+                mass,
+                diameter,
+                length,
+                twist_rate,
+                velocity,
+                temperature: station.temperature,
+                pressure: station.pressure,
+                altitude: station.altitude,
+            },
+            engine_units,
+            format,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     fn show_help(&self) -> String {
         // Split per command so a gated-out command's help text (and its examples) leave
         // the binary with it. The chunks concatenate back to the original text exactly.
@@ -8800,6 +9868,26 @@ Commands:
         help.push_str(
             r#"
   zero           Calculate sight adjustment for zero"#,
+        );
+        #[cfg(feature = "wasm-come-ups")]
+        help.push_str(
+            r#"
+  come-ups       Generate come-up (elevation adjustment) table"#,
+        );
+        #[cfg(feature = "wasm-range-table")]
+        help.push_str(
+            r#"
+  range-table    Generate comprehensive range table (drop, wind, velocity, energy, ToF)"#,
+        );
+        #[cfg(feature = "wasm-compare")]
+        help.push_str(
+            r#"
+  compare        Compare 2-8 loads side by side at the same conditions"#,
+        );
+        #[cfg(feature = "wasm-stability")]
+        help.push_str(
+            r#"
+  stability      Analyze gyroscopic stability (Miller stability factor)"#,
         );
         #[cfg(feature = "wasm-monte-carlo")]
         help.push_str(
@@ -8859,6 +9947,10 @@ Commands:
         help.push_str(
             r#"
   help           Show this help message
+
+The installed `ballistics` CLI has more commands (mpbr, wind-card, profile,
+hold-corridor, ...); they run there, not here. Typing one here says so. Install
+the CLI with `cargo install ballistics-engine`.
 
 Global Options:
   -u, --units <SYSTEM>  Unit system (imperial/metric) [default: imperial]
@@ -9479,6 +10571,209 @@ Power Factor Command:
                                   [default: all]
     -o, --output <FORMAT>         Output format (table/json/csv) [default: table]"#,
         );
+        #[cfg(feature = "wasm-come-ups")]
+        help.push_str(
+            r#"
+
+Come-Ups Command:
+  ballistics come-ups --zero-distance <DIST> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
+
+  Each range's elevation dial value and its change from the row before. The
+  same command as the installed CLI: the same flags print the same table, CSV
+  and JSON.
+
+  Options:
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
+    -b, --bc <BC>                Ballistic coefficient [required]
+    -m, --mass <MASS>            Bullet mass (grains/grams) [required]
+    -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
+    --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
+                                 [default: g1]
+    --zero-distance <DIST>       Zero distance (yards/meters) [required]
+    --start <RANGE>              First row (yards/meters) [default: 100]
+    --end <RANGE>                Last row (yards/meters) [default: 1200]
+    --step <STEP>                Row spacing (yards/meters) [default: 50]
+    --adjustment-unit <UNIT>     mil, moa, smoa, iphy or clicks [default: mil]
+    --elevation-click-value <S>  Turret click, e.g. 0.25moa or 0.1mil; required
+                                 with --adjustment-unit clicks
+    --windage-click-value <S>    Accepted as in the CLI; come-ups has no windage
+                                 column, so the table only warns about it
+    --elevation-cf <FACTOR>      Scope tracking correction factor from a
+                                 tall-target test (actual/dialed, strictly
+                                 between 0.5 and 1.5); dial values are divided
+                                 by it
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm)
+                                 [default: 2 in / 50 mm]
+    --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
+                                 positive = high)
+    --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
+                                 positive = right); this table has no windage
+                                 column for it to move
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
+                                 sight right of bore)
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 0]
+    --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
+                                 or a clock position (3oc, 10h30) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile and --zero-set read a saved profile (and any drag
+  curve, BC segments or DSF table it carries) from disk; saved profiles are in
+  the installed CLI. A table loaded with loadDragTable is not applied here,
+  as the CLI's come-ups takes a drag curve only from a saved profile."#,
+        );
+        #[cfg(feature = "wasm-range-table")]
+        help.push_str(
+            r#"
+
+Range Table Command:
+  ballistics range-table --zero-distance <DIST> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
+
+  Drop and wind (linear and dial), velocity, energy and time of flight at each
+  range. The same command as the installed CLI: the same flags print the same
+  table, CSV and JSON.
+
+  Options:
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
+    -b, --bc <BC>                Ballistic coefficient [required]
+    -m, --mass <MASS>            Bullet mass (grains/grams) [required]
+    -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
+    --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
+                                 [default: g1]
+    --zero-distance <DIST>       Zero distance (yards/meters) [required]
+    --start <RANGE>              First row (yards/meters) [default: 100]
+    --end <RANGE>                Last row (yards/meters) [default: 1200]
+    --step <STEP>                Row spacing (yards/meters) [default: 50]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 10]
+    --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
+                                 or a clock position (3oc, 10h30) [default: 90]
+    --adjustment-unit <UNIT>     Drop column: mil, moa, smoa, iphy or clicks
+                                 [default: mil]
+    --windage-unit <UNIT>        Wind column [default: --adjustment-unit];
+                                 clicks only with --adjustment-unit clicks
+    --elevation-click-value <S>  Turret elevation click, e.g. 0.25moa; required
+                                 with --adjustment-unit clicks
+    --windage-click-value <S>    Turret windage click [default: the elevation
+                                 click]
+    --elevation-cf <FACTOR>      Elevation tracking correction factor
+                                 (actual/dialed, strictly between 0.5 and 1.5)
+    --windage-cf <FACTOR>        Windage tracking correction factor (same bounds)
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm)
+                                 [default: 2 in / 50 mm]
+    --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
+                                 positive = high)
+    --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
+                                 positive = right)
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
+                                 sight right of bore)
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile and --zero-set read a saved profile from disk; saved
+  profiles are in the installed CLI."#,
+        );
+        #[cfg(feature = "wasm-compare")]
+        help.push_str(
+            r#"
+
+Compare Command:
+  ballistics compare --load <SPEC> --load <SPEC> --zero-distance <DIST> [OPTIONS]
+
+  2 to 8 loads side by side, each zeroed at the same distance and flown through
+  the same wind and air. JSON and CSV add linear drop and drift, energy, time of
+  flight and each row's difference from the first load. The same command as the
+  installed CLI: the same flags print the same table, CSV and JSON.
+
+  Options:
+    --load <SPEC>                NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER], one per
+                                 load (repeat 2-8 times). DRAG is g1|g2|g5|g6|
+                                 g7|g8|gi|gs|ra4; MASS grains/grams; VELOCITY
+                                 fps/m/s; DIAMETER in/mm [default: .308 in /
+                                 7.82 mm]. NAME must not contain ':'
+    --zero-distance <DIST>       Shared zero distance (yards/meters) [required]
+    --start <RANGE>              First row (yards/meters) [default: 100]
+    --end <RANGE>                Last row (yards/meters) [default: 500]
+    --step <STEP>                Row spacing (yards/meters) [default: 100]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 10]
+    --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
+                                 or a clock position (3oc, 10h30) [default: 90]
+    --adjustment-unit <UNIT>     Drop column: mil, moa, smoa, iphy or clicks
+                                 [default: mil]
+    --windage-unit <UNIT>        Drift column [default: --adjustment-unit];
+                                 clicks only with --adjustment-unit clicks
+    --elevation-click-value <S>  Turret elevation click, e.g. 0.25moa; required
+                                 with --adjustment-unit clicks
+    --windage-click-value <S>    Turret windage click [default: the elevation
+                                 click]
+    --elevation-cf <FACTOR>      Elevation tracking correction factor, every load
+                                 (actual/dialed, strictly between 0.5 and 1.5)
+    --windage-cf <FACTOR>        Windage tracking correction factor, every load
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm) [default: 1.5]
+    --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
+                                 positive = high), every load
+    --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
+                                 positive = right), every load
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
+                                 sight right of bore), every load
+    --temperature <TEMP>         Temperature (F/C), every load [default: ICAO
+                                 standard at --altitude]
+    --pressure <PRESSURE>        Pressure (inHg/hPa), every load [default: ICAO
+                                 standard at --altitude]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile (a saved profile as a load) reads it from disk; saved
+  profiles are in the installed CLI."#,
+        );
+        #[cfg(feature = "wasm-stability")]
+        help.push_str(
+            r#"
+
+Stability Command:
+  ballistics stability -m <MASS> -d <DIA> -l <LENGTH> -t <TWIST> [OPTIONS]
+
+  The Miller gyroscopic stability factor (Sg) at a twist, and the slowest
+  twists that keep Sg at 1.5 and 1.0. The same command as the installed CLI:
+  the same flags print the same table, CSV and JSON.
+
+  Options:
+    -m, --mass <MASS>            Bullet mass (grains/grams) [required]
+    -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
+    -l, --length <LENGTH>        Bullet length (inches/mm) [required]
+    -t, --twist-rate <TWIST>     Barrel twist (inches/mm per turn) [required]
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2700 fps /
+                                 823 m/s]
+    --temperature <TEMP>         Temperature (F/C) [default: 59 F / 15 C]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: 29.92 inHg /
+                                 1013.25 hPa]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile reads a saved profile from disk; saved profiles are
+  in the installed CLI."#,
+        );
         help.push_str(
             r#"
 
@@ -9491,6 +10786,27 @@ Examples:
         help.push_str(
             r#"
   ballistics zero --target-distance 300"#,
+        );
+        #[cfg(feature = "wasm-come-ups")]
+        help.push_str(
+            r#"
+  ballistics come-ups -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 1000"#,
+        );
+        #[cfg(feature = "wasm-range-table")]
+        help.push_str(
+            r#"
+  ballistics range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 -o csv"#,
+        );
+        #[cfg(feature = "wasm-compare")]
+        help.push_str(
+            r#"
+  ballistics compare --load "175 SMK:g7:0.243:175:2650" \
+    --load "168 ELD-M:g7:0.523:168:2700" --zero-distance 100 --end 800"#,
+        );
+        #[cfg(feature = "wasm-stability")]
+        help.push_str(
+            r#"
+  ballistics stability -m 168 -d 0.308 -l 1.215 -t 10"#,
         );
         #[cfg(feature = "wasm-bc-convert")]
         help.push_str(

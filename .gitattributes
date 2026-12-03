@@ -1,1 +1,4 @@
 releases/** filter=lfs diff=lfs merge=lfs -text
+# Golden files are a command's output byte for byte, and some tables end their lines in spaces
+# (compare's columns), so whitespace checks do not apply to them.
+tests/golden/**/*.txt -whitespace

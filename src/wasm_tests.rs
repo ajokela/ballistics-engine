@@ -5039,6 +5039,241 @@ Impact Velocity: 2510 fps\n";
         let saturated = wasm.run_command(&format!("{base} --humidity 100")).unwrap();
         assert_ne!(dry, saturated, "--humidity never reached the WEZ sweep");
     }
+
+    // -----------------------------------------------------------------------------
+    // `come-ups`, `range-table`, `compare` and `stability`: the browser half of the parity
+    // pins in tests/golden/browser_parity/cases.rs (tests/browser_terminal_parity.rs is the
+    // native half). Both halves pass only when the two terminals print the same bytes.
+    // -----------------------------------------------------------------------------
+
+    mod browser_parity {
+        include!("../tests/golden/browser_parity/cases.rs");
+    }
+    use browser_parity::{ParityCase, PARITY_CASES, REFUSAL_CASES};
+
+    /// What the browser terminal returns for a parity case: the native stdout for JSON and CSV;
+    /// for a table, the native stdout with the native stderr where the native terminal shows it.
+    fn browser_expected(case: &ParityCase) -> String {
+        let json_or_csv = case.command.contains("-o json") || case.command.contains("-o csv");
+        if json_or_csv {
+            case.stdout.to_string()
+        } else if case.stderr_first {
+            format!("{}{}", case.stderr, case.stdout)
+        } else {
+            format!("{}{}", case.stdout, case.stderr)
+        }
+    }
+
+    /// Every parity case whose command line runs `command`, checked against its native golden,
+    /// and how many of them were in each format.
+    fn check_parity_cases(command: &str) -> (usize, usize, usize) {
+        let wasm = WasmBallistics::new();
+        let mut counts = (0, 0, 0);
+        for case in PARITY_CASES
+            .iter()
+            .filter(|case| case.command.split_whitespace().any(|w| w == command))
+        {
+            let out = wasm
+                .run_command(case.command)
+                .unwrap_or_else(|e| panic!("{}: threw {:?}", case.name, e.as_string()));
+            assert_eq!(
+                out,
+                browser_expected(case),
+                "{}: {}",
+                case.name,
+                case.command
+            );
+            if case.command.contains("-o json") {
+                counts.1 += 1;
+            } else if case.command.contains("-o csv") {
+                counts.2 += 1;
+            } else {
+                counts.0 += 1;
+            }
+        }
+        counts
+    }
+
+    #[wasm_bindgen_test]
+    fn come_ups_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("come-ups");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    #[wasm_bindgen_test]
+    fn range_table_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("range-table");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    #[wasm_bindgen_test]
+    fn compare_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("compare");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    #[wasm_bindgen_test]
+    fn stability_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("stability");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    /// Every refusal both surfaces make is thrown here in the native CLI's words.
+    #[wasm_bindgen_test]
+    fn every_parity_refusal_is_thrown_in_the_native_words() {
+        let wasm = WasmBallistics::new();
+        for case in REFUSAL_CASES {
+            let thrown = wasm
+                .run_command(case.command)
+                .expect_err(case.command)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(thrown, case.message, "{}", case.command);
+        }
+    }
+
+    /// A table's truncation warning rides after the card and a JSON card carries it as its
+    /// `truncated` block, never as text; CSV stays pure.
+    #[wasm_bindgen_test]
+    fn a_truncated_card_says_so_in_the_table_and_the_json_only() {
+        let wasm = WasmBallistics::new();
+        let base = "come-ups -v 1050 -m 40 -d 0.224 -b 0.13 --zero-distance 50";
+        let table = wasm.run_command(base).unwrap();
+        assert!(
+            table.ends_with("rather than filled in from a range the bullet does reach\n"),
+            "{table}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&wasm.run_command(&format!("{base} -o json")).unwrap())
+                .expect("pure JSON");
+        assert_eq!(json["truncated"]["requested_end"], 1200.0);
+        let csv = wasm.run_command(&format!("{base} -o csv")).unwrap();
+        assert!(!csv.contains("warning"), "{csv}");
+    }
+
+    /// `--profile` (and `--zero-set`, a saved profile's zero set) reads a saved profile from
+    /// disk, which this terminal cannot do: refused in one line that says where profiles are.
+    #[wasm_bindgen_test]
+    fn a_saved_profile_is_refused_as_a_cli_feature() {
+        let wasm = WasmBallistics::new();
+        for (line, instead) in [
+            (
+                "come-ups --profile p308 --zero-distance 100",
+                "-v, -b, -m and -d",
+            ),
+            (
+                "range-table --profile p308 --zero-distance 100",
+                "-v, -b, -m and -d",
+            ),
+            (
+                "compare --profile a --profile b --zero-distance 100",
+                "--load NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER] for each load",
+            ),
+            ("stability --profile p308 -l 1.2 -t 10", "-m and -d"),
+            ("stability -l 1.2 -t 10 --profile=p308", "-m and -d"),
+        ] {
+            let thrown = wasm
+                .run_command(line)
+                .expect_err(line)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(
+                thrown,
+                format!(
+                    "--profile reads a saved profile from disk, which the browser terminal \
+                     cannot do: saved profiles are in the installed `ballistics` CLI. Type \
+                     {instead} instead"
+                ),
+                "{line}"
+            );
+            assert!(!thrown.contains('\n'), "one line: {thrown}");
+        }
+        for line in [
+            "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --zero-set cold",
+            "range-table -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --zero-set cold",
+        ] {
+            let thrown = wasm
+                .run_command(line)
+                .expect_err(line)
+                .as_string()
+                .unwrap_or_default();
+            assert!(
+                thrown.starts_with("--zero-set picks a zero set out of a saved profile")
+                    && thrown.contains("installed `ballistics` CLI"),
+                "{line}: {thrown}"
+            );
+        }
+    }
+
+    /// A negative value typed the CLI's way (`--temperature=-10`, the only spelling clap takes
+    /// for one) and the terminal's way (`--temperature -10`) fly the same air.
+    #[wasm_bindgen_test]
+    fn a_flag_typed_with_an_equals_sign_is_the_same_flag() {
+        let wasm = WasmBallistics::new();
+        let base = "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --end 300 \
+                    --step 100 -o json";
+        let spaced = wasm
+            .run_command(&format!("{base} --temperature -10 --altitude 5000"))
+            .unwrap();
+        let equals = wasm
+            .run_command(&format!("{base} --temperature=-10 --altitude=5000"))
+            .unwrap();
+        assert_eq!(spaced, equals);
+        let standard = wasm.run_command(base).unwrap();
+        assert_ne!(spaced, standard, "the typed air must fly");
+    }
+
+    /// The four commands are in the help's index and each has its own section; `--help` on
+    /// one prints the help.
+    #[wasm_bindgen_test]
+    fn the_help_lists_the_shared_commands_and_the_cli_only_ones() {
+        let wasm = WasmBallistics::new();
+        let help = wasm.run_command("help").unwrap();
+        let index = help.split("Global Options:").next().unwrap();
+        for (word, title) in [
+            ("come-ups", "Come-Ups Command:"),
+            ("range-table", "Range Table Command:"),
+            ("compare", "Compare Command:"),
+            ("stability", "Stability Command:"),
+        ] {
+            assert!(index.contains(&format!("\n  {word} ")), "{word}: {index}");
+            assert!(help.contains(&format!("\n{title}\n")), "{title}");
+            let own = wasm.run_command(&format!("{word} --help")).unwrap();
+            assert!(own.contains(title), "{word} --help");
+        }
+        assert!(
+            index.contains("they run there, not here")
+                && index.contains("cargo install ballistics-engine"),
+            "{index}"
+        );
+    }
+
+    /// An argument a command does not take is refused, never ignored.
+    #[wasm_bindgen_test]
+    fn an_unknown_argument_is_refused() {
+        let wasm = WasmBallistics::new();
+        for (line, word) in [
+            (
+                "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --max-range 500",
+                "come-ups argument '--max-range'",
+            ),
+            (
+                "stability -m 168 -d 0.308 -l 1.2 -t 10 --humidity 50",
+                "stability argument '--humidity'",
+            ),
+            (
+                "compare --load a:g7:0.3:150:2700 extra",
+                "compare argument 'extra'",
+            ),
+        ] {
+            let thrown = wasm
+                .run_command(line)
+                .expect_err(line)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(thrown, format!("Unknown {word}"), "{line}");
+        }
+    }
 }
 
 /// Coverage for the surface that survives every command gate: the `Calculator` API, the
@@ -5342,19 +5577,69 @@ mod minimal_surface_tests {
         assert!(out.contains("300"), "expected the 300 yd row: {out}");
     }
 
-    /// A command compiled out reports itself unknown (and the help text names only the
-    /// commands actually present) rather than panicking or silently returning nothing.
+    /// A command compiled out says this terminal was built without it, names its feature and
+    /// points at the installed CLI, which has it (and the help text names only the commands
+    /// actually present), rather than panicking, returning nothing or calling a real command
+    /// unknown.
     #[cfg(not(feature = "wasm-recoil"))]
     #[wasm_bindgen_test]
-    fn a_gated_out_command_is_reported_unknown() {
+    fn a_gated_out_command_says_it_was_built_out() {
         let wasm = WasmBallistics::new();
         let out = wasm
             .run_command("recoil -b 168 -c 43 -v 2700 -f 8.5")
             .unwrap();
-        assert!(out.contains("Unknown command"), "got: {out}");
         assert!(
-            !out.contains("Recoil Command:"),
+            out.starts_with(
+                "'recoil' is not built into this browser terminal (it needs the `wasm-recoil` \
+                 feature)."
+            ),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("cargo install ballistics-engine"),
+            "got: {out}"
+        );
+        assert!(
+            !wasm
+                .run_command("help")
+                .unwrap()
+                .contains("Recoil Command:"),
             "help must not advertise a command that was compiled out"
+        );
+    }
+
+    /// A command of the installed CLI the browser terminal does not run answers so, with how to
+    /// install the CLI, under every feature combination; only a word the CLI does not know
+    /// either is unknown.
+    #[wasm_bindgen_test]
+    fn a_cli_only_command_points_at_the_installed_cli() {
+        let wasm = WasmBallistics::new();
+        for line in [
+            "mpbr -v 2700 -b 0.475 -m 168 -d 0.308",
+            "ballistics wind-card --help",
+            "--units metric profile list",
+            "hold-corridor",
+            "solve-json",
+        ] {
+            let word = line
+                .split_whitespace()
+                .find(|w| !w.starts_with('-') && *w != "ballistics" && *w != "metric")
+                .unwrap();
+            let out = wasm.run_command(line).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "'{word}' runs in the installed `ballistics` CLI, not in the browser \
+                     terminal.\nInstall it with `cargo install ballistics-engine`, or build it \
+                     from source: https://github.com/ajokela/ballistics-engine\n"
+                ),
+                "{line}"
+            );
+        }
+        let unknown = wasm.run_command("come-upz").unwrap();
+        assert!(
+            unknown.starts_with("Error: Unknown command 'come-upz'"),
+            "{unknown}"
         );
     }
 }

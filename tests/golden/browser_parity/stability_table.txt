@@ -1,0 +1,12 @@
+
+╔════════════════════════════════════════╗
+║         Stability Analysis            ║
+╠════════════════════════════════════════╣
+║ Stability Factor (Sg):          2.47  ║
+║ Status:                Fully Stable  ║
+║ Twist Rate:                1:10" RH  ║
+║ Min Twist (Sg=1.5):         1:12.8"  ║
+║ Min Twist (Sg=1.0):         1:15.7"  ║
+║ Bullet Length:            1.215   "  ║
+║ Muzzle Velocity:           2700 fps  ║
+╚════════════════════════════════════════╝
