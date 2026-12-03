@@ -27,9 +27,9 @@ mod stability;
 pub use cards::{
     card_distance_unit, card_no_rows_error, card_row_sample, card_truncation, card_truncation_json,
     check_compare_loads, come_up_drop_label_width, come_up_header_line, come_up_row_line, come_ups,
-    compare, dsf_table_summary, parse_compare_load_spec, range_table, range_table_row_line,
-    windage_click_value_noop_warning, ComeUpsRequest, CompareLoad, CompareRequest,
-    RangeTableRequest,
+    compare, compare_default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
+    range_table_row_line, windage_click_value_noop_warning, ComeUpsRequest, CompareLoad,
+    CompareRequest, RangeTableRequest,
 };
 pub use stability::{stability, StabilityRequest};
 
@@ -271,37 +271,58 @@ pub fn resolve_tracking_cf(
 /// knobs). Elevation MUST resolve from at least one source — clicks output has nowhere
 /// else to get a graduation from — so a missing elevation source is the only failure
 /// mode, and the error names `--elevation-click-value` so the fix is obvious from the
-/// message alone.
-///
-/// The browser terminal, which has no saved profiles, passes `None` and so refuses a
-/// missing graduation in the CLI's own words.
+/// message alone. The browser terminal, which has no saved profiles, uses
+/// [`resolve_click_flags`].
 pub fn resolve_click_values(
     flag_elev: Option<&str>,
     flag_wind: Option<&str>,
     profile: Option<&ProfileData>,
 ) -> Result<Option<(ClickValue, ClickValue)>, String> {
-    let elev_str = flag_elev
-        .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.elevation_click.clone()));
-    let Some(elev_str) = elev_str else {
-        return Err(
-            "--adjustment-unit clicks requires a turret elevation graduation: pass \
-             --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil), or save one on \
-             the profile with `profile save --elevation-click`"
-                .to_string(),
-        );
-    };
-    let elevation = parse_click_value(&elev_str)?;
+    resolve_click_graduations(
+        flag_elev
+            .map(str::to_string)
+            .or_else(|| profile.and_then(|p| p.elevation_click.clone())),
+        flag_wind
+            .map(str::to_string)
+            .or_else(|| profile.and_then(|p| p.windage_click.clone())),
+        "--adjustment-unit clicks requires a turret elevation graduation: pass \
+         --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil), or save one on \
+         the profile with `profile save --elevation-click`",
+    )
+    .map(Some)
+}
 
-    let wind_str = flag_wind
-        .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.windage_click.clone()));
-    let windage = match wind_str {
+/// [`resolve_click_values`] for the browser terminal, which has no saved profiles: the
+/// graduations come from the flags alone, and a missing elevation graduation is refused without
+/// the CLI's pointer to `profile save`, a command the browser does not run.
+pub fn resolve_click_flags(
+    flag_elev: Option<&str>,
+    flag_wind: Option<&str>,
+) -> Result<(ClickValue, ClickValue), String> {
+    resolve_click_graduations(
+        flag_elev.map(str::to_string),
+        flag_wind.map(str::to_string),
+        "--adjustment-unit clicks requires a turret elevation graduation: pass \
+         --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil)",
+    )
+}
+
+/// The elevation graduation (required, else `missing`) and the windage one (else the
+/// elevation's), each parsed by [`parse_click_value`].
+fn resolve_click_graduations(
+    elevation: Option<String>,
+    windage: Option<String>,
+    missing: &str,
+) -> Result<(ClickValue, ClickValue), String> {
+    let Some(elevation) = elevation else {
+        return Err(missing.to_string());
+    };
+    let elevation = parse_click_value(&elevation)?;
+    let windage = match windage {
         Some(s) => parse_click_value(&s)?,
         None => elevation,
     };
-
-    Ok(Some((elevation, windage)))
+    Ok((elevation, windage))
 }
 
 /// Resolves an independent windage-axis unit (MBA-1410) against the elevation axis
@@ -708,9 +729,25 @@ pub fn cli_command(name: &str) -> Option<&'static CliCommand> {
     CLI_COMMANDS.iter().find(|command| command.name == name)
 }
 
-/// How to get the installed CLI, as the README gives it.
-const CLI_INSTALL_HINT: &str = "Install it with `cargo install ballistics-engine`, or build it \
-     from source: https://github.com/ajokela/ballistics-engine";
+/// How to get the installed CLI, as the README gives it: the download page first (most people
+/// who reach this have no Rust toolchain), the shell installer, then crates.io.
+const CLI_INSTALL_HINT: &str = "Download it for your system at https://ballistics.zip, or \
+     install it with `cargo install ballistics-engine`.\nIn a Unix shell: curl --proto '=https' \
+     --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh";
+
+/// The one rule for a barrel twist rate on every command that takes one: a number of inches
+/// (imperial) or millimetres (metric) per turn, finite and above zero. A twist of zero or less
+/// is no barrel: refused in the words the library's own truing request validation uses.
+pub fn check_twist_rate(value: f64) -> Result<f64, String> {
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(TWIST_RATE_REFUSAL.to_string())
+    }
+}
+
+/// Why [`check_twist_rate`] refuses a twist.
+pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 
 /// What the browser terminal says for a CLI subcommand it does not run: a
 /// [`CommandAvailability::CliOnly`] command, or a browser command this build of the terminal
@@ -752,10 +789,37 @@ mod tests {
         assert_eq!(
             message,
             "'mpbr' runs in the installed `ballistics` CLI, not in the browser terminal.\n\
-             Install it with `cargo install ballistics-engine`, or build it from source: \
-             https://github.com/ajokela/ballistics-engine\n"
+             Download it for your system at https://ballistics.zip, or install it with \
+             `cargo install ballistics-engine`.\n\
+             In a Unix shell: curl --proto '=https' --tlsv1.2 -sSf \
+             https://ballistics.zip/install.sh | sh\n"
         );
         assert!(cli_command("no-such-command").is_none());
+    }
+
+    /// The installer is fetched from its own path: the bare domain serves the HTML download
+    /// page, which piped into `sh` is no installer.
+    #[test]
+    fn the_install_hint_pipes_the_installer_script_not_the_page() {
+        let (piped, _) = CLI_INSTALL_HINT
+            .split_once(" | sh")
+            .expect("the hint has the one-liner");
+        assert!(
+            piped.ends_with("https://ballistics.zip/install.sh"),
+            "{piped}"
+        );
+    }
+
+    #[test]
+    fn a_twist_rate_must_be_positive_and_finite() {
+        assert_eq!(check_twist_rate(10.0), Ok(10.0));
+        assert_eq!(check_twist_rate(1219.2), Ok(1219.2));
+        for bad in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                check_twist_rate(bad),
+                Err("twist rate must be positive and finite".to_string())
+            );
+        }
     }
 
     #[test]

@@ -98,6 +98,15 @@ fn the_cli_refuses_every_parity_refusal_in_its_words() {
             "{}: {stderr}",
             case.command
         );
+        // A recorded difference is the CLI pointing at a saved profile, which the browser
+        // refuses; the browser's words name no profile flag.
+        if let Some(browser) = case.browser_message {
+            assert!(
+                case.message.contains("profile") && !browser.contains("--profile"),
+                "{}",
+                case.command
+            );
+        }
     }
 }
 

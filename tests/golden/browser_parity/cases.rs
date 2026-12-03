@@ -7,7 +7,8 @@
 // flags: JSON and CSV are the native stdout exactly; a table is the native stdout with the
 // lines the CLI writes to stderr where its terminal shows them (`stderr_first`: ahead of the
 // card, else after it). A refusal is the native message, which the CLI prints after its
-// `Error: ` (or `error: `) and the browser terminal throws.
+// `Error: ` (or `error: `) and the browser terminal throws, except where `browser_message`
+// records a deliberate difference.
 //
 // The goldens are the native CLI's output, captured from the binary. The first nine cases reuse
 // tests/golden/'s card pins (tests/card_golden_cli.rs). To re-capture one after an intended
@@ -35,6 +36,10 @@ pub struct RefusalCase {
     pub command: &'static str,
     /// The refusal, without the CLI's `Error: ` prefix.
     pub message: &'static str,
+    /// The browser terminal's words, where they deliberately differ from the CLI's: the browser
+    /// refuses `--profile` and `--zero-set` (a saved profile is a file on disk), so its refusals
+    /// never point at them. `None`: the same words.
+    pub browser_message: Option<&'static str>,
 }
 
 /// Every command line both surfaces print.
@@ -291,6 +296,34 @@ pub const PARITY_CASES: &[ParityCase] = &[
         stderr: include_str!("compare_truncated_table.stderr.txt"),
         stderr_first: false,
     },
+    ParityCase {
+        name: "come_ups_negative_tokens_json",
+        command: "--units metric come-ups -v 823 -m 10.9 -d 7.82 -b 0.475 --zero-distance 100 --end 500 --step 100 --temperature -15 --altitude -200 --zero-poi-up -1.5 --wind-speed 4 --wind-direction -45 -o json",
+        stdout: include_str!("come_ups_negative_tokens_json.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "range_table_negative_tokens_csv",
+        command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --end 500 --step 100 --temperature -20 --sight-offset -0.5 --zero-poi-right -0.3 -o csv",
+        stdout: include_str!("range_table_negative_tokens_csv.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "compare_metric_default_sight_table",
+        command: "--units metric compare --load a:g7:0.243:11.3:808 --load b:g1:0.475:10.9:823:7.82 --zero-distance 100 --end 600",
+        stdout: include_str!("compare_metric_default_sight_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "stability_negative_temperature_json",
+        command: "stability -m 168 -d 0.308 -l 1.215 -t 10 --temperature -25 --altitude -100 -o json",
+        stdout: include_str!("stability_negative_temperature_json.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
 ];
 
 /// Every command line both surfaces refuse.
@@ -298,73 +331,101 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
         command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --pressure=-1",
         message: "--pressure -1 inHg is at or below zero",
+        browser_message: None,
     },
     RefusalCase {
         command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --humidity 100 --temperature 212",
         message: "--humidity = 100 at 212 °F and 29.92 inHg: no such air exists: at this temperature and pressure the humidity needs a water-vapour mole fraction of 1 or more (more vapour pressure than the total), or the air is humid above water's critical point, or too hot or too dense to have a density",
+        browser_message: None,
     },
     RefusalCase {
         command: "--units metric come-ups -v 823 -m 10.9 -d 7.82 -b 0.475 --zero-distance 100 --temperature=-300",
         message: "--temperature -300 C is at or below absolute zero (-273.15 C)",
+        browser_message: None,
     },
     RefusalCase {
         command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --elevation-cf 1.6",
         message: "--elevation-cf must be a tracking correction factor strictly between 0.5 and 1.5 (got 1.6); derive it from a tall-target test with `ballistics tall-target`",
+        browser_message: None,
     },
     RefusalCase {
         command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --adjustment-unit clicks",
         message: "--adjustment-unit clicks requires a turret elevation graduation: pass --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil), or save one on the profile with `profile save --elevation-click`",
+        browser_message: Some("--adjustment-unit clicks requires a turret elevation graduation: pass --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil)"),
     },
     RefusalCase {
         command: "come-ups -v 2700 -b 0.5 -m 168 --zero-distance 100",
         message: "--diameter is required (or use --profile)",
+        browser_message: Some("--diameter is required"),
+    },
+    RefusalCase {
+        command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --zero-set cold",
+        message: "--zero-set 'cold' requires a profile to look the set up in (pass the command's profile flag)",
+        browser_message: Some("--zero-set picks a zero set out of a saved profile, which the browser terminal cannot read: saved profiles and their zero sets are in the installed `ballistics` CLI"),
+    },
+    RefusalCase {
+        command: "range-table -v 2700 -b 0.5 -d 0.308 --zero-distance 100",
+        message: "--mass is required (or use --profile)",
+        browser_message: Some("--mass is required"),
     },
     RefusalCase {
         command: "come-ups -v 1050 -m 40 -d 0.224 -b 0.13 --zero-distance 50 --start 2000 --end 2100",
         message: "no trajectory sample at 2000 yd: this load's solved flight reaches only 1014 yd",
+        browser_message: None,
     },
     RefusalCase {
         command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --windage-unit clicks",
         message: "--windage-unit clicks requires --adjustment-unit clicks (turret click output needs the resolved elevation graduation)",
+        browser_message: None,
     },
     RefusalCase {
         command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --windage-cf 0.2",
         message: "--windage-cf must be a tracking correction factor strictly between 0.5 and 1.5 (got 0.2); derive it from a tall-target test with `ballistics tall-target`",
+        browser_message: None,
     },
     RefusalCase {
         command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --adjustment-unit clicks --elevation-click-value 0.25",
         message: "click value '0.25' needs a unit suffix: mil, moa, smoa, or iphy (e.g. 0.1mil, 0.25moa)",
+        browser_message: None,
     },
     RefusalCase {
         command: "compare --load \"175 SMK:g7:0.243:175:2650\" --zero-distance 100",
         message: "compare needs at least 2 loads (via --load and/or --profile)",
+        browser_message: Some("compare needs at least 2 loads (via --load)"),
     },
     RefusalCase {
         command: "compare --load bad:g9:0.2:100:2000 --load \"168 ELD-M:g7:0.523:168:2700\" --zero-distance 100",
         message: "invalid --load 'bad:g9:0.2:100:2000': DRAG 'g9' is not a recognized drag model (g1, g2, g5, g6, g7, g8, gi, gs, ra4)",
+        browser_message: None,
     },
     RefusalCase {
         command: "compare --load x:g7:0.2:100 --load \"168 ELD-M:g7:0.523:168:2700\" --zero-distance 100",
         message: "invalid --load 'x:g7:0.2:100': expected NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER] (5 or 6 colon-separated fields; NAME must not contain ':')",
+        browser_message: None,
     },
     RefusalCase {
         command: "compare --load \"175 SMK:g7:0.243:175:2650\" --load \"168 ELD-M:g7:0.523:168:2700\" --zero-distance 100 -o pdf",
         message: "PDF output is not supported for compare (use the card commands)",
+        browser_message: None,
     },
     RefusalCase {
         command: "compare --load \"175 SMK:g7:0.243:175:2650\" --load \"168 ELD-M:g7:0.523:168:2700\" --zero-distance 100 --start 500 --end 100",
         message: "--start must be less than --end",
+        browser_message: None,
     },
     RefusalCase {
         command: "stability -m 168 -d 0.308 -l 1.215 -t 10 --pressure 0",
         message: "--pressure 0 inHg is at or below zero",
+        browser_message: None,
     },
     RefusalCase {
         command: "stability -m 168 -d 0.308 -l 1.215 -t 10 --temperature=-470",
         message: "--temperature -470 F is at or below absolute zero (-459.67 F)",
+        browser_message: None,
     },
     RefusalCase {
         command: "stability -d 0.308 -l 1.215 -t 10",
         message: "--mass is required (or use --profile)",
+        browser_message: Some("--mass is required"),
     },
 ];

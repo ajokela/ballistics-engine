@@ -5118,18 +5118,35 @@ Impact Velocity: 2510 fps\n";
         assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
     }
 
-    /// Every refusal both surfaces make is thrown here in the native CLI's words.
+    /// Every refusal both surfaces make is thrown here in the native CLI's words, except the
+    /// recorded deliberate differences: the browser never points at `--profile` or
+    /// `--zero-set`, which it refuses.
     #[wasm_bindgen_test]
     fn every_parity_refusal_is_thrown_in_the_native_words() {
         let wasm = WasmBallistics::new();
+        let mut differences = 0;
         for case in REFUSAL_CASES {
             let thrown = wasm
                 .run_command(case.command)
                 .expect_err(case.command)
                 .as_string()
                 .unwrap_or_default();
-            assert_eq!(thrown, case.message, "{}", case.command);
+            assert_eq!(
+                thrown,
+                case.browser_message.unwrap_or(case.message),
+                "{}",
+                case.command
+            );
+            if let Some(browser) = case.browser_message {
+                differences += 1;
+                assert!(
+                    case.message.contains("profile") && !browser.contains("--profile"),
+                    "a recorded difference must be the CLI's profile pointer: {}",
+                    case.command
+                );
+            }
         }
+        assert!(differences >= 5, "only {differences} recorded differences");
     }
 
     /// A table's truncation warning rides after the card and a JSON card carries it as its
@@ -5273,6 +5290,123 @@ Impact Velocity: 2510 fps\n";
                 .unwrap_or_default();
             assert_eq!(thrown, format!("Unknown {word}"), "{line}");
         }
+    }
+
+    /// A negative number typed as its own token is a value on every command, as it is after
+    /// `=`: the CLI now takes both spellings too.
+    #[wasm_bindgen_test]
+    fn a_negative_number_is_a_value_in_either_spelling_on_every_command() {
+        let wasm = WasmBallistics::new();
+        for (base, flags) in [
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 -o json",
+                vec![
+                    ("--temperature", "-10"),
+                    ("--shooting-angle", "-15"),
+                    ("--altitude", "-200"),
+                    ("--wind-vertical", "-2"),
+                    ("--wind-direction", "-90"),
+                ],
+            ),
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --auto-zero 100 \
+                 -o json",
+                vec![("--zero-poi-up", "-0.5"), ("--sight-offset", "-0.4")],
+            ),
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 \
+                 --enable-coriolis --shot-direction 90 -o json",
+                vec![("--latitude", "-33.9")],
+            ),
+            (
+                "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 200",
+                vec![("--temperature", "-20"), ("--altitude", "-100")],
+            ),
+            (
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 5 --range 300 -o json",
+                vec![("--temperature", "-5")],
+            ),
+            (
+                "powder -v 2700 --temperature 10",
+                vec![("--powder-temp", "-15")],
+            ),
+            (
+                "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --end 300 \
+                 --step 100 -o json",
+                vec![("--temperature", "-10"), ("--zero-poi-up", "-1")],
+            ),
+            (
+                "stability -m 168 -d 0.308 -l 1.215 -t 10 -o json",
+                vec![("--temperature", "-25")],
+            ),
+        ] {
+            for (flag, value) in flags {
+                let spaced = wasm
+                    .run_command(&format!("{base} {flag} {value}"))
+                    .unwrap_or_else(|e| panic!("{base} {flag} {value}: {:?}", e.as_string()));
+                let equals = wasm
+                    .run_command(&format!("{base} {flag}={value}"))
+                    .unwrap_or_else(|e| panic!("{base} {flag}={value}: {:?}", e.as_string()));
+                assert_eq!(spaced, equals, "{base} {flag} {value}");
+            }
+        }
+        let curve = wasm
+            .run_command("powder -v 2700 --powder-temp-curve -10:2650,20:2700 --temperature -5")
+            .unwrap();
+        assert!(curve.contains("measured curve"), "{curve}");
+    }
+
+    /// A twist of zero or less is no barrel: refused on every command that takes one, in the
+    /// library's words, as the CLI refuses it.
+    #[wasm_bindgen_test]
+    fn a_non_positive_twist_is_refused_on_every_command_that_takes_one() {
+        let wasm = WasmBallistics::new();
+        for (base, twist) in [
+            ("stability -m 168 -d 0.308 -l 1.215", "-t"),
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-spin-drift",
+                "--twist-rate",
+            ),
+            (
+                "true-wind --miss 500:12 -v 2700 -b 0.475 -m 168 -d 0.308",
+                "--twist-rate",
+            ),
+        ] {
+            for value in ["0", "-10"] {
+                let line = format!("{base} {twist} {value}");
+                let thrown = wasm
+                    .run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap_or_default();
+                assert_eq!(
+                    thrown,
+                    format!(
+                        "Invalid value '{value}' for --twist-rate: twist rate must be positive \
+                         and finite"
+                    ),
+                    "{line}"
+                );
+            }
+        }
+        // A slow metric twist (1:48" is 1219 mm) is a real barrel.
+        assert!(wasm
+            .run_command("--units metric stability -m 15 -d 11.43 -l 30 -t 1219")
+            .is_ok());
+    }
+
+    /// `compare`'s default sight height is 50 mm in metric, as every other command's is; it
+    /// used to fly the imperial 1.5 as 1.5 mm.
+    #[wasm_bindgen_test]
+    fn compare_defaults_to_fifty_millimetres_in_metric() {
+        let out = WasmBallistics::new()
+            .run_command(
+                "--units metric compare --load a:g7:0.243:11.3:808 --load b:g1:0.475:10.9:823 \
+                 --zero-distance 100 --end 300 -o json",
+            )
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["compare"]["conditions"]["sight_height"], 50.0);
     }
 }
 
@@ -5630,8 +5764,9 @@ mod minimal_surface_tests {
                 out,
                 format!(
                     "'{word}' runs in the installed `ballistics` CLI, not in the browser \
-                     terminal.\nInstall it with `cargo install ballistics-engine`, or build it \
-                     from source: https://github.com/ajokela/ballistics-engine\n"
+                     terminal.\nDownload it for your system at https://ballistics.zip, or \
+                     install it with `cargo install ballistics-engine`.\nIn a Unix shell: curl \
+                     --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh\n"
                 ),
                 "{line}"
             );

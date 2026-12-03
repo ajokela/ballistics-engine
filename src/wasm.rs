@@ -371,14 +371,9 @@ impl TypedAirFlags {
 }
 
 /// The CLI's `--flag=value` spelling split into `--flag value`, so a command line copied from
-/// the CLI runs here unchanged: clap takes both spellings, and only the `=` one for a negative
-/// value (`--temperature=-10`), so that one is what a CLI user types.
-#[cfg(any(
-    feature = "wasm-come-ups",
-    feature = "wasm-range-table",
-    feature = "wasm-compare",
-    feature = "wasm-stability"
-))]
+/// the CLI runs here unchanged, on every command: clap takes both spellings. (A negative value
+/// typed as its own token, `--temperature -10`, has always been a value here; the CLI takes it
+/// too.)
 fn split_flag_values<'a>(args: &[&'a str]) -> Vec<&'a str> {
     let mut split = Vec::with_capacity(args.len());
     for arg in args {
@@ -502,7 +497,8 @@ fn unknown_argument(command: &str, argument: &str) -> JsValue {
     JsValue::from_str(&format!("Unknown {command} argument '{argument}'"))
 }
 
-/// A flag the command cannot run without.
+/// A flag the command cannot run without. Where the CLI adds "(or use --profile)", this
+/// terminal, which refuses `--profile`, does not.
 #[cfg(any(
     feature = "wasm-come-ups",
     feature = "wasm-range-table",
@@ -511,17 +507,6 @@ fn unknown_argument(command: &str, argument: &str) -> JsValue {
 ))]
 fn required(flag: &str) -> JsValue {
     JsValue::from_str(&format!("{flag} is required"))
-}
-
-/// A load flag the command cannot run without, in the native CLI's words (which name its
-/// `--profile` alternative; here that flag says where saved profiles are).
-#[cfg(any(
-    feature = "wasm-come-ups",
-    feature = "wasm-range-table",
-    feature = "wasm-stability"
-))]
-fn required_load(flag: &str) -> JsValue {
-    JsValue::from_str(&format!("{flag} is required (or use --profile)"))
 }
 
 /// The refusal of a flag that reads a saved profile from disk: the browser terminal has no
@@ -987,6 +972,20 @@ fn require_value<'a>(args: &[&'a str], i: usize) -> Result<&'a str, JsValue> {
 /// range-checked only `true-velocity` and `true-wind`.
 fn humidity_value(flag: &str, raw: &str) -> Result<f64, JsValue> {
     crate::atmosphere::parse_humidity_percent_arg(flag, raw).map_err(|e| JsValue::from_str(&e))
+}
+
+/// A `--twist-rate` value, held to the one twist rule every command applies
+/// ([`crate::terminal_commands::check_twist_rate`]: positive and finite), refused naming the
+/// flag and the value in the library's words, as the native CLI refuses it.
+fn twist_rate_value(raw: &str) -> Result<f64, JsValue> {
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        JsValue::from_str(&format!(
+            "Invalid value '{raw}' for --twist-rate: '{raw}' is not a valid number"
+        ))
+    })?;
+    crate::terminal_commands::check_twist_rate(value).map_err(|reason| {
+        JsValue::from_str(&format!("Invalid value '{raw}' for --twist-rate: {reason}"))
+    })
 }
 
 /// Parse a numeric argument value, naming the flag it came from (MBA-1361).
@@ -1733,6 +1732,7 @@ impl WasmBallistics {
         }
 
         let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let args = split_flag_values(&args);
 
         if args.is_empty() {
             return Ok(self.show_help());
@@ -2356,11 +2356,7 @@ impl WasmBallistics {
                 }
                 "--twist-rate" => {
                     if i + 1 < args.len() {
-                        twist_rate = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid twist rate"))?,
-                        );
+                        twist_rate = Some(twist_rate_value(args[i + 1])?);
                         i += 1;
                     }
                 }
@@ -6207,11 +6203,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--twist-rate" => {
-                    twist_rate = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid twist rate"))?,
-                    );
+                    twist_rate = Some(twist_rate_value(require_value(args, i)?)?);
                     i += 1;
                 }
                 "--twist-right" => match args.get(i + 1) {
@@ -6371,11 +6363,6 @@ impl WasmBallistics {
         if !(0.01..=60.0).contains(&diameter) {
             return Err(JsValue::from_str(&format!(
                 "Error: invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
-            )));
-        }
-        if !(0.1..=1000.0).contains(&twist_rate) {
-            return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{twist_rate}' for '--twist-rate': must be in range 0.1..=1000"
             )));
         }
         if latitude.is_some_and(|v| !(-90.0..=90.0).contains(&v)) {
@@ -9077,12 +9064,10 @@ impl WasmBallistics {
     #[cfg(feature = "wasm-come-ups")]
     fn handle_come_ups_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
         use crate::terminal_commands::{
-            come_ups, resolve_click_values, resolve_tracking_cf, sight_offset_display_to_metric,
+            come_ups, resolve_click_flags, resolve_tracking_cf, sight_offset_display_to_metric,
             windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest,
         };
 
-        let split = split_flag_values(args);
-        let args = split.as_slice();
         if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
             return Ok(self.show_help());
         }
@@ -9230,16 +9215,17 @@ impl WasmBallistics {
         // come-ups has no windage column, so the resolved windage graduation is discarded
         // (a typo'd one is still refused, as native resolves it).
         let elevation_click = if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
-            resolve_click_values(elevation_click_value, windage_click_value, None)
-                .map_err(|e| JsValue::from_str(&e))?
-                .map(|(elevation, _windage)| elevation)
+            let (elevation, _windage) =
+                resolve_click_flags(elevation_click_value, windage_click_value)
+                    .map_err(|e| JsValue::from_str(&e))?;
+            Some(elevation)
         } else {
             None
         };
-        let velocity = velocity.ok_or_else(|| required_load("--velocity"))?;
-        let bc = bc.ok_or_else(|| required_load("--bc"))?;
-        let mass = mass.ok_or_else(|| required_load("--mass"))?;
-        let diameter = diameter.ok_or_else(|| required_load("--diameter"))?;
+        let velocity = velocity.ok_or_else(|| required("--velocity"))?;
+        let bc = bc.ok_or_else(|| required("--bc"))?;
+        let mass = mass.ok_or_else(|| required("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required("--diameter"))?;
         let engine_units = units.engine();
 
         let output = come_ups(
@@ -9299,12 +9285,10 @@ impl WasmBallistics {
         units: UnitSystem,
     ) -> Result<String, JsValue> {
         use crate::terminal_commands::{
-            range_table, resolve_click_values, resolve_tracking_cf, resolve_windage_unit,
+            range_table, resolve_click_flags, resolve_tracking_cf, resolve_windage_unit,
             sight_offset_display_to_metric, zero_poi_display_to_metric, RangeTableRequest,
         };
 
-        let split = split_flag_values(args);
-        let args = split.as_slice();
         if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
             return Ok(self.show_help());
         }
@@ -9456,19 +9440,17 @@ impl WasmBallistics {
             .map_err(|e| JsValue::from_str(&e))?;
         let (elevation_click, windage_click) =
             if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
-                match resolve_click_values(elevation_click_value, windage_click_value, None)
-                    .map_err(|e| JsValue::from_str(&e))?
-                {
-                    Some((elevation, windage)) => (Some(elevation), Some(windage)),
-                    None => (None, None),
-                }
+                let (elevation, windage) =
+                    resolve_click_flags(elevation_click_value, windage_click_value)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                (Some(elevation), Some(windage))
             } else {
                 (None, None)
             };
-        let velocity = velocity.ok_or_else(|| required_load("--velocity"))?;
-        let bc = bc.ok_or_else(|| required_load("--bc"))?;
-        let mass = mass.ok_or_else(|| required_load("--mass"))?;
-        let diameter = diameter.ok_or_else(|| required_load("--diameter"))?;
+        let velocity = velocity.ok_or_else(|| required("--velocity"))?;
+        let bc = bc.ok_or_else(|| required("--bc"))?;
+        let mass = mass.ok_or_else(|| required("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required("--diameter"))?;
         let engine_units = units.engine();
         let zero_poi_vertical_m = zero_poi_up
             .map(|v| zero_poi_display_to_metric(v, engine_units))
@@ -9532,13 +9514,11 @@ impl WasmBallistics {
     #[cfg(feature = "wasm-compare")]
     fn handle_compare_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
         use crate::terminal_commands::{
-            check_compare_loads, compare, parse_compare_load_spec, resolve_click_values,
-            resolve_tracking_cf, resolve_windage_unit, sight_offset_display_to_metric,
-            zero_poi_display_to_metric, CompareRequest,
+            check_compare_loads, compare, compare_default_sight_height, parse_compare_load_spec,
+            resolve_click_flags, resolve_tracking_cf, resolve_windage_unit,
+            sight_offset_display_to_metric, zero_poi_display_to_metric, CompareRequest,
         };
 
-        let split = split_flag_values(args);
-        let args = split.as_slice();
         if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
             return Ok(self.show_help());
         }
@@ -9555,8 +9535,7 @@ impl WasmBallistics {
         let mut windage_click_value: Option<&str> = None;
         let mut elevation_cf: Option<f64> = None;
         let mut windage_cf: Option<f64> = None;
-        // Native's clap default, the same 1.5 in either unit system.
-        let mut sight_height = 1.5;
+        let mut sight_height: Option<f64> = None;
         let mut zero_poi_up: Option<f64> = None;
         let mut zero_poi_right: Option<f64> = None;
         let mut sight_offset: Option<f64> = None;
@@ -9625,7 +9604,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--sight-height" => {
-                    sight_height = number(args, i)?;
+                    sight_height = Some(number(args, i)?);
                     i += 1;
                 }
                 "--zero-poi-up" => {
@@ -9676,12 +9655,10 @@ impl WasmBallistics {
             .map_err(|e| JsValue::from_str(&e))?;
         let (elevation_click, windage_click) =
             if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
-                match resolve_click_values(elevation_click_value, windage_click_value, None)
-                    .map_err(|e| JsValue::from_str(&e))?
-                {
-                    Some((elevation, windage)) => (Some(elevation), Some(windage)),
-                    None => (None, None),
-                }
+                let (elevation, windage) =
+                    resolve_click_flags(elevation_click_value, windage_click_value)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                (Some(elevation), Some(windage))
             } else {
                 (None, None)
             };
@@ -9690,7 +9667,7 @@ impl WasmBallistics {
             .map(|spec| parse_compare_load_spec(spec, engine_units))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        check_compare_loads(loads.len(), start, end).map_err(|e| JsValue::from_str(&e))?;
+        check_compare_loads(loads.len(), start, end, false).map_err(|e| JsValue::from_str(&e))?;
         let zero_poi_vertical_m = zero_poi_up
             .map(|v| zero_poi_display_to_metric(v, engine_units))
             .unwrap_or(0.0);
@@ -9723,7 +9700,8 @@ impl WasmBallistics {
                 windage_click,
                 elevation_cf,
                 windage_cf,
-                sight_height,
+                sight_height: sight_height
+                    .unwrap_or_else(|| compare_default_sight_height(engine_units)),
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -9753,8 +9731,6 @@ impl WasmBallistics {
     ) -> Result<String, JsValue> {
         use crate::terminal_commands::{stability, StabilityRequest};
 
-        let split = split_flag_values(args);
-        let args = split.as_slice();
         if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
             return Ok(self.show_help());
         }
@@ -9783,7 +9759,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-t" | "--twist-rate" => {
-                    twist_rate = Some(number(args, i)?);
+                    twist_rate = Some(twist_rate_value(require_value(args, i)?)?);
                     i += 1;
                 }
                 "-v" | "--velocity" => {
@@ -9828,8 +9804,8 @@ impl WasmBallistics {
                 engine_units,
             )
             .map_err(|e| JsValue::from_str(&e))?;
-        let mass = mass.ok_or_else(|| required_load("--mass"))?;
-        let diameter = diameter.ok_or_else(|| required_load("--diameter"))?;
+        let mass = mass.ok_or_else(|| required("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required("--diameter"))?;
         let velocity = velocity.unwrap_or(match units {
             UnitSystem::Imperial => 2700.0,
             UnitSystem::Metric => 823.0,
@@ -9949,8 +9925,9 @@ Commands:
   help           Show this help message
 
 The installed `ballistics` CLI has more commands (mpbr, wind-card, profile,
-hold-corridor, ...); they run there, not here. Typing one here says so. Install
-the CLI with `cargo install ballistics-engine`.
+hold-corridor, ...); they run there, not here. Typing one here says so. Download
+the CLI for your system at https://ballistics.zip, or install it with
+`cargo install ballistics-engine`.
 
 Global Options:
   -u, --units <SYSTEM>  Unit system (imperial/metric) [default: imperial]
@@ -10724,7 +10701,8 @@ Compare Command:
     --elevation-cf <FACTOR>      Elevation tracking correction factor, every load
                                  (actual/dialed, strictly between 0.5 and 1.5)
     --windage-cf <FACTOR>        Windage tracking correction factor, every load
-    --sight-height <HEIGHT>      Sight height above bore (inches/mm) [default: 1.5]
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm) [default: 1.5 in
+                                 / 50 mm]
     --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
                                  positive = high), every load
     --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
@@ -10760,7 +10738,8 @@ Stability Command:
     -m, --mass <MASS>            Bullet mass (grains/grams) [required]
     -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
     -l, --length <LENGTH>        Bullet length (inches/mm) [required]
-    -t, --twist-rate <TWIST>     Barrel twist (inches/mm per turn) [required]
+    -t, --twist-rate <TWIST>     Barrel twist (inches/mm per turn, positive)
+                                 [required]
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2700 fps /
                                  823 m/s]
     --temperature <TEMP>         Temperature (F/C) [default: 59 F / 15 C]

@@ -140,12 +140,12 @@ use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirecti
 // converter, the flown station and the card helpers live there with them.
 use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
-    card_truncation_json, check_compare_loads, come_ups, compare, dsf_table_summary,
-    parse_compare_load_spec, range_table, resolve_click_values, resolve_tracking_cf,
-    resolve_windage_unit, sight_offset_display_to_metric, stability,
-    windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
-    CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, StabilityRequest,
-    UnitConverter,
+    card_truncation_json, check_compare_loads, check_twist_rate, come_ups, compare,
+    compare_default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
+    resolve_click_values, resolve_tracking_cf, resolve_windage_unit,
+    sight_offset_display_to_metric, stability, windage_click_value_noop_warning,
+    zero_poi_display_to_metric, ComeUpsRequest, CommandFormat, CommandOutput, CompareLoad,
+    CompareRequest, FlownStation, RangeTableRequest, StabilityRequest, UnitConverter,
 };
 // MBA-1349: robust hold corridors over named segmented-wind scenarios.
 use ballistics_engine::wind_scenarios::{
@@ -462,6 +462,18 @@ fn parse_humidity_percent(raw: &str) -> Result<f64, String> {
     // 0 to 100 (a sensor reading from -5 to 105 is read as 0 or 100)"), and a NaN or an
     // infinity says what it had to be, not a bare "must be finite".
     ballistics_engine::atmosphere::parse_humidity_percent_text(raw).map(RelativeHumidity::percent)
+}
+
+/// The value parser of every `--twist-rate` flag: a number, held to the one twist rule every
+/// command applies ([`check_twist_rate`]: positive and finite), so `stability -t 0` and a negative
+/// twist are refused in the library's words rather than flown (or, on `trajectory`, silently
+/// read as no spin) as they were. clap names the flag and the value in front of the reason.
+fn parse_twist_rate_arg(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a valid number"))?;
+    check_twist_rate(value)
 }
 
 /// Keep clap's flag, reason and exit status while echoing numeric readings compactly.
@@ -875,12 +887,13 @@ enum Commands {
         #[arg(long, value_name = "NAME")]
         site: Option<String>,
 
-        /// Initial velocity (fps or m/s based on --units)
+        /// Initial velocity (fps or m/s based on --units). Omitted: the CSV profile's or saved
+        /// profile's, else 2800 fps (853.44 m/s)
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
         velocity: Option<f64>,
 
         /// Velocity adjustment (added to base velocity for truing from chronograph data)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         velocity_adjustment: f64,
 
         /// Launch angle (degrees)
@@ -951,7 +964,7 @@ enum Commands {
             long,
             value_parser = f64_range(-100.0, 100.0),
             default_value_t = 0.0,
-            allow_hyphen_values = true
+            allow_negative_numbers = true
         )]
         wind_vertical: f64,
 
@@ -1032,7 +1045,7 @@ enum Commands {
         /// when this flag is omitted.
         // The one density-altitude rule (0.50.0): a finite number whose station can exist,
         // refused naming --density-altitude otherwise, at any value; no band of its own.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
         /// Output format
@@ -1073,14 +1086,14 @@ enum Commands {
         /// this much at the zero distance (Kestrel "zero height" semantics, MBA-1359).
         /// Applied as an angular bias on the solved zero; requires a zero solve
         /// (--auto-zero or a profile zero) to have any effect.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches for imperial, cm for
         /// metric; signed). Positive = impacts RIGHT by this much at the zero distance
         /// (Kestrel "zero offset" semantics, MBA-1359). Applied as an azimuth bias when a
         /// zero is solved; requires a zero solve to have any effect.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
@@ -1094,7 +1107,7 @@ enum Commands {
         /// solve adds the windage convergence so it crosses the sight line at the zero
         /// range. Without a zero solve (explicit --angle), only the constant physical
         /// displacement applies — drift starts offset and stays uncorrected.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Bore height above ground (inches for imperial, mm for metric; MBA-1339 unified
@@ -1235,8 +1248,9 @@ enum Commands {
         #[arg(long)]
         bullet_length: Option<f64>,
 
-        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial 10 = 1:10")
-        #[arg(long)]
+        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial 10 = 1:10");
+        /// positive
+        #[arg(long, value_parser = parse_twist_rate_arg)]
         twist_rate: Option<f64>,
 
         /// Twist hand: `--twist-right` or `--twist-right true` = right-hand (default);
@@ -1251,11 +1265,11 @@ enum Commands {
         twist_right: bool,
 
         /// Latitude for Coriolis effect and weather zones (degrees, -90 to 90)
-        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_hyphen_values = true)]
+        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_negative_numbers = true)]
         latitude: Option<f64>,
 
         /// Longitude for weather zones (degrees, -180 to 180)
-        #[arg(long, value_parser = f64_range(-180.0, 180.0), allow_hyphen_values = true)]
+        #[arg(long, value_parser = f64_range(-180.0, 180.0), allow_negative_numbers = true)]
         longitude: Option<f64>,
 
         /// Shot direction/azimuth for Coriolis and weather zones (degrees, 0=North, 90=East)
@@ -1263,7 +1277,7 @@ enum Commands {
         shot_direction: Option<f64>,
 
         /// Shooting angle (degrees, positive = uphill, negative = downhill)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         shooting_angle: f64,
 
         /// Enable powder temperature sensitivity
@@ -1289,7 +1303,11 @@ enum Commands {
         /// from this table at the powder temperature (--powder-temp, or --temperature if
         /// unset; clamped at the endpoints, no extrapolation). Data-driven, non-linear
         /// alternative that OVERRIDES --powder-temp-sensitivity when supplied.
-        #[arg(long = "powder-temp-curve", value_name = "TEMP:VEL,...")]
+        #[arg(
+            long = "powder-temp-curve",
+            value_name = "TEMP:VEL,...",
+            allow_hyphen_values = true
+        )]
         powder_temp_curve: Option<String>,
 
         // Zero-day condition overrides for --auto-zero. When supplied, the zero ANGLE is
@@ -1304,7 +1322,7 @@ enum Commands {
 
         /// Zero-day air temperature for --auto-zero (°F imperial / °C metric). Also resolves
         /// zero-day velocity for the linear powder-sensitivity model unless --zero-velocity is set.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_temperature: Option<f64>,
 
         /// Zero-day barometric pressure for --auto-zero (inHg imperial / hPa metric)
@@ -1328,7 +1346,7 @@ enum Commands {
         zero_humidity: Option<f64>,
 
         /// Zero-day altitude for --auto-zero (feet imperial / meters metric)
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_altitude: Option<f64>,
 
         /// Zero-day density altitude for --auto-zero (feet imperial / meters metric; MBA-1422).
@@ -1338,7 +1356,7 @@ enum Commands {
         /// atmosphere is untouched. An explicit --zero-temperature still wins over the ISA
         /// temperature at that density altitude. Held to the one density-altitude rule, as
         /// --density-altitude is.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_density_altitude: Option<f64>,
 
         /// Zero-day powder temperature for --auto-zero (°F/°C). With --powder-temp-curve,
@@ -1346,7 +1364,7 @@ enum Commands {
         /// velocity. When omitted, the curve follows an explicit --zero-temperature; otherwise
         /// it inherits an explicit shot-day --powder-temp. An explicit --zero-velocity still
         /// takes precedence.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_powder_temp: Option<f64>,
 
         // Online Mode Parameters (feature-gated)
@@ -1595,7 +1613,7 @@ enum Commands {
             long,
             value_parser = f64_range(-100.0, 100.0),
             default_value_t = 0.0,
-            allow_hyphen_values = true
+            allow_negative_numbers = true
         )]
         wind_vertical: f64,
 
@@ -1645,7 +1663,7 @@ enum Commands {
         /// the constant physical displacement applies (shifts every sample's lateral
         /// start, and therefore the dispersion center), mirroring --cant's fire-time-only
         /// role here.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// WEZ (Weapon Employment Zone) sweep mode: report hit probability vs range for a
@@ -1704,7 +1722,7 @@ enum Commands {
             long,
             default_value = "0.02",
             requires = "adaptive",
-            allow_hyphen_values = true,
+            allow_negative_numbers = true,
             value_parser = parse_positive_half_width
         )]
         target_ci_half_width: f64,
@@ -1807,12 +1825,12 @@ enum Commands {
             value_name = "DEGREES",
             required_unless_present = "target_distance",
             conflicts_with = "target_distance",
-            allow_hyphen_values = true
+            allow_negative_numbers = true
         )]
         from_angle: Option<f64>,
 
         /// Target height (yards for imperial, meters for metric)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         target_height: f64,
 
         /// Sight height above bore (inches for imperial, mm for metric)
@@ -1854,7 +1872,7 @@ enum Commands {
         /// `--temperature` still wins over the ISA temperature at that density altitude, and
         /// the pressure is re-solved so the density altitude is reproduced exactly. Held to the
         /// one density-altitude rule, as `trajectory --density-altitude` is.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
         /// Path to a custom drag deck: CSV `mach,cd` per line, or a vendor `.drg` file (by
@@ -1958,7 +1976,7 @@ enum Commands {
         distance1: Option<f64>,
 
         /// Drop at distance 1 (inches for imperial, meters for metric) — legacy
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         drop1: Option<f64>,
 
         /// Distance 2 (yd/m) — legacy 2-point drop input
@@ -1966,7 +1984,7 @@ enum Commands {
         distance2: Option<f64>,
 
         /// Drop at distance 2 (inches for imperial, meters for metric) — legacy
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         drop2: Option<f64>,
 
         /// Output format
@@ -2321,7 +2339,7 @@ enum Commands {
         /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial
         /// 11 = 1:11"). REQUIRED: spin drift is a lateral effect of the same order as a
         /// light wind at long range, so without it the fit would report spin drift as wind.
-        #[arg(long, value_parser = f64_range(0.1, 1000.0))]
+        #[arg(long, value_parser = parse_twist_rate_arg)]
         twist_rate: f64,
 
         /// Twist hand: `--twist-right` or `--twist-right true` = right-hand (default);
@@ -2337,18 +2355,18 @@ enum Commands {
 
         /// Firing latitude (degrees, -90 to 90). With --shot-direction this models
         /// Coriolis so it is subtracted from the miss instead of read as wind.
-        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_hyphen_values = true)]
+        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_negative_numbers = true)]
         latitude: Option<f64>,
 
         /// Shot direction/azimuth (degrees, 0=North, 90=East). Pairs with --latitude.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         shot_direction: Option<f64>,
 
         /// The wind you CALLED (mph for imperial, m/s for metric), same signed convention
         /// as the solved value. Adds a wind-call correction factor (solved / called) to
         /// the report: >1 means you under-call the wind, <1 that you over-call it, and a
         /// negative factor means you called the wrong side.
-        #[arg(long, value_name = "SPEED", allow_hyphen_values = true)]
+        #[arg(long, value_name = "SPEED", allow_negative_numbers = true)]
         called_wind: Option<f64>,
 
         /// Zero distance (yards for imperial, meters for metric)
@@ -2360,7 +2378,7 @@ enum Commands {
         sight_height: Option<f64>,
 
         /// Temperature (Fahrenheit for imperial, Celsius for metric). Omitted: ICAO standard at --altitude (59 F / 15 C at sea level); a typed value always flies as typed
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         temperature: Option<f64>,
 
         /// Pressure (inHg for imperial, hPa for metric). Omitted: ICAO standard at --altitude (29.92 inHg / 1013.25 hPa at sea level); a typed value always flies as typed
@@ -2384,7 +2402,7 @@ enum Commands {
         humidity: f64,
 
         /// Altitude (feet for imperial, meters for metric)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         altitude: f64,
 
         /// Unit system
@@ -2566,9 +2584,9 @@ enum Commands {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Vital zone diameter (inches for imperial, cm for metric)
-        #[arg(long, default_value = "8.0")]
-        vital_zone: f64,
+        /// Vital zone diameter (inches for imperial, cm for metric) [default: 8 in / 20 cm]
+        #[arg(long)]
+        vital_zone: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
         #[arg(long)]
@@ -2577,19 +2595,19 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); biases every candidate zero the search solves.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359).
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396).
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -2716,21 +2734,21 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); the come-up table is computed from the biased zero.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359). Accepted for a consistent flag set; come-ups has
         /// no windage column, so it does not change this table.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396). Accepted for a consistent flag set; the offset is lateral-only, so
         /// it does not change this elevation table.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -2915,7 +2933,11 @@ enum Commands {
         /// from this table at the powder temperature (--powder-temp, or --temperature if
         /// unset; clamped at the endpoints, no extrapolation). Data-driven, non-linear
         /// alternative that OVERRIDES --powder-temp-sensitivity when supplied.
-        #[arg(long = "powder-temp-curve", value_name = "TEMP:VEL,...")]
+        #[arg(
+            long = "powder-temp-curve",
+            value_name = "TEMP:VEL,...",
+            allow_hyphen_values = true
+        )]
         powder_temp_curve: Option<String>,
 
         /// Target speed (mph for imperial, m/s for metric)
@@ -3006,13 +3028,17 @@ enum Commands {
         /// from this table at the powder temperature (--powder-temp, or --temperature if
         /// unset; clamped at the endpoints, no extrapolation). Data-driven, non-linear
         /// alternative that OVERRIDES --powder-temp-sensitivity when supplied.
-        #[arg(long = "powder-temp-curve", value_name = "TEMP:VEL,...")]
+        #[arg(
+            long = "powder-temp-curve",
+            value_name = "TEMP:VEL,...",
+            allow_hyphen_values = true
+        )]
         powder_temp_curve: Option<String>,
 
         /// Print a velocity table across a temperature range instead of a single
         /// resolution: START:END:STEP in °F (imperial) or °C (metric), e.g.
         /// "20:110:10". With a curve, the sweep temperatures are powder temperatures.
-        #[arg(long, value_name = "START:END:STEP")]
+        #[arg(long, value_name = "START:END:STEP", allow_hyphen_values = true)]
         sweep: Option<String>,
 
         /// Bullet mass (grains imperial / grams metric). When given, muzzle energy
@@ -3187,21 +3213,21 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); biases the zero the drift columns are computed against.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359); shifts every drift column by the equivalent
         /// angular bias.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396): drift starts offset left of the sight line and converges to it at
         /// the zero distance.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -3266,8 +3292,8 @@ enum Commands {
         #[arg(short = 'l', long)]
         length: f64,
 
-        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric)
-        #[arg(short = 't', long)]
+        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric); positive
+        #[arg(short = 't', long, value_parser = parse_twist_rate_arg)]
         twist_rate: f64,
 
         /// Muzzle velocity (fps for imperial, m/s for metric; default: 2700 fps / 823 m/s)
@@ -3406,21 +3432,21 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); the Drop column is computed from the biased zero.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359); shifts the Wind column by the equivalent angular
         /// bias.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396): the Wind column starts offset left of the sight line and converges
         /// to it at the zero distance.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -3542,26 +3568,27 @@ enum Commands {
         #[arg(long, value_name = "FACTOR")]
         windage_cf: Option<f64>,
 
-        /// Sight height above bore (inches for imperial, mm for metric)
-        #[arg(long, default_value = "1.5")]
-        sight_height: f64,
+        /// Sight height above bore (inches for imperial, mm for metric) [default: 1.5 in /
+        /// 50 mm]
+        #[arg(long)]
+        sight_height: Option<f64>,
 
         /// Deliberate vertical POI offset AT the shared zero range (inches imperial /
         /// cm metric; signed; positive = impacts HIGH). Same semantics as `trajectory
         /// --zero-poi-up` (MBA-1359); applied identically to every compared load.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the shared zero range (inches imperial /
         /// cm metric; signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359); applied identically to every compared load.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396); applied identically to every compared load.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (F or C based on --units), for every load. Omitted: a --profile load
@@ -3753,7 +3780,7 @@ enum Commands {
         /// with --reticle-json. A non-positive value is accepted and reported as "not a
         /// holdover" rather than rejected, so a whole reticle's marks can be passed
         /// through without pre-filtering.
-        #[arg(long = "mark", value_name = "MIL", action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        #[arg(long = "mark", value_name = "MIL", action = clap::ArgAction::Append, allow_negative_numbers = true)]
         marks: Vec<f64>,
 
         /// Take the subtensions (and the focal plane and reference magnification) from a
@@ -4221,12 +4248,12 @@ enum ReticleAction {
 
         /// Angular drop to hold, milliradians, positive = below the line of sight.
         /// Mutually exclusive with --range.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         drop_mil: Option<f64>,
 
         /// Angular wind deflection, milliradians, positive = the bullet goes RIGHT (so the
         /// hold is right of center). Defaults to 0 with --drop-mil.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         wind_mil: Option<f64>,
 
         /// Solve the trajectory and take the hold at this range (yards imperial / meters
@@ -4644,8 +4671,8 @@ enum ProfileAction {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Barrel twist rate (inches per turn for imperial, mm per turn for metric)
-        #[arg(long)]
+        /// Barrel twist rate (inches per turn for imperial, mm per turn for metric); positive
+        #[arg(long, value_parser = parse_twist_rate_arg)]
         twist_rate: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
@@ -4699,7 +4726,7 @@ enum ProfileAction {
         /// temperature at that density altitude.
         // The one density-altitude rule (0.50.0): a finite number whose station can exist,
         // refused naming --density-altitude otherwise, at any value; no band of its own.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
         /// Bullet name/description
@@ -4716,7 +4743,7 @@ enum ProfileAction {
         wind_direction: Option<ParsedWindDirection>,
 
         /// Shooting angle (degrees, positive = uphill, negative = downhill)
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         shooting_angle: Option<f64>,
 
         /// Auto-zero / zero distance for trajectory
@@ -4941,13 +4968,13 @@ enum ZeroSetAction {
         /// Elevation dial correction in MILs added to elevation adjustments when this
         /// set is selected; positive = dial UP more. A load that impacts 0.25 mil HIGH
         /// relative to the master zero needs -0.25 here.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         poi_up: Option<f64>,
 
         /// Windage dial correction in MILs added to windage adjustments when this set
         /// is selected; positive = dial RIGHT more. A load that impacts 0.1 mil RIGHT
         /// relative to the master zero needs -0.1 here.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         poi_right: Option<f64>,
 
         /// Free-form note stored with the set (e.g. "suppressed", "subsonic load")
@@ -8135,10 +8162,48 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// The CLI's command tree as a run parses it: [`Cli`]'s, with every flag that takes a number
+/// taking a negative one as its own token (`--temperature -10`), exactly as clap takes it after
+/// `=` (`--temperature=-10`). Without this clap reads `-10` as a short flag, so every negative
+/// temperature, angle, latitude, offset or altitude needed the `=` spelling. Only a token that
+/// is a number is taken as the value, so a flag that follows a flag missing its value is still
+/// a flag. Flags whose text value can start with a negative number (`--powder-temp-curve`,
+/// `powder --sweep`) say so themselves, with `allow_hyphen_values`.
+fn cli_command() -> clap::Command {
+    negative_numbers_as_values(Cli::command())
+}
+
+/// [`cli_command`]'s rule, applied to `command` and every subcommand beneath it.
+fn negative_numbers_as_values(command: clap::Command) -> clap::Command {
+    let number_types = [
+        clap::builder::ValueParser::new(F64RangeParser { min: 0.0, max: 0.0 }).type_id(),
+        clap::builder::ValueParser::new(|s: &str| s.parse::<f32>()).type_id(),
+        clap::builder::ValueParser::new(|s: &str| s.parse::<i64>()).type_id(),
+        clap::builder::ValueParser::new(|s: &str| s.parse::<i32>()).type_id(),
+        clap::builder::ValueParser::new(parse_wind_direction_arg).type_id(),
+    ];
+    command
+        .mut_args(|arg| {
+            // `allow_negative_numbers`, never `allow_hyphen_values`: a number flag whose value is
+            // missing must not take the next flag as its value. A flag that already declares
+            // `allow_hyphen_values` is left as declared: its value is text that can start with a
+            // `-` and is not a number (`--elevation -2mil`, `--sweep -20:40:10`).
+            if arg.get_action().takes_values()
+                && !arg.is_allow_hyphen_values_set()
+                && number_types.contains(&arg.get_value_parser().type_id())
+            {
+                arg.allow_negative_numbers(true)
+            } else {
+                arg
+            }
+        })
+        .mut_subcommands(negative_numbers_as_values)
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     // The ArgMatches are kept (0.49.0) so `trajectory` can tell a typed `--altitude 0` /
     // `--humidity 50` from the clap defaults; see `trajectory_flag_typed`.
-    let matches = Cli::command().get_matches();
+    let matches = cli_command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let units = cli.units;
     run_command(cli, matches).map_err(|error| in_the_clis_words(error, units, "--temperature"))
@@ -8523,7 +8588,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_velocity = velocity
                 .or_else(|| profile_csv.velocity.filter(|v| *v > 0.0))
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.velocity))
-                .unwrap_or(2800.0);
+                // 2800 fps in either unit system (it used to fly as 2800 m/s in metric).
+                .unwrap_or(match cli.units {
+                    UnitSystem::Imperial => 2800.0,
+                    UnitSystem::Metric => 2800.0 * 0.3048,
+                });
             let final_velocity_adj = if velocity_adjustment != 0.0 {
                 velocity_adjustment
             } else {
@@ -12270,7 +12339,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 final_mass,
                 final_diameter,
                 final_drag_model,
-                vital_zone,
+                vital_zone.unwrap_or(match cli.units {
+                    // The bare 8.0 used to fly in metric too, as an 8 cm vital zone.
+                    UnitSystem::Imperial => 8.0,
+                    UnitSystem::Metric => 20.0,
+                }),
                 final_sight_height,
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
@@ -13446,7 +13519,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     air: Some(air),
                 });
             }
-            check_compare_loads(compare_loads.len(), start, end)?;
+            check_compare_loads(compare_loads.len(), start, end, true)?;
 
             // MBA-1359: compare has no single profile, so the offsets come only from the
             // explicit CLI flags (inches imperial / cm metric), applied to every load.
@@ -13478,7 +13551,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 windage_click,
                 elevation_cf,
                 windage_cf,
-                sight_height,
+                sight_height.unwrap_or_else(|| compare_default_sight_height(cli.units)),
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -28346,5 +28419,158 @@ mod profile_air_refusal_tests {
             refused > 10 && flown > 10,
             "refused {refused}, flown {flown}"
         );
+    }
+}
+
+/// Every flag that takes a number takes a negative one as its own token, as clap takes it after
+/// `=` ([`cli_command`]); every twist flag holds a twist to the one rule. Both are checked flag by
+/// flag over the whole command tree, so a flag added later is held to them too.
+#[cfg(test)]
+mod flag_value_rule_tests {
+    use super::*;
+
+    /// Run `body` on a thread with room for the whole command tree (see
+    /// `browser_station_parity_tests`).
+    fn on_a_big_stack(body: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(body)
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// `(subcommand path, arg)` for every flag that takes a value, at any depth.
+    fn value_flags(command: &clap::Command, path: &str, out: &mut Vec<(String, clap::Arg)>) {
+        for arg in command.get_arguments() {
+            if arg.get_action().takes_values() && arg.get_long().is_some() {
+                out.push((path.to_string(), arg.clone()));
+            }
+        }
+        for sub in command.get_subcommands() {
+            value_flags(sub, &format!("{path} {}", sub.get_name()), out);
+        }
+    }
+
+    /// Parse `tokens` after a one-flag probe command holding `arg`'s parser and its hyphen
+    /// settings (a bare copy: the real arg's `requires` would name args the probe lacks), plus a
+    /// `--next` flag.
+    fn probe(arg: &clap::Arg, tokens: &[&str]) -> Result<clap::ArgMatches, clap::Error> {
+        let bare = clap::Arg::new("value")
+            .long("value")
+            .value_parser(arg.get_value_parser().clone())
+            .allow_negative_numbers(arg.is_allow_negative_numbers_set())
+            .allow_hyphen_values(arg.is_allow_hyphen_values_set());
+        clap::Command::new("probe")
+            .arg(bare)
+            .arg(
+                clap::Arg::new("next")
+                    .long("next")
+                    .action(clap::ArgAction::SetTrue),
+            )
+            .try_get_matches_from(std::iter::once("probe").chain(tokens.iter().copied()))
+    }
+
+    /// A flag whose parser takes a negative number after `=` and refuses text: a number flag.
+    fn takes_a_number(arg: &clap::Arg) -> bool {
+        probe(arg, &["--value=-1"]).is_ok() && probe(arg, &["--value=-q"]).is_err()
+    }
+
+    #[test]
+    fn every_number_flag_takes_a_negative_number_as_its_own_token() {
+        on_a_big_stack(|| {
+            let mut flags = Vec::new();
+            value_flags(&cli_command(), "ballistics", &mut flags);
+            let mut numbers = 0;
+            let mut refused = Vec::new();
+            let mut swallows_a_flag = Vec::new();
+            for (path, arg) in &flags {
+                if !takes_a_number(arg) {
+                    continue;
+                }
+                numbers += 1;
+                let long = arg.get_long().unwrap();
+                let fraction = probe(arg, &["--value=-1.5"]).is_ok();
+                if probe(arg, &["--value", "-1"]).is_err()
+                    || (fraction && probe(arg, &["--value", "-1.5"]).is_err())
+                {
+                    refused.push(format!("{path} --{long}"));
+                }
+                // A flag that follows a number flag missing its value is still a flag.
+                if probe(arg, &["--value", "--next"]).is_ok() {
+                    swallows_a_flag.push(format!("{path} --{long}"));
+                }
+            }
+            assert!(
+                refused.is_empty(),
+                "number flags that read a negative token as a flag: {refused:?}"
+            );
+            assert!(
+                swallows_a_flag.is_empty(),
+                "number flags that take the next flag as their value: {swallows_a_flag:?}"
+            );
+            assert!(numbers > 250, "only {numbers} number flags found");
+        });
+    }
+
+    /// Text values that can start with a negative number (a curve or sweep starting at a
+    /// negative temperature, a signed angle with its unit suffix) take it as their own token
+    /// too.
+    #[test]
+    fn a_text_value_that_starts_with_a_negative_number_is_a_value() {
+        on_a_big_stack(|| {
+            let mut flags = Vec::new();
+            value_flags(&cli_command(), "ballistics", &mut flags);
+            for (path, long, value) in [
+                (
+                    "ballistics trajectory",
+                    "powder-temp-curve",
+                    "-10:2650,20:2700",
+                ),
+                ("ballistics lead", "powder-temp-curve", "-10:2650,20:2700"),
+                ("ballistics powder", "powder-temp-curve", "-10:2650,20:2700"),
+                ("ballistics powder", "sweep", "-20:40:10"),
+                ("ballistics dial-plan", "elevation", "-50mil"),
+                ("ballistics dial-plan", "windage", "-0.5moa"),
+                ("ballistics dial-plan", "turret-elev", "-1.9mil"),
+                ("ballistics dial-plan", "turret-wind", "-2mil"),
+                ("ballistics profile save", "turret-elev", "-1.9mil"),
+                ("ballistics profile save", "turret-wind", "-2mil"),
+            ] {
+                let (_, arg) = flags
+                    .iter()
+                    .find(|(p, a)| p == path && a.get_long() == Some(long))
+                    .unwrap_or_else(|| panic!("{path} --{long} exists"));
+                assert!(
+                    probe(arg, &["--value", value]).is_ok(),
+                    "{path} --{long} {value}"
+                );
+            }
+        });
+    }
+
+    /// Every `--twist-rate` (and `stability -t`) refuses a twist of zero or less in the one
+    /// rule's words, and takes a slow metric twist (1:48" is 1219 mm).
+    #[test]
+    fn every_twist_flag_holds_a_twist_to_the_one_rule() {
+        on_a_big_stack(|| {
+            let mut flags = Vec::new();
+            value_flags(&cli_command(), "ballistics", &mut flags);
+            let twists: Vec<_> = flags
+                .iter()
+                .filter(|(_, arg)| arg.get_id().as_str() == "twist_rate")
+                .collect();
+            assert!(twists.len() >= 4, "{} twist flags", twists.len());
+            for (path, arg) in twists {
+                for bad in ["0", "-10", "NaN", "inf"] {
+                    let error = probe(arg, &["--value", bad]).unwrap_err().to_string();
+                    assert!(
+                        error.contains("twist rate must be positive and finite"),
+                        "{path} --twist-rate {bad}: {error}"
+                    );
+                }
+                assert!(probe(arg, &["--value", "1219"]).is_ok(), "{path}");
+            }
+        });
     }
 }

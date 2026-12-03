@@ -1059,11 +1059,30 @@ pub fn parse_compare_load_spec(
     })
 }
 
+/// `compare`'s sight height when `--sight-height` is not given: 1.5 in imperial, 50 mm metric
+/// (the metric default every other command uses; before, the bare 1.5 flew as 1.5 mm).
+pub fn compare_default_sight_height(units: UnitSystem) -> f64 {
+    match units {
+        UnitSystem::Imperial => 1.5,
+        UnitSystem::Metric => 50.0,
+    }
+}
+
 /// The shape every `compare` run must have before anything is solved: 2 to 8 loads and a
-/// `--start` short of `--end`.
-pub fn check_compare_loads(loads: usize, start: f64, end: f64) -> Result<(), String> {
+/// `--start` short of `--end`. `saved_profiles` says whether the terminal takes a load from a
+/// saved profile (the CLI's `--profile`), so a refusal names only the flags it has.
+pub fn check_compare_loads(
+    loads: usize,
+    start: f64,
+    end: f64,
+    saved_profiles: bool,
+) -> Result<(), String> {
     if loads < 2 {
-        return Err("compare needs at least 2 loads (via --load and/or --profile)".into());
+        return Err(if saved_profiles {
+            "compare needs at least 2 loads (via --load and/or --profile)".into()
+        } else {
+            "compare needs at least 2 loads (via --load)".into()
+        });
     }
     if loads > 8 {
         return Err("compare supports at most 8 loads".into());
