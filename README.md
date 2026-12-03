@@ -54,6 +54,19 @@ A high-performance ballistics trajectory calculation engine with comprehensive p
 
 ## Installation
 
+### Prebuilt binaries
+
+No Rust toolchain needed. On Linux, macOS or a BSD, the installer script picks the binary for
+your system, checks its SHA-256 and puts it in `~/.local/bin`:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh
+```
+
+Or download a binary for your system (Windows included) from the download page,
+[ballistics.zip](https://ballistics.zip), or from the
+[GitHub Releases](https://github.com/ajokela/ballistics-engine/releases).
+
 ### From crates.io
 
 ```bash
@@ -693,8 +706,9 @@ table, CSV and JSON on both, byte for byte. A browser has no disk, so `--profile
 `--zero-set` (saved profiles) are refused there with a line saying so.
 
 Every other command (`mpbr`, `wind-card`, `profile`, `hold-corridor`, `explain`, ...) is in the
-installed CLI only: typed in the browser, it says so and how to install the CLI
-(`cargo install ballistics-engine`). See [CLI_USAGE.md](CLI_USAGE.md#the-browser-terminal).
+installed CLI only: typed in the browser, it says so and how to get the CLI (the download page,
+[ballistics.zip](https://ballistics.zip), or `cargo install ballistics-engine`; see
+[Installation](#installation)). See [CLI_USAGE.md](CLI_USAGE.md#the-browser-terminal).
 
 Publishing is automated: `.github/workflows/publish-npm.yml` runs on every `v*` tag and publishes
 with npm trusted publishing (OIDC), so there is no npm token anywhere in this repository and every
@@ -720,7 +734,7 @@ The published module carries two independent surfaces: the **`Calculator`** buil
 (`setBC`, `setDragModel`, `setWind`, `enableSpinDrift`, `enableCoriolis`, `calculateTrajectory`,
 `getFullTrajectory`, …) and the **browser terminal** (`WasmBallistics.runCommand`) that powers
 ballistics.sh. An app that only solves trajectories pays for the terminal's other sixteen
-commands, which is most of the binary.
+commands, about a quarter of the binary.
 
 Each non-trajectory command sits behind its own cargo feature, so you can select the subset you
 actually call. `trajectory`, `version`, and the whole `Calculator` API are **never** gated —
@@ -755,48 +769,42 @@ If you invoke `wasm-pack` directly instead, note the bare `--`: it forwards only
 arguments to cargo, so `--features` placed before it is consumed as an (invalid) `wasm-pack`
 flag.
 
-Measured on 0.33.2, `--target web`, default release profile (`opt-level = 3`, LTO), against the
-full build's 918 KB raw / 345 KB gzip (all sizes decimal KB):
+Measured just after 0.50.1, on the code that adds `come-ups`, `range-table`, `compare` and
+`stability` to the terminal (crate version 0.50.1 before its release bump), with
+`scripts/build-wasm.sh --target web` and the default release profile (`opt-level = 3`, LTO),
+against the full build's 1,742 KB raw / 641 KB gzip (all sizes decimal KB):
 
 | feature | command(s) removed | raw | gzip |
 |---|---|---:|---:|
-| `wasm-monte-carlo` | `monte-carlo`, including its `--wez` sweep | 115 KB | 46 KB |
-| `wasm-truing` | `true-velocity`, `true-wind` | 92 KB | 31 KB |
-| `wasm-bc-convert` | `bc-convert` | 65 KB | 22 KB |
-| `wasm-reticle` | `reticle` | 55 KB | 21 KB |
-| `wasm-lead` | `lead` | 21 KB | 7 KB |
-| `wasm-powder` | `powder` | 17 KB | 6 KB |
-| `wasm-estimate-bc` | `estimate-bc` | 17 KB | 7 KB |
-| `wasm-zero` | `zero` | 15 KB | 4 KB |
-| `wasm-recoil` | `recoil` | 12 KB | 3 KB |
-| `wasm-power-factor` | `power-factor` | 11 KB | 4 KB |
-| `wasm-drag-curve` | `drag-curve` | 7 KB | 3 KB |
-| **all of the above** | **`Calculator` + `trajectory` only** | **434 KB** | **153 KB** |
-
-Each row is that feature's marginal cost, measured by dropping it from the full set. The
-commands share almost nothing, so the rows are close to additive: they sum to 427 KB raw /
-153 KB gzip against a measured all-removed saving of 434 KB / 153 KB — pick any subset and the
-rows add up. A trajectory-only module is **483,496 bytes raw, 191,421 gzip, 154,797 brotli**,
-against 917,924 / 344,592 / 273,503 for the full build — 44% off the wire.
-
-`come-ups`, `range-table`, `compare` and `stability` joined the terminal later. Measured when
-they were added (on 0.50.1's code, same build settings), against that full build's 1,741 KB raw /
-641 KB gzip:
-
-| feature | command removed | raw | gzip |
-|---|---|---:|---:|
+| `wasm-truing` | `true-velocity`, `true-wind` | 76 KB | 25 KB |
+| `wasm-monte-carlo` | `monte-carlo`, including its `--wez` sweep | 69 KB | 31 KB |
+| `wasm-bc-convert` | `bc-convert` | 54 KB | 20 KB |
 | `wasm-compare` | `compare` | 41 KB | 16 KB |
+| `wasm-reticle` | `reticle` | 30 KB | 11 KB |
+| `wasm-lead` | `lead` | 21 KB | 8 KB |
 | `wasm-range-table` | `range-table` | 21 KB | 7 KB |
 | `wasm-come-ups` | `come-ups` | 20 KB | 8 KB |
+| `wasm-estimate-bc` | `estimate-bc` | 18 KB | 8 KB |
+| `wasm-powder` | `powder` | 15 KB | 6 KB |
+| `wasm-zero` | `zero` | 15 KB | 5 KB |
 | `wasm-stability` | `stability` | 12 KB | 5 KB |
-| **all four** | | **107 KB** | **40 KB** |
+| `wasm-recoil` | `recoil` | 11 KB | 3 KB |
+| `wasm-power-factor` | `power-factor` | 10 KB | 5 KB |
+| `wasm-drag-curve` | `drag-curve` | 6 KB | 3 KB |
+| **all of the above** | **`Calculator` + `trajectory` only** | **439 KB** | **159 KB** |
 
-These four share their card code, so their rows are not additive: the shared part leaves only
-with the last of them.
+Each row is that feature's marginal cost, measured by dropping it from the full set. The
+commands share little, so the rows are close to additive: they sum to 420 KB raw / 159 KB gzip
+against a measured all-removed saving of 439 KB / 159 KB. The gap is mostly the card code that
+`come-ups`, `range-table` and `compare` share, which leaves only with the last of them. A
+trajectory-only module is **1,303,139 bytes raw, 481,690 gzip, 367,496 brotli**, against
+1,741,663 / 640,719 / 486,150 for the full build — 25% off the wire. (At 0.33.2 the same
+measurement gave 918 KB raw / 345 KB gzip for the full build and 483 KB / 191 KB for a
+trajectory-only one; the engine both builds on has grown since, the terminal much less.)
 
-Splitting the help text into per-command chunks costs the full build about 3 KB raw / 1 KB
-gzipped (35 `push_str` calls where there was one literal). That is the price of the table
-above; every configuration that drops a command is far ahead.
+Splitting the help text into per-command chunks cost the full build about 3 KB raw / 1 KB
+gzipped when it was done, at 0.33.2 (35 `push_str` calls where there was one literal). That is
+the price of the table above; every configuration that drops a command is far ahead.
 
 **The `.wasm` and the JS glue are a matched pair — replace both together.** `wasm-bindgen`
 generates the glue to match one specific module, and trimming genuinely changes the module's

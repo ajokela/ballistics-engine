@@ -536,8 +536,12 @@ jobs:
           echo ""
           echo "### Installation"
           echo '```bash'
-          echo "curl --proto '=https' --tlsv1.2 -sSf https://ballistics.zip | sh"
+          # The installer script, not the bare domain: https://ballistics.zip serves the HTML
+          # download page (to curl too), which piped into sh is no installer.
+          echo "curl --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh"
           echo '```'
+          echo ""
+          echo "Or download a binary for your system from https://ballistics.zip."
         } >> release-notes.md
 
         # A dispatch run builds the DISPATCHED REF, not the tag — and main's

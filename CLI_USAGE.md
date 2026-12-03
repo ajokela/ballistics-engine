@@ -5,14 +5,21 @@ Comprehensive command-line interface for professional ballistics trajectory calc
 ## Installation
 
 ```bash
-# Build from source
-cargo build --release
+# Prebuilt binary, no Rust toolchain needed (Linux, macOS, the BSDs): the installer picks the
+# binary for your system, checks its SHA-256 and installs it to ~/.local/bin
+curl --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh
 
-# Binary location
+# Or from crates.io
+cargo install ballistics-engine
+
+# Or build from source
+cargo build --release
 ./target/release/ballistics
 ```
 
-Or install the released CLI from crates.io with `cargo install ballistics-engine`.
+Binaries for every system, Windows included, are also on the download page,
+[ballistics.zip](https://ballistics.zip), and in the
+[GitHub Releases](https://github.com/ajokela/ballistics-engine/releases).
 
 ## The browser terminal
 
@@ -27,8 +34,9 @@ Every other command (`mpbr`, `wind-card`, `tall-target`, `dsf`, `plan-truing`, `
 `hold-corridor`, `mark-to-range`, `bdc-match`, `optimal-zero`, `explain`, `tolerance`,
 `error-budget`, `dial-plan`, `adaptive-card`, `generate-bc-segments`, `solve-json`, `mcp`,
 `completions` and the online commands) runs only in the installed CLI. Typed in the browser, one
-says so and how to install the CLI; only a word the CLI does not know either is reported as an
-unknown command.
+says so and how to get the CLI (the download page, [ballistics.zip](https://ballistics.zip), the
+installer one-liner above, or `cargo install ballistics-engine`); only a word the CLI does not know
+either is reported as an unknown command.
 
 `come-ups`, `range-table`, `compare` and `stability` run the same code on both surfaces, so the
 same flags print the same table, CSV and JSON, byte for byte, in both unit systems, and refuse
@@ -37,15 +45,17 @@ stderr:
 
 - `--profile` and `--zero-set` read a saved profile from disk. The browser refuses them in one
   line saying saved profiles are in the installed CLI; type the load's flags instead (`--load`
-  specs for `compare`). A saved profile is also the only way these commands take a drag curve,
+  specs for `compare`). For the same reason the browser's refusals never point at them: where
+  the CLI says `--velocity is required (or use --profile)`, the browser says `--velocity is
+  required`, and likewise for the click graduation and `compare`'s load count. A saved profile is also the only way these commands take a drag curve,
   BC segments or a DSF table, so the browser flies the scalar BC; a drag table loaded with
   `loadDragTable` is not applied to them.
 - The warnings the CLI writes to stderr (a card cut short of its `--end`, an unused
   `--windage-click-value` on `come-ups`) are part of the browser's table output, where the
   CLI's terminal shows them: the `--windage-click-value` warning before the card, a truncation
   after it. JSON and CSV carry no warning text; a truncated JSON card has its `truncated` block.
-- The browser also takes `--flag value` for a negative value (`--temperature -10`); the CLI
-  needs `--temperature=-10`, which the browser takes too.
+- Both take a negative value either way, `--temperature -10` or `--temperature=-10`, on every
+  command.
 
 ## Unit Systems
 
@@ -656,8 +666,9 @@ command now answers for every temperature a solve flies, wherever its density al
   Error: --temperature -500 F is at or below absolute zero (-459.67 F)
   ```
 
-  A NaN or infinite reading says `--temperature NaN F is not a finite number`. Write a negative
-  reading as `--temperature=-40`, so it is not read as a flag.
+  A NaN or infinite reading says `--temperature NaN F is not a finite number`. A negative
+  reading can be typed either way, `--temperature -40` or `--temperature=-40` (0.50.1 and
+  earlier took only the `=` spelling).
 - **Air that cannot exist aloft.** The air a flight meets above the station follows the standard
   lapse from the station's temperature (6.5 K per km in the troposphere). From a cold enough
   station it reaches absolute zero within reach of a flight: 10 K (-263.15 °C) at sea level
@@ -4981,7 +4992,7 @@ When using `--online`, calculations are routed through the Flask API for ML-enha
 | --wind-shear-model | Wind shear model (none/logarithmic/power_law/ekman_spiral) | logarithmic |
 | --weather-zone-interpolation | Zone interpolation (linear/cubic/step) | linear |
 
-**Note:** Weather features require `--latitude`, `--longitude`, and `--shot-direction`. Negative values need equals format: `--longitude=-115.2`
+**Note:** Weather features require `--latitude`, `--longitude`, and `--shot-direction`. A negative value works either way, `--longitude -115.2` or `--longitude=-115.2`.
 
 `--online` (and `--compare`, which builds the same remote request) routes through the
 Flask API, a separate HTTP service that is **G1/G7 only** — a wider drag model warns and

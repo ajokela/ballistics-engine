@@ -14,16 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the installed CLI's flags and print the same table, CSV and JSON, byte for byte, in both unit
   systems, with the same warnings and the same refusals in the same words. A table carries the
   warnings the CLI writes to stderr (a card cut short of its `--end`, an unused
-  `--windage-click-value`) where the CLI's terminal shows them; JSON and CSV stay pure. A flag
-  typed the CLI's way for a negative value, `--temperature=-10`, works too. `--profile` and
-  `--zero-set` need a saved profile on disk, which a browser does not have, so they are refused
-  in one line that says saved profiles are in the installed CLI.
+  `--windage-click-value`) where the CLI's terminal shows them; JSON and CSV stay pure.
+  `--profile` and `--zero-set` need a saved profile on disk, which a browser does not have, so
+  they are refused in one line that says saved profiles are in the installed CLI. For the same
+  reason the browser's refusals never point at them: where the CLI says `--velocity is required
+  (or use --profile)`, the browser says `--velocity is required`.
 - **Every other CLI command answers in the browser.** `mpbr`, `wind-card`, `profile`,
   `hold-corridor`, `explain` and the rest of the installed CLI's commands that the browser
-  terminal does not run now say so, and how to install the CLI (`cargo install
-  ballistics-engine`), instead of `Unknown command` and the help, which read like a typo. Only a
-  word the CLI does not know either is still unknown. A command an embedder built out of the
-  module says it was built without it and names its feature.
+  terminal does not run now say so, and where to get the CLI (the download page,
+  https://ballistics.zip, or `cargo install ballistics-engine`), instead of `Unknown command` and
+  the help, which read like a typo. Only a word the CLI does not know either is still unknown. A
+  command an embedder built out of the module says it was built without it and names its
+  feature.
+- The browser terminal takes the CLI's `--flag=value` spelling on every command.
 - Four Cargo features gate the new commands for embedders: `wasm-come-ups`, `wasm-range-table`,
   `wasm-compare` and `wasm-stability`. `wasm-terminal`, the full browser terminal, includes all
   four.
@@ -32,11 +35,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every CLI subcommand marked as run by the browser terminal or by the CLI only. The CLI's own
   tests hold that list to its command set, so a command added to the CLI later cannot fall
   through to `Unknown command` in the browser.
+- README and CLI_USAGE lead their installation sections with the prebuilt binaries (the
+  installer one-liner, the download page and the GitHub Releases) ahead of crates.io:
+
+  ```bash
+  curl --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh
+  ```
 
 ### Changed
 
 - The CLI's `come-ups`, `range-table`, `compare` and `stability` now print through the shared
-  library code. Their output is unchanged, byte for byte.
+  library code. Their output is unchanged, byte for byte, apart from `compare`'s metric default
+  under Fixed.
+
+### Fixed
+
+- **`compare`'s metric output changes: its default sight height is now 50 mm.** Without
+  `--sight-height`, `compare` used the bare number 1.5 in both unit systems, so a metric run flew
+  a 1.5 mm sight height. It now flies 50 mm, the metric default every other command uses (the
+  imperial default stays 1.5 in). Every metric `compare` that does not type `--sight-height`
+  moves: the conditions line reads `Sight: 50 mm`, JSON's `conditions.sight_height` is `50.0`, and
+  the zero angles, drops and drop dials change. For a G7 0.243, 11.3 g load at 808 m/s zeroed at
+  100 m, the 600 m drop goes from 5.64 to 5.24 mil, and the 300 m drop from 1.86 to 1.53 mil.
+  Drift, velocity and energy move only in digits the table does not print (the 100 m velocity,
+  746.5262 m/s before, is 746.5257 m/s after).
+- **`mpbr`'s metric default vital zone is now 20 cm.** Without `--vital-zone`, `mpbr` used 8 in
+  both unit systems, so a metric run solved for an 8 cm vital zone instead of the intended
+  8 in. Metric `mpbr` without `--vital-zone` now solves for 20 cm: for a 10.9 g load at 823 m/s,
+  G1 0.475, the maximum point-blank range goes from 199 m (optimal zero 172 m) to 277 m (237 m).
+- **`trajectory`'s fallback velocity is 2800 fps in metric too.** With no `-v` from the flags, a
+  CSV profile or a saved profile, `trajectory` used 2800 in both unit systems, so a metric run
+  flew 2800 m/s. It now flies 853.44 m/s, which is 2800 fps.
+- **A negative value can be typed as its own token on every command.** `--temperature -10`,
+  `--shooting-angle -5`, `--latitude -33.9`, `--zero-poi-up -0.5`, `--altitude -200` and every
+  other flag that takes a number now read the number as the value, exactly as `--flag=-10` does.
+  Before, the CLI read `-10` as a short flag and refused the command, so every cold
+  temperature, southern latitude, downhill angle or left or low offset needed the `=` spelling.
+  A flag missing its value still does not take the next flag as its value.
+  `--powder-temp-curve` and `powder --sweep`, whose values can start with a negative
+  temperature, take one too.
+- **A barrel twist of zero or less is refused on every command that takes one.**
+  `stability -t 0` printed a stability factor of 0.00 and a negative twist the stability of its
+  magnitude; `trajectory --twist-rate` and `profile save --twist-rate` took either, and the
+  trajectory then flew with no spin drift. All four twist flags (those three and `true-wind`'s)
+  now refuse it as `twist rate must be positive and finite`, the words the library's truing
+  validation uses, in the browser terminal too. `true-wind` no longer caps a twist at 1000 in
+  either unit system, so a slow metric twist such as 1219 mm (1:48 in) is accepted.
+- The install command printed in the GitHub release notes fetched the download page instead of
+  the installer. It now fetches `https://ballistics.zip/install.sh`.
 
 ## [0.50.1] - 2026-11-03
 
