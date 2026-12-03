@@ -12,6 +12,41 @@ cargo build --release
 ./target/release/ballistics
 ```
 
+Or install the released CLI from crates.io with `cargo install ballistics-engine`.
+
+## The browser terminal
+
+The terminal at [ballistics.sh](https://ballistics.sh) and [ballistics.rs](https://ballistics.rs)
+(and `runCommand` in the npm package) runs these commands with the CLI's flags:
+
+`trajectory`, `zero`, `come-ups`, `range-table`, `compare`, `stability`, `monte-carlo` (with
+`--wez`), `true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`, `powder`, `recoil`,
+`power-factor`, `drag-curve` and `reticle`.
+
+Every other command (`mpbr`, `wind-card`, `tall-target`, `dsf`, `plan-truing`, `profile`,
+`hold-corridor`, `mark-to-range`, `bdc-match`, `optimal-zero`, `explain`, `tolerance`,
+`error-budget`, `dial-plan`, `adaptive-card`, `generate-bc-segments`, `solve-json`, `mcp`,
+`completions` and the online commands) runs only in the installed CLI. Typed in the browser, one
+says so and how to install the CLI; only a word the CLI does not know either is reported as an
+unknown command.
+
+`come-ups`, `range-table`, `compare` and `stability` run the same code on both surfaces, so the
+same flags print the same table, CSV and JSON, byte for byte, in both unit systems, and refuse
+the same input in the same words. Three things differ, because a browser has no disk and no
+stderr:
+
+- `--profile` and `--zero-set` read a saved profile from disk. The browser refuses them in one
+  line saying saved profiles are in the installed CLI; type the load's flags instead (`--load`
+  specs for `compare`). A saved profile is also the only way these commands take a drag curve,
+  BC segments or a DSF table, so the browser flies the scalar BC; a drag table loaded with
+  `loadDragTable` is not applied to them.
+- The warnings the CLI writes to stderr (a card cut short of its `--end`, an unused
+  `--windage-click-value` on `come-ups`) are part of the browser's table output, where the
+  CLI's terminal shows them: the `--windage-click-value` warning before the card, a truncation
+  after it. JSON and CSV carry no warning text; a truncated JSON card has its `truncated` block.
+- The browser also takes `--flag value` for a negative value (`--temperature -10`); the CLI
+  needs `--temperature=-10`, which the browser takes too.
+
 ## Unit Systems
 
 The CLI supports two unit systems, selectable with the `--units` flag (default: Imperial)
@@ -2291,6 +2326,10 @@ flight, each load's zero angle, and per-row deltas against load #1 (`delta_drop`
 `delta_drift`, `delta_velocity`, `delta_energy` — zero for the baseline itself); `-o csv`
 emits one column group per load (names sanitized for CSV). PDF output is not supported
 for this command.
+
+**Browser terminal:** `compare` works there too, with the same flags and output; a
+`--profile` load is CLI-only. So do `come-ups`, `range-table` and `stability`. See
+[The browser terminal](#the-browser-terminal).
 
 ### Powder Temperature Velocity (`powder`)
 

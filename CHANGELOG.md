@@ -5,6 +5,39 @@ All notable changes to the ballistics-engine project will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **The browser terminal runs `come-ups`, `range-table`, `compare` and `stability`.** At
+  ballistics.sh and ballistics.rs (and in the npm package's `runCommand`), the four commands take
+  the installed CLI's flags and print the same table, CSV and JSON, byte for byte, in both unit
+  systems, with the same warnings and the same refusals in the same words. A table carries the
+  warnings the CLI writes to stderr (a card cut short of its `--end`, an unused
+  `--windage-click-value`) where the CLI's terminal shows them; JSON and CSV stay pure. A flag
+  typed the CLI's way for a negative value, `--temperature=-10`, works too. `--profile` and
+  `--zero-set` need a saved profile on disk, which a browser does not have, so they are refused
+  in one line that says saved profiles are in the installed CLI.
+- **Every other CLI command answers in the browser.** `mpbr`, `wind-card`, `profile`,
+  `hold-corridor`, `explain` and the rest of the installed CLI's commands that the browser
+  terminal does not run now say so, and how to install the CLI (`cargo install
+  ballistics-engine`), instead of `Unknown command` and the help, which read like a typo. Only a
+  word the CLI does not know either is still unknown. A command an embedder built out of the
+  module says it was built without it and names its feature.
+- Four Cargo features gate the new commands for embedders: `wasm-come-ups`, `wasm-range-table`,
+  `wasm-compare` and `wasm-stability`. `wasm-terminal`, the full browser terminal, includes all
+  four.
+- `ballistics_engine::terminal_commands`: the four commands' solve and output, which the CLI
+  and the browser terminal both call, the display-unit converter they share, and `CLI_COMMANDS`,
+  every CLI subcommand marked as run by the browser terminal or by the CLI only. The CLI's own
+  tests hold that list to its command set, so a command added to the CLI later cannot fall
+  through to `Unknown command` in the browser.
+
+### Changed
+
+- The CLI's `come-ups`, `range-table`, `compare` and `stability` now print through the shared
+  library code. Their output is unchanged, byte for byte.
+
 ## [0.50.1] - 2026-11-03
 
 A patch release: no API change and no numeric change.

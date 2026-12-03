@@ -682,6 +682,20 @@ an explicit async `init()`, which is the same artifact ballistics.sh loads. It i
 which do not compile for `wasm32-unknown-unknown`) plus `--features wasm-terminal` — the browser
 terminal's command set, see [Trimming the WASM module](#trimming-the-wasm-module).
 
+### The browser terminal
+
+The terminal at ballistics.sh and ballistics.rs (`WasmBallistics.runCommand`) runs `trajectory`,
+`zero`, `come-ups`, `range-table`, `compare`, `stability`, `monte-carlo` (with `--wez`),
+`true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`, `powder`, `recoil`,
+`power-factor`, `drag-curve` and `reticle`, with the CLI's flags. `come-ups`, `range-table`,
+`compare` and `stability` run the same library code as the CLI, so the same flags print the same
+table, CSV and JSON on both, byte for byte. A browser has no disk, so `--profile` and
+`--zero-set` (saved profiles) are refused there with a line saying so.
+
+Every other command (`mpbr`, `wind-card`, `profile`, `hold-corridor`, `explain`, ...) is in the
+installed CLI only: typed in the browser, it says so and how to install the CLI
+(`cargo install ballistics-engine`). See [CLI_USAGE.md](CLI_USAGE.md#the-browser-terminal).
+
 Publishing is automated: `.github/workflows/publish-npm.yml` runs on every `v*` tag and publishes
 with npm trusted publishing (OIDC), so there is no npm token anywhere in this repository and every
 release carries a provenance attestation. `scripts/release/npm-package.sh` builds and verifies the
@@ -705,7 +719,7 @@ they cannot be stitched into one package via `exports` conditions without hand-w
 The published module carries two independent surfaces: the **`Calculator`** builder API
 (`setBC`, `setDragModel`, `setWind`, `enableSpinDrift`, `enableCoriolis`, `calculateTrajectory`,
 `getFullTrajectory`, …) and the **browser terminal** (`WasmBallistics.runCommand`) that powers
-ballistics.sh. An app that only solves trajectories pays for the terminal's other twelve
+ballistics.sh. An app that only solves trajectories pays for the terminal's other sixteen
 commands, which is most of the binary.
 
 Each non-trajectory command sits behind its own cargo feature, so you can select the subset you
@@ -733,7 +747,7 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=z scripts/build-wasm.sh --target nodejs --out-di
 
 After every build the script **verifies the artifact against the preset it was asked for** —
 it reads the emitted `.wasm` and checks that exactly the promised commands are present, failing
-the build otherwise. `--preset full` expects all twelve regardless of how the feature list was
+the build otherwise. `--preset full` expects all sixteen regardless of how the feature list was
 computed, so a dropped flag is a hard error rather than a terminal that deploys cleanly and
 then answers `Unknown command` to everything but `trajectory`.
 
@@ -765,6 +779,21 @@ commands share almost nothing, so the rows are close to additive: they sum to 42
 rows add up. A trajectory-only module is **483,496 bytes raw, 191,421 gzip, 154,797 brotli**,
 against 917,924 / 344,592 / 273,503 for the full build — 44% off the wire.
 
+`come-ups`, `range-table`, `compare` and `stability` joined the terminal later. Measured when
+they were added (on 0.50.1's code, same build settings), against that full build's 1,741 KB raw /
+641 KB gzip:
+
+| feature | command removed | raw | gzip |
+|---|---|---:|---:|
+| `wasm-compare` | `compare` | 41 KB | 16 KB |
+| `wasm-range-table` | `range-table` | 21 KB | 7 KB |
+| `wasm-come-ups` | `come-ups` | 20 KB | 8 KB |
+| `wasm-stability` | `stability` | 12 KB | 5 KB |
+| **all four** | | **107 KB** | **40 KB** |
+
+These four share their card code, so their rows are not additive: the shared part leaves only
+with the last of them.
+
 Splitting the help text into per-command chunks costs the full build about 3 KB raw / 1 KB
 gzipped (35 `push_str` calls where there was one literal). That is the price of the table
 above; every configuration that drops a command is far ahead.
@@ -787,15 +816,17 @@ a compatibility guarantee, and it will not hold for a different feature subset. 
 
 Removing a command does not change any number the remaining ones produce: the full-terminal
 build is byte-identical to an ungated build across every command, and `Calculator` output is
-byte-identical between the full and trajectory-only builds. A command compiled out reports
-`Unknown command`, and the `help` text lists only what is actually present.
+byte-identical between the full and trajectory-only builds. A command compiled out says the
+terminal was built without it, names its feature and points at the installed CLI; the `help`
+text lists only what is actually present.
 
 Two things are *not* separable, because they are not separate to begin with:
 
 - **`--wez`** is a flag on `monte-carlo`, not a command, so it leaves with `wasm-monte-carlo`.
 - **`explain`, `error-budget`, `tolerance`, `dial-plan`, `adaptive-card`** (0.33.x
-  decision-support) are native-CLI-only — they were never wired into the WASM dispatch, and
-  dead-code elimination already keeps them out of the module. There is nothing to remove.
+  decision-support) and the other CLI-only commands are not in the WASM dispatch, and
+  dead-code elimination already keeps them out of the module. There is nothing to remove; the
+  terminal answers them with a line pointing at the installed CLI.
 
 Both packaging scripts post-process the generated `package.json` through
 `scripts/build-npm-postprocess.mjs` (name, description, license, repository, keywords, and the
