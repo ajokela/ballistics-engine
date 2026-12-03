@@ -9926,7 +9926,7 @@ Host API (JavaScript, not a CLI flag):
 
 Trajectory Command:
   ballistics trajectory [OPTIONS]
-  
+
   Basic Options:
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2800 fps /
                                  853.44 m/s]
@@ -10031,7 +10031,7 @@ Trajectory Command:
                                  --powder-temp-curve lookup (F/C) [default: an
                                  explicit --zero-temperature, else the shot day's
                                  --powder-temp]
-    
+
   Advanced Physics:
     --enable-magnus              Enable Magnus effect
     --enable-coriolis            Enable Coriolis effect
@@ -10086,7 +10086,7 @@ Trajectory Command:
 
 Zero Command:
   ballistics zero [OPTIONS]
-  
+
   Options:
     -v, --velocity <VEL>         Muzzle velocity
     -b, --bc <BC>                Ballistic coefficient
