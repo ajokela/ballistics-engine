@@ -811,7 +811,21 @@ fn every_subcommand_flies_the_typed_air_at_its_zero_too() {
                 ],
                 z,
             ]),
-            "compare" => cat(&[&["compare", "--load", load_a, "--load", load_b], z]),
+            // `--sight-height 1.5` keeps the geometry these pins were captured at: compare's
+            // default was a bare 1.5 (1.5 in imperial, 1.5 mm metric) until it became 2 in /
+            // 50 mm like every other command's, and the pins measure the air, not that fix.
+            "compare" => cat(&[
+                &[
+                    "compare",
+                    "--load",
+                    load_a,
+                    "--load",
+                    load_b,
+                    "--sight-height",
+                    "1.5",
+                ],
+                z,
+            ]),
             "estimate-bc" => vec![
                 "estimate-bc",
                 "--velocity",

@@ -1,0 +1,246 @@
+{
+  "compare": {
+    "conditions": {
+      "altitude": 3000.0,
+      "humidity": 80.0,
+      "pressure": 26.43164127654323,
+      "sight_height": 2.0,
+      "temperature": 20.0,
+      "wind_direction": 90.0,
+      "wind_speed": 10.0,
+      "zero_distance": 100.0
+    },
+    "loads": [
+      {
+        "bc": 0.243,
+        "bc_segments": false,
+        "custom_drag_curve": false,
+        "diameter": 0.308,
+        "drag_model": "G7",
+        "mass": 175.0,
+        "name": "175 SMK",
+        "velocity": 2650.0,
+        "zero_angle_deg": 0.07308848827047247
+      },
+      {
+        "bc": 0.523,
+        "bc_segments": false,
+        "custom_drag_curve": false,
+        "diameter": 0.308,
+        "drag_model": "G7",
+        "mass": 168.0,
+        "name": "168 ELD-M",
+        "velocity": 2700.0,
+        "zero_angle_deg": 0.07064054847193989
+      }
+    ],
+    "rows": [
+      {
+        "loads": [
+          {
+            "delta_drift": 0.0,
+            "delta_drop": 0.0,
+            "delta_energy": 0.0,
+            "delta_velocity": 0.0,
+            "drift": -0.6888492140213713,
+            "drift_adj": -0.19134700389482534,
+            "drop": 0.0014161932854864618,
+            "drop_adj": 0.0003933870237462394,
+            "energy": 2382.202490973808,
+            "name": "175 SMK",
+            "time": 0.11712152297741392,
+            "velocity": 2476.208620100653
+          },
+          {
+            "delta_drift": 0.383597132275053,
+            "delta_drop": -0.005174071813220903,
+            "delta_energy": 173.514489847631,
+            "delta_velocity": 141.48404838548322,
+            "drift": -0.30525208174631835,
+            "drift_adj": -0.08479224492953286,
+            "drop": -0.003757878527734441,
+            "drop_adj": -0.0010438551465929001,
+            "energy": 2555.716980821439,
+            "name": "168 ELD-M",
+            "time": 0.11284556965171288,
+            "velocity": 2617.6926684861364
+          }
+        ],
+        "range": 100.0
+      },
+      {
+        "loads": [
+          {
+            "delta_drift": 0.0,
+            "delta_drop": 0.0,
+            "delta_energy": 0.0,
+            "delta_velocity": 0.0,
+            "drift": -2.8464902192721975,
+            "drift_adj": -0.3953458637878052,
+            "drop": 3.672582247877751,
+            "drop_adj": 0.5100808677607988,
+            "energy": 2070.9451860717004,
+            "name": "175 SMK",
+            "time": 0.24258837732875382,
+            "velocity": 2308.7781090429858
+          },
+          {
+            "delta_drift": 1.606559326726629,
+            "delta_drop": -0.6067379465424017,
+            "delta_energy": 329.0598466272727,
+            "delta_velocity": 227.9174791530645,
+            "drift": -1.2399308925455685,
+            "drift_adj": -0.17221262396466228,
+            "drop": 3.0658443013353494,
+            "drop_adj": 0.4258117085187985,
+            "energy": 2400.005032698973,
+            "name": "168 ELD-M",
+            "time": 0.22926739932610224,
+            "velocity": 2536.6955881960503
+          }
+        ],
+        "range": 200.0
+      },
+      {
+        "loads": [
+          {
+            "delta_drift": 0.0,
+            "delta_drop": 0.0,
+            "delta_energy": 0.0,
+            "delta_velocity": 0.0,
+            "drift": -6.633486992364405,
+            "drift_adj": -0.6142117585522596,
+            "drop": 13.882952195747862,
+            "drop_adj": 1.2854585366433207,
+            "energy": 1792.5654088042618,
+            "name": "175 SMK",
+            "time": 0.3773128390379536,
+            "velocity": 2148.00555262351
+          },
+          {
+            "delta_drift": 3.799914925004703,
+            "delta_drop": -2.347459282014272,
+            "delta_energy": 459.1190148606022,
+            "delta_velocity": 309.0560163253158,
+            "drift": -2.8335720673597025,
+            "drift_adj": -0.2623677840147873,
+            "drop": 11.53549291373359,
+            "drop_adj": 1.0681011957160733,
+            "energy": 2251.684423664864,
+            "name": "168 ELD-M",
+            "time": 0.3494333011796343,
+            "velocity": 2457.061568948826
+          }
+        ],
+        "range": 300.0
+      },
+      {
+        "loads": [
+          {
+            "delta_drift": 0.0,
+            "delta_drop": 0.0,
+            "delta_energy": 0.0,
+            "delta_velocity": 0.0,
+            "drift": -12.221302538998563,
+            "drift_adj": -0.8487015652082336,
+            "drop": 31.63318255833654,
+            "drop_adj": 2.1967487887733705,
+            "energy": 1544.8954412791907,
+            "name": "175 SMK",
+            "time": 0.5222691029260925,
+            "velocity": 1994.1023244030412
+          },
+          {
+            "delta_drift": 7.10345030318856,
+            "delta_drop": -5.870599418594445,
+            "delta_energy": 565.6490919285936,
+            "delta_velocity": 384.70648176048235,
+            "drift": -5.117852235810003,
+            "drift_adj": -0.35540640526458345,
+            "drop": 25.762583139742095,
+            "drop_adj": 1.7890682735932009,
+            "energy": 2110.5445332077843,
+            "name": "168 ELD-M",
+            "time": 0.4735232521917317,
+            "velocity": 2378.8088061635235
+          }
+        ],
+        "range": 400.0
+      },
+      {
+        "loads": [
+          {
+            "delta_drift": 0.0,
+            "delta_drop": 0.0,
+            "delta_energy": 0.0,
+            "delta_velocity": 0.0,
+            "drift": -19.814549634472414,
+            "drift_adj": -1.1008083130262452,
+            "drop": 58.150148675648076,
+            "drop_adj": 3.230563815313782,
+            "energy": 1324.672790198223,
+            "name": "175 SMK",
+            "time": 0.6786197286973721,
+            "velocity": 1846.5122864301784
+          },
+          {
+            "delta_drift": 11.688597325673678,
+            "delta_drop": -12.018551688158617,
+            "delta_energy": 651.7218762971231,
+            "delta_velocity": 455.4548223048014,
+            "drift": -8.125952308798736,
+            "drift_adj": -0.45144179493326303,
+            "drop": 46.13159698748946,
+            "drop_adj": 2.56286649930497,
+            "energy": 1976.3946664953462,
+            "name": "168 ELD-M",
+            "time": 0.6017257774269521,
+            "velocity": 2301.96710873498
+          }
+        ],
+        "range": 500.0
+      },
+      {
+        "loads": [
+          {
+            "delta_drift": 0.0,
+            "delta_drop": 0.0,
+            "delta_energy": 0.0,
+            "delta_velocity": 0.0,
+            "drift": -29.653799207818313,
+            "drift_adj": -1.372861074436033,
+            "drop": 94.88249623270244,
+            "drop_adj": 4.392708158921409,
+            "energy": 1128.6328680883596,
+            "name": "175 SMK",
+            "time": 0.8477315703105902,
+            "velocity": 1704.4106559086354
+          },
+          {
+            "delta_drift": 17.76014046075553,
+            "delta_drop": -21.815701048658624,
+            "delta_energy": 720.4009274436885,
+            "delta_velocity": 522.1508777957001,
+            "drift": -11.893658747062783,
+            "drift_adj": -0.5506323494010548,
+            "drop": 73.06679518404381,
+            "drop_adj": 3.3827219992612876,
+            "energy": 1849.033795532048,
+            "name": "168 ELD-M",
+            "time": 0.7342442020984439,
+            "velocity": 2226.5615337043355
+          }
+        ],
+        "range": 600.0
+      }
+    ],
+    "units": {
+      "adjustment": "MIL",
+      "distance": "yd",
+      "drop": "in",
+      "energy": "ft-lb",
+      "velocity": "fps",
+      "wind_speed": "mph"
+    }
+  }
+}

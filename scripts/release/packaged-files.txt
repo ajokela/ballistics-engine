@@ -147,6 +147,9 @@ src/spin_drift_advanced.rs
 src/spin_drift.rs
 src/stability_advanced.rs
 src/stability.rs
+src/terminal_commands.rs
+src/terminal_commands/cards.rs
+src/terminal_commands/stability.rs
 src/terminal_plot.rs
 src/tolerance.rs
 src/trajectory_integration.rs

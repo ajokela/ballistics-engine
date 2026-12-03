@@ -106,6 +106,13 @@ wasm-reticle = []
 wasm-powder = []
 wasm-recoil = []
 wasm-power-factor = []
+# `come-ups`, `range-table`, `compare` and `stability`. Their solve and output live in the
+# library (`terminal_commands`), shared with the native CLI, so each prints the same bytes on
+# both surfaces; the gate drops the terminal's parser, help and the code only it reaches.
+wasm-come-ups = []
+wasm-range-table = []
+wasm-compare = []
+wasm-stability = []
 # Everything the ballistics.sh browser terminal ships. This is what the WASM build scripts
 # pass; consumers of the `Calculator` API alone need none of it.
 wasm-terminal = [
@@ -120,6 +127,10 @@ wasm-terminal = [
     "wasm-powder",
     "wasm-recoil",
     "wasm-power-factor",
+    "wasm-come-ups",
+    "wasm-range-table",
+    "wasm-compare",
+    "wasm-stability",
 ]
 
 # MBA-1318: gate the golden-reference physics validation harness (tests/golden_physics.rs).

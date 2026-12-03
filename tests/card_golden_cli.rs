@@ -37,6 +37,12 @@
 // - compare_json: rows[2].loads[0].energy 1743.5998823201753 -> 1743.5999063677366 (+1.4e-8),
 //   rows[0].loads[1].drop -0.0003852813726742867 -> -0.0003852807537905148 (-1.6e-6 of a
 //   near-zero value).
+//
+// The three `compare_*` files were regenerated on purpose when compare's default sight height
+// became 2 in (imperial) / 50 mm (metric), the default every other command uses; it had been a
+// bare 1.5 in both systems. At 300 yd the 175 SMK's drop moved from 1.40 to 1.31 mil and the
+// 168 ELD-M's from 1.17 to 1.08 mil; JSON's `conditions.sight_height` went from 1.5 to 2.0, and
+// drift, velocity and energy moved only in digits the table does not print.
 use std::process::Command;
 
 fn bin() -> &'static str {

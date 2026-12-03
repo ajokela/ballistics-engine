@@ -161,6 +161,10 @@ pub mod recoil;
 // pass/fail thresholds, shared by the CLI and the WASM terminal. No feature gate: must
 // compile for wasm32; pure math + a data table, no I/O.
 pub mod power_factor;
+// `come-ups`, `range-table`, `compare` and `stability`, solved and printed once for both
+// terminals (the CLI and the browser terminal), plus the list of every CLI subcommand and
+// whether the browser terminal runs it. No feature gate: compiles for wasm32.
+pub mod terminal_commands;
 pub mod trajectory_observation;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;

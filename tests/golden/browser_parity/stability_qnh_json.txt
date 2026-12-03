@@ -1,0 +1,13 @@
+{
+  "bullet_diameter": 0.308,
+  "bullet_length": 1.7,
+  "bullet_mass": 230.0,
+  "min_twist_sg_1_0": 12.8,
+  "min_twist_sg_1_5": 10.44,
+  "muzzle_velocity": 2700.0,
+  "stability_factor": 1.14,
+  "status": "Marginally Stable",
+  "twist_rate": 12.0,
+  "twist_rate_unit": "in/turn",
+  "units": "imperial"
+}

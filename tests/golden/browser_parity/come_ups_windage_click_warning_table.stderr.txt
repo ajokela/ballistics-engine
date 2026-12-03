@@ -1,0 +1,1 @@
+warning: --windage-click-value has no effect on come-ups (it has no windage column); did you mean --elevation-click-value?
