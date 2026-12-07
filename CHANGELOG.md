@@ -27,6 +27,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documentation said an uphill request of this kind failed to converge; it converged on the
   wrong zero.
 
+### Breaking (Rust API)
+
+- **`solve_json::ShotV1` and `solve_json::ResolvedShotV1` gain the public field `zero_frame:
+  Option<ZeroFrameV1>`.** Neither struct is `#[non_exhaustive]` or implements `Default`, so Rust
+  code that builds either with a struct literal must add `zero_frame: None` (or fill the rest
+  from an existing value with `..`). `None` is the old behaviour except for the inclined zero
+  under Changed. JSON requests are unaffected: the field is optional on the wire.
+
 ### Fixed
 
 - **A range card ignores a click graduation unless that axis's unit is `clicks`, as the CLI
@@ -114,7 +122,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `resolved_request.shot.zero_frame` echoes it when it was supplied or defaulted to `"level"`, so a
   request rebuilt from a `resolved_request` re-zeroes the same way; level shots, stated heights
   and supplied muzzle angles never carry it. `"world"` keeps the old search for an inclined
-  request that omits the height.
+  request that omits the height. Source-breaking for Rust callers: see Breaking (Rust API).
 - `ballistics_engine::terminal_commands::boxes`: the box-drawing helpers the CLI and the
   browser terminal now draw their tables with (`grid_rule`, `grid_row`, `SummaryBox`), and
   `misaligned_boxes`, which names every box in a text whose lines do not line up.
