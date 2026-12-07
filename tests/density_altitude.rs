@@ -622,11 +622,14 @@ mod density_altitude_on_zero_surfaces {
         let via_shot_day_air = (baseline - shot_day).abs();
         assert!(
             via_zero_angle < 0.01,
-            "a zero-day density altitude moved the shot-day trajectory by {via_zero_angle} fps,              far more than the bore-angle coupling can explain — it is reaching the shot-day              atmosphere"
+            "a zero-day density altitude moved the shot-day trajectory by {via_zero_angle} fps, \
+             far more than the bore-angle coupling can explain — it is reaching the shot-day \
+             atmosphere"
         );
         assert!(
             via_shot_day_air > 1.0,
-            "a shot-day density altitude should move the shot-day trajectory substantially;              got only {via_shot_day_air} fps"
+            "a shot-day density altitude should move the shot-day trajectory substantially; \
+             got only {via_shot_day_air} fps"
         );
     }
 
