@@ -210,7 +210,8 @@ const THREE_SCENARIOS: &str = r#"{"version":1,"nominal":"low","scenarios":[
 /// (90°) pushes the bullet LEFT, so its windage is negative, -0.651 mil at 300 yd here, and
 /// the shooter holds right. The legend says so: windage positive = the bullet drifts RIGHT
 /// (hold LEFT). Up to 0.51.0 it said "windage positive = hold RIGHT", which read this value
-/// as a hold to the left, into the wind's push.
+/// as a hold to the left: the same way the wind pushes the bullet, doubling the miss instead
+/// of cancelling it.
 #[test]
 fn the_legend_reads_windage_as_the_drift_a_wind_from_the_right_is_negative() {
     let dir = tempfile_dir();

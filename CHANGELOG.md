@@ -79,8 +79,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documentation and the `RobustHoldReportV1` field docs said "windage positive = hold RIGHT",
   but the windage it reports is the drift: positive when the bullet drifts right of the line of
   sight, which the shooter holds LEFT. A 10 mph wind from the right reads -0.651 mil at 300 yd
-  (2700 fps, G1 0.475, 168 gr, 100 yd zero), a drift to the left that the old legend described
-  as a hold to the left, into the wind's push. The legend now reads "elevation positive = the
+  (2700 fps, G1 0.475, 168 gr, 100 yd zero): the bullet drifts left, and the old legend told the
+  shooter to read that as a hold to the left, the same way the wind pushes the bullet, doubling
+  the miss instead of cancelling it. The legend now reads "elevation positive = the
   bullet fell (hold UP), windage positive = the bullet drifts RIGHT (hold LEFT)". No number
   changes, in the table or in `-o json`.
 - **Every CLI table lines up.** Each line of a box-drawn table now has the same width, with
