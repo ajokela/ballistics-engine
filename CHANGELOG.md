@@ -170,6 +170,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change at all. The browser terminal's `come-ups`, `range-table` and `stability` print the
   CLI's new bytes, as before, and its `monte-carlo --wez` and `true-velocity` tables are fixed
   the same way.
+- **The PDF dope card states the sign of its Drop, Wind and Lead columns.** Wind (positive =
+  the bullet drifts right, held left, so a wind from the right prints negative) and
+  Lead (positive = hold ahead of the crossing target) printed side by side with nothing on the
+  paper saying which way either went. Every page now carries one line under the table, each
+  statement in its column's colour: "Drop + = the bullet is BELOW the line of sight (dial UP)",
+  "Wind + = it drifts RIGHT (hold LEFT)", "Lead + = hold AHEAD of the target", in the words
+  `compare` and `hold-corridor` use. It is on every card (`trajectory -o pdf`, `adaptive-card -o
+  pdf`, and `card.pdf` through the bridge and the C ABI), at every font scale, range unit and
+  dial unit. No number changes and the pagination does not change: the
+  legend is the only text added, and the footer lines below it sit 4 mm lower. At the font
+  scales near 2.9 that leave the least room under the table, the timestamp line now sits 9.9 mm
+  above the bottom edge of the page and a truncated card's note 5.9 mm.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another

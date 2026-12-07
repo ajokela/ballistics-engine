@@ -4876,6 +4876,10 @@ Generate a printable dope card with two-column layout, color-coded values, and a
   or whole turret clicks** (via `--adjustment-unit`; drop uses the elevation click
   graduation, Wind/Lead the windage one)
 - Color coding: Black=Range, Red=Drop, Green=Wind, Blue=Lead
+- A sign legend under the table on every page, each statement in its column's color:
+  "Drop + = the bullet is BELOW the line of sight (dial UP)", "Wind + = it drifts RIGHT
+  (hold LEFT)" (so a wind from the right prints negative), "Lead + = hold AHEAD of
+  the target"
 - Alternating row stripes for easy tracking in field conditions
 - Header with rifle, location, density altitude, atmospheric data. The pressure, temperature
   and density altitude are the station air the rows were solved in: ICAO air at `--altitude`

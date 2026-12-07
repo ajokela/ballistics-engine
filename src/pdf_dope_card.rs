@@ -192,6 +192,8 @@ const FOOTER_NOTE_MAX_CHARS: usize = 80;
 // Table layout
 const ROW_HEIGHT: f32 = 4.5;
 const COL_WIDTH: f32 = 24.0; // Width per column (8 columns total)
+/// The table's left edge: eight columns centred on the page.
+const TABLE_X: f32 = (PAGE_WIDTH - 8.0 * COL_WIDTH) / 2.0;
 
 // Colors (RGB 0.0-1.0)
 const COLOR_BLACK: (f32, f32, f32) = (0.0, 0.0, 0.0);
@@ -200,6 +202,57 @@ const COLOR_GREEN: (f32, f32, f32) = (0.0, 0.5, 0.0);
 const COLOR_BLUE: (f32, f32, f32) = (0.0, 0.0, 0.78);
 const COLOR_STRIPE: (f32, f32, f32) = (0.94, 0.94, 0.94); // Light gray for alternating rows
 const INHG_TO_HPA: f64 = 33.863_886_666_667;
+
+/// The sign of each angular column, printed as one line under the table on every page, each
+/// statement in its column's colour.
+///
+/// Drop and Wind are signed by where the bullet goes, in the words `compare` and
+/// `hold-corridor` use: a positive Drop is a bullet below the line of sight, dialed UP; a
+/// positive Wind is a bullet drifting right, held LEFT, so a wind from the right prints
+/// negative. A positive Lead is a hold ahead of the crossing target, the way it moves.
+/// Without this, a Wind and a Lead column side by side, of opposite senses, left the paper to
+/// be read either way.
+const SIGN_LEGEND: [(&str, (f32, f32, f32)); 3] = [
+    (
+        "Drop + = the bullet is BELOW the line of sight (dial UP)",
+        COLOR_RED,
+    ),
+    ("Wind + = it drifts RIGHT (hold LEFT)", COLOR_GREEN),
+    ("Lead + = hold AHEAD of the target", COLOR_BLUE),
+];
+
+/// One run of the sign legend as drawn: its left edge in mm, its words and its colour.
+type LegendRun = (f32, &'static str, (f32, f32, f32));
+
+/// `text`'s advance width in mm at `size` points, from `font`'s own glyph advances.
+fn text_width_mm(font: &ParsedFont, size: f32, text: &str) -> f32 {
+    let units_per_em = f32::from(font.units_per_em.max(1));
+    let advance: u32 = text
+        .chars()
+        .filter_map(|c| font.lookup_glyph_index(c as u32))
+        .filter_map(|glyph| font.get_glyph_width(glyph))
+        .map(u32::from)
+        .sum();
+    advance as f32 / units_per_em * size * 25.4 / 72.0
+}
+
+/// [`SIGN_LEGEND`] laid out from the table's left edge, each run three spaces after the one
+/// before it. Measured in the face that draws it, not with the width estimate the centred lines
+/// use: for this line that estimate is nearly twice the true width, 293 mm against 163, and
+/// centring on it would start the line off the page. At 163 mm (8 pt Liberation Sans) it sits
+/// inside the table's 192 mm.
+fn sign_legend_layout(font: &ParsedFont, size: f32) -> Vec<LegendRun> {
+    let gap = text_width_mm(font, size, "   ");
+    let mut x = TABLE_X;
+    SIGN_LEGEND
+        .iter()
+        .map(|&(text, color)| {
+            let run = (x, text, color);
+            x += text_width_mm(font, size, text) + gap;
+            run
+        })
+        .collect()
+}
 
 // The angular conversion (drop_yd/range_yd -> MIL or MOA) and moving-target lead now
 // live in main.rs::drop_to_adjustment, so both card units share one code path; the
@@ -613,6 +666,7 @@ pub fn generate_dope_card_pdf(
     // this loop paginates by, instead of reimplementing them.
     let data_rows_per_page = dope_card_rows_per_page(config.font_scale);
     let total_pages = dope_card_page_count(rows.len(), config.font_scale);
+    let legend = sign_legend_layout(&parsed_font, footer_size);
 
     let mut pages = Vec::with_capacity(total_pages);
 
@@ -638,6 +692,7 @@ pub fn generate_dope_card_pdf(
             row_height,
             font_scale,
             config.bold_data,
+            &legend,
         );
 
         pages.push(PdfPage::new(Mm(PAGE_WIDTH), Mm(PAGE_HEIGHT), ops));
@@ -666,6 +721,7 @@ fn render_page(
     row_height: f32,
     font_scale: f32,
     bold_data: bool,
+    legend: &[LegendRun],
 ) {
     let mut y = PAGE_HEIGHT - MARGIN;
 
@@ -700,7 +756,7 @@ fn render_page(
     y -= 5.0;
 
     // Table start position
-    let table_x = (PAGE_WIDTH - (8.0 * COL_WIDTH)) / 2.0;
+    let table_x = TABLE_X;
 
     // Draw table header
     draw_table_header(
@@ -769,6 +825,15 @@ fn render_page(
     draw_separator_line(ops, y - 1.0);
     y -= 5.0;
 
+    // The sign legend, directly under the table it explains and on every page, for the same
+    // reason the provenance is: the page in a shooter's hand has to say how to read itself.
+    // Like the truncation note below, it is not reserved in `dope_card_rows_per_page`, so the
+    // pagination and every row are exactly as before; the footer lines move 4 mm down.
+    for &(x, text, color) in legend {
+        draw_text_ops(ops, font, footer_size, x, y, text, color);
+    }
+    y -= 4.0;
+
     // Footer line 1: load data. A ladder card's `bc_label` replaces the scalar BC group
     // (MBA-1601); an empty one prints exactly the old text.
     let bc_group = if config.bc_label.is_empty() {
@@ -808,10 +873,10 @@ fn render_page(
     // here", and a field card is read in bad light. Omitted entirely when the card ran to its
     // requested end, so an untruncated card is laid out exactly as before — which is also why
     // the extra line is NOT reserved in `dope_card_rows_per_page`: reserving it would move
-    // every complete card's pagination to make room for a line it never prints. The line fits
-    // inside the bottom margin at every shipped font scale (>=16.9 mm at 0.5/0.8/1.0/1.4/2.0/
-    // 3.0) and stays on the page for every `--font-scale` in between (>=9.9 mm at the worst,
-    // ~2.92).
+    // every complete card's pagination to make room for a line it never prints. Below the sign
+    // legend, the line's baseline stays above the bottom margin at every shipped font scale
+    // (>=12.9 mm at 0.5/0.8/1.0/1.4/2.0/3.0) and on the page for every `--font-scale` in
+    // between (>=5.9 mm at the worst, ~2.92, where the timestamp line sits at 9.9 mm).
     if !config.truncation_note.is_empty() {
         y -= 4.0;
         draw_centered_text(
