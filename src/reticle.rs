@@ -715,8 +715,19 @@ pub fn format_reticle_hold(
                 ));
             }
             out.push('\n');
-            out.push_str(&format!("Hold down:  {:>8.3} mil\n", hold.down_mil));
-            out.push_str(&format!("Hold right: {:>8.3} mil\n", hold.right_mil));
+            // The coordinates are where the hold POINT sits in the reticle, which is the
+            // opposite of the way the shooter holds: a bullet that falls is held over with a
+            // point below center. Up to 0.51.0 these lines read "Hold down:" and "Hold right:",
+            // which says the reverse to anyone who reads "hold" as the aim.
+            out.push_str("Hold point (put this reticle point on the target), mil from center:\n");
+            out.push_str(&format!(
+                "  Down:  {:>8.3} mil  (+ = below center: the bullet falls, you hold OVER)\n",
+                hold.down_mil
+            ));
+            out.push_str(&format!(
+                "  Right: {:>8.3} mil  (+ = right of center: the bullet drifts RIGHT, you hold LEFT)\n",
+                hold.right_mil
+            ));
             out.push('\n');
             match nearest {
                 Some(mark) => {
@@ -1116,7 +1127,11 @@ mod tests {
 
         let hold = hold_point_in_reticle(1.2, 0.0, 10.0, &reticle).unwrap();
         let table = format_reticle_hold(&hold, &reticle, 10.0, ReticleFormat::Table);
-        assert!(table.contains("Hold down:"));
+        assert!(table.contains("Hold point (put this reticle point on the target)"));
+        assert!(table.contains(
+            "  Down:     1.200 mil  (+ = below center: the bullet falls, you hold OVER)"
+        ));
+        assert!(!table.contains("Hold down:"), "{table}");
         assert!(table.contains("300 m"));
         assert!(
             !table.contains("Subtension scale"),

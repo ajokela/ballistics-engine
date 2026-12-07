@@ -3290,6 +3290,12 @@ The mapping from a firing solution to a hold is deliberately direct: if the bull
 if the wind pushes it `w` mil right you put a point `w` mil *right* of center on the
 target. The command's real work is the mark search, not the coordinates.
 
+The table prints the two coordinates under "Hold point (put this reticle point on the
+target)", each with its sign spelled out, because the point and the aim go opposite ways: a
+point below center is a hold OVER, and a point right of center is a hold LEFT. Up to 0.51.0
+they read "Hold down:" and "Hold right:", which say the reverse to anyone who reads "hold"
+as the aim. `-o json`'s `hold.down_mil`/`hold.right_mil` are unchanged.
+
 #### Focal plane
 
 Published optics-manual math, nothing more:

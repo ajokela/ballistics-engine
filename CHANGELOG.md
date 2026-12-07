@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the right prints negative (-0.7 MIL at 300 yd for 168 gr at 2700 fps), a bullet blown left
   that the shooter dials RIGHT to correct. Both now say positive = the bullet drifts RIGHT
   (dial LEFT). No number changes.
+- **`reticle hold` says which way its hold point aims.** The table printed the point's
+  coordinates as "Hold down: 1.248 mil" and "Hold right: -0.651 mil" (300 yd, 100 yd zero,
+  10 mph from the right). They are where the point sits in the reticle, below and left of
+  center, and the shooter puts that point on the target, so the aim goes the other way: over
+  the target and right of it. Read as the aim, both lines pointed backwards. They now read
+  "Hold point (put this reticle point on the target), mil from center:", then "Down: ... (+ =
+  below center: the bullet falls, you hold OVER)" and "Right: ... (+ = right of center: the
+  bullet drifts RIGHT, you hold LEFT)", in the CLI and the browser terminal alike. No number
+  changes; `-o json` is unchanged.
 - **`hold-corridor` labels its windage by where the bullet goes.** Its table legend, its
   documentation and the `RobustHoldReportV1` field docs said "windage positive = hold RIGHT",
   but the windage it reports is the drift: positive when the bullet drifts right of the line of
