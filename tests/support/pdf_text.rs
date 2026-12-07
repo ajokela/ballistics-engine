@@ -133,6 +133,44 @@ impl RunBox {
     }
 }
 
+/// Every way the runs break a page's layout: a run whose box is not wholly inside the page's
+/// `margin` (mm, all four sides), and two runs on one page whose boxes overlap. Empty when the
+/// layout holds. A thousandth of a millimetre is allowed for rounding at the margins.
+pub fn layout_faults(pages: &[(f32, f32)], runs: &[TextRun], margin: f32) -> Vec<String> {
+    const SLACK: f32 = 1e-3;
+    let mut faults = Vec::new();
+    for run in runs {
+        let (width, height) = pages[run.page];
+        let b = run.bbox();
+        if b.left < margin - SLACK
+            || b.right > width - margin + SLACK
+            || b.bottom < margin - SLACK
+            || b.top > height - margin + SLACK
+        {
+            faults.push(format!(
+                "page {}: {:?} at {b:?} is outside the {margin} mm margins of {width} x {height}",
+                run.page + 1,
+                run.text
+            ));
+        }
+    }
+    for (i, run) in runs.iter().enumerate() {
+        for other in &runs[i + 1..] {
+            if run.page == other.page && run.bbox().overlaps(&other.bbox()) {
+                faults.push(format!(
+                    "page {}: {:?} at {:?} overlaps {:?} at {:?}",
+                    run.page + 1,
+                    run.text,
+                    run.bbox(),
+                    other.text,
+                    other.bbox()
+                ));
+            }
+        }
+    }
+    faults
+}
+
 const MM_PER_PT: f32 = 25.4 / 72.0;
 
 /// Every page's (width, height) in mm, and every text run the document draws, in draw order.

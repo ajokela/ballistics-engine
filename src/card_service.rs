@@ -555,16 +555,20 @@ pub struct CardRequestV1 {
 #[serde(deny_unknown_fields)]
 pub struct PdfCardOptionsV1 {
     /// Leading text of header line 1 — the CLI's rifle/profile name. Default
-    /// `"Dope Card"`. Long headers are truncated to fit the page.
+    /// `"Dope Card"`. Shortened, ending `...`, where the line would not fit the page; the
+    /// document's title metadata carries it whole.
     #[serde(default)]
     pub title: Option<String>,
-    /// Header `Loc:` label. Default empty.
+    /// Header `Loc:` label. Default empty. Shortened, ending `...`, where the line would
+    /// not fit the page.
     #[serde(default)]
     pub location: Option<String>,
-    /// Footer `Powder:` label. Default empty.
+    /// Footer `Powder:` label. Default empty. Shortened, ending `...`, where the line would
+    /// not fit the page.
     #[serde(default)]
     pub powder: Option<String>,
-    /// Footer `Bullet:` label. Default empty.
+    /// Footer `Bullet:` label. Default empty. Shortened, ending `...`, where the line would
+    /// not fit the page.
     #[serde(default)]
     pub bullet: Option<String>,
     /// Crossing-target speed for the Lead column, in the request's `wind_speed_unit` — the
@@ -2134,7 +2138,8 @@ pub const PDF_CARD_KIND: &str = "range_table";
 /// (`bridge::MAX_PDF_BYTES`) can only refuse a 26 MB `Vec<u8>` that has already been built
 /// and paginated. At ~0.5 KiB/row over the ~815 KiB font floor this bound keeps every
 /// accepted card comfortably inside that cap, which remains the backstop for the other way
-/// to make a huge document: header/footer labels, which are drawn verbatim on every page.
+/// to make a huge document: the title, which the document's metadata carries whole (the
+/// header and footer lines shorten every name they draw to fit the page).
 #[cfg(feature = "pdf")]
 pub const MAX_PDF_ROWS: usize = 5_000;
 

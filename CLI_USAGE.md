@@ -4886,6 +4886,11 @@ Generate a printable dope card with two-column layout, color-coded values, and a
   for an omitted pressure or temperature, a typed one as typed, and the station pressure for
   `--pressure-type qnh` (MBA-1593)
 - Footer with timestamp, load data, BC, and velocity
+- Every line fits inside the page's 10 mm margins at every `--font-scale` (0.5 to 3.0): a
+  header or footer line too wide for the page shortens the names in it (`--profile-row`,
+  `--location-name`, `--powder`, `--bullet-name`), each ending `...`, and never the readings
+  beside them; a heading or cell too wide for its column prints smaller. The pagination
+  depends only on the font scale
 
 ## Parameters Reference
 

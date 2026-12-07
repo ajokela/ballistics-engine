@@ -179,10 +179,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "Wind + = it drifts RIGHT (hold LEFT)", "Lead + = hold AHEAD of the target", in the words
   `compare` and `hold-corridor` use. It is on every card (`trajectory -o pdf`, `adaptive-card -o
   pdf`, and `card.pdf` through the bridge and the C ABI), at every font scale, range unit and
-  dial unit. No number changes and the pagination does not change: the
-  legend is the only text added, and the footer lines below it sit 4 mm lower. At the font
-  scales near 2.9 that leave the least room under the table, the timestamp line now sits 9.9 mm
-  above the bottom edge of the page and a truncated card's note 5.9 mm.
+  dial unit. No number changes and the pagination does not change: the legend is the only text
+  added. Where it and the footer lines sit is in the next entry.
+- **The PDF dope card fits inside its margins at every font scale, whatever the names.** Each
+  line was centred on a guess at its width rather than its measured width, and:
+  - the `Powder:`/`Bullet:` line was never shortened, so a long powder or bullet name ran off
+    the page;
+  - header line 1 was cut at 77 characters, so a rifle and location of 11 and 10 characters
+    were enough to lose its wind reading (`Alt:0 Wind...`), while 77 wide capitals still ran
+    past the margins; the solver label on header line 2 was never shortened;
+  - at the large font scales the column headings ran up into header line 2, the Range heading
+    and cells started inside the left margin, a `CLICKS` or `SMOA` unit label ran into the next
+    column's, and header line 1 always rose into the top margin;
+  - at scales near 2.92 a truncated card's note sat inside the bottom margin.
+
+  Every line is now measured in the face that draws it and centred on the page or its column.
+  A header or footer line too wide for the margins shortens the names in it (rifle and
+  location, solver, powder and bullet, engine and table versions), each ending `...`, never the
+  readings, which always print whole: such a header now ends `Alt:0 Wind:10 Mph`. No name
+  prints more than 1000 characters, since the font draws combining marks with no width at all.
+  So a long label no longer makes `card.pdf` refuse a card as too large; a title still can,
+  because the document's metadata carries it whole. A heading,
+  unit label or cell too wide for its column prints smaller instead of reaching the next.
+  Header line 1 starts under the top margin; from a font scale of 1.57 the headings drop as they
+  grow, clear of the rule above them (by 3.7 mm at 3.0); and at 81 of the 251 hundredths from
+  0.50 to 3.00, from 1.46 up, the rows close up, by at most 4.9 % (at 2.92) and not at all at
+  0.5, 0.8, 1.0, 1.4 and 2.0, so that every line under the table stays above the bottom margin.
+  No number changes and the pagination does not change at any scale: every card prints the same
+  rows on the same pages. On every surface: `trajectory -o pdf`, `adaptive-card -o pdf`, and
+  `card.pdf` through the bridge and the C ABI.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another

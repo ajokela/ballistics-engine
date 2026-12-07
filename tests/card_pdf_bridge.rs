@@ -570,28 +570,40 @@ mod pdf_present {
         assert_is_a_pdf(&bytes, "no-pdf-block card");
     }
 
-    /// The output cap still applies when the PDF writer compresses content streams.
-    /// Repeated characters compress almost entirely, so use a deterministic varied
-    /// label repeated across six pages. The request remains below the input cap.
-    #[test]
-    fn an_oversize_card_is_refused_rather_than_returned() {
+    /// A deterministic label of `length` characters that does not compress: repeated
+    /// characters compress almost entirely, which would hide a label's size from the cap.
+    fn varied_label(length: usize) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut state = 0x1234_5678u32;
-        let label: String = (0..900_000)
+        (0..length)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
                 ALPHABET[state as usize & 63] as char
             })
-            .collect();
-        let rows: Vec<Value> = (0..600)
+            .collect()
+    }
+
+    /// 600 one-yard rows from 100 yd: six pages at the `small` preset.
+    fn six_hundred_rows() -> Vec<Value> {
+        (0..600)
             .map(|i| json!({"range": 100.0 + i as f64, "drop_adj": 1.0, "wind_adj": 0.1, "time": 0.5}))
-            .collect();
+            .collect()
+    }
+
+    /// The output cap still applies when the PDF writer compresses content streams. Every
+    /// name a page draws is shortened to fit it, so what can still make a card this large
+    /// is its title, which the document's metadata carries whole: a varied 1,000,000-character
+    /// title on 600 rows over six pages. The request remains below the input cap.
+    #[test]
+    fn an_oversize_card_is_refused_rather_than_returned() {
+        let label = varied_label(1_000_000);
+        let rows = six_hundred_rows();
         let mut request = stored_request();
         request["end"] = json!(699.0);
         request["stored_card"]["card"]["rows"] = json!(rows);
-        request["pdf"] = json!({"powder": label, "font_preset": "small"});
+        request["pdf"] = json!({"title": label, "font_preset": "small"});
         let out = call("card.pdf", request);
         assert_eq!(
             out["ok"], false,
@@ -609,6 +621,41 @@ mod pdf_present {
         );
         for absent in ["coarsen", "shorten"] {
             assert!(!message.contains(absent), "{message}");
+        }
+    }
+
+    /// A label far wider than the page prints shortened on every page, ending `...`, and
+    /// the card comes back. It was drawn whole, off the page, on every page; a 900,000
+    /// character powder label made a six-page card bigger than the cap.
+    #[test]
+    fn a_label_wider_than_the_page_prints_shortened() {
+        let label = varied_label(900_000);
+        let mut request = stored_request();
+        request["end"] = json!(699.0);
+        request["stored_card"]["card"]["rows"] = json!(six_hundred_rows());
+        request["pdf"] = json!({"powder": label, "font_preset": "small"});
+        let (bytes, page_count) = generate(request);
+        assert_eq!(page_count, 6);
+        assert!(
+            bytes.len() <= ballistics_engine::bridge::MAX_PDF_BYTES,
+            "{} bytes",
+            bytes.len()
+        );
+        let text = native_text(&bytes, "long powder label");
+        let footers: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("Powder:"))
+            .collect();
+        assert_eq!(footers.len(), 6, "one Powder line per page: {footers:?}");
+        for footer in footers {
+            let (shown, rest) = footer["Powder:".len()..]
+                .split_once("... Bullet:")
+                .unwrap_or_else(|| panic!("the powder must end `...`: {footer}"));
+            assert!(
+                shown.len() > 20 && label.starts_with(shown),
+                "the powder must print as the label's first characters: {footer}"
+            );
+            assert!(rest.ends_with("fps"), "the readings print whole: {footer}");
         }
     }
 

@@ -180,18 +180,32 @@ const MARGIN: f32 = 10.0;
 const HEADER_FONT_SIZE: f32 = 9.0;
 const TABLE_FONT_SIZE: f32 = 8.0;
 const FOOTER_FONT_SIZE: f32 = 8.0;
-/// Character budget for the footer's truncation note (MBA-1477).
-///
-/// `draw_centered_text` approximates a glyph at `size * 0.28` mm, so at the unscaled footer
-/// size the printable width between the margins is `(PAGE_WIDTH - 2*MARGIN) / (8 * 0.28)`
-/// ~= 87 characters. This is that with a margin of error, and it is a GUARD rather than a
-/// budget the wording works to: `CardTruncation::printed_note` is ~71 characters at its
-/// longest realistic ranges, so nothing a card actually prints reaches it.
-const FOOTER_NOTE_MAX_CHARS: usize = 80;
+/// Baseline to baseline between the two header lines, and between the footer lines.
+const LINE_PITCH: f32 = 4.0;
+/// The widest a line drawn across the page may be: the page between its side margins.
+const LINE_WIDTH: f32 = PAGE_WIDTH - 2.0 * MARGIN;
+
+/// The most characters a name (rifle, location, solver, powder, bullet, engine or table
+/// version) prints, whatever their width. Width alone cannot bound a name: Liberation Sans
+/// draws 211 characters (combining marks) with no advance, so a name of them would fit at
+/// any length and print whole on every page. No name of characters that advance comes near
+/// the cap: the narrowest, a hair space, fits 739 to a line at the 9 pt header size and 831
+/// at the 8 pt footer size.
+const MAX_NAME_CHARS: usize = 1000;
+
+/// The clear space kept between two stacked lines of text whose ink boxes would otherwise meet.
+const TEXT_GAP: f32 = 0.3;
+/// The clear space kept between a separator rule and the text under it.
+const RULE_GAP: f32 = 1.0;
 
 // Table layout
 const ROW_HEIGHT: f32 = 4.5;
+/// Where a row's text baseline sits, as the fraction of the row above it.
+const BASELINE_IN_ROW: f32 = 2.5 / ROW_HEIGHT;
 const COL_WIDTH: f32 = 24.0; // Width per column (8 columns total)
+/// The widest a table cell may be: its column, less half a millimetre either side, so two
+/// neighbouring cells never touch.
+const CELL_WIDTH: f32 = COL_WIDTH - 1.0;
 /// The table's left edge: eight columns centred on the page.
 const TABLE_X: f32 = (PAGE_WIDTH - 8.0 * COL_WIDTH) / 2.0;
 
@@ -224,22 +238,26 @@ const SIGN_LEGEND: [(&str, (f32, f32, f32)); 3] = [
 /// One run of the sign legend as drawn: its left edge in mm, its words and its colour.
 type LegendRun = (f32, &'static str, (f32, f32, f32));
 
+/// `c`'s advance in `font`'s design units (0 for a character it has no glyph for).
+fn glyph_advance(font: &ParsedFont, c: char) -> u32 {
+    font.lookup_glyph_index(c as u32)
+        .and_then(|glyph| font.get_glyph_width(glyph))
+        .map_or(0, u32::from)
+}
+
+/// An advance of `units` design units, in mm at `size` points.
+fn advance_mm(font: &ParsedFont, size: f32, units: u32) -> f32 {
+    units as f32 / f32::from(font.units_per_em.max(1)) * size * 25.4 / 72.0
+}
+
 /// `text`'s advance width in mm at `size` points, from `font`'s own glyph advances.
 fn text_width_mm(font: &ParsedFont, size: f32, text: &str) -> f32 {
-    let units_per_em = f32::from(font.units_per_em.max(1));
-    let advance: u32 = text
-        .chars()
-        .filter_map(|c| font.lookup_glyph_index(c as u32))
-        .filter_map(|glyph| font.get_glyph_width(glyph))
-        .map(u32::from)
-        .sum();
-    advance as f32 / units_per_em * size * 25.4 / 72.0
+    let advance: u32 = text.chars().map(|c| glyph_advance(font, c)).sum();
+    advance_mm(font, size, advance)
 }
 
 /// [`SIGN_LEGEND`] laid out from the table's left edge, each run three spaces after the one
-/// before it. Measured in the face that draws it, not with the width estimate the centred lines
-/// use: for this line that estimate is nearly twice the true width, 293 mm against 163, and
-/// centring on it would start the line off the page. At 163 mm (8 pt Liberation Sans) it sits
+/// before it, measured in the face that draws it. At 163 mm (8 pt Liberation Sans) it sits
 /// inside the table's 192 mm.
 fn sign_legend_layout(font: &ParsedFont, size: f32) -> Vec<LegendRun> {
     let gap = text_width_mm(font, size, "   ");
@@ -252,6 +270,129 @@ fn sign_legend_layout(font: &ParsedFont, size: f32) -> Vec<LegendRun> {
             run
         })
         .collect()
+}
+
+/// A face as the page uses it: the document's handle to draw with, and the parsed font to
+/// measure with.
+#[derive(Clone, Copy)]
+struct Face<'a> {
+    id: &'a FontId,
+    font: &'a ParsedFont,
+}
+
+impl Face<'_> {
+    /// `text`'s advance width in mm at `size` points.
+    fn width(&self, size: f32, text: &str) -> f32 {
+        text_width_mm(self.font, size, text)
+    }
+
+    /// `Some(p)` when `text`'s first `p` characters fit within `max_width` at `size` and its
+    /// first `p + 1` do not; `None` when none of its first [`MAX_NAME_CHARS`] + 1 characters
+    /// overflow (all of it, for a shorter text). The advances are added in [`Face::width`]'s
+    /// own arithmetic, and no character past the first overflow or the cap is read.
+    fn fitting_prefix(&self, size: f32, max_width: f32, text: &str) -> Option<usize> {
+        let mut advance: u32 = 0;
+        for (count, c) in text.chars().take(MAX_NAME_CHARS + 1).enumerate() {
+            advance += glyph_advance(self.font, c);
+            if advance_mm(self.font, size, advance) > max_width {
+                return Some(count);
+            }
+        }
+        None
+    }
+
+    /// How far the face's ascender rises above the baseline at `size` points, in mm.
+    fn ascent(&self, size: f32) -> f32 {
+        let metrics = &self.font.font_metrics;
+        f32::from(metrics.ascent) / f32::from(self.font.units_per_em.max(1)) * size * 25.4 / 72.0
+    }
+
+    /// How far the face's descender drops below the baseline at `size` points, in mm.
+    fn descent(&self, size: f32) -> f32 {
+        let metrics = &self.font.font_metrics;
+        f32::from(metrics.descent).abs() / f32::from(self.font.units_per_em.max(1)) * size * 25.4
+            / 72.0
+    }
+
+    /// `size`, or the smaller size at which `text` is `max_width` wide when it would be wider.
+    /// A last resort that keeps every character and every figure on the page.
+    fn size_to_fit(&self, size: f32, text: &str, max_width: f32) -> f32 {
+        let width = self.width(size, text);
+        if width > max_width {
+            size * max_width / width
+        } else {
+            size
+        }
+    }
+
+    /// The line `build` makes from `names`, with the longest of the names shortened (each to
+    /// a common number of characters, ending `...`) until the line is no wider than
+    /// `max_width`. The names are the caller's own words (a rifle, a powder); the rest of the
+    /// line is the readings, which are never cut. If the names alone cannot make room, the
+    /// line comes back with them as short as they go, for [`Face::size_to_fit`].
+    ///
+    /// No name prints more than [`MAX_NAME_CHARS`] characters, and a name of any length (the
+    /// bridge takes up to a megabyte of request) costs no more than one of that many. A name
+    /// whose first `p + 1` characters are already wider than the line rules out every budget
+    /// from `p + 4` up, since the name keeps `budget - 3` of its characters, or all of them;
+    /// so the line with the whole names is built only when each name fits on its own, and
+    /// the budget is bisected below the least of those bounds, reading no name past it.
+    fn shorten_names(
+        &self,
+        size: f32,
+        max_width: f32,
+        names: &[&str],
+        build: impl Fn(&[String]) -> String,
+    ) -> String {
+        let line_at = |budget: usize| -> String {
+            let cut: Vec<String> = names
+                .iter()
+                .map(|name| shorten_name(name, budget))
+                .collect();
+            build(&cut)
+        };
+        // Each name's length, counted no further than one past the cap.
+        let longest = names
+            .iter()
+            .map(|name| name.chars().take(MAX_NAME_CHARS + 1).count())
+            .max()
+            .unwrap_or(0);
+        let overflow_bound = names
+            .iter()
+            .filter_map(|name| self.fitting_prefix(size, max_width, name))
+            .map(|fits| fits + 4)
+            .min();
+        if overflow_bound.is_none() && longest <= MAX_NAME_CHARS {
+            let whole = line_at(longest);
+            if self.width(size, &whole) <= max_width {
+                return whole;
+            }
+        }
+        // No budget from `high` up is taken: it does not fit, or it passes the cap.
+        let high = overflow_bound
+            .unwrap_or(longest)
+            .min(longest)
+            .min(MAX_NAME_CHARS + 1);
+        // With every long name cut to `...` the line may still not fit: it goes no shorter.
+        let mut best = line_at(0);
+        if self.width(size, &best) > max_width {
+            return best;
+        }
+        // Bisect: the line at budget `low` fits, and none at `high` or above is taken.
+        let mut low = 0;
+        let mut high = high;
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            let line = line_at(middle);
+            if self.width(size, &line) <= max_width {
+                low = middle;
+                best = line;
+            } else {
+                high = middle;
+            }
+        }
+        best
+    }
 }
 
 // The angular conversion (drop_yd/range_yd -> MIL or MOA) and moving-target lead now
@@ -549,12 +690,26 @@ fn substituting_unprintable(config: &DopeCardConfig, font: &ParsedFont) -> DopeC
     }
 }
 
+/// `name` cut to `budget` characters, ending `...`; `...` alone when the budget leaves no room
+/// for any of its own characters, so a shortened name never reads as a different, shorter one.
+/// Reads no further into `name` than the budget.
+fn shorten_name(name: &str, budget: usize) -> String {
+    if name.char_indices().nth(budget).is_none() {
+        name.to_string()
+    } else if budget <= 3 {
+        "...".to_string()
+    } else {
+        let head: String = name.chars().take(budget - 3).collect();
+        format!("{head}...")
+    }
+}
+
 /// Truncate a string for header display, appending "..." if too long
 fn truncate_for_header(s: &str, max_chars: usize) -> String {
     // Count/truncate by CHARACTERS, not bytes. The header concatenates user-controlled
     // rifle/location names; byte-slicing a multi-byte UTF-8 string at an offset that isn't a
     // char boundary panics. Identical output for ASCII (byte len == char count).
-    if s.chars().count() <= max_chars {
+    if s.char_indices().nth(max_chars).is_none() {
         s.to_string()
     } else if max_chars <= 3 {
         s.chars().take(max_chars).collect()
@@ -659,7 +814,14 @@ pub fn generate_dope_card_pdf(
     let header_size = HEADER_FONT_SIZE; // UNSCALED
     let table_size = TABLE_FONT_SIZE * font_scale; // SCALED
     let footer_size = FOOTER_FONT_SIZE; // UNSCALED
-    let row_height = ROW_HEIGHT * font_scale; // SCALED
+    let regular = Face {
+        id: &font,
+        font: &parsed_font,
+    };
+    let bold = Face {
+        id: &font_bold,
+        font: &parsed_font_bold,
+    };
 
     // Pagination lives in `dope_card_rows_per_page`/`dope_card_page_count` so a caller
     // that must report the page count (the bridge's `card.pdf`) reads the same numbers
@@ -679,19 +841,17 @@ pub fn generate_dope_card_pdf(
 
         render_page(
             &mut ops,
-            &font,
-            &font_bold,
+            regular,
+            bold,
             config,
             page_rows,
             range_unit,
             page_num + 1,
-            total_pages,
             header_size,
             table_size,
             footer_size,
-            row_height,
             font_scale,
-            config.bold_data,
+            data_rows_per_page / 2,
             &legend,
         );
 
@@ -705,99 +865,137 @@ pub fn generate_dope_card_pdf(
     Ok(bytes)
 }
 
+/// Lays one page out. Every line of text sits wholly inside the margins, measured in the face
+/// that draws it, and no two lines' ink boxes (ascender to descender, advance to advance) meet,
+/// at every font scale in [`FONT_SCALE_RANGE`].
+///
+/// The pagination is [`dope_card_rows_per_page`]'s, unchanged at every scale. Where a full
+/// page's rows at their nominal `ROW_HEIGHT x font_scale` pitch would push the footer into the
+/// bottom margin (at some scales from 1.46 up, the most at 2.92, where the table headings have
+/// also dropped to clear the rule above them), the rows close up instead, by under 5 %, and
+/// never so far that one row's text meets the next.
 #[allow(clippy::too_many_arguments)] // Fixed-layout renderer keeps its page metrics explicit.
 fn render_page(
     ops: &mut Vec<Op>,
-    font: &FontId,
-    font_bold: &FontId,
+    regular: Face,
+    bold: Face,
     config: &DopeCardConfig,
     rows: &[CardRow],
     range_unit: RangeUnit,
     page: usize,
-    _total_pages: usize,
     header_size: f32,
     table_size: f32,
     footer_size: f32,
-    row_height: f32,
     font_scale: f32,
-    bold_data: bool,
+    rows_per_column: usize,
     legend: &[LegendRun],
 ) {
-    let mut y = PAGE_HEIGHT - MARGIN;
-
-    // Header line 1 (auto-truncate long text)
-    let header1 = truncate_for_header(
-        &format!(
-            "{} Loc: {} DA:{:.0} ft Pressure:{:.2}/{:.0} Temp:{:.0} Alt:{:.0} Wind:{:.0} Mph",
-            config.rifle_name,
-            config.location,
-            config.density_altitude_ft,
-            config.pressure_inhg,
-            config.pressure_hpa,
-            config.temperature_f,
-            config.altitude_ft,
-            config.wind_speed_mph
-        ),
-        77,
+    // Header line 1, its ascender on the top margin. The rifle and location are the caller's
+    // words and give way first, so the readings after them always print.
+    let mut y = PAGE_HEIGHT - MARGIN - regular.ascent(header_size);
+    let header1 = regular.shorten_names(
+        header_size,
+        LINE_WIDTH,
+        &[&config.rifle_name, &config.location],
+        |names| {
+            format!(
+                "{} Loc: {} DA:{:.0} ft Pressure:{:.2}/{:.0} Temp:{:.0} Alt:{:.0} Wind:{:.0} Mph",
+                names[0],
+                names[1],
+                config.density_altitude_ft,
+                config.pressure_inhg,
+                config.pressure_hpa,
+                config.temperature_f,
+                config.altitude_ft,
+                config.wind_speed_mph
+            )
+        },
     );
-    draw_centered_text(ops, font, header_size, y, &header1, COLOR_BLACK);
-    y -= 4.0;
+    draw_centered_line(ops, regular, header_size, y, &header1, COLOR_BLACK);
+    y -= LINE_PITCH;
 
     // Header line 2
-    let header2 = format!(
-        "TargetSpeed:{:.0} Solver: {} - Pg {}",
-        config.target_speed_mph, config.solver_mode, page
-    );
-    draw_centered_text(ops, font, header_size, y, &header2, COLOR_BLACK);
+    let header2 = regular.shorten_names(header_size, LINE_WIDTH, &[&config.solver_mode], |names| {
+        format!(
+            "TargetSpeed:{:.0} Solver: {} - Pg {}",
+            config.target_speed_mph, names[0], page
+        )
+    });
+    draw_centered_line(ops, regular, header_size, y, &header2, COLOR_BLACK);
     y -= 1.0;
 
     // Separator line after header
     draw_separator_line(ops, y);
-    y -= 5.0;
 
-    // Table start position
-    let table_x = TABLE_X;
-
-    // Draw table header
+    // The column headings, 5 mm under the rule, or lower when they are large enough that their
+    // ascenders would cross it; the unit line under them, clear of their descenders.
+    let sub_size = table_size - 1.0;
+    let heading_y = y - (RULE_GAP + bold.ascent(table_size)).max(5.0);
+    let sub_y = heading_y
+        - (3.0 * font_scale).max(bold.descent(table_size) + bold.ascent(sub_size) + TEXT_GAP);
     draw_table_header(
         ops,
-        font_bold,
-        table_x,
-        y,
+        bold,
+        TABLE_X,
+        heading_y,
+        sub_y,
         table_size,
-        font_scale,
+        sub_size,
         range_unit,
         &config.elevation_unit_label,
         &config.windage_unit_label,
     );
-    y -= row_height;
+
+    // Select font for data rows (bold or regular)
+    let data_face = if config.bold_data { bold } else { regular };
+
+    // The first row's baseline: a row and a half under the headings as always, or just clear of
+    // the unit line when that sits lower.
+    let first_y = (heading_y - (ROW_HEIGHT + 2.5) * font_scale)
+        .min(sub_y - bold.descent(sub_size) - TEXT_GAP - data_face.ascent(table_size));
+    // What hangs under the table's closing rule: the sign legend, the load line, the timestamp
+    // line and, on a truncated card, its note.
+    let footer_lines = if config.truncation_note.is_empty() {
+        2.0
+    } else {
+        3.0
+    };
+    let footer_depth = RULE_GAP
+        + regular.ascent(footer_size)
+        + footer_lines * LINE_PITCH
+        + bold.descent(footer_size);
+    let column_rows = rows_per_column.max(1) as f32;
+    let pitch = (ROW_HEIGHT * font_scale)
+        .min((first_y - 1.0 - footer_depth - MARGIN) / (column_rows - BASELINE_IN_ROW));
 
     // Split rows into left and right columns
     let mid = rows.len().div_ceil(2);
     let (left_rows, right_rows) = rows.split_at(mid);
 
-    // Select font for data rows (bold or regular)
-    let data_font = if bold_data { font_bold } else { font };
-
     // Draw data rows with striping
+    let mut baseline = first_y;
     for (i, left) in left_rows.iter().enumerate() {
         let right = right_rows.get(i);
 
         // Draw stripe background for alternating rows
         if i % 2 == 1 {
-            draw_row_stripe(ops, table_x, y, 8.0 * COL_WIDTH, row_height);
+            draw_row_stripe(
+                ops,
+                TABLE_X,
+                baseline + BASELINE_IN_ROW * pitch,
+                8.0 * COL_WIDTH,
+                pitch,
+            );
         }
 
         // Draw left side data
         draw_data_row(
             ops,
-            data_font,
-            table_x,
-            y,
+            data_face,
+            TABLE_X,
+            baseline,
             left,
-            true,
             table_size,
-            font_scale,
             &config.elevation_unit_label,
             &config.windage_unit_label,
         );
@@ -806,85 +1004,85 @@ fn render_page(
         if let Some(r) = right {
             draw_data_row(
                 ops,
-                data_font,
-                table_x + 4.0 * COL_WIDTH,
-                y,
+                data_face,
+                TABLE_X + 4.0 * COL_WIDTH,
+                baseline,
                 r,
-                false,
                 table_size,
-                font_scale,
                 &config.elevation_unit_label,
                 &config.windage_unit_label,
             );
         }
 
-        y -= row_height;
+        baseline -= pitch;
     }
 
-    // Separator line before footer
-    draw_separator_line(ops, y - 1.0);
-    y -= 5.0;
+    // Separator line before footer, 1 mm under the last row
+    let mut y = baseline + BASELINE_IN_ROW * pitch - 1.0;
+    draw_separator_line(ops, y);
+    y -= RULE_GAP + regular.ascent(footer_size);
 
     // The sign legend, directly under the table it explains and on every page, for the same
     // reason the provenance is: the page in a shooter's hand has to say how to read itself.
-    // Like the truncation note below, it is not reserved in `dope_card_rows_per_page`, so the
-    // pagination and every row are exactly as before; the footer lines move 4 mm down.
     for &(x, text, color) in legend {
-        draw_text_ops(ops, font, footer_size, x, y, text, color);
+        draw_text_ops(ops, regular.id, footer_size, x, y, text, color);
     }
-    y -= 4.0;
+    y -= LINE_PITCH;
 
     // Footer line 1: load data. A ladder card's `bc_label` replaces the scalar BC group
-    // (MBA-1601); an empty one prints exactly the old text.
+    // (MBA-1601); an empty one prints exactly the old text. The powder and bullet names give
+    // way to the margins; the weight, BC and velocity always print.
     let bc_group = if config.bc_label.is_empty() {
         format!("{:.3} ({})", config.bc, config.drag_model.to_lowercase())
     } else {
         config.bc_label.clone()
     };
-    let footer1 = format!(
-        "Powder:{} Bullet:{} Weight:{:.0}gr BC:{} Vel:{:.0}fps",
-        config.powder, config.bullet, config.weight_gr, bc_group, config.velocity_fps,
+    let footer1 = regular.shorten_names(
+        footer_size,
+        LINE_WIDTH,
+        &[&config.powder, &config.bullet],
+        |names| {
+            format!(
+                "Powder:{} Bullet:{} Weight:{:.0}gr BC:{} Vel:{:.0}fps",
+                names[0], names[1], config.weight_gr, bc_group, config.velocity_fps,
+            )
+        },
     );
-    draw_centered_text(ops, font, footer_size, y, &footer1, COLOR_BLACK);
-    y -= 4.0;
+    draw_centered_line(ops, regular, footer_size, y, &footer1, COLOR_BLACK);
+    y -= LINE_PITCH;
 
     // Footer line 2: timestamp, plus the provenance of the numbers above it. Truncated
     // because both strings are caller-supplied and drawn on every page (the same reason the
     // header truncates), and omitted entirely when empty rather than printing a placeholder.
-    let mut footer2 = get_timestamp();
-    if !config.engine_version.is_empty() {
-        footer2.push_str(&format!(
-            " Engine:{}",
-            truncate_for_header(&config.engine_version, 24)
-        ));
-    }
-    if !config.table_version.is_empty() {
-        footer2.push_str(&format!(
-            " Table:{}",
-            truncate_for_header(&config.table_version, 24)
-        ));
-    }
-    draw_centered_text(ops, font, footer_size, y, &footer2, COLOR_BLACK);
+    let timestamp = get_timestamp();
+    let engine = truncate_for_header(&config.engine_version, 24);
+    let table = truncate_for_header(&config.table_version, 24);
+    let footer2 = regular.shorten_names(footer_size, LINE_WIDTH, &[&engine, &table], |names| {
+        let mut line = timestamp.clone();
+        if !config.engine_version.is_empty() {
+            line.push_str(&format!(" Engine:{}", names[0]));
+        }
+        if !config.table_version.is_empty() {
+            line.push_str(&format!(" Table:{}", names[1]));
+        }
+        line
+    });
+    draw_centered_line(ops, regular, footer_size, y, &footer2, COLOR_BLACK);
 
     // Footer line 3: this card stops short of what was asked for (MBA-1477). Drawn on EVERY
     // page for the same reason the provenance is — pages get separated, and the page in a
     // shooter's hand is the one that has to be self-describing. Bold and red because it is
     // not provenance: it is the difference between "the card ends here" and "the bullet ends
     // here", and a field card is read in bad light. Omitted entirely when the card ran to its
-    // requested end, so an untruncated card is laid out exactly as before — which is also why
-    // the extra line is NOT reserved in `dope_card_rows_per_page`: reserving it would move
-    // every complete card's pagination to make room for a line it never prints. Below the sign
-    // legend, the line's baseline stays above the bottom margin at every shipped font scale
-    // (>=12.9 mm at 0.5/0.8/1.0/1.4/2.0/3.0) and on the page for every `--font-scale` in
-    // between (>=5.9 mm at the worst, ~2.92, where the timestamp line sits at 9.9 mm).
+    // requested end. Its figures are never cut: a note wider than the page prints smaller.
     if !config.truncation_note.is_empty() {
-        y -= 4.0;
-        draw_centered_text(
+        y -= LINE_PITCH;
+        draw_centered_line(
             ops,
-            font_bold,
+            bold,
             footer_size,
             y,
-            &truncate_for_header(&config.truncation_note, FOOTER_NOTE_MAX_CHARS),
+            &config.truncation_note,
             COLOR_RED,
         );
     }
@@ -930,11 +1128,12 @@ fn draw_row_stripe(ops: &mut Vec<Op>, x: f32, y: f32, width: f32, height: f32) {
 #[allow(clippy::too_many_arguments)] // Drawing primitive mirrors the PDF text/layout parameters.
 fn draw_table_header(
     ops: &mut Vec<Op>,
-    font: &FontId,
+    face: Face,
     x: f32,
-    y: f32,
+    heading_y: f32,
+    sub_y: f32,
     table_size: f32,
-    font_scale: f32,
+    sub_size: f32,
     range_unit: RangeUnit,
     elevation_unit: &str,
     windage_unit: &str,
@@ -965,17 +1164,10 @@ fn draw_table_header(
 
     for (i, ((header, color), sub)) in headers.iter().zip(sub_headers.iter()).enumerate() {
         let col_x = x + (i as f32 * COL_WIDTH) + (COL_WIDTH / 2.0);
-        draw_text(ops, font, table_size, col_x, y, header, *color, true);
-        draw_text(
-            ops,
-            font,
-            table_size - 1.0,
-            col_x,
-            y - 3.0 * font_scale,
-            sub,
-            *color,
-            true,
+        draw_centered_at(
+            ops, face, table_size, col_x, heading_y, header, *color, CELL_WIDTH,
         );
+        draw_centered_at(ops, face, sub_size, col_x, sub_y, sub, *color, CELL_WIDTH);
     }
 }
 
@@ -1043,13 +1235,11 @@ fn format_range(range: f64) -> String {
 #[allow(clippy::too_many_arguments)] // Drawing primitive mirrors the PDF text/layout parameters.
 fn draw_data_row(
     ops: &mut Vec<Op>,
-    font: &FontId,
+    face: Face,
     x: f32,
-    y: f32,
+    baseline: f32,
     row: &CardRow,
-    _is_left: bool,
     table_size: f32,
-    font_scale: f32,
     elevation_unit: &str,
     windage_unit: &str,
 ) {
@@ -1071,15 +1261,8 @@ fn draw_data_row(
 
     for (i, (value, color)) in values.iter().enumerate() {
         let col_x = x + (i as f32 * COL_WIDTH) + (COL_WIDTH / 2.0);
-        draw_text(
-            ops,
-            font,
-            table_size,
-            col_x,
-            y - 2.5 * font_scale,
-            value,
-            *color,
-            true,
+        draw_centered_at(
+            ops, face, table_size, col_x, baseline, value, *color, CELL_WIDTH,
         );
     }
 }
@@ -1114,42 +1297,43 @@ fn draw_text_ops(
     ops.push(Op::EndTextSection);
 }
 
+/// Draws `text` centred on `center_x`, measured in `face`, at `size` or, if it would be wider
+/// than `max_width`, at the size that makes it exactly that wide.
 #[allow(clippy::too_many_arguments)] // Drawing primitive mirrors the PDF text/layout parameters.
-fn draw_text(
+fn draw_centered_at(
     ops: &mut Vec<Op>,
-    font: &FontId,
+    face: Face,
     size: f32,
-    x: f32,
+    center_x: f32,
     y: f32,
     text: &str,
     color: (f32, f32, f32),
-    center: bool,
+    max_width: f32,
 ) {
-    // Approximate centering by estimating text width (printpdf 0.10 has no simple
-    // string-width lookup for an arbitrary font+size, so keep the same heuristic
-    // the 0.7-era code used rather than reaching for glyph-level metrics).
-    let text_width = if center {
-        text.len() as f32 * size * 0.3 // Rough approximation
-    } else {
-        0.0
-    };
-
-    draw_text_ops(ops, font, size, x - text_width / 2.0, y, text, color);
+    let size = face.size_to_fit(size, text, max_width);
+    let x = center_x - face.width(size, text) / 2.0;
+    draw_text_ops(ops, face.id, size, x, y, text, color);
 }
 
-fn draw_centered_text(
+/// Draws `text` centred on the page, within its side margins.
+fn draw_centered_line(
     ops: &mut Vec<Op>,
-    font: &FontId,
+    face: Face,
     size: f32,
     y: f32,
     text: &str,
     color: (f32, f32, f32),
 ) {
-    // Center on page (same width approximation as draw_text)
-    let text_width = text.len() as f32 * size * 0.28;
-    let x = (PAGE_WIDTH - text_width) / 2.0;
-
-    draw_text_ops(ops, font, size, x, y, text, color);
+    draw_centered_at(
+        ops,
+        face,
+        size,
+        PAGE_WIDTH / 2.0,
+        y,
+        text,
+        color,
+        LINE_WIDTH,
+    );
 }
 
 fn get_timestamp() -> String {
@@ -1616,5 +1800,48 @@ mod tests {
     fn range_unit_label_matches_its_variant() {
         assert_eq!(RangeUnit::Yards.label(), "Yd");
         assert_eq!(RangeUnit::Meters.label(), "M");
+    }
+
+    /// The footer line as the page builds it, with `powder` for the powder name.
+    fn footer_with(face: &Face, powder: &str) -> String {
+        face.shorten_names(FOOTER_FONT_SIZE, LINE_WIDTH, &[powder, "SMK"], |names| {
+            format!("Powder:{} Bullet:{} Vel:2700fps", names[0], names[1])
+        })
+    }
+
+    /// A name of any length comes back shortened to the line, its readings whole; a name of
+    /// combining marks, which have no advance and so fit at any length, stops at
+    /// `MAX_NAME_CHARS`; and a short name is untouched.
+    #[test]
+    fn names_shorten_to_the_line_and_the_cap() {
+        let bytes = find_font_file("LiberationSans-Regular").expect("font");
+        let font = ParsedFont::from_bytes(&bytes, 0, &mut Vec::new()).expect("parsed font");
+        let id = PdfDocument::new("test").add_font(&font);
+        let face = Face {
+            id: &id,
+            font: &font,
+        };
+
+        assert_eq!(
+            footer_with(&face, "Varget"),
+            "Powder:Varget Bullet:SMK Vel:2700fps"
+        );
+
+        let wide = "W".repeat(1_000_000);
+        let line = footer_with(&face, &wide);
+        assert!(face.width(FOOTER_FONT_SIZE, &line) <= LINE_WIDTH, "{line}");
+        assert!(line.starts_with("Powder:WWW") && line.ends_with("... Bullet:SMK Vel:2700fps"));
+        // As many as fit: one more W would not.
+        let kept = line.matches('W').count();
+        let one_more = line.replacen("W", "WW", 1);
+        assert!(
+            face.width(FOOTER_FONT_SIZE, &one_more) > LINE_WIDTH,
+            "{kept} W kept"
+        );
+
+        let marks = "\u{301}".repeat(1_000_000);
+        let line = footer_with(&face, &marks);
+        assert_eq!(line.matches('\u{301}').count(), MAX_NAME_CHARS - 3);
+        assert!(line.ends_with("... Bullet:SMK Vel:2700fps"), "{line}");
     }
 }

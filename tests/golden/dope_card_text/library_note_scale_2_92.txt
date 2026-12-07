@@ -1,4 +1,4 @@
-p1 Library Rifle Loc: Test Range DA:1234 ft Pressure:29.92/1013 Temp:59 Alt:0...
+p1 Library Rifle Loc: Test Range DA:1234 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
 p1 TargetSpeed:10 Solver: RK4 - Pg 1
 p1 Range
 p1 Yd
@@ -155,7 +155,7 @@ p1 2.8
 p1 Powder:Varget Bullet:SMK Weight:168gr BC:0.475 (g1) Vel:2700fps
 p1 <timestamp> Engine:<version> Table:test-table
 p1 TRUNCATED at 1000 yd: 1200 yd requested, this load reaches only 1003 yd
-p2 Library Rifle Loc: Test Range DA:1234 ft Pressure:29.92/1013 Temp:59 Alt:0...
+p2 Library Rifle Loc: Test Range DA:1234 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
 p2 TargetSpeed:10 Solver: RK4 - Pg 2
 p2 Range
 p2 Yd
@@ -312,7 +312,7 @@ p2 5.7
 p2 Powder:Varget Bullet:SMK Weight:168gr BC:0.475 (g1) Vel:2700fps
 p2 <timestamp> Engine:<version> Table:test-table
 p2 TRUNCATED at 1000 yd: 1200 yd requested, this load reaches only 1003 yd
-p3 Library Rifle Loc: Test Range DA:1234 ft Pressure:29.92/1013 Temp:59 Alt:0...
+p3 Library Rifle Loc: Test Range DA:1234 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
 p3 TargetSpeed:10 Solver: RK4 - Pg 3
 p3 Range
 p3 Yd

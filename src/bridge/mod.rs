@@ -764,9 +764,10 @@ fn air_refusal_details(refusal: &crate::atmosphere::AirRefusal, flat: Option<Val
 /// This is the BACKSTOP, not the first line: the row set is refused on its own row and page
 /// count before any document exists (`card_service::MAX_PDF_ROWS` / `MAX_PDF_PAGES`), because
 /// measuring bytes means having already built and paginated them. What survives that check
-/// and still lands here is a card made huge by its LABELS — the `pdf` block's strings are
-/// drawn verbatim on every page — and for those a typed refusal the caller can act on beats
-/// pushing a multi-megabyte base64 string through an embedded FFI hop.
+/// and still lands here is a card made huge by its TITLE, which the document's metadata
+/// carries whole (every name a page draws is shortened to fit it, to at most
+/// 1000 characters), and for that a typed refusal the caller can act on beats pushing a
+/// multi-megabyte base64 string through an embedded FFI hop.
 #[cfg(feature = "pdf")]
 pub const MAX_PDF_BYTES: usize = 4 * 1024 * 1024;
 

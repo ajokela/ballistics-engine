@@ -6,7 +6,10 @@
 //! either went, so a printed card could be read either way. The legend is the whole change:
 //! every other string the card draws, the numbers included, is pinned here byte for byte
 //! against the card as it printed before the legend, read back out of the PDF in draw order
-//! (`tests/golden/dope_card_text/`). Only the footer lines below the legend move, 4 mm down.
+//! (`tests/golden/dope_card_text/`). The one exception is header line 1 of the library and
+//! bridge cards, which a 77-character cut used to end before its wind reading (`Alt:0...`,
+//! `Alt:0 Wind...`) and which now prints it whole, since the header shortens only names
+//! (`tests/dope_card_layout.rs`).
 //!
 //! The cards cover every surface that prints one (`trajectory -o pdf`, `adaptive-card -o pdf`,
 //! the bridge's `card.pdf` the apps print through, and the library call), both range units,
@@ -23,7 +26,7 @@ mod pdf_text;
 use ballistics_engine::card::CardRow;
 use ballistics_engine::hold_curve::CardTruncation;
 use ballistics_engine::pdf_dope_card::{generate_dope_card_pdf, DopeCardConfig, RangeUnit};
-use pdf_text::{contains_phrase, text_runs, TextRun};
+use pdf_text::{contains_phrase, layout_faults, text_runs, TextRun};
 use std::sync::OnceLock;
 
 /// The legend as the card draws it: one run per column, in the column's colour, left to right.
@@ -419,16 +422,23 @@ fn the_legend_is_the_only_text_the_card_gained() {
             }
             expected.push(line.to_string());
         }
-        if let Some(i) =
-            (0..actual.len().max(expected.len())).find(|&i| actual.get(i) != expected.get(i))
-        {
-            panic!(
-                "{name}: line {} differs\n   card: {:?}\n golden: {:?}",
-                i + 1,
-                actual.get(i),
-                expected.get(i)
-            );
-        }
+        let differences: Vec<String> = (0..actual.len().max(expected.len()))
+            .filter(|&i| actual.get(i) != expected.get(i))
+            .map(|i| {
+                format!(
+                    "line {}\n   card: {:?}\n golden: {:?}",
+                    i + 1,
+                    actual.get(i),
+                    expected.get(i)
+                )
+            })
+            .collect();
+        assert!(
+            differences.is_empty(),
+            "{name}: {} lines differ\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
         // Two header lines, sixteen column headings and two footer lines are 20: anything
         // under twice that carries too few rows to pin.
         assert!(
@@ -520,5 +530,18 @@ fn the_legend_fits_and_nothing_leaves_the_page() {
                 );
             }
         }
+    }
+}
+
+/// Every run on every card sits wholly inside the 10 mm margins, and no two runs on a page
+/// touch: the header lines, the column headings and their unit line, every cell, the legend
+/// and every footer line, at every scale, unit and surface above.
+/// `tests/dope_card_layout.rs` sweeps the whole font-scale range and long names.
+#[test]
+fn every_run_sits_inside_the_margins_clear_of_every_other() {
+    for (name, pdf) in cards() {
+        let (pages, runs) = text_runs(pdf, name);
+        let faults = layout_faults(&pages, &runs, MARGIN_MM);
+        assert!(faults.is_empty(), "{name}:\n{}", faults.join("\n"));
     }
 }
