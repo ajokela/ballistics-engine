@@ -90,6 +90,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads "drop + = the bullet is BELOW the line of sight (dial UP), drift + = it drifts RIGHT
   (hold LEFT)", the convention `hold-corridor` states, in the CLI and the browser terminal
   alike. No number changes, in the table, `-o json` or `-o csv`.
+- **`wind-card`'s help states the sign its drift has.** `--wind-angle`'s help said "Positive
+  drift = dial right", and CLI_USAGE said "positive = rightward (dial right), negative =
+  leftward (dial left)". The values are drift, where the bullet goes: the default wind from
+  the right prints negative (-0.7 MIL at 300 yd for 168 gr at 2700 fps), a bullet blown left
+  that the shooter dials RIGHT to correct. Both now say positive = the bullet drifts RIGHT
+  (dial LEFT). No number changes.
 - **`hold-corridor` labels its windage by where the bullet goes.** Its table legend, its
   documentation and the `RobustHoldReportV1` field docs said "windage positive = hold RIGHT",
   but the windage it reports is the drift: positive when the bullet drifts right of the line of

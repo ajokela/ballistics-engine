@@ -3170,7 +3170,8 @@ enum Commands {
 
         /// Wind angle in DEGREES, wind-FROM convention (matches --wind-direction):
         /// 0 = headwind, 90 = from the right (full value), 180 = tailwind,
-        /// 270 = from the left. Positive drift = dial right. Default 90.
+        /// 270 = from the left. Positive drift = the bullet drifts RIGHT (dial LEFT), so the
+        /// default wind from the right prints negative values. Default 90.
         #[arg(long, value_parser = f64_range(0.0, 360.0), conflicts_with = "wind_angles")]
         wind_angle: Option<f64>,
 
@@ -14734,7 +14735,8 @@ fn dope_card_row_from_sample(
             )
             .value,
         ),
-        // Wind: positive = dial right for wind from right
+        // Wind: positive = the bullet drifts right (dial left); a wind from the right
+        // prints negative.
         wind_adj: Some(
             windage_adjustment_display(
                 drift_yd,

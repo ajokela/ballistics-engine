@@ -220,6 +220,48 @@ fn compare_legend_states_the_signs_the_numbers_have() {
     assert!(!table.contains("- is down/left"), "{table}");
 }
 
+/// `wind-card` prints drift, where the bullet goes: a wind from the left (270°) prints a
+/// POSITIVE value, a bullet drifting right that the shooter corrects by dialing LEFT. Up to
+/// 0.51.0 `--wind-angle`'s help and CLI_USAGE said "Positive drift = dial right".
+#[test]
+fn wind_card_help_states_the_sign_the_numbers_have() {
+    let card = |angle: &str| -> f64 {
+        let json: serde_json::Value = serde_json::from_str(&stdout_of(
+            &[
+                WIND_CARD,
+                &["--wind-speeds", "10", "--wind-angle", angle, "-o", "json"],
+            ]
+            .concat(),
+        ))
+        .expect("json");
+        json["data"]
+            .as_array()
+            .expect("rows")
+            .last()
+            .expect("a row")["wind_10"]
+            .as_f64()
+            .expect("wind_10")
+    };
+    assert!(
+        card("270") > 0.0,
+        "a wind from the left drifts the bullet right"
+    );
+    assert!(
+        card("90") < 0.0,
+        "a wind from the right drifts the bullet left"
+    );
+
+    let help = stdout_of(&["wind-card", "--help"]);
+    assert!(
+        help.contains("Positive drift = the bullet drifts RIGHT (dial LEFT)"),
+        "{help}"
+    );
+    assert!(!help.contains("Positive drift = dial right"), "{help}");
+    let usage = include_str!("../CLI_USAGE.md");
+    assert!(usage.contains("positive = the bullet drifts right (dial or hold LEFT)"));
+    assert!(!usage.contains("positive = rightward (dial right)"));
+}
+
 #[test]
 fn compare_table_is_byte_identical() {
     let got = stdout_of(COMPARE);

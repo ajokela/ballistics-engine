@@ -1922,7 +1922,9 @@ table title says "full-value crosswind" with no angle suffix, and JSON carries
 `"crosswind": "full-value (90°)"` instead of a `wind_angle` key.
 
 **Sign convention:** drift values are signed the same way as `drift_in`/`x_yd` elsewhere in
-this CLI — positive = rightward (dial right), negative = leftward (dial left). Because the
+this CLI — positive = the bullet drifts right (dial or hold LEFT), negative = it drifts left
+(dial or hold RIGHT). Up to 0.51.0 this paragraph and `--wind-angle`'s help said positive
+meant "dial right", which is backwards; the numbers were always drift. Because the
 default card is wind *from the right*, its values run negative; `--wind-angle 270` (wind
 from the left) produces the exact mirror image — equal magnitude, opposite sign. `0°`
 (headwind) and `180°` (tailwind) both drift to `0.0` (no crosswind component).
