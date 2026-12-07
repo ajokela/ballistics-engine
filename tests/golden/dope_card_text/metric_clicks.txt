@@ -1,5 +1,5 @@
 p1 Rifle Loc: Test Range DA:0 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
-p1 TargetSpeed:10 Solver: <build> - Pg 1
+p1 TargetSpeed:10 Solver: offline - Pg 1
 p1 Range
 p1 Yd
 p1 Drop

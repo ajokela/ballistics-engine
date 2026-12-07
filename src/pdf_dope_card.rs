@@ -20,6 +20,16 @@ use printpdf::*;
 static FONT_REGULAR: &[u8] = include_bytes!("../fonts/LiberationSans-Regular.ttf");
 static FONT_BOLD: &[u8] = include_bytes!("../fonts/LiberationSans-Bold.ttf");
 
+/// The `Solver:` word on a card whose rows were computed on the device that printed it,
+/// which is every card this crate's own surfaces print: `trajectory -o pdf` and
+/// `adaptive-card -o pdf` solve locally (an `--online` trajectory has no PDF form), and
+/// `card.pdf` prints rows it solves itself or the stored rows of an earlier on-device
+/// `card.range_table`. It is the same on every build: the label once named the build instead
+/// (`online` whenever the `online` feature was compiled in), so the release CLI printed
+/// `online` on a card it had solved itself while a build without the feature printed
+/// `offline` for the same card.
+pub const LOCAL_SOLVER_LABEL: &str = "offline";
+
 /// Configuration for the dope card PDF
 #[derive(Debug, Clone)]
 pub struct DopeCardConfig {
@@ -32,6 +42,8 @@ pub struct DopeCardConfig {
     pub altitude_ft: f64,
     pub wind_speed_mph: f64,
     pub target_speed_mph: f64,
+    /// The `Solver:` word in header line 2: where the rows were computed.
+    /// [`LOCAL_SOLVER_LABEL`] on every card this crate's own surfaces print.
     pub solver_mode: String,
     pub powder: String,
     pub bullet: String,

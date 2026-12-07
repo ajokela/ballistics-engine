@@ -208,6 +208,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   No number changes and the pagination does not change at any scale: every card prints the same
   rows on the same pages. On every surface: `trajectory -o pdf`, `adaptive-card -o pdf`, and
   `card.pdf` through the bridge and the C ABI.
+- **A dope card's `Solver:` label says where its numbers were computed, the same on every
+  build.** It named the build instead: `online` whenever the `online` feature was compiled in,
+  which the release CLI's default features include. So `trajectory -o pdf` and
+  `adaptive-card -o pdf` printed `Solver: online` on cards they had solved on the machine (an
+  `--online` trajectory has no PDF form), and the bridge's `card.pdf` printed `online` or
+  `offline` for the same card depending on the build that embedded it. Every card now reads
+  `Solver: offline`, the word builds without the feature already printed, from the new public
+  `pdf_dope_card::LOCAL_SOLVER_LABEL`. No other text and no number changes.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another

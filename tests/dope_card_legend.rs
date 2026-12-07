@@ -364,9 +364,9 @@ fn cards() -> &'static [(&'static str, Vec<u8>)] {
 }
 
 /// A run's text with what changes from run to run masked: the footer's generation timestamp
-/// (`Mon Dec 07 12:34:56 PM UTC 2026`), the engine version, which moves every release, and
-/// the CLI's and the bridge's `Solver:` label, which names the build (`online` with the
-/// `online` feature, else `offline`).
+/// (`Mon Dec 07 12:34:56 PM UTC 2026`) and the engine version, which moves every release.
+/// The `Solver:` word is not masked: every card is solved on the device, so it reads
+/// `offline` on every build (it used to read `online` on a build with the `online` feature).
 fn masked(text: &str) -> String {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let words: Vec<&str> = text.split(' ').collect();
@@ -377,17 +377,17 @@ fn masked(text: &str) -> String {
     } else {
         words
     };
-    let mut out: Vec<&str> = Vec::with_capacity(words.len());
-    for (i, w) in words.iter().enumerate() {
-        out.push(if w.starts_with("Engine:") {
-            "Engine:<version>"
-        } else if i > 0 && words[i - 1] == "Solver:" && (*w == "online" || *w == "offline") {
-            "<build>"
-        } else {
-            w
-        });
-    }
-    out.join(" ")
+    words
+        .iter()
+        .map(|w| {
+            if w.starts_with("Engine:") {
+                "Engine:<version>"
+            } else {
+                w
+            }
+        })
+        .collect::<Vec<&str>>()
+        .join(" ")
 }
 
 /// The card's runs as golden lines: `p<page> <text>`.

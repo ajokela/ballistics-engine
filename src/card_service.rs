@@ -2695,9 +2695,10 @@ fn validate_stored_card(
 ///
 /// The header/footer block is always imperial, matching both CLI PDF call sites: whatever the
 /// request's velocity/temperature/pressure/altitude/wind/weight dimensions are denominated in,
-/// they are converted for display only. The `Solver:` label reports this build (`online` with
-/// the `online` feature, otherwise `offline`) and the timestamp is generation time, so neither
-/// is caller-settable — and neither is a number a shooter dials.
+/// they are converted for display only. The `Solver:` label is
+/// [`crate::pdf_dope_card::LOCAL_SOLVER_LABEL`] (the rows were computed on this device, on
+/// every build) and the timestamp is generation time, so neither is caller-settable — and
+/// neither is a number a shooter dials.
 #[cfg(feature = "pdf")]
 pub fn pdf_card_v1(
     req: &CardRequestV1,
@@ -2706,7 +2707,7 @@ pub fn pdf_card_v1(
     use crate::atmosphere::{resolve_station_conditions_with_presence, PressureReferenceMode};
     use crate::pdf_dope_card::{
         dope_card_page_count, generate_dope_card_pdf, ladder_bc_label, DopeCardConfig,
-        HeaderAtmosphere, RangeUnit,
+        HeaderAtmosphere, RangeUnit, LOCAL_SOLVER_LABEL,
     };
 
     let opts = req.pdf.clone().unwrap_or_default();
@@ -2913,11 +2914,7 @@ pub fn pdf_card_v1(
             Some(speed) => u.wind_to_mph(speed),
             None => 0.0,
         },
-        solver_mode: if cfg!(feature = "online") {
-            "online".to_string()
-        } else {
-            "offline".to_string()
-        },
+        solver_mode: LOCAL_SOLVER_LABEL.to_string(),
         powder: opts.powder.clone().unwrap_or_default(),
         bullet: opts.bullet.clone().unwrap_or_default(),
         weight_gr: u.mass_to_grains_cli(req.mass),

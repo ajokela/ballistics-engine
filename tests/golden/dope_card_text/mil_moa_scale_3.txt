@@ -1,5 +1,5 @@
 p1 Rifle Loc: Test Range DA:1 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
-p1 TargetSpeed:10 Solver: <build> - Pg 1
+p1 TargetSpeed:10 Solver: offline - Pg 1
 p1 Range
 p1 Yd
 p1 Drop
@@ -147,7 +147,7 @@ p1 28.0
 p1 Powder: Bullet: Weight:168gr BC:0.475 (g1) Vel:2700fps
 p1 <timestamp> Engine:<version>
 p2 Rifle Loc: Test Range DA:1 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
-p2 TargetSpeed:10 Solver: <build> - Pg 2
+p2 TargetSpeed:10 Solver: offline - Pg 2
 p2 Range
 p2 Yd
 p2 Drop

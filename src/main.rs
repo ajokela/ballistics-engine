@@ -46,7 +46,7 @@ use ballistics_engine::optic::{
 };
 #[cfg(feature = "pdf")]
 use ballistics_engine::pdf_dope_card::{
-    DopeCardConfig, FontSizePreset, HeaderAtmosphere, RangeUnit,
+    DopeCardConfig, FontSizePreset, HeaderAtmosphere, RangeUnit, LOCAL_SOLVER_LABEL,
 };
 use ballistics_engine::terminal_plot;
 
@@ -16162,11 +16162,8 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 altitude_ft: pdf_meta.altitude_ft,
                 wind_speed_mph: pdf_meta.wind_speed_mph,
                 target_speed_mph: pdf_meta.target_speed_mph,
-                solver_mode: if cfg!(feature = "online") {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                },
+                // Solved here: an `--online` run has no PDF form.
+                solver_mode: LOCAL_SOLVER_LABEL.to_string(),
                 powder: pdf_meta.powder.clone(),
                 bullet: pdf_meta.bullet_name.clone(),
                 weight_gr: pdf_meta.weight_gr,
@@ -27998,11 +27995,7 @@ fn handle_adaptive_card(
                 altitude_ft,
                 wind_speed_mph,
                 target_speed_mph: 0.0,
-                solver_mode: if cfg!(feature = "online") {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                },
+                solver_mode: LOCAL_SOLVER_LABEL.to_string(),
                 powder: String::new(),
                 bullet,
                 weight_gr,
