@@ -3649,7 +3649,11 @@ as typed (see [Typed and omitted atmosphere](#typed-and-omitted-atmosphere)).
 1. Solves the saved profile's trajectory and finds the predicted drop and Mach number at
    `--range` (Mach = velocity ÷ the solver's station speed of sound — the same divisor
    `apply_dsf` uses later, so a point derived here lands back on the identical Mach when
-   applied).
+   applied). The solve runs to 1000 yd (or 5% past a farther `--range`) and, unlike
+   `trajectory`, does not stop where the bullet reaches the ground under the bore height:
+   the observed impact proves the bullet got that far. Up to 0.51.0 it did stop there,
+   so a load that falls 60 in below the bore before going transonic (a 2800 fps .308 175 gr
+   zeroed at 100 yd does at 527 yd) had every transonic `--range` refused as out of reach.
 2. `dsf = observed / predicted`, expressed in the same unit `--observed-drop` used.
 3. **Staging gates:**
    - An observation whose target-range Mach is **> 1.2** is rejected outright — that's
@@ -3658,7 +3662,8 @@ as typed (see [Typed and omitted atmosphere](#typed-and-omitted-atmosphere)).
      error: observation is supersonic (Mach 1.35); calibrate muzzle velocity first (true-velocity), then collect DSF points at Mach <= 1.2
      ```
    - A warning (not fatal) when the observation range is beyond 90% of the trajectory's
-     solved max range — the solution's reliability degrades past this point:
+     solved max range (the solve envelope above) and past its Mach 1.0 crossing — the
+     solution's reliability degrades past this point:
      ```
      warning: observation at 950 yd is beyond 90% of the solved range; solution reliability degrades past this point
      ```

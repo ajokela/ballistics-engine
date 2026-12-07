@@ -628,10 +628,14 @@ fn supersonic_observation_is_rejected_with_exact_error_and_not_saved() {
 /// far we chose to solve". `save_test_profile`'s load (v=1300 fps, BC 0.4, .308/168gr,
 /// 300 yd zero) solves (with no `--max-range` of its own — `dsf` has none — the solve
 /// envelope defaults to the profile's own configured max range, 1000 yd, same as
-/// `trajectory --saved-profile`) to a natural ground-impact stop around 403 yd, and
-/// crosses Mach 1.0 around 165 yd. Before the fix, the solve envelope was sized to
-/// `--range * 1.05`, so `range / solved_max` was always in [0.952, 1.0] — this warning
-/// fired unconditionally, including at the 340 yd mid-range point below.
+/// `trajectory --saved-profile`) to that 1000 yd, and crosses Mach 1.0 around 165 yd.
+/// Before the fix, the solve envelope was sized to `--range * 1.05`, so
+/// `range / solved_max` was always in [0.952, 1.0] — this warning fired unconditionally,
+/// including at the 340 yd mid-range point below.
+///
+/// Until the `dsf` flight lost its ground stop, this load "hit the ground" (fell 60 in
+/// below the bore) around 403 yd and the solved range was that, so the far point was
+/// 380 yd; the solved range is now the envelope, and the far point sits in its last 10%.
 #[test]
 fn beyond_90pct_warning_requires_both_gates_not_just_range_ratio() {
     let home = tempfile_dir();
@@ -643,7 +647,7 @@ fn beyond_90pct_warning_requires_both_gates_not_just_range_ratio() {
     );
 
     // Mid-range: subsonic (well past the ~165 yd Mach-1 crossing) but well under 90% of
-    // the profile's own solved max range (~403 yd -> 90% ~= 363 yd). Must NOT warn.
+    // the profile's own solved max range (1000 yd -> 90% = 900 yd). Must NOT warn.
     let mid = cli()
         .env("HOME", &home)
         .args([
@@ -677,9 +681,9 @@ fn beyond_90pct_warning_requires_both_gates_not_just_range_ratio() {
             "--saved-profile",
             "dsf-90pct-gate",
             "--range",
-            "380",
+            "950",
             "--observed-drop",
-            "50.6in",
+            "1190.0in",
         ])
         .output()
         .expect("spawn dsf near-envelope");
@@ -692,6 +696,78 @@ fn beyond_90pct_warning_requires_both_gates_not_just_range_ratio() {
     assert!(
         far_stderr.contains("beyond 90%"),
         "observation beyond 90% of the solved range must warn: {far_stderr}"
+    );
+}
+
+/// `dsf` flies the saved profile without a ground stop. This load (2800 fps .308, G7 0.25,
+/// 175 gr, 1.5 in sight, 100 yd zero) falls 60 in below the bore, the profile's default bore
+/// height, at 527 yd, and `dsf` used to end its flight there: 600, 900 and 1100 yd all failed
+/// with "trajectory does not reach ... (solved to 527 yd)". An observed impact proves the
+/// bullet got there; 600 and 900 yd are now reached and refused only as supersonic, and
+/// 1100 yd derives a point.
+#[test]
+fn dsf_reaches_an_observation_past_where_the_bullet_falls_a_bore_height() {
+    let home = tempfile_dir();
+    let save = cli()
+        .env("HOME", &home)
+        .args([
+            "profile",
+            "save",
+            "ground",
+            "-v",
+            "2800",
+            "-b",
+            "0.25",
+            "-m",
+            "175",
+            "-d",
+            "0.308",
+            "--drag-model",
+            "g7",
+            "--zero-distance",
+            "100",
+            "--sight-height",
+            "1.5",
+        ])
+        .output()
+        .expect("spawn profile save");
+    assert!(
+        save.status.success(),
+        "{}",
+        String::from_utf8_lossy(&save.stderr)
+    );
+
+    let dsf = |range: &str, drop: &str| {
+        cli()
+            .env("HOME", &home)
+            .args(["dsf", "--saved-profile", "ground", "--range", range])
+            .arg(format!("--observed-drop={drop}"))
+            .output()
+            .expect("spawn dsf")
+    };
+    for range in ["600", "900"] {
+        let out = dsf(range, "100in");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{range} yd: {stderr}");
+        assert!(!stderr.contains("does not reach"), "{range} yd: {stderr}");
+        assert!(
+            stderr.contains("observation is supersonic"),
+            "{range} yd: {stderr}"
+        );
+    }
+    let out = dsf("1100", "480in");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("Added DSF point: Mach 1.01"), "{stdout}");
+    let saved = profile_json(&home, "ground");
+    assert_eq!(
+        saved["dsf_points"].as_array().map(Vec::len),
+        Some(1),
+        "{saved}"
     );
 }
 

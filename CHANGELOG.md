@@ -41,6 +41,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule lives in `adjustment::adjustment_display`, which `windage_adjustment_display` and every
   card and table call, so the elevation and windage axes follow it on every surface. A stored
   card request that carried a graduation beside an angular unit reprints in that unit.
+- **`dsf` and the bridge's `true.dsf` no longer end their flight at the ground.** The flight a
+  DSF point is derived from stopped where the bullet fell to the ground under the profile's
+  bore height (60 in for a saved profile and for `true.dsf`), so the transonic ranges DSF exists
+  for were refused as out of reach on any load that falls that far first: a 2800 fps .308, G7
+  0.25, 175 gr, with a 1.5 in sight and a 100 yd zero, "hit the ground" at 527 yd, and `dsf` at
+  600, 900 and 1100 yd failed with `trajectory does not reach 600 yd (solved to 527 yd)`. An
+  observed impact proves the bullet got there, so the flight now runs to the solve envelope
+  (1000 yd, or 5% past a farther observation): 600 and 900 yd are refused only as supersonic
+  (Mach 1.60 and 1.23), and 1100 yd derives a point (Mach 1.01). The zero is solved as before,
+  and the flight is the same step for step up to where it used to stop, so a point that derived
+  before derives the same values and saves the same profile. Two advisory lines can change,
+  because they read how far the flight went: the 90%-of-solved-range warning now measures
+  against the envelope rather than the ground (a 1300 fps G1 0.4 load zeroed at 300 yd no longer
+  warns at 380 yd), and the DSF window note can name a window the ground used to hide (a 1700 fps
+  load of the bullet above now reports "at or beyond 583.6 yd" instead of "no subsonic window
+  inside the solved range"). `trajectory` keeps its ground-impact stop.
 - **Every CLI table lines up.** Each line of a box-drawn table now has the same width, with
   its column edges under the junctions of its top border:
   - `come-ups` drew the first two column edges of its header as an ASCII `|`;

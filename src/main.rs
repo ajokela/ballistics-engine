@@ -7905,8 +7905,8 @@ fn saved_pressure_is_reading(profile: &ProfileData, units: UnitSystem) -> bool {
 ///
 /// `profile` must already be converted to `units` (i.e. loaded via
 /// `load_profile_for_units`). `max_range_m` should exceed the target observation range so
-/// the solved points bracket it (a short solve, e.g. ground impact before the requested
-/// range, is reported by the caller via
+/// the solved points bracket it (the flight has no ground stop, but a solve that still ends
+/// short of the requested range, e.g. at the time limit, is reported by the caller via
 /// [`ballistics_engine::truing_dsf::interpolate_position_and_velocity`] returning `None`,
 /// not by this function).
 ///

@@ -341,7 +341,8 @@ pub fn interpolate_position_and_velocity(
 
 /// Whether an observation range is beyond 90% of the trajectory's solved max range —
 /// past this point the solution's reliability degrades (short-range extrapolation of a
-/// trajectory that terminated, e.g., at ground impact just past the observation).
+/// trajectory that terminated just past the observation). The `dsf` flight has no ground
+/// stop, so its solved max range is the solve envelope unless the flight ends sooner.
 ///
 /// Moved out of `main.rs` alongside [`dsf_observation_warrants_90pct_warning`] (MBA-1357
 /// Task 8): it isn't one of that task's four named helpers, but
@@ -527,9 +528,13 @@ pub struct DsfSolveInputs {
     /// selected (MBA-1357 Task 8 review, Finding 2).
     pub zero_distance_yd: Option<f64>,
     /// Bore height above ground, meters — the same MBA-1339 `--bore-height` geometry
-    /// `trajectory`/`come-ups` take explicitly, used here only to size the ground-impact
-    /// plane the solve terminates at (`target_height: 0.0`, `ground_threshold: 0.0` in
-    /// [`solve_for_dsf`]). Saved profiles predate that unified flag and never stored one,
+    /// `trajectory`/`come-ups` take explicitly. It places the muzzle above the ground, and with
+    /// the sight height the line of sight the zero aims at. It no longer ends the flight: the
+    /// flight [`solve_for_dsf`] flies has no ground stop (an observed impact proves the bullet
+    /// reached its range), and only the zero search still stops its trials at the ground,
+    /// `ground_threshold: 0.0`. Up to 0.51.0 the flight ended where the bullet fell to the
+    /// ground this far below the bore, which refused transonic observations on any load that
+    /// fell that far first. Saved profiles predate that unified flag and never stored one,
     /// so the CLI adapter falls back to the same historical default
     /// `trajectory --saved-profile` uses absent an explicit value: 60 in (imperial units)
     /// or 1500 mm (metric units) — NOT the same numeric default in both unit systems
@@ -645,6 +650,15 @@ pub fn solve_for_dsf_checked(
         ballistic_inputs.azimuth_angle += ballistic_inputs.windage_zero_bias_rad(zero_distance_m);
     }
 
+    // The flight does not stop at the ground. A DSF observation is an impact the shooter
+    // measured, which proves the bullet reached that range, and on a fast load zeroed short the
+    // transonic ranges DSF exists for lie past where the bullet falls the bore height below the
+    // muzzle: a 2800 fps .308 (G7 0.25, 175 gr, 1.5 in sight, 100 yd zero) "hit the ground"
+    // at 527 yd, so `dsf` at 600 to 1100 yd refused it as out of reach. The zero above still
+    // solves with the ground on, as it always has. The integration is the same step for step
+    // up to the old stop, so every derivation that succeeded before is bit-identical.
+    ballistic_inputs.ground_threshold = f64::NEG_INFINITY;
+
     let mut solver = TrajectorySolver::new_with_station_presence(
         ballistic_inputs,
         wind,
@@ -747,9 +761,9 @@ pub(crate) fn dsf_flight(inputs: &DsfSolveInputs, max_range_m: f64) -> DsfFlight
         target_height: 0.0,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
-        // Ground-impact detection ON (0.0), matching solve_profile_for_dsf's override of
-        // the engine's own default (-100.0, effectively disabled) — the `dsf` command has
-        // no way to disable it.
+        // Ground-impact detection ON (0.0) for the zero search, matching
+        // solve_profile_for_dsf's historical override of the engine's own default (-100.0).
+        // `solve_for_dsf_checked` turns it off for the flight itself, after the zero.
         ground_threshold: 0.0,
 
         altitude: altitude_m,
@@ -828,6 +842,7 @@ mod tests {
     use crate::cli_api::TrajectoryPoint;
     use crate::trajectory_observation::TrajectoryTermination;
     use crate::trajectory_sampling::{TrajectoryFlag, TrajectorySample};
+    use crate::truing::DropUnit;
     use nalgebra::Vector3;
 
     fn pt(mach: f64, dsf: f64) -> DsfPoint {
@@ -1205,6 +1220,163 @@ mod tests {
         apply_dsf(&mut scaled, &table);
 
         assert!(scaled.sampled_points.is_none(), "None must stay None");
+    }
+
+    /// The model the ground stop was reported against: a 2800 fps .308 (G7 0.25, 175 gr) with
+    /// a 1.5 in sight, zeroed at 100 yd, 60 in above the ground, in a standard day.
+    fn ground_stop_model(muzzle_velocity_fps: f64) -> DsfSolveInputs {
+        let model = TruingModelInputsV1 {
+            muzzle_velocity_fps,
+            ballistic_coefficient: 0.25,
+            drag_model: DragModelArg::G7,
+            mass_gr: 175.0,
+            diameter_in: 0.308,
+            zero_distance_yd: 100.0,
+            sight_height_in: 1.5,
+            temperature_f: StationReading::omitted(59.0),
+            pressure_inhg: StationReading::omitted(29.92),
+            humidity_pct: 50.0,
+            altitude_ft: 0.0,
+        };
+        (&model).into()
+    }
+
+    /// The flight `solve_for_dsf_checked` flew before it dropped the ground stop, rebuilt
+    /// line for line: the same zero, then the same flight with `ground_threshold: 0.0`.
+    fn ground_stopped_flight(inputs: &DsfSolveInputs, max_range_m: f64) -> TrajectoryResult {
+        let DsfFlight {
+            inputs: mut ballistic_inputs,
+            wind,
+            atmosphere,
+            station_presence,
+            zero_target_height_m,
+        } = dsf_flight(inputs, max_range_m);
+        let zero_distance_m = inputs.zero_distance_yd.unwrap() * 0.9144;
+        ballistic_inputs.muzzle_angle = calculate_zero_angle_with_station_presence(
+            ballistic_inputs.clone(),
+            zero_distance_m,
+            zero_target_height_m,
+            wind.clone(),
+            atmosphere.clone(),
+            station_presence,
+        )
+        .unwrap();
+        ballistic_inputs.azimuth_angle += ballistic_inputs.windage_zero_bias_rad(zero_distance_m);
+        assert_eq!(ballistic_inputs.ground_threshold, 0.0);
+        let mut solver = TrajectorySolver::new_with_station_presence(
+            ballistic_inputs,
+            wind,
+            atmosphere,
+            station_presence,
+        );
+        solver.set_max_range(max_range_m);
+        solver.set_time_step(0.001);
+        solver.solve().unwrap()
+    }
+
+    /// Dropping the ground stop changes nothing before it: every point the old flight
+    /// integrated is in the new one, bit for bit, so a derivation at any range the old flight
+    /// reached is bit-identical; the new flight just goes on to the solve envelope. (The old
+    /// flight's last point was the ground crossing itself, interpolated inside its final step,
+    /// and is the one point it does not share.)
+    #[test]
+    fn the_dsf_flight_is_unchanged_up_to_the_old_ground_stop() {
+        use crate::truing_service::derive_dsf_point_from_solve_v1;
+        // A slower load whose transonic ranges the old flight reached, and the reported one.
+        for muzzle_velocity_fps in [1700.0, 2800.0] {
+            let inputs = ground_stop_model(muzzle_velocity_fps);
+            let max_range_m = 1000.0 * 0.9144;
+            let old = ground_stopped_flight(&inputs, max_range_m);
+            let new = solve_for_dsf_checked(&inputs, max_range_m).unwrap();
+
+            assert_eq!(old.termination, TrajectoryTermination::GroundThreshold);
+            assert_eq!(new.termination, TrajectoryTermination::MaxRange);
+            let shared = old.points.len() - 1;
+            assert!(new.points.len() > shared);
+            for (index, (was, now)) in old.points[..shared].iter().zip(&new.points).enumerate() {
+                assert_eq!(
+                    (
+                        was.position.map(f64::to_bits),
+                        was.velocity_magnitude.to_bits(),
+                        was.time.to_bits()
+                    ),
+                    (
+                        now.position.map(f64::to_bits),
+                        now.velocity_magnitude.to_bits(),
+                        now.time.to_bits()
+                    ),
+                    "{muzzle_velocity_fps} fps: point {index} moved"
+                );
+            }
+            assert_eq!(
+                old.line_of_sight_height_m.to_bits(),
+                new.line_of_sight_height_m.to_bits()
+            );
+            assert_eq!(
+                old.station_speed_of_sound_mps.to_bits(),
+                new.station_speed_of_sound_mps.to_bits()
+            );
+
+            // Every observation range the old flight integrated past derives the same point,
+            // value for value, Mach for Mach.
+            let last_shared_m = old.points[shared - 1].position.x;
+            let mut range_m = 50.0;
+            while range_m < last_shared_m {
+                let derive = |result: &TrajectoryResult| {
+                    derive_dsf_point_from_solve_v1(result, range_m, 20.0, DropUnit::In)
+                        .map(|point| {
+                            (
+                                point.mach.to_bits(),
+                                point.dsf.to_bits(),
+                                point.predicted_drop.to_bits(),
+                            )
+                        })
+                        .map_err(|error| error.to_string())
+                };
+                // The warning compares the observation with the solved range, which now runs
+                // to the envelope instead of the ground; the point itself does not move.
+                assert_eq!(
+                    derive(&old),
+                    derive(&new),
+                    "{muzzle_velocity_fps} fps at {range_m} m"
+                );
+                range_m += 25.0;
+            }
+        }
+    }
+
+    /// The reported case: the 2800 fps model "hit the ground" at 527 yd, so an observation at
+    /// 900 or 1100 yd was refused as out of reach. The flight now reaches both: 900 yd is still
+    /// supersonic (Mach 1.23, refused by the DSF gate as `true-velocity`'s job) and 1100 yd
+    /// derives a point.
+    #[test]
+    fn a_dsf_observation_past_the_old_ground_stop_is_reached() {
+        use crate::truing_service::{derive_dsf_point_from_solve_v1, DsfServiceErrorV1};
+        let inputs = ground_stop_model(2800.0);
+        let old = ground_stopped_flight(&inputs, 1000.0 * 0.9144);
+        assert!(
+            (old.max_range / 0.9144 - 527.0).abs() < 1.0,
+            "{}",
+            old.max_range
+        );
+
+        for range_yd in [600.0_f64, 900.0, 1100.0] {
+            let range_m = range_yd * 0.9144;
+            let envelope_m = (range_m * 1.05).max(1000.0 * 0.9144);
+            let result = solve_for_dsf_checked(&inputs, envelope_m).unwrap();
+            assert!(result.max_range >= range_m, "{range_yd} yd");
+            let derived = derive_dsf_point_from_solve_v1(&result, range_m, 300.0, DropUnit::In);
+            match range_yd {
+                1100.0 => {
+                    let point = derived.expect("1100 yd is transonic and reached");
+                    assert!(point.mach > 0.9 && point.mach < 1.2, "{}", point.mach);
+                }
+                _ => assert!(
+                    matches!(derived, Err(DsfServiceErrorV1::Supersonic { .. })),
+                    "{range_yd} yd: reached, and refused only as supersonic: {derived:?}"
+                ),
+            }
+        }
     }
 
     #[test]

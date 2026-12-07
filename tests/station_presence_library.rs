@@ -605,9 +605,14 @@ fn dsf_solve_reads_presence_from_the_readings() {
     // re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // impact velocity 563.8410855127402 -> 563.840920245476 (-2.9e-7)
+    // re-captured when the DSF flight lost its ground stop: it used to end where the bullet
+    // fell to the ground under the 60 in bore height, about 465 m, and now flies the whole
+    // 800 m envelope, so the impact velocity is read there: 563.840920245476 (at the ground)
+    // -> 408.38423975261065 (at 800 m). The flight up to the old stop is unchanged, bit for
+    // bit (truing_dsf's `the_dsf_flight_is_unchanged_up_to_the_old_ground_stop`).
     assert_eq!(
         dsf_impact(R::omitted(68.0), R::omitted(inhg(1013.0)), ALT150_FT).to_bits(),
-        0x40819eba3464c6e9
+        0x40798625d8953493
     );
     assert_strictly_between(
         dsf_impact(R::supplied(68.0), R::supplied(inhg(1012.0)), ALT150_FT),

@@ -479,16 +479,11 @@ mod tests {
 
     // ---- dsf derivation (MBA-1357 Task 9) ----
     //
-    // DsfSolveInputs (like the historical profile-driven solve it replaced) hardcodes a
-    // 60-inch bore/muzzle height with ground-impact detection at height 0 (see
-    // solve_for_dsf's own doc comment) — a typical supersonic rifle load hits that
-    // "ground" well before it decelerates into the DSF table's Mach < 1.2 domain, so a
-    // muzzle velocity picked to be transonic-quickly (~Mach 1.4 at the muzzle) is needed
-    // to reach BOTH a clearly-supersonic short-range point and a transonic longer-range
-    // point within the solved envelope. Confirmed empirically (not asserted blind): at
-    // this load, Mach crosses 1.2 around 186 yd and the trajectory reaches "ground" around
-    // 327 yd, so 50 yd (Mach ~1.37) and 200 yd (Mach ~1.18) below exercise exactly the two
-    // gates without ever hitting `OutOfRange`.
+    // A muzzle velocity picked to be transonic-quickly (~Mach 1.4 at the muzzle), so 50 yd
+    // (Mach ~1.37) and 200 yd (Mach ~1.18) below exercise exactly the two gates: Mach
+    // crosses 1.2 around 186 yd. It was chosen when the DSF flight still ended at the
+    // ground under its 60 in bore height (around 327 yd for this load), which a typical
+    // supersonic load hit before it went transonic; the flight no longer stops there.
     use crate::truing::DragModelArg;
 
     fn test_model() -> TruingModelInputsV1 {
