@@ -958,6 +958,11 @@ fn every_subcommand_flies_the_typed_air_at_its_zero_too() {
     // which the presence change never moved (now == was) and moves with its `now`
     // (184.44065946144926 -> 184.4406586027654). Each pin still clears its `was` by orders of
     // magnitude more than the tolerance.
+    //
+    // Case D's estimate-bc `now` moved 0.159 -> 0.158 when estimate-bc's omitted sight height
+    // became the 2 in its help states (it fitted with 0.05 m, 1.9685 in, in imperial); with
+    // `--sight-height 1.9685039370078740` it still fits 0.159. Cases A and B are metric, where
+    // the default was already 50 mm.
     #[rustfmt::skip]
     let pins: &[(&str, &str, &str, f64, f64)] = &[
         ("A", "zero-from-angle", "zero_range", 184.4406586027654, 184.4406586027654),
@@ -1016,7 +1021,7 @@ fn every_subcommand_flies_the_typed_air_at_its_zero_too() {
         ("D", "true-wind", "effective_crosswind", 7.279269733470785, 7.058519377470756),
         ("D", "plan-truing", "information/condition_number", 258.4999666714088, 278.5062568096683),
         ("D", "compare", "compare/rows/-1/loads/0/drop", 32.530982300990544, 32.909841432326665),
-        ("D", "estimate-bc", "variants/0/estimated_bc", 0.159, 0.164),
+        ("D", "estimate-bc", "variants/0/estimated_bc", 0.158, 0.164),
         ("D", "mark-to-range", "marks/-1/range", 777.9575615338982, 771.9128933586179),
         ("D", "bdc-match", "fitted_magnification", 21.547484539850103, 21.249038846017886),
         ("D", "optimal-zero", "optimal_zero", 423.81437898352885, 424.39776778488186),

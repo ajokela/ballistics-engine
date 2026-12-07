@@ -2229,7 +2229,7 @@ Calculate sight adjustments for specific distances:
 # With custom sight height
 ./ballistics zero -v 2700 -b 0.475 -m 168 -d 0.308 \
   --target-distance 300 \
-  --sight-height 0.055  # 2.2 inches in yards
+  --sight-height 2.2  # inches (mm with --units metric); default 2 in / 50 mm
 
 # Metric
 ./ballistics zero --units metric -v 823 -b 0.475 -m 10.9 -d 7.82 \
@@ -3071,7 +3071,8 @@ extended bore) — correct only for a bore-drop table, not a dope card; the tool
 data looks zeroed. A fit that can't determine a value from the data (too few/short-range
 points, or wrong zero/atmosphere) is flagged **UNRELIABLE** rather than returning a bogus
 number. Atmosphere flags: `--temperature` (°F/°C), `--pressure` (inHg/hPa), `--humidity`
-(%), `--altitude` (ft/m); `--zero-range` (yd/m), `--sight-height` (in/mm).
+(%), `--altitude` (ft/m); `--zero-range` (yd/m), `--sight-height` (in/mm, default 2 in / 50 mm,
+as on every command).
 
 ### True Velocity Calculation
 
@@ -4972,7 +4973,7 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --zero-powder-temp | Zero-day powder temp for the curve lookup (auto-zero only); otherwise uses explicit --zero-temperature, or inherits shot-day --powder-temp when zero temperature is unchanged. --zero-velocity still wins | zero air / inherited shot powder | °F | °C |
 | --powder-temp-curve | Measured `TEMP:VEL,...` powder-temp→velocity table (interpolated at the powder temp, clamped; overrides --powder-temp-sensitivity) | none | °F & fps | °C & m/s |
 | --powder-temp | With a curve: powder temp the curve is looked up at (default --temperature). With the linear model: reference temp (default 70/21) | --temperature (curve) / 70°F (linear) | °F | °C |
-| --sight-height | Sight height above bore | 0.05 | yards | meters |
+| --sight-height | Sight height above bore | 2 / 50 | inches | mm |
 | --bore-height | Bore height above ground (also `--muzzle-height`); must be above 0 unless `--ignore-ground-impact` is set | 60 / 1500 | inches | mm |
 | --ignore-ground-impact | Disable ground impact detection, for the flight and the `--auto-zero` solve; allows a `--bore-height` of 0 or less | false | - | - |
 | --max-range | Maximum range | 1000 | yards | meters |

@@ -736,6 +736,35 @@ mod tests {
         assert!(result.contains("drop (3 pts)"));
     }
 
+    /// Without `--sight-height`, `estimate-bc` fits a zeroed card with the 2 in / 50 mm every
+    /// command uses, as native does. Imperial used to fit 0.05 m (1.9685 in): the CLI's own 2 in
+    /// card for a G1 0.475 load fitted G1 0.480 instead of 0.475.
+    #[wasm_bindgen_test]
+    fn estimate_bc_defaults_to_the_2_in_sight_height() {
+        let wasm = WasmBallistics::new();
+        let imperial = "estimate-bc -v 2700 -m 168 -d 0.308 --zero-range 100 \
+                        --data \"200,3.527;300,13.476;400,30.937\"";
+        let omitted = wasm.run_command(imperial).unwrap();
+        assert_eq!(
+            omitted,
+            wasm.run_command(&format!("{imperial} --sight-height 2"))
+                .unwrap()
+        );
+        assert_ne!(
+            omitted,
+            wasm.run_command(&format!("{imperial} --sight-height 1.9685"))
+                .unwrap()
+        );
+        // The browser reads a metric drop in mm.
+        let metric = "--units metric estimate-bc -v 823 -m 10.9 -d 7.82 --zero-range 100 \
+                      --data \"200,120.12;300,441.23;400,1001.13\"";
+        assert_eq!(
+            wasm.run_command(metric).unwrap(),
+            wasm.run_command(&format!("{metric} --sight-height 50"))
+                .unwrap()
+        );
+    }
+
     #[wasm_bindgen_test]
     fn test_estimate_bc_velocity_and_drag_model() {
         let wasm = WasmBallistics::new();

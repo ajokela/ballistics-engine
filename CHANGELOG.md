@@ -265,6 +265,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --latitude 45` no longer fails. A flag given twice is still taken at its last value by the
   browser (except on `bc-convert`) where the CLI refuses it, and the browser still reads most
   option values in any case (`--drag-model G7`), which the CLI refuses.
+- **`estimate-bc` without `--sight-height` fits with 2 in, as its help says.** It fitted with
+  0.05 m (1.9685 in) in imperial, on the CLI and in the browser terminal, while its help and
+  every other command's default are 2 in (50 mm metric, which it already used). Fitting the
+  CLI's own 2 in card for a 2700 fps, 168 gr, 0.308 in, G1 0.475 load zeroed at 100 yd (its
+  200, 300 and 400 yd drops, `--zero-range 100`) gave G1 0.480 and G7 0.242; it now gives
+  0.475 and 0.239, the same as with `--sight-height 2`. An explicit `--sight-height`, a metric
+  fit, and a fit without `--zero-range` are unchanged. The README and CLI_USAGE examples that
+  gave `--sight-height 0.055` "in yards" (0.055 in) now give `2.2` inches, and the trajectory
+  options table says 2 in / 50 mm instead of 0.05 yards.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another

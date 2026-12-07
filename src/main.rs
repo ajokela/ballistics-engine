@@ -11059,14 +11059,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 cli.units,
                 shot_flag_labels(pressure, pressure_type, cli.units),
             )?;
-            // Zero range (dope-card frame) and sight height, in meters.
+            // Zero range (dope-card frame) and sight height, in meters. An omitted sight height
+            // is every command's 2 in / 50 mm, as the help says (it used to be 0.05 m in both
+            // systems, 1.9685 in imperial).
             let zero_range_m = zero_range.map(|z| UnitConverter::distance_to_metric(z, cli.units));
-            let sight_height_m = sight_height
-                .map(|s| match cli.units {
-                    UnitSystem::Imperial => s * 0.0254,
-                    UnitSystem::Metric => s / 1000.0,
-                })
-                .unwrap_or(0.05);
+            let sight_height = sight_height.unwrap_or_else(|| default_sight_height(cli.units));
+            let sight_height_m = match cli.units {
+                UnitSystem::Imperial => sight_height * 0.0254,
+                UnitSystem::Metric => sight_height / 1000.0,
+            };
 
             // Drop series: from --data (n-point) or the legacy --distance1/--drop1/... pair.
             let drop_raw: Vec<(f64, f64)> = if let Some(s) = &data {

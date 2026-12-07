@@ -6608,12 +6608,13 @@ impl WasmBallistics {
             UnitSystem::Imperial => z * 0.9144,
             UnitSystem::Metric => z,
         });
-        let sight_m = sight_height
-            .map(|s| match units {
-                UnitSystem::Imperial => s * 0.0254,
-                UnitSystem::Metric => s / 1000.0,
-            })
-            .unwrap_or(0.05);
+        // An omitted sight height is every command's 2 in / 50 mm, as native's is.
+        let sight_height = sight_height
+            .unwrap_or_else(|| crate::terminal_commands::default_sight_height(units.engine()));
+        let sight_m = match units {
+            UnitSystem::Imperial => sight_height * 0.0254,
+            UnitSystem::Metric => sight_height / 1000.0,
+        };
 
         // Convert both series to metric (drop -> m, velocity -> m/s; metric drop input is mm).
         let drop_metric: Vec<(f64, f64)> = data_points
@@ -10301,7 +10302,7 @@ Estimate BC Command:
     --drag-model <MODEL>         g1, g7, both, or any single family (g2/g5/g6/g8/gi/gs/ra4) [default: both]
     --zero-range <DIST>          Zero range of the drop data (yd/m). Dope cards are
                                  zeroed — pass this so drop is fit below line of sight.
-    --sight-height <H>           Sight height above bore (in/mm) for the zeroed fit
+    --sight-height <H>           Sight height above bore (in/mm) for the zeroed fit [2/50]
     --temperature <T>            Air temp the data was measured at (°F/°C) [59/15]
     --pressure <P>               Pressure the data was measured at (inHg/hPa) [29.92/1013.25]
     --pressure-type <TYPE>       absolute (default) or qnh (reduced vs --altitude)

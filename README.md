@@ -176,7 +176,7 @@ Automatically calculate and apply the zero angle for a specific distance:
 ./ballistics trajectory \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --auto-zero 100 \
-  --sight-height 0.055  # 2.2 inches in yards
+  --sight-height 2.2  # inches (mm with --units metric); default 2 in / 50 mm
 ```
 
 #### Zero-Day Conditions (zero shift)
@@ -327,11 +327,11 @@ Calculate the sight adjustment needed to zero at a specific distance:
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --target-distance 200
 
-# With custom sight height (default is 0.05 yards / 1.8 inches)
+# With custom sight height (default is 2 in / 50 mm)
 ./ballistics zero \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --target-distance 300 \
-  --sight-height 0.055  # 2.2 inches
+  --sight-height 2.2  # inches (mm with --units metric)
 
 # Metric example
 ./ballistics zero --units metric \
