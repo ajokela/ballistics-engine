@@ -8,7 +8,9 @@
 //! fails here instead of calling the live service with the user's saved token.
 #![cfg(feature = "cli")]
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "online")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ballistics");
@@ -22,6 +24,7 @@ fn stderr(output: &Output) -> String {
 }
 
 /// A fresh, empty home inside the temp dir.
+#[cfg(feature = "online")]
 fn private_home(tag: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -36,6 +39,7 @@ fn private_home(tag: &str) -> PathBuf {
 }
 
 /// Writes an accepted Terms of Service record and a planted token into `home`.
+#[cfg(feature = "online")]
 fn furnish(home: &Path) {
     let dir = home.join(".ballistics");
     std::fs::create_dir_all(&dir).unwrap();
