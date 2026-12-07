@@ -73,9 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `H_OFFSET_MIL` column forms; a set whose sign was flipped by hand to make the old output come
   out right must be flipped back. `profile zero-set list` now prints "dial up"/"dial right".
 - **A range card ignores a click graduation unless that axis's unit is `clicks`, as the CLI
-  does.** `card.come_ups`, `card.range_table`, `card.wind` and `card.pdf` (through the bridge,
-  the WASM `bridge_call` and the C ABI) quantized an axis to whole clicks whenever a graduation
-  came with the request, whatever unit the axis was in. A MIL card sent with
+  does.** `card.come_ups`, `card.range_table` and `card.wind` (through the bridge, the WASM
+  `bridge_call` and the C ABI) and `card.pdf` (through the bridge and the C ABI; the WASM build
+  has no PDF) quantized an axis to whole clicks whenever a graduation came with the request,
+  whatever unit the axis was in. A MIL card sent with
   `elevation_click_value: "0.1mil"` printed click counts under its MIL heading: for 2650 fps, G7
   0.262, 175 gr, 0.308 in, a 1.5 in sight height and a 100 yd zero, 6, 14, 23 and 33 at 200, 300,
   400 and 500 yd, where the card now prints 0.578, 1.373, 2.291 and 3.325 MIL, the CLI's
