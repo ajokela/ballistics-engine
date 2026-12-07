@@ -35,11 +35,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "monte_carlo",
-        "--wind-std",
-        "an alias the --wind-speed-std entry names",
-    ),
-    (
-        "monte_carlo",
         "--wind-dir-std",
         "an alias the --wind-direction-std entry names",
     ),

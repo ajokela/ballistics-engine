@@ -16,6 +16,9 @@
 //!
 //! [`boxes`] draws their box-drawn tables and summary boxes, so every line of one lines up.
 //!
+//! [`usage`] words the refusals of a command line the CLI's parser refuses (an argument the
+//! command does not take, an option without its value), so the browser terminal refuses it alike.
+//!
 //! [`CLI_COMMANDS`] lists every `ballistics` subcommand and whether the browser terminal runs
 //! it, so a command that exists only in the installed CLI is answered as one, never as an
 //! unknown word.
@@ -27,6 +30,7 @@ pub mod boxes;
 mod cards;
 mod short_flight;
 mod stability;
+pub mod usage;
 
 pub use cards::{
     card_distance_unit, card_no_rows_error, card_row_sample, card_truncation, card_truncation_json,

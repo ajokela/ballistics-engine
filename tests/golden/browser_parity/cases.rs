@@ -454,3 +454,314 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         browser_message: Some("--mass is required"),
     },
 ];
+
+/// One command line the CLI's parser refuses before running anything (exit status 2), and the
+/// first line of the refusal without its `error: ` prefix. The browser terminal throws the same
+/// line, through `terminal_commands::usage`.
+pub struct UsageCase {
+    /// The command line, without the program name.
+    pub command: &'static str,
+    /// The refusal's first line.
+    pub message: &'static str,
+}
+
+/// Every command line both surfaces refuse as a usage error: an argument the command does not
+/// take (every browser command, a flag and a word), a reticle layout's flag given to another,
+/// the browser's former aliases the CLI never had (`-z`, `--wind-speed-std`, `true-wind
+/// --offline`), a `--units` or `-o` value outside its set, and an option given twice or with no
+/// value.
+pub const USAGE_CASES: &[UsageCase] = &[
+    UsageCase {
+        command: "trajectory bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "trajectory --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "zero bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "zero --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "monte-carlo bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "monte-carlo --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "true-velocity bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "true-velocity --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "true-wind bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "true-wind --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "bc-convert bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "bc-convert --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "estimate-bc bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "estimate-bc --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "lead bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "lead --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "powder bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "powder --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "recoil bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "recoil --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "drag-curve bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "drag-curve --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "power-factor bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "power-factor --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "come-ups bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "come-ups --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "range-table bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "range-table --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "compare bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "compare --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "stability bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "stability --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "reticle hold bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "reticle hold --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "reticle generate mil-grid bogus",
+        message: "unexpected argument 'bogus' found",
+    },
+    UsageCase {
+        command: "reticle generate mil-grid --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "reticle bogus",
+        message: "unrecognized subcommand 'bogus'",
+    },
+    UsageCase {
+        command: "reticle --bogus",
+        message: "unexpected argument '--bogus' found",
+    },
+    UsageCase {
+        command: "reticle generate bogus",
+        message: "unrecognized subcommand 'bogus'",
+    },
+    UsageCase {
+        command: "reticle generate --rows 5 tree",
+        message: "unexpected argument '--rows' found",
+    },
+    UsageCase {
+        command: "reticle generate tree --spacing 1",
+        message: "unexpected argument '--spacing' found",
+    },
+    UsageCase {
+        command: "reticle generate bdc --rows 5",
+        message: "unexpected argument '--rows' found",
+    },
+    UsageCase {
+        command: "trajectory -z 100",
+        message: "unexpected argument '-z' found",
+    },
+    UsageCase {
+        command: "monte-carlo --wind-speed-std 3",
+        message: "unexpected argument '--wind-speed-std' found",
+    },
+    UsageCase {
+        command: "true-wind --offline",
+        message: "unexpected argument '--offline' found",
+    },
+    UsageCase {
+        command: "trajectory --units bogus",
+        message: "invalid value 'bogus' for '--units <UNITS>'",
+    },
+    UsageCase {
+        command: "trajectory --units",
+        message: "a value is required for '--units <UNITS>' but none was supplied",
+    },
+    UsageCase {
+        command: "trajectory -o bogus",
+        message: "invalid value 'bogus' for '--output <OUTPUT>'",
+    },
+    UsageCase {
+        command: "bc-convert --bc 0.4 --bc 0.5",
+        message: "the argument '--bc <BC>' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "lead --target-speed 5 300",
+        message: "unexpected argument '300' found",
+    },
+    UsageCase {
+        command: "zero --target-distance 300 --velocity",
+        message: "a value is required for '--velocity <VELOCITY>' but none was supplied",
+    },
+];
+
+/// Every option each browser-terminal command takes with a value (space-separated), under the
+/// CLI's words for the command. Given last with no value, both surfaces refuse it in the words
+/// `terminal_commands::usage::value_required` gives (the CLI's: `a value is required for
+/// '--velocity <VELOCITY>' but none was supplied`), never dropping it. The browser terminal's
+/// refusals of `--profile`, `--zero-set` and `reticle hold --range` say why it has no such
+/// option and are not listed.
+pub const VALUE_OPTIONS: &[(&str, &str)] = &[
+    (
+        "trajectory",
+        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-ref --wind-segment --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
+    ),
+    (
+        "zero",
+        "--altitude --bc --bc-reference --cd-scale --density-altitude --diameter --drag-model --elevation-cf --from-angle --humidity --mass --pressure --pressure-type --sight-height --target-distance --temperature --velocity -b -d -m -v",
+    ),
+    (
+        "monte-carlo",
+        "--angle --angle-std --bc --bc-reference --bc-std --cd-scale --diameter --humidity --mass --num-sims --output --target-size --velocity --velocity-std --wez-end --wez-start --wez-step --wind-call-error --wind-dir-std --wind-direction-std --wind-std -a -b -d -m -n -o -v",
+    ),
+    (
+        "true-velocity",
+        "--altitude --bc --chrono-distance --chrono-velocity --diameter --drag-model --drop-unit --elevation-cf --humidity --mass --measured-drop --observed --output --pressure --pressure-type --range --sight-height --temperature --zero-distance -b -d -m -o",
+    ),
+    (
+        "true-wind",
+        "--altitude --bc --called-wind --diameter --drag-model --humidity --latitude --mass --miss --output --pressure --pressure-type --shot-direction --sight-height --temperature --twist-rate --velocity --zero-distance -b -d -m -o -v",
+    ),
+    (
+        "bc-convert",
+        "--bc --bc-segment --mach --output --source-model --speed-of-sound --target-model --velocity -b -o",
+    ),
+    (
+        "estimate-bc",
+        "--altitude --data --diameter --drag-model --humidity --mass --pressure --pressure-type --sight-height --temperature --velocity --velocity-data --zero-range -d -m -v",
+    ),
+    (
+        "lead",
+        "--adjustment-unit --altitude --bc --diameter --drag-model --humidity --mass --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sight-height --target-angle --target-speed --temperature --velocity --wind-direction --wind-speed --windage-cf --windage-click-value -b -d -m -o -v",
+    ),
+    (
+        "powder",
+        "--mass --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --sweep --temperature --velocity -m -o -v",
+    ),
+    (
+        "recoil",
+        "--bullet-weight --charge-weight --firearm-type --firearm-weight --gas-velocity --gas-velocity-factor --output --velocity -b -c -f -o -v",
+    ),
+    (
+        "drag-curve",
+        "--drag-model --output -o",
+    ),
+    (
+        "power-factor",
+        "--organization --output --velocity --weight -o -v -w",
+    ),
+    (
+        "come-ups",
+        "--adjustment-unit --altitude --bc --diameter --drag-model --elevation-cf --elevation-click-value --end --humidity --mass --output --pressure --pressure-type --sight-height --sight-offset --start --step --temperature --velocity --wind-direction --wind-speed --windage-click-value --zero-distance --zero-poi-right --zero-poi-up -b -d -m -o -v",
+    ),
+    (
+        "range-table",
+        "--adjustment-unit --altitude --bc --diameter --drag-model --elevation-cf --elevation-click-value --end --humidity --mass --output --pressure --pressure-type --sight-height --sight-offset --start --step --temperature --velocity --wind-direction --wind-speed --windage-cf --windage-click-value --windage-unit --zero-distance --zero-poi-right --zero-poi-up -b -d -m -o -v",
+    ),
+    (
+        "stability",
+        "--altitude --diameter --length --mass --output --pressure --pressure-type --temperature --twist-rate --velocity -d -l -m -o -t -v",
+    ),
+    (
+        "reticle generate mil-grid",
+        "--extent --focal-plane --name --output --reference-mag --spacing -o",
+    ),
+    (
+        "reticle hold",
+        "--drop-mil --mag --output --reticle-json --wind-mil -o",
+    ),
+    (
+        "reticle generate tree",
+        "--rows --row-spacing --spread-step",
+    ),
+    (
+        "reticle generate bdc",
+        "--drop",
+    ),
+    (
+        "compare",
+        "--adjustment-unit --altitude --elevation-cf --elevation-click-value --end --humidity --load --output --pressure --pressure-type --sight-height --sight-offset --start --step --temperature --wind-direction --wind-speed --windage-cf --windage-click-value --windage-unit --zero-distance --zero-poi-right --zero-poi-up -o",
+    ),
+];

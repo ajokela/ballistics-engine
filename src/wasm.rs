@@ -396,8 +396,8 @@ fn split_flag_values<'a>(args: &[&'a str]) -> Vec<&'a str> {
     feature = "wasm-compare",
     feature = "wasm-stability"
 ))]
-fn number(args: &[&str], i: usize) -> Result<f64, JsValue> {
-    parse_f64_arg(require_value(args, i)?, args[i])
+fn number(command: &str, args: &[&str], i: usize) -> Result<f64, JsValue> {
+    parse_f64_arg(require_value(command, args, i)?, args[i])
 }
 
 /// [`number`] held to the native flag's own bounds (its clap `f64_range`), refused in that
@@ -407,8 +407,14 @@ fn number(args: &[&str], i: usize) -> Result<f64, JsValue> {
     feature = "wasm-range-table",
     feature = "wasm-compare"
 ))]
-fn bounded_number(args: &[&str], i: usize, min: f64, max: f64) -> Result<f64, JsValue> {
-    let value = number(args, i)?;
+fn bounded_number(
+    command: &str,
+    args: &[&str],
+    i: usize,
+    min: f64,
+    max: f64,
+) -> Result<f64, JsValue> {
+    let value = number(command, args, i)?;
     if !value.is_finite() || value < min || value > max {
         return Err(JsValue::from_str(&format!(
             "Invalid value '{}' for {}: {value} is not in range {min:.6}..={max:.6}",
@@ -421,8 +427,8 @@ fn bounded_number(args: &[&str], i: usize, min: f64, max: f64) -> Result<f64, Js
 
 /// The `--drag-model` typed after `args[i]`.
 #[cfg(any(feature = "wasm-come-ups", feature = "wasm-range-table"))]
-fn drag_model_value(args: &[&str], i: usize) -> Result<DragModel, JsValue> {
-    let value = require_value(args, i)?;
+fn drag_model_value(command: &str, args: &[&str], i: usize) -> Result<DragModel, JsValue> {
+    let value = require_value(command, args, i)?;
     DragModel::from_str(value).ok_or_else(|| {
         JsValue::from_str(&format!(
             "'{value}' is not a recognized drag model (g1, g2, g5, g6, g7, g8, gi, gs, ra4)"
@@ -437,11 +443,12 @@ fn drag_model_value(args: &[&str], i: usize) -> Result<DragModel, JsValue> {
     feature = "wasm-compare"
 ))]
 fn adjustment_unit_value(
+    command: &str,
     args: &[&str],
     i: usize,
 ) -> Result<crate::adjustment::AdjustmentUnit, JsValue> {
     use crate::adjustment::AdjustmentUnit;
-    let value = require_value(args, i)?;
+    let value = require_value(command, args, i)?;
     match value.to_ascii_lowercase().as_str() {
         "mil" => Ok(AdjustmentUnit::Mil),
         "moa" => Ok(AdjustmentUnit::Moa),
@@ -462,8 +469,8 @@ fn adjustment_unit_value(
     feature = "wasm-range-table",
     feature = "wasm-compare"
 ))]
-fn wind_direction_value(args: &[&str], i: usize) -> Result<f64, JsValue> {
-    let value = require_value(args, i)?;
+fn wind_direction_value(command: &str, args: &[&str], i: usize) -> Result<f64, JsValue> {
+    let value = require_value(command, args, i)?;
     crate::wind::parse_wind_direction_standalone(value)
         .map(|parsed| parsed.degrees)
         .map_err(|e| JsValue::from_str(&format!("Invalid value '{value}' for {}: {e}", args[i])))
@@ -478,7 +485,7 @@ fn wind_direction_value(args: &[&str], i: usize) -> Result<f64, JsValue> {
     feature = "wasm-stability"
 ))]
 fn command_format_value(args: &[&str], i: usize, command: &str) -> Result<CommandFormat, JsValue> {
-    let value = require_value(args, i)?;
+    let value = require_value(command, args, i)?;
     CommandFormat::parse(&value.to_ascii_lowercase()).ok_or_else(|| {
         JsValue::from_str(&format!(
             "Invalid output format '{value}' for {command} (expected table, json, or csv)"
@@ -486,15 +493,11 @@ fn command_format_value(args: &[&str], i: usize, command: &str) -> Result<Comman
     })
 }
 
-/// A flag (or word) `command` does not take.
-#[cfg(any(
-    feature = "wasm-come-ups",
-    feature = "wasm-range-table",
-    feature = "wasm-compare",
-    feature = "wasm-stability"
-))]
-fn unknown_argument(command: &str, argument: &str) -> JsValue {
-    JsValue::from_str(&format!("Unknown {command} argument '{argument}'"))
+/// A flag (or word) the command does not take, refused in the CLI's words.
+fn unexpected_argument(argument: &str) -> JsValue {
+    JsValue::from_str(&crate::terminal_commands::usage::unexpected_argument(
+        argument,
+    ))
 }
 
 /// A flag the command cannot run without. Where the CLI adds "(or use --profile)", this
@@ -786,13 +789,6 @@ impl UnitSystem {
             UnitSystem::Metric => crate::cli_api::UnitSystem::Metric,
         }
     }
-
-    fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "metric" => UnitSystem::Metric,
-            _ => UnitSystem::Imperial,
-        }
-    }
 }
 
 // Output format
@@ -801,16 +797,6 @@ enum OutputFormat {
     Table,
     Json,
     Csv,
-}
-
-impl OutputFormat {
-    fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "json" => OutputFormat::Json,
-            "csv" => OutputFormat::Csv,
-            _ => OutputFormat::Table,
-        }
-    }
 }
 
 /// SMOA (a.k.a. IPHY) per MIL — the crate's locked MBA-724 dial-constant ratio
@@ -953,14 +939,12 @@ fn engine_units(units: UnitSystem) -> crate::cli_api::UnitSystem {
 /// required" failure; the hand-rolled parsers previously skipped such a dangling
 /// flag silently, which corrupted fits (a dangling `--observed` silently fell
 /// back to single-observation truing — MBA-1343 review).
-fn require_value<'a>(args: &[&'a str], i: usize) -> Result<&'a str, JsValue> {
-    if i + 1 < args.len() {
-        Ok(args[i + 1])
-    } else {
-        Err(JsValue::from_str(&format!(
-            "Error: a value is required for '{}'",
-            args[i]
-        )))
+fn require_value<'a>(command: &str, args: &[&'a str], i: usize) -> Result<&'a str, JsValue> {
+    match args.get(i + 1) {
+        Some(value) if !value.starts_with("--") => Ok(value),
+        _ => Err(JsValue::from_str(
+            &crate::terminal_commands::usage::value_required(command, args[i]),
+        )),
     }
 }
 
@@ -1740,13 +1724,20 @@ impl WasmBallistics {
             return Ok(self.show_help());
         }
 
-        // Parse global unit system first
+        // Parse global unit system first. Like the CLI's, it takes exactly `metric` or
+        // `imperial`, and refuses a missing or other value rather than reading it as imperial.
         let mut units = UnitSystem::Imperial;
         for i in 0..args.len() {
             if args[i] == "--units" || args[i] == "-u" {
-                if i + 1 < args.len() {
-                    units = UnitSystem::from_str(args[i + 1]);
-                }
+                units = match require_value("", args, i)? {
+                    "metric" => UnitSystem::Metric,
+                    "imperial" => UnitSystem::Imperial,
+                    other => {
+                        return Err(JsValue::from_str(
+                            &crate::terminal_commands::usage::invalid_value("", args[i], other),
+                        ))
+                    }
+                };
                 break;
             }
         }
@@ -1759,7 +1750,7 @@ impl WasmBallistics {
         let mut i = 0;
         while i < args.len() {
             if args[i] == "--units" || args[i] == "-u" {
-                i += 2; // skip the flag and its value (a dangling flag skips harmlessly)
+                i += 2; // skip the flag and its value
             } else {
                 stripped.push(args[i]);
                 i += 1;
@@ -2025,204 +2016,202 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-a" | "--angle" => {
-                    if i + 1 < args.len() {
-                        angle = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid angle"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    angle = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid angle"))?;
+                    i += 1;
                 }
                 "-b" | "--bc" => {
-                    if i + 1 < args.len() {
-                        bc = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    bc = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
+                    i += 1;
                 }
                 "--bc-reference" => {
-                    if i + 1 < args.len() {
-                        bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    drag_model = args[i + 1];
+                    i += 1;
                 }
                 "--cd-scale" => {
-                    if i + 1 < args.len() {
-                        cd_scale = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    cd_scale = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
+                    );
+                    i += 1;
                 }
                 "--max-range" => {
-                    if i + 1 < args.len() {
-                        max_range = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid max range"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    max_range = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid max range"))?;
+                    i += 1;
                 }
                 "--time-step" => {
-                    if i + 1 < args.len() {
-                        time_step = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid time step"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    time_step = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid time step"))?;
+                    i += 1;
                 }
                 "--wind-speed" => {
-                    if i + 1 < args.len() {
-                        wind_speed = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind speed"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    wind_speed = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid wind speed"))?;
+                    i += 1;
                 }
                 "--wind-direction" => {
-                    if i + 1 < args.len() {
-                        // MBA-1367: the shared helper accepts degrees (unchanged) plus
-                        // the marked clock forms (3oc, 10h30, 10:30).
-                        let parsed = crate::wind::parse_wind_direction_standalone(args[i + 1])
-                            .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
-                        wind_direction = parsed.degrees;
-                        wind_direction_was_clock = parsed.was_clock;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    // MBA-1367: the shared helper accepts degrees (unchanged) plus
+                    // the marked clock forms (3oc, 10h30, 10:30).
+                    let parsed = crate::wind::parse_wind_direction_standalone(args[i + 1])
+                        .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
+                    wind_direction = parsed.degrees;
+                    wind_direction_was_clock = parsed.was_clock;
+                    i += 1;
                 }
                 "--wind-ref" => {
                     // MBA-1368 (require_value pattern for new arms per the MBA-1343
                     // hardening direction — the neighboring legacy arms are raw i+1).
-                    let value = require_value(args, i)?;
+                    let value = require_value("trajectory", args, i)?;
                     wind_ref = crate::wind::WindReference::parse(value)
                         .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
                     i += 1;
                 }
                 "--wind-vertical" => {
-                    if i + 1 < args.len() {
-                        wind_vertical = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind vertical"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    wind_vertical = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid wind vertical"))?;
+                    i += 1;
                 }
                 "--wind-segment" => {
-                    if i + 1 < args.len() {
-                        wind_segment_strs.push(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    wind_segment_strs.push(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--bc-segment" => {
-                    if i + 1 < args.len() {
-                        bc_segment_strs.push(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    bc_segment_strs.push(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--dsf-point" => {
-                    if i + 1 < args.len() {
-                        dsf_point_strs.push(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    dsf_point_strs.push(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        temperature = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", temperature, units)?;
-                        temperature_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    temperature = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", temperature, units)?;
+                    temperature_supplied = true;
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?;
-                        pressure_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    pressure = check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?;
+                    pressure_supplied = true;
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = parse_pressure_type_arg(args[i + 1])?;
-                        pressure_type_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    pressure_type = parse_pressure_type_arg(args[i + 1])?;
+                    pressure_type_supplied = true;
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = humidity_value(args[i], args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    humidity = humidity_value(args[i], args[i + 1])?;
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    altitude = check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?;
+                    i += 1;
                 }
                 "--density-altitude" => {
-                    if i + 1 < args.len() {
-                        density_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--density-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid density altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    density_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--density-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid density altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        output_format = OutputFormat::from_str(args[i + 1]);
-                        i += 1;
-                    }
+                    let value = require_value("trajectory", args, i)?;
+                    // Refused, never read as a table: the PDF dope card is a file the CLI
+                    // writes (`--output-file`), and any other word is not a format.
+                    output_format = match value.to_ascii_lowercase().as_str() {
+                        "table" => OutputFormat::Table,
+                        "json" => OutputFormat::Json,
+                        "csv" => OutputFormat::Csv,
+                        "pdf" => {
+                            return Err(JsValue::from_str(
+                                "-o pdf writes the dope card to a file (--output-file), which \
+                                 the browser terminal cannot do; use -o table, -o json, or -o csv",
+                            ))
+                        }
+                        _ => {
+                            return Err(JsValue::from_str(
+                                &crate::terminal_commands::usage::invalid_value(
+                                    "trajectory",
+                                    args[i],
+                                    value,
+                                ),
+                            ))
+                        }
+                    };
+                    i += 1;
                 }
                 "--plot" => {
                     // clap parity (num_args 0..=1, default_missing_value "braille"):
@@ -2248,41 +2237,37 @@ impl WasmBallistics {
                 "--full" => full = true,
                 "--csv-summary" => csv_summary = true,
                 "--with-drag-coefficient" => with_drag_coefficient = true,
-                "--auto-zero" | "-z" => {
-                    if i + 1 < args.len() {
-                        auto_zero = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero distance"))?,
-                        );
-                        i += 1;
-                    }
+                "--auto-zero" => {
+                    require_value("trajectory", args, i)?;
+                    auto_zero = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero distance"))?,
+                    );
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    sight_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sight height"))?;
+                    i += 1;
                 }
                 // MBA-1339: --bore-height is the native CLI's name for this same parameter,
                 // now on identical inches/mm units — accept both names on both surfaces.
                 "--muzzle-height" | "--bore-height" => {
-                    if i + 1 < args.len() {
-                        muzzle_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid muzzle height"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    muzzle_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid muzzle height"))?;
+                    i += 1;
                 }
                 "--target-height" => {
-                    if i + 1 < args.len() {
-                        target_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target height"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    target_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target height"))?;
+                    i += 1;
                 }
                 "--enable-magnus" => enable_magnus = true,
                 "--enable-coriolis" => enable_coriolis = true,
@@ -2292,12 +2277,11 @@ impl WasmBallistics {
                 "--enable-wind-shear" => enable_wind_shear = true,
                 "--sample-trajectory" => sample_trajectory = true,
                 "--sample-interval" => {
-                    if i + 1 < args.len() {
-                        sample_interval = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sample interval"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    sample_interval = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sample interval"))?;
+                    i += 1;
                 }
                 "--enable-pitch-damping" => enable_pitch_damping = true,
                 "--enable-precession" => enable_precession = true,
@@ -2306,199 +2290,181 @@ impl WasmBallistics {
                 "--ignore-ground-impact" => ignore_ground_impact = true,
                 "--print-bc-segments" => print_bc_segments = true,
                 "--target-speed" => {
-                    if i + 1 < args.len() {
-                        target_speed = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target speed"))?;
-                        // Same bound the native flags enforce via f64_range(0.0, 300.0)
-                        // (review fix M1) — reject, never silently clamp.
-                        if !(0.0..=300.0).contains(&target_speed) {
-                            return Err(JsValue::from_str(&format!(
-                                "--target-speed must be between 0 and 300 (mph/m/s), got {}",
-                                target_speed
-                            )));
-                        }
-                        i += 1;
+                    require_value("trajectory", args, i)?;
+                    target_speed = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target speed"))?;
+                    // Same bound the native flags enforce via f64_range(0.0, 300.0)
+                    // (review fix M1) — reject, never silently clamp.
+                    if !(0.0..=300.0).contains(&target_speed) {
+                        return Err(JsValue::from_str(&format!(
+                            "--target-speed must be between 0 and 300 (mph/m/s), got {}",
+                            target_speed
+                        )));
                     }
+                    i += 1;
                 }
                 "--adjustment-unit" => {
-                    if i + 1 < args.len() {
-                        adjustment_unit = args[i + 1];
-                        adjustment_unit_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    adjustment_unit = args[i + 1];
+                    adjustment_unit_supplied = true;
+                    i += 1;
                 }
                 "--elevation-click-value" => {
-                    if i + 1 < args.len() {
-                        elevation_click_value = Some(args[i + 1]);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    elevation_click_value = Some(args[i + 1]);
+                    i += 1;
                 }
                 "--windage-click-value" => {
-                    if i + 1 < args.len() {
-                        windage_click_value = Some(args[i + 1]);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    windage_click_value = Some(args[i + 1]);
+                    i += 1;
                 }
                 "--twist-rate" => {
-                    if i + 1 < args.len() {
-                        twist_rate = Some(twist_rate_value(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    twist_rate = Some(twist_rate_value(args[i + 1])?);
+                    i += 1;
                 }
-                "--twist-right" => {
-                    if i + 1 < args.len() {
-                        twist_right = args[i + 1]
+                // Like the CLI's, the value is optional: a bare `--twist-right` is right-hand.
+                "--twist-right" => match args.get(i + 1) {
+                    Some(value) if !value.starts_with('-') => {
+                        twist_right = value
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid twist direction"))?;
                         i += 1;
                     }
-                }
+                    _ => twist_right = true,
+                },
                 "--latitude" => {
-                    if i + 1 < args.len() {
-                        latitude = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid latitude"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    latitude = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid latitude"))?,
+                    );
+                    i += 1;
                 }
                 "--shot-direction" => {
-                    if i + 1 < args.len() {
-                        shot_direction = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid shot-direction"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    shot_direction = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid shot-direction"))?,
+                    );
+                    i += 1;
                 }
                 "--shooting-angle" => {
-                    if i + 1 < args.len() {
-                        shooting_angle = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid shooting angle"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    shooting_angle = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid shooting angle"))?;
+                    i += 1;
                 }
                 "--cant" | "--cant-angle" => {
-                    if i + 1 < args.len() {
-                        cant_angle_deg = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid cant angle"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    cant_angle_deg = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid cant angle"))?;
+                    i += 1;
                 }
                 "--powder-temp-sensitivity" => {
-                    if i + 1 < args.len() {
-                        powder_temp_sensitivity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    powder_temp_sensitivity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
+                    i += 1;
                 }
                 "--powder-temp" => {
-                    if i + 1 < args.len() {
-                        powder_temp = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
-                        powder_temp_provided = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    powder_temp = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
+                    powder_temp_provided = true;
+                    i += 1;
                 }
                 "--powder-temp-curve" => {
-                    if i + 1 < args.len() {
-                        powder_temp_curve_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    powder_temp_curve_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--zero-velocity" => {
-                    if i + 1 < args.len() {
-                        zero_velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero velocity"))?,
+                    );
+                    i += 1;
                 }
                 "--zero-temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid zero temperature"))?;
-                        check_temperature_flag_js("--zero-temperature", value, units)?;
-                        zero_temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid zero temperature"))?;
+                    check_temperature_flag_js("--zero-temperature", value, units)?;
+                    zero_temperature = Some(value);
+                    i += 1;
                 }
                 "--zero-pressure" => {
-                    if i + 1 < args.len() {
-                        zero_pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--zero-pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--zero-pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--zero-pressure-type" => {
-                    if i + 1 < args.len() {
-                        zero_pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--zero-humidity" => {
-                    if i + 1 < args.len() {
-                        zero_humidity = Some(humidity_value(args[i], args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_humidity = Some(humidity_value(args[i], args[i + 1])?);
+                    i += 1;
                 }
                 "--zero-density-altitude" => {
-                    if i + 1 < args.len() {
-                        zero_density_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--zero-density-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero-density-altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_density_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--zero-density-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero-density-altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--zero-altitude" => {
-                    if i + 1 < args.len() {
-                        zero_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--zero-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--zero-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--zero-powder-temp" => {
-                    if i + 1 < args.len() {
-                        zero_powder_temp = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero powder temp"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_powder_temp = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero powder temp"))?,
+                    );
+                    i += 1;
                 }
                 // MBA-1359: new arms follow the require_value hardening contract (MBA-1343)
                 // — a dangling flag is an error, never a silent skip.
                 "--zero-poi-up" => {
                     zero_poi_up = Some(
-                        require_value(args, i)?
+                        require_value("trajectory", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid zero POI up offset"))?,
                     );
@@ -2506,7 +2472,7 @@ impl WasmBallistics {
                 }
                 "--zero-poi-right" => {
                     zero_poi_right = Some(
-                        require_value(args, i)?
+                        require_value("trajectory", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid zero POI right offset"))?,
                     );
@@ -2514,7 +2480,7 @@ impl WasmBallistics {
                 }
                 "--sight-offset" => {
                     sight_offset = Some(
-                        require_value(args, i)?
+                        require_value("trajectory", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid sight offset"))?,
                     );
@@ -2522,7 +2488,7 @@ impl WasmBallistics {
                 }
                 // MBA-1403: sampled-drop reference toggle (los | target).
                 "--drops-reference" => {
-                    drops_reference_target = match require_value(args, i)? {
+                    drops_reference_target = match require_value("trajectory", args, i)? {
                         "los" => false,
                         "target" => true,
                         other => {
@@ -2537,7 +2503,7 @@ impl WasmBallistics {
                 // MBA-1358: scope tracking correction factors, same accepted band as the
                 // native CLI (strictly between 0.5 and 1.5, shared bound).
                 "--elevation-cf" => {
-                    elevation_cf = require_value(args, i)?
+                    elevation_cf = require_value("trajectory", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid elevation CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(elevation_cf) {
@@ -2549,7 +2515,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--windage-cf" => {
-                    windage_cf = require_value(args, i)?
+                    windage_cf = require_value("trajectory", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid windage CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(windage_cf) {
@@ -2566,14 +2532,9 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -3807,92 +3768,82 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-b" | "--bc" => {
-                    if i + 1 < args.len() {
-                        bc = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    bc = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
+                    i += 1;
                 }
                 "--bc-reference" => {
-                    if i + 1 < args.len() {
-                        bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--target-distance" => {
-                    if i + 1 < args.len() {
-                        target_distance = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target distance"))?;
-                        target_distance_explicit = true;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    target_distance = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target distance"))?;
+                    target_distance_explicit = true;
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    sight_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sight height"))?;
+                    i += 1;
                 }
                 // MBA-1402: inverse mode — a stored bore angle in DEGREES, in place of
                 // --target-distance.
                 "--from-angle" => {
-                    if i + 1 < args.len() {
-                        from_angle = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid from-angle"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    from_angle = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid from-angle"))?,
+                    );
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    drag_model = args[i + 1];
+                    i += 1;
                 }
                 "--cd-scale" => {
-                    if i + 1 < args.len() {
-                        cd_scale = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    cd_scale = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
+                    );
+                    i += 1;
                 }
                 // MBA-1358: elevation tracking CF for the dial-unit banner values (new
                 // arm — require_value hardening per MBA-1343, unlike the legacy arms).
                 "--elevation-cf" => {
-                    elevation_cf = require_value(args, i)?
+                    elevation_cf = require_value("zero", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid elevation CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(elevation_cf) {
@@ -3910,74 +3861,63 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", value, units)?;
-                        temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", value, units)?;
+                    temperature = Some(value);
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = Some(humidity_value(args[i], args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    humidity = Some(humidity_value(args[i], args[i + 1])?);
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--density-altitude" => {
-                    if i + 1 < args.len() {
-                        density_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--density-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid density-altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    density_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--density-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid density-altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -4381,203 +4321,181 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-b" | "--bc" => {
-                    if i + 1 < args.len() {
-                        bc = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    bc = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    drag_model = args[i + 1];
+                    i += 1;
                 }
                 "--cd-scale" => {
-                    if i + 1 < args.len() {
-                        cd_scale = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    cd_scale = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
+                    );
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    sight_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sight height"))?;
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", value, units)?;
-                        temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", value, units)?;
+                    temperature = Some(value);
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = Some(humidity_value(args[i], args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    humidity = Some(humidity_value(args[i], args[i + 1])?);
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--wind-speed" => {
-                    if i + 1 < args.len() {
-                        wind_speed = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid wind speed"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    wind_speed = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid wind speed"))?,
+                    );
+                    i += 1;
                 }
                 "--wind-direction" => {
-                    if i + 1 < args.len() {
-                        // MBA-1367: shared degrees+clock helper (same as trajectory's).
-                        wind_direction = Some(
-                            crate::wind::parse_wind_direction_standalone(args[i + 1])
-                                .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?
-                                .degrees,
-                        );
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    // MBA-1367: shared degrees+clock helper (same as trajectory's).
+                    wind_direction = Some(
+                        crate::wind::parse_wind_direction_standalone(args[i + 1])
+                            .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?
+                            .degrees,
+                    );
+                    i += 1;
                 }
                 "--target-speed" => {
-                    if i + 1 < args.len() {
-                        let speed: f64 = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target speed"))?;
-                        // Same bound native lead enforces via f64_range(0.0, 300.0)
-                        // (review fix M1) — reject, never silently clamp.
-                        if !(0.0..=300.0).contains(&speed) {
-                            return Err(JsValue::from_str(&format!(
-                                "--target-speed must be between 0 and 300 (mph/m/s), got {}",
-                                speed
-                            )));
-                        }
-                        target_speed = Some(speed);
-                        i += 1;
+                    require_value("lead", args, i)?;
+                    let speed: f64 = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target speed"))?;
+                    // Same bound native lead enforces via f64_range(0.0, 300.0)
+                    // (review fix M1) — reject, never silently clamp.
+                    if !(0.0..=300.0).contains(&speed) {
+                        return Err(JsValue::from_str(&format!(
+                            "--target-speed must be between 0 and 300 (mph/m/s), got {}",
+                            speed
+                        )));
                     }
+                    target_speed = Some(speed);
+                    i += 1;
                 }
                 "--target-angle" => {
-                    if i + 1 < args.len() {
-                        target_angle = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target angle"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    target_angle = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target angle"))?;
+                    i += 1;
                 }
                 "--range" => {
-                    if i + 1 < args.len() {
-                        range = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid range"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    range = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid range"))?;
+                    i += 1;
                 }
                 "--use-powder-sensitivity" => use_powder_sensitivity = true,
                 "--powder-temp-sensitivity" => {
-                    if i + 1 < args.len() {
-                        powder_temp_sensitivity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    powder_temp_sensitivity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
+                    i += 1;
                 }
                 "--powder-temp" => {
-                    if i + 1 < args.len() {
-                        powder_temp = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
-                        powder_temp_provided = true;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    powder_temp = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
+                    powder_temp_provided = true;
+                    i += 1;
                 }
                 "--powder-temp-curve" => {
-                    if i + 1 < args.len() {
-                        powder_temp_curve_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    powder_temp_curve_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--adjustment-unit" => {
-                    if i + 1 < args.len() {
-                        adjustment_unit = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    adjustment_unit = args[i + 1];
+                    i += 1;
                 }
                 "--windage-click-value" => {
-                    if i + 1 < args.len() {
-                        windage_click_value = Some(args[i + 1]);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    windage_click_value = Some(args[i + 1]);
+                    i += 1;
                 }
                 // MBA-1358: new arm — require_value hardening per MBA-1343, unlike the
                 // legacy raw-i+1 arms around it. Same accepted band as native.
                 "--windage-cf" => {
-                    windage_cf = require_value(args, i)?
+                    windage_cf = require_value("lead", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid windage CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(windage_cf) {
@@ -4589,10 +4507,9 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        lead_output = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    lead_output = args[i + 1];
+                    i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
                 // pre-scans it to set the unit system before dispatch. Skip it here so
@@ -4600,14 +4517,9 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -4956,107 +4868,108 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-v" | "--velocity" => {
-                    velocity = require_value(args, i)?
+                    velocity = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid velocity"))?;
                     i += 1;
                 }
                 "-a" | "--angle" => {
-                    angle = require_value(args, i)?
+                    angle = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid angle"))?;
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value(args, i)?
+                    bc = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid BC"))?;
                     i += 1;
                 }
                 "--bc-reference" => {
-                    bc_reference_standard = parse_bc_reference_arg(require_value(args, i)?)?;
+                    bc_reference_standard =
+                        parse_bc_reference_arg(require_value("monte-carlo", args, i)?)?;
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = require_value(args, i)?
+                    mass = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid mass"))?;
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = require_value(args, i)?
+                    diameter = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid diameter"))?;
                     i += 1;
                 }
                 "-n" | "--num-sims" => {
-                    num_sims = require_value(args, i)?
+                    num_sims = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid number of simulations"))?;
                     i += 1;
                 }
                 "--velocity-std" => {
                     velocity_std = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid velocity std"))?,
                     );
                     i += 1;
                 }
                 "--angle-std" => {
-                    angle_std = require_value(args, i)?
+                    angle_std = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid angle std"))?;
                     i += 1;
                 }
                 "--bc-std" => {
-                    bc_std = require_value(args, i)?
+                    bc_std = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid BC std"))?;
                     i += 1;
                 }
                 // --wind-std is the native CLI's name for this flag; accept both so a
                 // native command line pastes into the terminal unchanged.
-                "--wind-speed-std" | "--wind-std" => {
+                "--wind-std" => {
                     wind_speed_std = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid wind speed std"))?,
                     );
                     i += 1;
                 }
                 "--wind-direction-std" | "--wind-dir-std" => {
-                    wind_direction_std = require_value(args, i)?
+                    wind_direction_std = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid wind direction std"))?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value(args, i)?;
+                    drag_model = require_value("monte-carlo", args, i)?;
                     i += 1;
                 }
                 "--cd-scale" => {
                     cd_scale = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
                     );
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value(args, i)?)?;
+                    humidity = humidity_value(args[i], require_value("monte-carlo", args, i)?)?;
                     i += 1;
                 }
                 "--wez" => {
                     wez = true;
                 }
                 "--target-size" => {
-                    target_size = Some(require_value(args, i)?.to_string());
+                    target_size = Some(require_value("monte-carlo", args, i)?.to_string());
                     i += 1;
                 }
                 "--wind-call-error" => {
                     wind_call_error = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid wind call error"))?,
                     );
@@ -5064,7 +4977,7 @@ impl WasmBallistics {
                 }
                 "--wez-start" => {
                     wez_start = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid wez start range"))?,
                     );
@@ -5072,7 +4985,7 @@ impl WasmBallistics {
                 }
                 "--wez-end" => {
                     wez_end = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid wez end range"))?,
                     );
@@ -5080,14 +4993,14 @@ impl WasmBallistics {
                 }
                 "--wez-step" => {
                     wez_step = Some(
-                        require_value(args, i)?
+                        require_value("monte-carlo", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid wez step"))?,
                     );
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    output = require_value(args, i)?;
+                    output = require_value("monte-carlo", args, i)?;
                     i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
@@ -5096,21 +5009,9 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                // Bare non-flag tokens are equally errors (native clap: "unexpected
-                // argument"): silently ignoring them made e.g. a mistyped flag value
-                // look like a successful run (MBA-1343 review).
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error: unexpected argument '{other}'"
-                    )));
-                }
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -5648,7 +5549,7 @@ impl WasmBallistics {
             match args[i] {
                 "--measured-drop" => {
                     measured_drop = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid measured drop"))?,
                     );
@@ -5656,24 +5557,24 @@ impl WasmBallistics {
                 }
                 "--range" => {
                     range = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid range"))?,
                     );
                     i += 1;
                 }
                 "--observed" => {
-                    observed.push(require_value(args, i)?.to_string());
+                    observed.push(require_value("true-velocity", args, i)?.to_string());
                     i += 1;
                 }
                 "--drop-unit" => {
-                    drop_unit = DropUnit::parse(require_value(args, i)?)
+                    drop_unit = DropUnit::parse(require_value("true-velocity", args, i)?)
                         .map_err(|e| JsValue::from_str(&e))?;
                     i += 1;
                 }
                 // MBA-1358: same accepted band as the native CLI (shared bound).
                 "--elevation-cf" => {
-                    elevation_cf = require_value(args, i)?
+                    elevation_cf = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid elevation CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(elevation_cf) {
@@ -5685,30 +5586,30 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value(args, i)?
+                    bc = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid BC"))?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value(args, i)?;
+                    drag_model = require_value("true-velocity", args, i)?;
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = require_value(args, i)?
+                    mass = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid mass"))?;
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = require_value(args, i)?
+                    diameter = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid diameter"))?;
                     i += 1;
                 }
                 "--chrono-velocity" => {
                     chrono_velocity = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid chrono velocity"))?,
                     );
@@ -5716,21 +5617,21 @@ impl WasmBallistics {
                 }
                 "--chrono-distance" => {
                     chrono_distance = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid chrono distance"))?,
                     );
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = require_value(args, i)?
+                    zero_distance = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid zero distance"))?;
                     i += 1;
                 }
                 "--sight-height" => {
                     sight_height = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid sight height"))?,
                     );
@@ -5738,7 +5639,7 @@ impl WasmBallistics {
                 }
                 "--temperature" => {
                     temperature = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid temperature"))?,
                     );
@@ -5748,7 +5649,7 @@ impl WasmBallistics {
                     pressure = Some(check_station_flag_js(
                         StationQuantity::Pressure,
                         "--pressure",
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid pressure"))?,
                         units,
@@ -5756,20 +5657,24 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value(args, i)?)?;
+                    humidity = humidity_value(args[i], require_value("true-velocity", args, i)?)?;
                     i += 1;
                 }
                 "--pressure-type" => {
                     // This parser is hardened (MBA-1343): every value flag goes through
                     // require_value so a dangling flag errors instead of silently skipping.
-                    pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "true-velocity",
+                        args,
+                        i,
+                    )?)?);
                     i += 1;
                 }
                 "--altitude" => {
                     altitude = check_station_flag_js(
                         StationQuantity::Altitude,
                         "--altitude",
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid altitude"))?,
                         units,
@@ -5777,7 +5682,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    output = require_value(args, i)?;
+                    output = require_value("true-velocity", args, i)?;
                     i += 1;
                 }
                 // Native's --offline forces the local calculation; the WASM terminal is
@@ -5789,18 +5694,9 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them (this
-                // includes the native online/BC5D flags this surface does not support).
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                // Bare non-flag tokens are equally errors (native clap: "unexpected
-                // argument").
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error: unexpected argument '{other}'"
-                    )));
-                }
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -6140,39 +6036,39 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "--miss" => {
-                    miss.push(require_value(args, i)?.to_string());
+                    miss.push(require_value("true-wind", args, i)?.to_string());
                     i += 1;
                 }
                 "-v" | "--velocity" => {
-                    velocity = require_value(args, i)?
+                    velocity = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid velocity"))?;
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value(args, i)?
+                    bc = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid BC"))?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value(args, i)?;
+                    drag_model = require_value("true-wind", args, i)?;
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = require_value(args, i)?
+                    mass = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid mass"))?;
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = require_value(args, i)?
+                    diameter = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid diameter"))?;
                     i += 1;
                 }
                 "--twist-rate" => {
-                    twist_rate = Some(twist_rate_value(require_value(args, i)?)?);
+                    twist_rate = Some(twist_rate_value(require_value("true-wind", args, i)?)?);
                     i += 1;
                 }
                 "--twist-right" => match args.get(i + 1) {
@@ -6186,7 +6082,7 @@ impl WasmBallistics {
                 },
                 "--latitude" => {
                     latitude = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid latitude"))?,
                     );
@@ -6194,7 +6090,7 @@ impl WasmBallistics {
                 }
                 "--shot-direction" => {
                     shot_direction = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid shot direction"))?,
                     );
@@ -6202,21 +6098,21 @@ impl WasmBallistics {
                 }
                 "--called-wind" => {
                     called_wind = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid called wind"))?,
                     );
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = require_value(args, i)?
+                    zero_distance = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid zero distance"))?;
                     i += 1;
                 }
                 "--sight-height" => {
                     sight_height = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid sight height"))?,
                     );
@@ -6224,7 +6120,7 @@ impl WasmBallistics {
                 }
                 "--temperature" => {
                     temperature = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid temperature"))?,
                     );
@@ -6234,7 +6130,7 @@ impl WasmBallistics {
                     pressure = Some(check_station_flag_js(
                         StationQuantity::Pressure,
                         "--pressure",
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid pressure"))?,
                         units,
@@ -6242,18 +6138,22 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--pressure-type" => {
-                    pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "true-wind",
+                        args,
+                        i,
+                    )?)?);
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value(args, i)?)?;
+                    humidity = humidity_value(args[i], require_value("true-wind", args, i)?)?;
                     i += 1;
                 }
                 "--altitude" => {
                     altitude = check_station_flag_js(
                         StationQuantity::Altitude,
                         "--altitude",
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid altitude"))?,
                         units,
@@ -6261,24 +6161,16 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    output = require_value(args, i)?;
+                    output = require_value("true-wind", args, i)?;
                     i += 1;
                 }
-                // Native's --offline forces the local calculation; this command is local
-                // on both surfaces, so accept it as a harmless no-op for parity.
-                "--offline" => {}
                 // --units/-u (+ its value) is consumed globally in run_command.
                 "--units" | "-u" => {
                     i += 1;
                 }
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error: unexpected argument '{other}'"
-                    )));
-                }
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -6546,116 +6438,101 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--data" => {
                     // Drop data: distance,drop pairs.
-                    if i + 1 < args.len() {
-                        data_points = parse_pairs(args[i + 1])?;
-                        i += 1;
-                    }
+                    data_points = parse_pairs(require_value("estimate-bc", args, i)?)?;
+                    i += 1;
                 }
                 "--velocity-data" => {
                     // Velocity-retention data: distance,velocity pairs.
-                    if i + 1 < args.len() {
-                        vel_points = parse_pairs(args[i + 1])?;
-                        i += 1;
-                    }
+                    vel_points = parse_pairs(require_value("estimate-bc", args, i)?)?;
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model_str = args[i + 1].to_lowercase();
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    drag_model_str = args[i + 1].to_lowercase();
+                    i += 1;
                 }
                 "--zero-range" => {
-                    if i + 1 < args.len() {
-                        zero_range = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero-range"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    zero_range = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero-range"))?,
+                    );
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid sight-height"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    sight_height = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid sight-height"))?,
+                    );
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", value, units)?;
-                        temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", value, units)?;
+                    temperature = Some(value);
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = humidity_value(args[i], args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    humidity = humidity_value(args[i], args[i + 1])?;
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    altitude = check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?;
+                    i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
                 // pre-scans it to set the unit system before dispatch. Skip it here so
@@ -6663,14 +6540,9 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -7154,8 +7026,14 @@ impl WasmBallistics {
             return Ok(self.show_help());
         }
 
-        let duplicate =
-            |flag: &str| JsValue::from_str(&format!("{flag} cannot be used multiple times"));
+        // A flag given twice is refused as the CLI refuses it, after the missing-value check
+        // each arm makes first (the CLI's order: `--bc` at the end is a missing value).
+        let duplicate = |flag: &str| {
+            JsValue::from_str(&crate::terminal_commands::usage::used_multiple_times(
+                "bc-convert",
+                flag,
+            ))
+        };
         let parse_bounded = |value: &str, flag: &str, min: f64, max: f64| -> Result<f64, JsValue> {
             let parsed = parse_f64_arg(value, flag)?;
             if !parsed.is_finite() || parsed < min || parsed > max {
@@ -7189,39 +7067,60 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "--source-model" => {
+                    require_value("bc-convert", args, i)?;
                     if source_model.is_some() {
                         return Err(duplicate("--source-model"));
                     }
-                    source_model = Some(parse_model(require_value(args, i)?, "--source-model")?);
+                    source_model = Some(parse_model(
+                        require_value("bc-convert", args, i)?,
+                        "--source-model",
+                    )?);
                     i += 1;
                 }
                 "--target-model" => {
+                    require_value("bc-convert", args, i)?;
                     if target_model.is_some() {
                         return Err(duplicate("--target-model"));
                     }
-                    target_model = Some(parse_model(require_value(args, i)?, "--target-model")?);
+                    target_model = Some(parse_model(
+                        require_value("bc-convert", args, i)?,
+                        "--target-model",
+                    )?);
                     i += 1;
                 }
                 "-b" | "--bc" => {
+                    require_value("bc-convert", args, i)?;
                     if bc.is_some() {
                         return Err(duplicate("--bc"));
                     }
-                    bc = Some(parse_bounded(require_value(args, i)?, "--bc", 0.001, 2.0)?);
+                    bc = Some(parse_bounded(
+                        require_value("bc-convert", args, i)?,
+                        "--bc",
+                        0.001,
+                        2.0,
+                    )?);
                     i += 1;
                 }
                 "--mach" => {
+                    require_value("bc-convert", args, i)?;
                     if mach.is_some() {
                         return Err(duplicate("--mach"));
                     }
-                    mach = Some(parse_bounded(require_value(args, i)?, "--mach", 0.0, 5.0)?);
+                    mach = Some(parse_bounded(
+                        require_value("bc-convert", args, i)?,
+                        "--mach",
+                        0.0,
+                        5.0,
+                    )?);
                     i += 1;
                 }
                 "--velocity" => {
+                    require_value("bc-convert", args, i)?;
                     if velocity.is_some() {
                         return Err(duplicate("--velocity"));
                     }
                     velocity = Some(parse_bounded(
-                        require_value(args, i)?,
+                        require_value("bc-convert", args, i)?,
                         "--velocity",
                         0.001,
                         6000.0,
@@ -7229,15 +7128,16 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--bc-segment" => {
-                    segment_values.push(require_value(args, i)?);
+                    segment_values.push(require_value("bc-convert", args, i)?);
                     i += 1;
                 }
                 "--speed-of-sound" => {
+                    require_value("bc-convert", args, i)?;
                     if speed_of_sound.is_some() {
                         return Err(duplicate("--speed-of-sound"));
                     }
                     speed_of_sound = Some(parse_bounded(
-                        require_value(args, i)?,
+                        require_value("bc-convert", args, i)?,
                         "--speed-of-sound",
                         0.001,
                         6000.0,
@@ -7245,11 +7145,15 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
+                    require_value("bc-convert", args, i)?;
                     if output_seen {
                         return Err(duplicate("--output"));
                     }
                     output_seen = true;
-                    output = match require_value(args, i)?.to_ascii_lowercase().as_str() {
+                    output = match require_value("bc-convert", args, i)?
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
                         "table" => BcConversionFormat::Table,
                         "json" => BcConversionFormat::Json,
                         "csv" => BcConversionFormat::Csv,
@@ -7266,11 +7170,7 @@ impl WasmBallistics {
                     };
                     i += 1;
                 }
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "unexpected bc-convert argument '{other}'"
-                    )));
-                }
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -7398,9 +7298,7 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "--drag-model" => {
-                    if i + 1 >= args.len() {
-                        return Err(JsValue::from_str("--drag-model requires a value"));
-                    }
+                    require_value("drag-curve", args, i)?;
                     drag_model = DragModel::from_str(args[i + 1]).ok_or_else(|| {
                         JsValue::from_str(&format!(
                             "'{}' is not a recognized drag model (g1, g2, g5, g6, g7, g8, gi, \
@@ -7411,17 +7309,10 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 >= args.len() {
-                        return Err(JsValue::from_str("--output requires a value"));
-                    }
-                    output = args[i + 1].to_lowercase();
+                    output = require_value("drag-curve", args, i)?.to_lowercase();
                     i += 1;
                 }
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Unknown drag-curve argument '{other}'"
-                    )));
-                }
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -7499,6 +7390,22 @@ impl WasmBallistics {
                     ));
                 };
                 let layout_args = &rest[1..];
+                // The CLI's layouts are subcommands, each with its own flags: a flag before
+                // the layout, an unknown layout, or one layout's flag given to another is
+                // refused in its words.
+                let layout_flags: &[&str] = match *layout {
+                    "mil-grid" => &["--spacing", "--extent"],
+                    "tree" => &["--rows", "--row-spacing", "--spread-step"],
+                    "bdc" => &["--drop"],
+                    flag if flag.starts_with('-') => return Err(unexpected_argument(flag)),
+                    other => {
+                        return Err(JsValue::from_str(
+                            &crate::terminal_commands::usage::unrecognized_subcommand(other),
+                        ))
+                    }
+                };
+                let command = format!("reticle generate {layout}");
+                let command = command.as_str();
 
                 let mut spacing = 1.0_f64;
                 let mut extent = 10.0_f64;
@@ -7513,17 +7420,34 @@ impl WasmBallistics {
 
                 let mut i = 0;
                 while i < layout_args.len() {
-                    match layout_args[i] {
+                    let flag = layout_args[i];
+                    const LAYOUT_ONLY: [&str; 6] = [
+                        "--spacing",
+                        "--extent",
+                        "--rows",
+                        "--row-spacing",
+                        "--spread-step",
+                        "--drop",
+                    ];
+                    if LAYOUT_ONLY.contains(&flag) && !layout_flags.contains(&flag) {
+                        return Err(unexpected_argument(flag));
+                    }
+                    match flag {
                         "--spacing" => {
-                            spacing = parse_f64_arg(require_value(layout_args, i)?, "--spacing")?;
+                            spacing = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--spacing",
+                            )?;
                             i += 1;
                         }
                         "--extent" => {
-                            extent = parse_f64_arg(require_value(layout_args, i)?, "--extent")?;
+                            extent =
+                                parse_f64_arg(require_value(command, layout_args, i)?, "--extent")?;
                             i += 1;
                         }
                         "--rows" => {
-                            let value = parse_f64_arg(require_value(layout_args, i)?, "--rows")?;
+                            let value =
+                                parse_f64_arg(require_value(command, layout_args, i)?, "--rows")?;
                             if !value.is_finite() || value < 1.0 || value.fract() != 0.0 {
                                 return Err(JsValue::from_str(
                                     "--rows must be a whole number of at least 1",
@@ -7533,17 +7457,21 @@ impl WasmBallistics {
                             i += 1;
                         }
                         "--row-spacing" => {
-                            row_spacing =
-                                parse_f64_arg(require_value(layout_args, i)?, "--row-spacing")?;
+                            row_spacing = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--row-spacing",
+                            )?;
                             i += 1;
                         }
                         "--spread-step" => {
-                            spread_step =
-                                parse_f64_arg(require_value(layout_args, i)?, "--spread-step")?;
+                            spread_step = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--spread-step",
+                            )?;
                             i += 1;
                         }
                         "--drop" => {
-                            let token = require_value(layout_args, i)?;
+                            let token = require_value(command, layout_args, i)?;
                             let parts: Vec<&str> = token.split(':').collect();
                             if parts.len() != 2 {
                                 return Err(JsValue::from_str(&format!(
@@ -7556,36 +7484,36 @@ impl WasmBallistics {
                             i += 1;
                         }
                         "--name" => {
-                            name = Some(require_value(layout_args, i)?.to_string());
+                            name = Some(require_value(command, layout_args, i)?.to_string());
                             i += 1;
                         }
                         "--focal-plane" => {
-                            focal_plane =
-                                match require_value(layout_args, i)?.to_lowercase().as_str() {
-                                    "ffp" => FocalPlane::First,
-                                    "sfp" => FocalPlane::Second,
-                                    other => {
-                                        return Err(JsValue::from_str(&format!(
-                                            "invalid --focal-plane '{other}' (expected ffp or sfp)"
-                                        )))
-                                    }
-                                };
+                            focal_plane = match require_value(command, layout_args, i)?
+                                .to_lowercase()
+                                .as_str()
+                            {
+                                "ffp" => FocalPlane::First,
+                                "sfp" => FocalPlane::Second,
+                                other => {
+                                    return Err(JsValue::from_str(&format!(
+                                        "invalid --focal-plane '{other}' (expected ffp or sfp)"
+                                    )))
+                                }
+                            };
                             i += 1;
                         }
                         "--reference-mag" => {
-                            reference_mag =
-                                parse_f64_arg(require_value(layout_args, i)?, "--reference-mag")?;
+                            reference_mag = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--reference-mag",
+                            )?;
                             i += 1;
                         }
                         "-o" | "--output" => {
-                            format = parse_format(require_value(layout_args, i)?)?;
+                            format = parse_format(require_value(command, layout_args, i)?)?;
                             i += 1;
                         }
-                        other => {
-                            return Err(JsValue::from_str(&format!(
-                                "Unknown reticle generate argument '{other}'"
-                            )));
-                        }
+                        other => return Err(unexpected_argument(other)),
                     }
                     i += 1;
                 }
@@ -7601,11 +7529,7 @@ impl WasmBallistics {
                         }
                         ReticleDescription::bdc_from_drops(&drops)
                     }
-                    other => {
-                        return Err(JsValue::from_str(&format!(
-                            "Unknown reticle layout '{other}' (expected mil-grid, tree, or bdc)"
-                        )))
-                    }
+                    _ => unreachable!("validated above"),
                 }
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -7631,23 +7555,30 @@ impl WasmBallistics {
                 while i < rest.len() {
                     match rest[i] {
                         "--reticle-json" => {
-                            reticle_json = Some(require_value(rest, i)?.to_string());
+                            reticle_json =
+                                Some(require_value("reticle hold", rest, i)?.to_string());
                             i += 1;
                         }
                         "--drop-mil" => {
-                            drop_mil = Some(parse_f64_arg(require_value(rest, i)?, "--drop-mil")?);
+                            drop_mil = Some(parse_f64_arg(
+                                require_value("reticle hold", rest, i)?,
+                                "--drop-mil",
+                            )?);
                             i += 1;
                         }
                         "--wind-mil" => {
-                            wind_mil = parse_f64_arg(require_value(rest, i)?, "--wind-mil")?;
+                            wind_mil = parse_f64_arg(
+                                require_value("reticle hold", rest, i)?,
+                                "--wind-mil",
+                            )?;
                             i += 1;
                         }
                         "--mag" => {
-                            mag = parse_f64_arg(require_value(rest, i)?, "--mag")?;
+                            mag = parse_f64_arg(require_value("reticle hold", rest, i)?, "--mag")?;
                             i += 1;
                         }
                         "-o" | "--output" => {
-                            format = parse_format(require_value(rest, i)?)?;
+                            format = parse_format(require_value("reticle hold", rest, i)?)?;
                             i += 1;
                         }
                         "--range" => {
@@ -7663,11 +7594,7 @@ impl WasmBallistics {
                                  inline with --reticle-json '<JSON>'",
                             ));
                         }
-                        other => {
-                            return Err(JsValue::from_str(&format!(
-                                "Unknown reticle hold argument '{other}'"
-                            )));
-                        }
+                        other => return Err(unexpected_argument(other)),
                     }
                     i += 1;
                 }
@@ -7691,9 +7618,10 @@ impl WasmBallistics {
                 Ok(format_reticle_hold(&hold, &description, mag, format))
             }
 
-            other => Err(JsValue::from_str(&format!(
-                "Unknown reticle subcommand '{other}' (expected hold or generate)"
-            ))),
+            flag if flag.starts_with('-') => Err(unexpected_argument(flag)),
+            other => Err(JsValue::from_str(
+                &crate::terminal_commands::usage::unrecognized_subcommand(other),
+            )),
         }
     }
 
@@ -8108,73 +8036,68 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid velocity"))?,
+                    );
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        temperature = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid temperature"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    temperature = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid temperature"))?,
+                    );
+                    i += 1;
                 }
                 "--powder-temp-sensitivity" => {
-                    if i + 1 < args.len() {
-                        powder_temp_sensitivity =
-                            Some(args[i + 1].parse().map_err(|_| {
-                                JsValue::from_str("Invalid powder temp sensitivity")
-                            })?);
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    powder_temp_sensitivity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?,
+                    );
+                    i += 1;
                 }
                 "--powder-temp" => {
-                    if i + 1 < args.len() {
-                        powder_temp = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid powder temperature"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    powder_temp = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid powder temperature"))?,
+                    );
+                    i += 1;
                 }
                 "--powder-temp-curve" => {
-                    if i + 1 < args.len() {
-                        powder_temp_curve_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    powder_temp_curve_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--sweep" => {
-                    if i + 1 < args.len() {
-                        sweep_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    sweep_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid mass"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    mass = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid mass"))?,
+                    );
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        out_fmt = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    out_fmt = args[i + 1];
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -8505,78 +8428,72 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-b" | "--bullet-weight" => {
-                    if i + 1 < args.len() {
-                        bullet_weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid bullet weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    bullet_weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid bullet weight"))?,
+                    );
+                    i += 1;
                 }
                 "-c" | "--charge-weight" => {
-                    if i + 1 < args.len() {
-                        charge_weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid charge weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    charge_weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid charge weight"))?,
+                    );
+                    i += 1;
                 }
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid velocity"))?,
+                    );
+                    i += 1;
                 }
                 "-f" | "--firearm-weight" => {
-                    if i + 1 < args.len() {
-                        firearm_weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid firearm weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    firearm_weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid firearm weight"))?,
+                    );
+                    i += 1;
                 }
                 "--firearm-type" => {
-                    if i + 1 < args.len() {
-                        firearm_type_str = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    firearm_type_str = args[i + 1];
+                    i += 1;
                 }
                 "--gas-velocity-factor" => {
-                    if i + 1 < args.len() {
-                        gas_velocity_factor = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid gas velocity factor"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    gas_velocity_factor = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid gas velocity factor"))?,
+                    );
+                    i += 1;
                 }
                 "--gas-velocity" => {
-                    if i + 1 < args.len() {
-                        gas_velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid gas velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    gas_velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid gas velocity"))?,
+                    );
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        out_fmt = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    out_fmt = args[i + 1];
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -8829,38 +8746,36 @@ impl WasmBallistics {
         while i < args.len() {
             match args[i] {
                 "-w" | "--weight" => {
-                    if i + 1 < args.len() {
-                        weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid weight"))?,
+                    );
+                    i += 1;
                 }
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid velocity"))?,
+                    );
+                    i += 1;
                 }
                 "--organization" => {
-                    if i + 1 < args.len() {
-                        organization = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    organization = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        out_fmt = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    out_fmt = args[i + 1];
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -9055,106 +8970,111 @@ impl WasmBallistics {
                 "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
                 "--zero-set" => return Err(no_saved_zero_sets()),
                 "-v" | "--velocity" => {
-                    velocity = Some(bounded_number(args, i, 0.0, 6000.0)?);
+                    velocity = Some(bounded_number("come-ups", args, i, 0.0, 6000.0)?);
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = Some(bounded_number(args, i, 0.001, 2.0)?);
+                    bc = Some(bounded_number("come-ups", args, i, 0.001, 2.0)?);
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = Some(bounded_number(args, i, 0.1, 2000.0)?);
+                    mass = Some(bounded_number("come-ups", args, i, 0.1, 2000.0)?);
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = Some(bounded_number(args, i, 0.01, 60.0)?);
+                    diameter = Some(bounded_number("come-ups", args, i, 0.01, 60.0)?);
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = drag_model_value(args, i)?;
+                    drag_model = drag_model_value("come-ups", args, i)?;
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = Some(number(args, i)?);
+                    zero_distance = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--start" => {
-                    start = number(args, i)?;
+                    start = number("come-ups", args, i)?;
                     i += 1;
                 }
                 "--end" => {
-                    end = number(args, i)?;
+                    end = number("come-ups", args, i)?;
                     i += 1;
                 }
                 "--step" => {
-                    step = bounded_number(args, i, 0.001, 100000.0)?;
+                    step = bounded_number("come-ups", args, i, 0.001, 100000.0)?;
                     i += 1;
                 }
                 "--adjustment-unit" => {
-                    adjustment_unit = adjustment_unit_value(args, i)?;
+                    adjustment_unit = adjustment_unit_value("come-ups", args, i)?;
                     i += 1;
                 }
                 "--elevation-click-value" => {
-                    elevation_click_value = Some(require_value(args, i)?);
+                    elevation_click_value = Some(require_value("come-ups", args, i)?);
                     i += 1;
                 }
                 "--windage-click-value" => {
-                    windage_click_value = Some(require_value(args, i)?);
+                    windage_click_value = Some(require_value("come-ups", args, i)?);
                     i += 1;
                 }
                 "--elevation-cf" => {
-                    elevation_cf = Some(number(args, i)?);
+                    elevation_cf = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--sight-height" => {
-                    sight_height = Some(number(args, i)?);
+                    sight_height = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--zero-poi-up" => {
-                    zero_poi_up = Some(number(args, i)?);
+                    zero_poi_up = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--zero-poi-right" => {
-                    zero_poi_right = Some(number(args, i)?);
+                    zero_poi_right = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--sight-offset" => {
-                    sight_offset = Some(number(args, i)?);
+                    sight_offset = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--temperature" => {
-                    air.temperature = Some(number(args, i)?);
+                    air.temperature = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--pressure" => {
-                    air.pressure = Some(number(args, i)?);
+                    air.pressure = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--pressure-type" => {
-                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "come-ups", args, i,
+                    )?)?);
                     i += 1;
                 }
                 "--humidity" => {
-                    air.humidity = Some(humidity_value("--humidity", require_value(args, i)?)?);
+                    air.humidity = Some(humidity_value(
+                        "--humidity",
+                        require_value("come-ups", args, i)?,
+                    )?);
                     i += 1;
                 }
                 "--altitude" => {
-                    air.altitude = Some(number(args, i)?);
+                    air.altitude = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
                 "--wind-speed" => {
-                    wind_speed = number(args, i)?;
+                    wind_speed = number("come-ups", args, i)?;
                     i += 1;
                 }
                 "--wind-direction" => {
-                    wind_direction = wind_direction_value(args, i)?;
+                    wind_direction = wind_direction_value("come-ups", args, i)?;
                     i += 1;
                 }
                 "-o" | "--output" => {
                     format = command_format_value(args, i, "come-ups")?;
                     i += 1;
                 }
-                other => return Err(unknown_argument("come-ups", other)),
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -9277,114 +9197,121 @@ impl WasmBallistics {
                 "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
                 "--zero-set" => return Err(no_saved_zero_sets()),
                 "-v" | "--velocity" => {
-                    velocity = Some(number(args, i)?);
+                    velocity = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = Some(number(args, i)?);
+                    bc = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = Some(number(args, i)?);
+                    mass = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = Some(number(args, i)?);
+                    diameter = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = drag_model_value(args, i)?;
+                    drag_model = drag_model_value("range-table", args, i)?;
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = Some(number(args, i)?);
+                    zero_distance = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--start" => {
-                    start = number(args, i)?;
+                    start = number("range-table", args, i)?;
                     i += 1;
                 }
                 "--end" => {
-                    end = number(args, i)?;
+                    end = number("range-table", args, i)?;
                     i += 1;
                 }
                 "--step" => {
-                    step = bounded_number(args, i, 0.001, 100000.0)?;
+                    step = bounded_number("range-table", args, i, 0.001, 100000.0)?;
                     i += 1;
                 }
                 "--wind-speed" => {
-                    wind_speed = number(args, i)?;
+                    wind_speed = number("range-table", args, i)?;
                     i += 1;
                 }
                 "--wind-direction" => {
-                    wind_direction = wind_direction_value(args, i)?;
+                    wind_direction = wind_direction_value("range-table", args, i)?;
                     i += 1;
                 }
                 "--adjustment-unit" => {
-                    adjustment_unit = adjustment_unit_value(args, i)?;
+                    adjustment_unit = adjustment_unit_value("range-table", args, i)?;
                     i += 1;
                 }
                 "--windage-unit" => {
-                    windage_unit = Some(adjustment_unit_value(args, i)?);
+                    windage_unit = Some(adjustment_unit_value("range-table", args, i)?);
                     i += 1;
                 }
                 "--elevation-click-value" => {
-                    elevation_click_value = Some(require_value(args, i)?);
+                    elevation_click_value = Some(require_value("range-table", args, i)?);
                     i += 1;
                 }
                 "--windage-click-value" => {
-                    windage_click_value = Some(require_value(args, i)?);
+                    windage_click_value = Some(require_value("range-table", args, i)?);
                     i += 1;
                 }
                 "--elevation-cf" => {
-                    elevation_cf = Some(number(args, i)?);
+                    elevation_cf = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--windage-cf" => {
-                    windage_cf = Some(number(args, i)?);
+                    windage_cf = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--sight-height" => {
-                    sight_height = Some(number(args, i)?);
+                    sight_height = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--zero-poi-up" => {
-                    zero_poi_up = Some(number(args, i)?);
+                    zero_poi_up = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--zero-poi-right" => {
-                    zero_poi_right = Some(number(args, i)?);
+                    zero_poi_right = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--sight-offset" => {
-                    sight_offset = Some(number(args, i)?);
+                    sight_offset = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--temperature" => {
-                    air.temperature = Some(number(args, i)?);
+                    air.temperature = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--pressure" => {
-                    air.pressure = Some(number(args, i)?);
+                    air.pressure = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "--pressure-type" => {
-                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "range-table",
+                        args,
+                        i,
+                    )?)?);
                     i += 1;
                 }
                 "--humidity" => {
-                    air.humidity = Some(humidity_value("--humidity", require_value(args, i)?)?);
+                    air.humidity = Some(humidity_value(
+                        "--humidity",
+                        require_value("range-table", args, i)?,
+                    )?);
                     i += 1;
                 }
                 "--altitude" => {
-                    air.altitude = Some(number(args, i)?);
+                    air.altitude = Some(number("range-table", args, i)?);
                     i += 1;
                 }
                 "-o" | "--output" => {
                     format = command_format_value(args, i, "range-table")?;
                     i += 1;
                 }
-                other => return Err(unknown_argument("range-table", other)),
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -9506,98 +9433,102 @@ impl WasmBallistics {
                     ))
                 }
                 "--load" => {
-                    load_specs.push(require_value(args, i)?);
+                    load_specs.push(require_value("compare", args, i)?);
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = Some(number(args, i)?);
+                    zero_distance = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--start" => {
-                    start = number(args, i)?;
+                    start = number("compare", args, i)?;
                     i += 1;
                 }
                 "--end" => {
-                    end = number(args, i)?;
+                    end = number("compare", args, i)?;
                     i += 1;
                 }
                 "--step" => {
-                    step = bounded_number(args, i, 0.001, 100000.0)?;
+                    step = bounded_number("compare", args, i, 0.001, 100000.0)?;
                     i += 1;
                 }
                 "--wind-speed" => {
-                    wind_speed = number(args, i)?;
+                    wind_speed = number("compare", args, i)?;
                     i += 1;
                 }
                 "--wind-direction" => {
-                    wind_direction = wind_direction_value(args, i)?;
+                    wind_direction = wind_direction_value("compare", args, i)?;
                     i += 1;
                 }
                 "--adjustment-unit" => {
-                    adjustment_unit = adjustment_unit_value(args, i)?;
+                    adjustment_unit = adjustment_unit_value("compare", args, i)?;
                     i += 1;
                 }
                 "--windage-unit" => {
-                    windage_unit = Some(adjustment_unit_value(args, i)?);
+                    windage_unit = Some(adjustment_unit_value("compare", args, i)?);
                     i += 1;
                 }
                 "--elevation-click-value" => {
-                    elevation_click_value = Some(require_value(args, i)?);
+                    elevation_click_value = Some(require_value("compare", args, i)?);
                     i += 1;
                 }
                 "--windage-click-value" => {
-                    windage_click_value = Some(require_value(args, i)?);
+                    windage_click_value = Some(require_value("compare", args, i)?);
                     i += 1;
                 }
                 "--elevation-cf" => {
-                    elevation_cf = Some(number(args, i)?);
+                    elevation_cf = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--windage-cf" => {
-                    windage_cf = Some(number(args, i)?);
+                    windage_cf = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--sight-height" => {
-                    sight_height = Some(number(args, i)?);
+                    sight_height = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--zero-poi-up" => {
-                    zero_poi_up = Some(number(args, i)?);
+                    zero_poi_up = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--zero-poi-right" => {
-                    zero_poi_right = Some(number(args, i)?);
+                    zero_poi_right = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--sight-offset" => {
-                    sight_offset = Some(number(args, i)?);
+                    sight_offset = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--temperature" => {
-                    air.temperature = Some(number(args, i)?);
+                    air.temperature = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--pressure" => {
-                    air.pressure = Some(number(args, i)?);
+                    air.pressure = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "--pressure-type" => {
-                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    air.pressure_type =
+                        Some(parse_pressure_type_arg(require_value("compare", args, i)?)?);
                     i += 1;
                 }
                 "--humidity" => {
-                    air.humidity = Some(humidity_value("--humidity", require_value(args, i)?)?);
+                    air.humidity = Some(humidity_value(
+                        "--humidity",
+                        require_value("compare", args, i)?,
+                    )?);
                     i += 1;
                 }
                 "--altitude" => {
-                    air.altitude = Some(number(args, i)?);
+                    air.altitude = Some(number("compare", args, i)?);
                     i += 1;
                 }
                 "-o" | "--output" => {
                     format = command_format_value(args, i, "compare")?;
                     i += 1;
                 }
-                other => return Err(unknown_argument("compare", other)),
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -9700,46 +9631,50 @@ impl WasmBallistics {
             match args[i] {
                 "--profile" => return Err(no_saved_profiles("--profile", "-m and -d")),
                 "-m" | "--mass" => {
-                    mass = Some(number(args, i)?);
+                    mass = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = Some(number(args, i)?);
+                    diameter = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "-l" | "--length" => {
-                    length = Some(number(args, i)?);
+                    length = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "-t" | "--twist-rate" => {
-                    twist_rate = Some(twist_rate_value(require_value(args, i)?)?);
+                    twist_rate = Some(twist_rate_value(require_value("stability", args, i)?)?);
                     i += 1;
                 }
                 "-v" | "--velocity" => {
-                    velocity = Some(number(args, i)?);
+                    velocity = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "--temperature" => {
-                    air.temperature = Some(number(args, i)?);
+                    air.temperature = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "--pressure" => {
-                    air.pressure = Some(number(args, i)?);
+                    air.pressure = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "--pressure-type" => {
-                    air.pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "stability",
+                        args,
+                        i,
+                    )?)?);
                     i += 1;
                 }
                 "--altitude" => {
-                    air.altitude = Some(number(args, i)?);
+                    air.altitude = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "-o" | "--output" => {
                     format = command_format_value(args, i, "stability")?;
                     i += 1;
                 }
-                other => return Err(unknown_argument("stability", other)),
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -9917,7 +9852,7 @@ Trajectory Command:
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
                                  drag table (loadDragTable)
     --max-range <RANGE>          Maximum range (yards/meters) [default: 1000]
-    -z, --auto-zero <DIST>       Auto-zero at distance
+    --auto-zero <DIST>           Auto-zero at distance
     --zero-poi-up <OFFSET>       Deliberate POI offset AT the zero range (in/cm, signed;
                                  positive = zeroed to impact HIGH). Angular zero-state
                                  bias; needs --auto-zero (MBA-1359)
@@ -10185,7 +10120,7 @@ Monte Carlo Command:
     --velocity-std <STD>         Velocity std deviation
     --angle-std <STD>            Angle std deviation
     --bc-std <STD>               BC std deviation
-    --wind-speed-std <STD>       Wind speed std deviation (--wind-std also accepted)
+    --wind-std <STD>             Wind speed std deviation
     --wind-direction-std <STD>   Wind direction std deviation (degrees;
                                  --wind-dir-std also accepted)
     --humidity <H>               Relative humidity (0-100%), flown by every

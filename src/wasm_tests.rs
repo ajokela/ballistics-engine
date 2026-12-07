@@ -193,7 +193,7 @@ mod tests {
             ),
             (
                 "bc-convert --source-model g1 --target-model g7 --bc 0.4 --bc 0.5 --mach 2",
-                "--bc cannot be used multiple times",
+                "the argument '--bc <BC>' cannot be used multiple times",
             ),
             (
                 "bc-convert --source-model g1 --target-model g7 \
@@ -1067,7 +1067,7 @@ mod tests {
             .run_command(
                 "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50 \
              --velocity-std 15 --angle-std 0.2 --bc-std 0.02 \
-             --wind-speed-std 3 --wind-dir-std 10",
+             --wind-std 3 --wind-dir-std 10",
             )
             .unwrap();
         assert!(result.contains("Monte Carlo Simulation Results"));
@@ -3501,9 +3501,9 @@ Impact Velocity: 2510 fps\n";
             .run_command("true-velocity --range 300 --measured-drop 1.8 --bc 0.475 --observed")
             .unwrap_err();
         assert!(
-            err.as_string()
-                .unwrap_or_default()
-                .contains("a value is required for '--observed'"),
+            err.as_string().unwrap_or_default().contains(
+                "a value is required for '--observed <RANGE:DROP>' but none was supplied"
+            ),
             "{err:?}"
         );
         let err = wasm
@@ -3519,9 +3519,9 @@ Impact Velocity: 2510 fps\n";
             .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --velocity-std")
             .unwrap_err();
         assert!(
-            err.as_string()
-                .unwrap_or_default()
-                .contains("a value is required for '--velocity-std'"),
+            err.as_string().unwrap_or_default().contains(
+                "a value is required for '--velocity-std <VELOCITY_STD>' but none was supplied"
+            ),
             "{err:?}"
         );
     }
@@ -5139,7 +5139,7 @@ Impact Velocity: 2510 fps\n";
     mod browser_parity {
         include!("../tests/golden/browser_parity/cases.rs");
     }
-    use browser_parity::{ParityCase, PARITY_CASES, REFUSAL_CASES};
+    use browser_parity::{ParityCase, PARITY_CASES, REFUSAL_CASES, USAGE_CASES, VALUE_OPTIONS};
 
     /// What the browser terminal returns for a parity case: the native stdout for JSON and CSV;
     /// for a table, the native stdout with the native stderr where the native terminal shows it.
@@ -5237,6 +5237,73 @@ Impact Velocity: 2510 fps\n";
             }
         }
         assert!(differences >= 5, "only {differences} recorded differences");
+    }
+
+    /// A command line the CLI's parser refuses (an argument the command does not take, an
+    /// option's value outside its set, given twice or missing) is thrown here in the CLI's
+    /// words; tests/browser_terminal_parity.rs holds the CLI to the same lines.
+    #[wasm_bindgen_test]
+    fn every_usage_case_is_thrown_in_the_parsers_words() {
+        let wasm = WasmBallistics::new();
+        for case in USAGE_CASES {
+            let thrown = wasm
+                .run_command(case.command)
+                .expect_err(case.command)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(thrown, case.message, "{}", case.command);
+        }
+    }
+
+    /// `--twist-right` takes its value optionally, as the CLI's does, and `-o pdf` (a file the
+    /// browser cannot write) is refused rather than printed as the table.
+    #[wasm_bindgen_test]
+    fn twist_right_takes_its_value_optionally_and_a_pdf_is_refused() {
+        let wasm = WasmBallistics::new();
+        let load = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 \
+                    --enable-spin-drift --twist-rate 10";
+        let bare = wasm
+            .run_command(&format!("{load} -o json --twist-right --latitude 45"))
+            .unwrap();
+        let explicit = wasm
+            .run_command(&format!("{load} -o json --twist-right true --latitude 45"))
+            .unwrap();
+        assert_eq!(bare, explicit);
+        let left = wasm
+            .run_command(&format!("{load} -o json --twist-right false --latitude 45"))
+            .unwrap();
+        assert_ne!(bare, left);
+        let thrown = wasm
+            .run_command(&format!("{load} -o pdf"))
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            thrown.starts_with("-o pdf writes the dope card to a file"),
+            "{thrown}"
+        );
+    }
+
+    /// Every option a command takes with a value, given last with none, is refused in the
+    /// CLI's words, never dropped.
+    #[wasm_bindgen_test]
+    fn every_value_option_given_no_value_is_refused_never_dropped() {
+        let wasm = WasmBallistics::new();
+        for (command, options) in VALUE_OPTIONS {
+            for option in options.split_whitespace() {
+                let line = format!("{command} {option}");
+                let thrown = wasm
+                    .run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap_or_default();
+                assert_eq!(
+                    thrown,
+                    crate::terminal_commands::usage::value_required(command, option),
+                    "{line}"
+                );
+            }
+        }
     }
 
     /// A table's truncation warning rides after the card and a JSON card carries it as its
@@ -5362,23 +5429,24 @@ Impact Velocity: 2510 fps\n";
         for (line, word) in [
             (
                 "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --max-range 500",
-                "come-ups argument '--max-range'",
+                "--max-range",
             ),
             (
                 "stability -m 168 -d 0.308 -l 1.2 -t 10 --humidity 50",
-                "stability argument '--humidity'",
+                "--humidity",
             ),
-            (
-                "compare --load a:g7:0.3:150:2700 extra",
-                "compare argument 'extra'",
-            ),
+            ("compare --load a:g7:0.3:150:2700 extra", "extra"),
         ] {
             let thrown = wasm
                 .run_command(line)
                 .expect_err(line)
                 .as_string()
                 .unwrap_or_default();
-            assert_eq!(thrown, format!("Unknown {word}"), "{line}");
+            assert_eq!(
+                thrown,
+                format!("unexpected argument '{word}' found"),
+                "{line}"
+            );
         }
     }
 

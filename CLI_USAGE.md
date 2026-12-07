@@ -38,6 +38,25 @@ says so and how to get the CLI (the download page, [ballistics.zip](https://ball
 installer one-liner above, or `cargo install ballistics-engine`); only a word the CLI does not know
 either is reported as an unknown command.
 
+Every browser command refuses, in the CLI's words, the arguments the CLI's parser refuses: an
+argument the command does not take (`unexpected argument '--bogus' found`, for a stray word too),
+an option given last with no value (`a value is required for '--velocity <VELOCITY>' but none
+was supplied`), a `--units` or `trajectory -o` value outside its set (`invalid value 'bogus' for
+'--units <UNITS>'`), and one `reticle generate` layout's flag given to another. The browser shows
+the refusal's first line; the CLI follows it with a usage hint. Where the two still differ:
+
+- A few options are the browser's own, for what it does differently: `trajectory --dsf-point`
+  (in place of a saved profile's DSF table), `trajectory --csv-summary` (the CLI's summary CSV,
+  since the browser's plain `-o csv` is the point table), `trajectory --target-height`,
+  `monte-carlo --drag-model`, and `lead --range` and `--cd-scale` (the browser's `lead` solves
+  one range, where the CLI's prints a table).
+- A flag given twice is refused by the CLI (`the argument '--bc <BC>' cannot be used multiple
+  times`) but, except on `bc-convert`, taken at its last value by the browser.
+- The browser reads most option values in any case (`--drag-model G7`, `--adjustment-unit MIL`,
+  `-o JSON`), which the CLI refuses (`invalid value 'G7' for '--drag-model <DRAG_MODEL>'`), and
+  refuses a value outside an option's set in its own words, except `--units` and
+  `trajectory -o`.
+
 `come-ups`, `range-table`, `compare` and `stability` run the same code on both surfaces, so the
 same flags print the same table, CSV and JSON, byte for byte, in both unit systems, and refuse
 the same input in the same words. Three things differ, because a browser has no disk and no

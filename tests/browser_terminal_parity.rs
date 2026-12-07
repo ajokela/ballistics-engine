@@ -6,7 +6,8 @@
 //! those goldens; `src/wasm_tests.rs` runs the same command lines through the browser terminal
 //! (`wasm-pack test --headless --chrome -- --no-default-features --features wasm-terminal`) and
 //! holds it to the same goldens. With both green, the same flags print the same bytes on both
-//! surfaces, and a refusal says the same words.
+//! surfaces, and a refusal says the same words. The usage cases and value options hold every
+//! browser command's refusal of a command line the CLI's parser refuses to the same words.
 
 use std::process::Command;
 
@@ -131,6 +132,85 @@ fn the_cases_cover_every_command_and_format() {
                 .iter()
                 .any(|case| split(case.command).iter().any(|w| w == command)),
             "no refusal case for {command}"
+        );
+    }
+}
+
+#[test]
+fn the_cli_refuses_every_usage_case_in_its_words() {
+    for case in USAGE_CASES {
+        let out = Command::new(bin())
+            .args(split(case.command))
+            .output()
+            .expect("run the CLI");
+        assert_eq!(out.status.code(), Some(2), "{}", case.command);
+        assert!(out.stdout.is_empty(), "{}", case.command);
+        let stderr = String::from_utf8(out.stderr).expect("utf8");
+        assert_eq!(
+            stderr.lines().next(),
+            Some(format!("error: {}", case.message).as_str()),
+            "{}",
+            case.command
+        );
+    }
+}
+
+/// Each option the browser terminal takes with a value, given last with none, is refused by the
+/// CLI in the words `terminal_commands::usage::value_required` gives, which the browser terminal
+/// throws (`src/wasm_tests.rs`): its long flag and value placeholder, from a short flag or an
+/// alias too.
+#[test]
+fn the_cli_refuses_every_value_option_given_no_value_in_the_shared_words() {
+    use ballistics_engine::terminal_commands::usage::value_required;
+    let lines: Vec<(&str, &str)> = VALUE_OPTIONS
+        .iter()
+        .flat_map(|(command, options)| {
+            options
+                .split_whitespace()
+                .map(move |option| (*command, option))
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for chunk in lines.chunks(lines.len().div_ceil(8)) {
+            scope.spawn(move || {
+                for &(command, option) in chunk {
+                    let out = Command::new(bin())
+                        .args(command.split_whitespace())
+                        .arg(option)
+                        .output()
+                        .expect("run the CLI");
+                    let line = format!("{command} {option}");
+                    assert_eq!(out.status.code(), Some(2), "{line}");
+                    let stderr = String::from_utf8(out.stderr).expect("utf8");
+                    assert_eq!(
+                        stderr.lines().next(),
+                        Some(format!("error: {}", value_required(command, option)).as_str()),
+                        "{line}"
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// The browser terminal's hand-rolled parsers once dropped what they did not take: a
+/// value-taking flag given last (an `if i + 1 < args.len() { .. }` with no else) and any other
+/// word (a `_ => {}` arm). Neither shape may come back; `require_value` and
+/// `unexpected_argument` refuse them in the CLI's words.
+#[test]
+fn the_browser_parsers_drop_nothing() {
+    let source = include_str!("../src/wasm.rs");
+    assert!(
+        !source.contains("if i + 1 < args.len() {"),
+        "src/wasm.rs drops a value-taking flag given last; use require_value"
+    );
+    let lines: Vec<&str> = source.lines().map(str::trim).collect();
+    for (n, window) in lines.windows(3).enumerate() {
+        assert!(
+            window != ["_ => {}", "}", "i += 1;"],
+            "src/wasm.rs:{}: an argument loop drops what it does not take; refuse it with \
+             unexpected_argument",
+            n + 1
         );
     }
 }

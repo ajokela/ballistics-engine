@@ -239,6 +239,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the browser), as both tables said. No number and no row changes, and a flight that reaches
   its range prints nothing new. The browser's CSV stays pure, as all its CSV does, with no
   warning.
+- **The browser terminal refuses an argument the CLI refuses, in the CLI's words, on every
+  command.** Its own parsers ran some of it as if it had not been typed:
+  - a stray word on `trajectory`, `zero`, `lead`, `estimate-bc`, `powder`, `recoil` and
+    `power-factor` (a `300` left after `lead`'s flags was ignored), and an unknown flag on the
+    last three;
+  - an option given last with no value on those seven, 147 options in all (`trajectory ...
+    --max-range` flew the default 1000 yd);
+  - `--units` with no value or a word other than `metric` or `imperial` (read as imperial), and
+    `trajectory -o` with an unknown format or `pdf` (printed the table);
+  - a `reticle generate` layout's flag given to another layout (`reticle generate mil-grid
+    --rows 5` dropped `--rows`).
+
+  It also took three spellings the CLI never had: `trajectory -z`, `monte-carlo
+  --wind-speed-std` (the CLI's is `--wind-std`, which the browser's help now names) and
+  `true-wind --offline`. Each is now refused. Every refusal of this kind, on every browser
+  command, is the first line of the CLI's: `unexpected argument '--bogus' found`, `a value is
+  required for '--velocity <VELOCITY>' but none was supplied`, `invalid value 'bogus' for
+  '--units <UNITS>'`, `unrecognized subcommand 'bogus'`, `the argument '--bc <BC>' cannot be used
+  multiple times`. It used to be `Unknown flag: --bogus`, `Unknown come-ups argument '--bogus'`,
+  `Error: a value is required for '--velocity'` and the like. The new public
+  `terminal_commands::usage` words them. Shared parity cases hold the CLI and the browser to the
+  same line for each command and for each of the 362 options the browser takes with a value.
+  `trajectory --twist-right` takes its value optionally, as the CLI's does, so `--twist-right
+  --latitude 45` no longer fails. A flag given twice is still taken at its last value by the
+  browser (except on `bc-convert`) where the CLI refuses it, and the browser still reads most
+  option values in any case (`--drag-model G7`), which the CLI refuses.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another
