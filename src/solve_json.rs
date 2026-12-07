@@ -620,19 +620,24 @@ pub struct ShotV1 {
         deserialize_with = "deserialize_present"
     )]
     pub cant_angle_rad: Option<f64>,
-    /// World-vertical height above the local ground datum that the elevation search converges
-    /// the bullet to at `zero_distance_m`.
+    /// Height above the local ground datum that the elevation search converges the bullet to
+    /// at `zero_distance_m`, in the frame [`Self::zero_frame`] names. A supplied value is a
+    /// world-vertical height unless `zero_frame` says `"level"`.
     ///
     /// Omitting it while the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent)
     /// defaults it to the LINE OF SIGHT of a level rifle — [`RifleV1::muzzle_height_m`] plus
-    /// [`RifleV1::sight_height_m`] — so a level shot's solved trajectory crosses the line of
-    /// sight at the zero distance, which is what a stated zero means and what the CLI and C ABI
-    /// zero surfaces already did (MBA-1537). A supplied value always wins, `0.0` included: that
-    /// is how a caller asks for a zero against the ground datum instead. The default raises a
-    /// `default_applied` assumption naming the height it used.
+    /// [`RifleV1::sight_height_m`] — so the solved trajectory of the rifle, held level, crosses
+    /// the line of sight at the zero distance, which is what a stated zero means and what the
+    /// CLI and C ABI zero surfaces do (MBA-1537). A supplied value always wins, `0.0` included:
+    /// that is how a caller asks for a zero against the ground datum instead. The default
+    /// raises a `default_applied` assumption naming the height it used.
     ///
-    /// The default is a LEVEL line of sight in a world-vertical field, so an inclined zero
-    /// still needs this stated — see `docs/SOLVE_JSON_V1.md` for the projection to supply.
+    /// On an inclined shot (`shooting_angle_rad` nonzero) the default comes with
+    /// `zero_frame: "level"`: the rifle is zeroed level against that line of sight and the shot
+    /// is then flown inclined, exactly as `ballistics trajectory --shooting-angle` does. A
+    /// supplied height keeps the world-vertical frame, in which the search flies the inclined
+    /// shot; `docs/SOLVE_JSON_V1.md` gives the height of the inclined sight line to supply for
+    /// a zero on the incline itself.
     ///
     /// With no elevation search this still defaults to `0`, where it feeds only the
     /// `drops_reference: "target"` sampler datum — which references `max_range_m`, not
@@ -682,6 +687,37 @@ pub struct ShotV1 {
         deserialize_with = "deserialize_present"
     )]
     pub drops_reference: Option<DropsReferenceV1>,
+    /// The frame the elevation search reads `target_height_m` in. `"level"`: the search flies
+    /// the rifle level (shooting angle 0) and drives the bullet to `target_height_m` above the
+    /// ground datum of that level flight, as the CLI zeroes, and the shot is then flown at
+    /// `shooting_angle_rad`. `"world"`: the search flies the shot itself at
+    /// `shooting_angle_rad` and drives the bullet to `target_height_m` as a world-vertical
+    /// height. The two are the same search on a level shot.
+    ///
+    /// Omitted, it is `"level"` for an inclined zero that omits `target_height_m` (the search
+    /// runs and `shooting_angle_rad` is nonzero), with a `default_applied` assumption, and
+    /// `"world"` otherwise, so a supplied target height keeps its world-vertical meaning. It is
+    /// read only when the search runs. Echoed at [`ResolvedShotV1::zero_frame`] when supplied
+    /// or defaulted to `"level"`, which is what lets a request rebuilt from a
+    /// `resolved_request` re-zero the same way.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub zero_frame: Option<ZeroFrameV1>,
+}
+
+/// Wire values for [`ShotV1::zero_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZeroFrameV1 {
+    /// Zero the rifle level against `target_height_m` in the level frame, then fly the shot at
+    /// `shooting_angle_rad`: the CLI's zero.
+    Level,
+    /// Zero on the incline: the search flies the shot at `shooting_angle_rad` and reads
+    /// `target_height_m` as a world-vertical height.
+    World,
 }
 
 /// Wire values for [`ShotV1::drops_reference`] (MBA-1403).
@@ -1142,6 +1178,11 @@ pub struct ResolvedShotV1 {
     /// request supplied it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drops_reference: Option<DropsReferenceV1>,
+    /// The frame the elevation search used (see [`ShotV1::zero_frame`]). Present when the
+    /// request supplied it, or when the service applied `"level"` to an inclined zero that
+    /// omitted `target_height_m`; absent means `"world"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_frame: Option<ZeroFrameV1>,
 }
 
 /// Resolved station conditions.
@@ -2178,6 +2219,7 @@ fn validate_shot(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
             "zero_poi_up_m",
             "zero_poi_right_m",
             "drops_reference",
+            "zero_frame",
         ],
         &["max_range_m"],
     )?;
@@ -2202,6 +2244,9 @@ fn validate_shot(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
     // $.rifle.twist_direction.
     if let Some(reference) = object.get("drops_reference") {
         validate_string_enum(reference, "$.shot.drops_reference", &["los", "target"])?;
+    }
+    if let Some(frame) = object.get("zero_frame") {
+        validate_string_enum(frame, "$.shot.zero_frame", &["level", "world"])?;
     }
     Ok(())
 }

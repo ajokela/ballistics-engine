@@ -303,6 +303,8 @@ pub(crate) fn wez_resolved_request(
             zero_poi_up_m: Some(base_inputs.zero_poi_vertical_m),
             zero_poi_right_m: Some(base_inputs.zero_poi_horizontal_m),
             drops_reference: None,
+            // No zero is searched (`zero_distance_m` is `None` above), so no frame is read.
+            zero_frame: None,
         },
         atmosphere: ResolvedAtmosphereV1 {
             altitude_m: base_inputs.altitude,

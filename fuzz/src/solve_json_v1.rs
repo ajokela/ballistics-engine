@@ -455,6 +455,8 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
             zero_poi_up_m: maybe_ranged(u, -0.05, 0.05)?,
             zero_poi_right_m: maybe_ranged(u, -0.05, 0.05)?,
             drops_reference: maybe_drops_reference(u)?,
+            // Drawn last, below, so adding it left every earlier draw where it was.
+            zero_frame: None,
         },
         atmosphere: AtmosphereV1 {
             altitude_m: maybe_ranged(u, -500.0, 5_000.0)?,

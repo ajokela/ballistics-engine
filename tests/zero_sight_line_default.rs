@@ -226,12 +226,14 @@ fn a_raised_muzzle_composes_with_the_sight_height() {
     );
 }
 
-/// The default is a LEVEL line of sight in a world-vertical field, so it does not describe an
-/// inclined shot's sight line — and `docs/SOLVE_JSON_V1.md` hands inclined callers the
-/// projection to supply instead. This pins that formula, and pins that the omitted-field case
-/// really is the one the doc warns about rather than quietly working.
+/// The default is a LEVEL line of sight. An inclined zero that omits the height therefore zeroes
+/// the rifle level against it and flies the shot inclined (`zero_frame: "level"`), as the CLI
+/// does, and crosses the inclined sight line close to the zero; `tests/inclined_zero_solve_json.rs`
+/// holds that to the CLI. A stated height keeps the world-vertical frame, and the projection
+/// `docs/SOLVE_JSON_V1.md` hands a caller who wants the zero on the incline itself crosses it at
+/// the zero exactly. Both halves are pinned here.
 #[test]
-fn an_inclined_zero_needs_its_target_height_stated() {
+fn an_inclined_zero_omits_its_target_height_for_the_clis_zero_or_states_it_for_the_incline() {
     for degrees in [-10.0_f64, 10.0] {
         let radians = degrees.to_radians();
         let projected = ZERO_DISTANCE_M * radians.sin() + (0.0 + SIGHT_HEIGHT_M) * radians.cos();
@@ -250,23 +252,25 @@ fn an_inclined_zero_needs_its_target_height_stated() {
              zero distance; got {drop_m} m"
         );
 
-        // And the omitted case does NOT, which is why the doc tells a caller to state it.
-        let omitted = decode_solve_request_v1(&request_json(
+        // The omitted case zeroes level: its bore angle is the level zero's, and on the slope
+        // the bullet passes the sight line within millimetres of the zero (the incline lifts it
+        // a little, the rifleman's rule), not metres off it as the world-frame search left it.
+        let omitted = solve(&request_json(
             &sight(SIGHT_HEIGHT_M),
             &format!(r#"{}, "shooting_angle_rad": {radians}"#, zero_only()),
-        ))
-        .expect("request must decode");
-        match solve_v1(omitted) {
-            // Uphill the level default is unreachable and the search says so.
-            Err(_) => assert!(degrees > 0.0, "{degrees} deg: unexpected solve failure"),
-            // Downhill it converges, on the world height the default names rather than on the
-            // sight line -- a long way off at the stated zero.
-            Ok(response) => assert!(
-                drop_at_zero(&response).abs() > 1.0,
-                "{degrees} deg: an omitted inclined target height is documented as NOT zeroing \
-                 to the sight line; if that has changed, the doc and this test must change with it"
-            ),
-        }
+        ));
+        let level = solve(&request_json(&sight(SIGHT_HEIGHT_M), &zero_only()));
+        assert_eq!(
+            omitted.resolved_request.shot.muzzle_angle_rad.to_bits(),
+            level.resolved_request.shot.muzzle_angle_rad.to_bits(),
+            "{degrees} deg: an omitted inclined target height zeroes the rifle level"
+        );
+        let drop_m = drop_at_zero(&omitted);
+        assert!(
+            drop_m < 0.0 && drop_m.abs() < 0.005,
+            "{degrees} deg: the level zero flown inclined sits just above the sight line at the \
+             zero; got {drop_m} m"
+        );
     }
 }
 

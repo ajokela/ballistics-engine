@@ -62,7 +62,10 @@ whole new schema:
 1. A new REQUEST field must be optional and default to the exact pre-existing behavior when
    omitted. Every request valid before the field remains valid and produces identical results
    (`zero_poi_up_m`, `zero_poi_right_m`, `sight_offset_lateral_m`, `drops_reference`,
-   `wind_reference` were added this way).
+   `wind_reference` were added this way). `shot.zero_frame` arrived with a correction instead:
+   omitted, it gives every request its pre-existing result except an inclined zero that omits
+   `target_height_m`, which earlier engines solved on the wrong zero (see "An inclined zero"
+   below); `"world"` keeps that request's old search reachable.
 2. A new RESPONSE field must be omitted whenever its feature is inactive, so a response that does
    not exercise the feature is byte-identical to one produced before the field existed
    (`reticle_hold` appears only when the request carries a `reticle` block).
@@ -584,11 +587,12 @@ its magnitude. It carries its own `default_applied` notice.
 | `shot_azimuth_rad` | no | `0` | Compass bearing used for Earth-rotation effects; `0` is north. |
 | `shooting_angle_rad` | no | `0` | Uphill/downhill line-of-sight angle. |
 | `cant_angle_rad` | no | `0` | Clockwise rifle cant is positive from the shooter's view. |
-| `target_height_m` | no | the line of sight when a zero is solved, else `0` | World-vertical target height above the ground reference, used as the height the elevation search converges on. When the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent) and this field is omitted, it defaults to the LINE OF SIGHT — `rifle.muzzle_height_m + rifle.sight_height_m` — so the solved trajectory crosses the line of sight at the zero distance. Otherwise it defaults to `0`. See the zeroing notes below. |
+| `target_height_m` | no | the line of sight when a zero is solved, else `0` | Target height above the ground reference, used as the height the elevation search converges on; a supplied value is world-vertical unless `zero_frame` is `"level"`. When the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent) and this field is omitted, it defaults to the LINE OF SIGHT of a level rifle — `rifle.muzzle_height_m + rifle.sight_height_m` — so the solved trajectory crosses the line of sight at the zero distance; on an inclined shot the rifle is zeroed level against it and the shot flown inclined, as the CLI does (`zero_frame: "level"`). Otherwise it defaults to `0`. See the zeroing notes below. |
 | `ground_threshold_m` | no | `-100` | Stop after the projectile falls below this height. |
 | `zero_poi_up_m` | no | `0` | Deliberate vertical POI offset AT the zero range (MBA-1359, Kestrel "zero height"): positive = deliberately zeroed to impact HIGH by this much at `zero_distance_m`. Must be finite and smaller than 1 m in magnitude. |
 | `zero_poi_right_m` | no | `0` | Deliberate horizontal POI offset AT the zero range (MBA-1359, Kestrel "zero offset"): positive = impacts RIGHT. Same bounds as `zero_poi_up_m`. |
 | `drops_reference` | no | `"los"` | Which plane sample `drop_m` values are referenced to (MBA-1403). `"los"` = perpendicular to the line of sight (the historical behavior); `"target"` = vertical in the target plane: `drop_m` divided by `cos(shooting_angle_rad)` (JBM's "target plane" reference). |
+| `zero_frame` | no | `"level"` for an inclined zero that omits `target_height_m`, else `"world"` | The frame the elevation search reads `target_height_m` in: `"level"` zeroes the rifle level and then flies the shot at `shooting_angle_rad` (the CLI's zero); `"world"` searches the inclined shot against a world-vertical height. The same search on a level shot. Read only when the search runs. See the zeroing notes below. |
 
 `zero_distance_m` solves the muzzle elevation; `muzzle_angle_rad` supplies it directly. A request
 may supply either, both, or neither. With only `zero_distance_m` present, the service solves for
@@ -622,9 +626,10 @@ predate them, and no assumption notice is emitted for their absence.
 The zero search uses the request's resolved projectile, atmosphere, wind (including downrange
 segments), and integration method, and the request's effects apart from the one carve-out named
 below. It follows the engine's level-rifle convention by solving with zero cant; the requested
-`cant_angle_rad` is applied only to the subsequent trajectory. `target_height_m` remains an
-absolute world-vertical height above the local ground datum, as named above; inclined zeroing
-projects the shot-frame trajectory back into that world frame.
+`cant_angle_rad` is applied only to the subsequent trajectory. A supplied `target_height_m` is an
+absolute world-vertical height above the local ground datum, as named above, and inclined zeroing
+then projects the shot-frame trajectory back into that world frame; `zero_frame` (below) names
+the frame a search used.
 
 **What the search converges on.** `target_height_m` is the height the search drives the bullet to
 at `zero_distance_m`. Omitting it while the search runs defaults it to the line of sight of a
@@ -639,13 +644,42 @@ elevation number in the response. It need not: a request whose `sight_height_m` 
 to `0` (where it feeds only the `drops_reference: "target"` sampler datum, which references
 `max_range_m` rather than `zero_distance_m`).
 
-That default is a LEVEL line of sight, and this field is a world-vertical height, so it does not
-describe the sight line of an inclined shot. A request that pairs `zero_distance_m` with a nonzero
-`shooting_angle_rad` and omits `target_height_m` is not zeroing to its own line of sight: uphill
-it fails to converge, and downhill it converges on the world height the default names rather than
-on the sight line. Supply the height explicitly for an inclined zero — the sight line at the zero
-distance, projected into the world frame, is
+**An inclined zero.** That default is the line of sight of a LEVEL rifle. A request that pairs
+`zero_distance_m` with a nonzero `shooting_angle_rad` and omits `target_height_m` zeroes the rifle
+level against it and then flies the shot at `shooting_angle_rad`, which is what
+`ballistics trajectory --auto-zero --shooting-angle` does: the zero is a property of the rifle and
+its sight, and the incline is a shot-time condition. The solved `muzzle_angle_rad` is the level
+zero's, and on the slope the bullet passes the inclined sight line a few millimetres above it at
+the zero distance (the rifleman's rule). The resolved shot echoes `zero_frame: "level"`, and a
+second `default_applied` assumption at `$.shot.zero_frame` says so.
+
+Engines up to 0.51.0 searched that request in the world-vertical frame instead, driving the
+inclined shot to the level sight line's world height, which cancelled the incline. With this
+section's defaults (.308 G7 0.243 at 807.72 m/s, 0.05 m sight, 100 m zero), `shooting_angle_rad:
+0.3` solved a muzzle angle of -0.2987 rad and a `drop_m` of 30.9 m at the zero, and `-0.3` solved
++0.3013 rad and -30.9 m, with no warning. Such a request now solves the CLI's zero.
+
+To zero ON the incline instead, so that the bullet crosses the inclined sight line exactly at the
+zero distance, supply the height: a stated `target_height_m` keeps the world-vertical frame, in
+which the search flies the inclined shot. The sight line at the zero distance, projected into the
+world frame, is
 `zero_distance_m * sin(shooting_angle_rad) + (muzzle_height_m + sight_height_m) * cos(shooting_angle_rad)`.
+
+**`zero_frame`.** The frame the search reads `target_height_m` in. `"level"`: the search flies
+the rifle level (shooting angle 0) and drives the bullet to `target_height_m` above the ground
+datum of that level flight, then the shot is flown at `shooting_angle_rad`. `"world"`: the search
+flies the shot itself at `shooting_angle_rad` and drives the bullet to `target_height_m` as a
+world-vertical height. On a level shot the two are the same search. Omitted, it is `"level"` for an
+inclined zero that omits `target_height_m` and `"world"` otherwise; it is read only when the search
+runs. `resolved_request.shot.zero_frame` echoes it when it was supplied or defaulted to
+`"level"`, and is absent otherwise, which means `"world"`. That echo is what keeps a request
+rebuilt from `resolved_request` zeroing the same way: the rebuilt request states
+`target_height_m`, so without the echo a re-zero (for example a perturbation in `error-budget`,
+`tolerance` or `explain` that clears `muzzle_angle_rad`) would put a stated height into the
+world-vertical frame. Re-solving the `resolved_request` itself reproduces the response exactly,
+since its `muzzle_angle_rad` runs no search. Level shots, requests with a stated
+`target_height_m` and requests that supply `muzzle_angle_rad` never carry the echo and are
+byte-identical to earlier engines.
 
 **`effects.aerodynamic_jump` is excluded from the search**, deliberately. A rifle is zeroed in
 calm air; letting a crosswind-driven jump term into the zero trials would bake the wind of the

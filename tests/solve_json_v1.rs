@@ -117,6 +117,7 @@ fn resolved_request_for(request: &SolveRequestV1) -> ResolvedSolveRequestV1 {
             zero_poi_up_m: request.shot.zero_poi_up_m,
             zero_poi_right_m: request.shot.zero_poi_right_m,
             drops_reference: request.shot.drops_reference,
+            zero_frame: request.shot.zero_frame,
         },
         atmosphere: ResolvedAtmosphereV1 {
             altitude_m: request.atmosphere.altitude_m.unwrap_or(0.0),

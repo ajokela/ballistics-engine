@@ -72,6 +72,11 @@ impl From<&ResolvedSolveRequestV1> for SolveRequestV1 {
                 zero_poi_up_m: r.shot.zero_poi_up_m,
                 zero_poi_right_m: r.shot.zero_poi_right_m,
                 drops_reference: r.shot.drops_reference,
+                // Carried as echoed: absent stays absent, and a `"level"` frame the service
+                // applied to an inclined zero stays `"level"` once `target_height_m` above is
+                // stated, so a re-zero (a perturbation that clears `muzzle_angle_rad`) zeroes
+                // the rifle level again rather than on the incline.
+                zero_frame: r.shot.zero_frame,
             },
             atmosphere: AtmosphereV1 {
                 altitude_m: Some(r.atmosphere.altitude_m),

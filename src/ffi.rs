@@ -977,11 +977,12 @@ unsafe fn calculate_zero_angle_impl(
 ///   [`crate::cli_api::TrajectorySolver::new_with_resolved_station_atmosphere`] and trusts a
 ///   supplied station temperature/pressure as given. Feeding both surfaces 15 °C /
 ///   1013.25 hPa at 2000 m is about a 0.29 MOA disagreement on a 300 m zero.
-/// * Target frame. solve-json's documented contract (`docs/SOLVE_JSON_V1.md`) is
-///   `WorldVertical` — an absolute height above the ground datum, with inclined zeroing
-///   projected into the world frame — not this export's `SightLine`, which zeroes level and
-///   treats `inputs.shooting_angle` as a shot-time condition. The frames coincide for a level
-///   rifle and diverge once `shooting_angle` is nonzero.
+/// * Target frame. A solve-json zero that omits `target_height_m` searches in this export's
+///   `SightLine` frame on an inclined shot too (`zero_frame: "level"`): the rifle zeroes level
+///   and `shooting_angle` is a shot-time condition. A STATED `target_height_m` is
+///   `WorldVertical` there instead (`docs/SOLVE_JSON_V1.md`) — an absolute height above the
+///   ground datum, with inclined zeroing projected into the world frame. The frames coincide
+///   for a level rifle and diverge once `shooting_angle` is nonzero.
 ///
 /// A caller that needs solve-json's semantics over a C ABI should use the JSON bridge
 /// (`crate::bridge`, `src/bridge/ffi.rs`) rather than this export.

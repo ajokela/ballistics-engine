@@ -12,7 +12,7 @@ use crate::solve_json::{
     ResolvedWindV1, RifleV1, SampleFlagV1, SamplingV1, SchemaVersionV1, ShotV1, SolveErrorCodeV1,
     SolveErrorEnvelopeV1, SolveErrorV1, SolveNoticeV1, SolveRequestV1, SolveSuccessV1,
     SolveSummaryV1, SolverMethodV1, SolverV1, SuccessStatusV1, TerminationReasonV1,
-    TrajectorySampleV1, TwistDirectionV1, WindReferenceV1, WindShearModelV1, WindV1,
+    TrajectorySampleV1, TwistDirectionV1, WindReferenceV1, WindShearModelV1, WindV1, ZeroFrameV1,
     MAX_SOLVE_JSON_SAMPLES_V1,
 };
 use crate::trajectory_observation::{
@@ -228,6 +228,7 @@ pub fn solve_v1(request: SolveRequestV1) -> Result<SolveSuccessV1, SolveErrorEnv
     let station_temperature_c = prepared.atmosphere.temperature;
     let station_pressure_hpa = prepared.atmosphere.pressure;
 
+    let zero_frame = prepared.resolved_request.shot.zero_frame;
     let (solver, effective_angle) = build_zeroed_solver(
         prepared.inputs,
         prepared.wind,
@@ -237,6 +238,7 @@ pub fn solve_v1(request: SolveRequestV1) -> Result<SolveSuccessV1, SolveErrorEnv
         time_step_s,
         zero_distance_m,
         target_height_m,
+        zero_frame,
         request.shot.muzzle_angle_rad,
     )?;
     // 0.33.0 decision-support Task 2: an explicitly supplied muzzle_angle_rad always wins over
@@ -406,6 +408,12 @@ pub fn solve_v1(request: SolveRequestV1) -> Result<SolveSuccessV1, SolveErrorEnv
 /// `zero_distance_m`), or ran only for windage (`zero_distance_m` present alongside an explicit
 /// `explicit_angle`, which needs no persisting since it was already supplied).
 ///
+/// `zero_frame` is the resolved [`ResolvedShotV1::zero_frame`]: `"level"` searches in the
+/// CLI's [`crate::cli_api::ZeroTargetFrame::SightLine`] frame (the rifle level, the shot flown
+/// inclined afterwards), and `"world"` or absent in the
+/// [`crate::cli_api::ZeroTargetFrame::WorldVertical`] frame. The two are one search on a level
+/// shot.
+///
 /// `explicit_angle` is the ORIGINAL (unresolved) request's `shot.muzzle_angle_rad`: an
 /// explicitly supplied angle always wins over `zero_distance_m` for ELEVATION (`resolve_shot`'s
 /// match already resolved it that way). `calculate_and_set_zero_angle` also applies a SEPARATE
@@ -427,6 +435,7 @@ pub(crate) fn build_zeroed_solver(
     time_step_s: f64,
     zero_distance_m: Option<f64>,
     target_height_m: f64,
+    zero_frame: Option<ZeroFrameV1>,
     explicit_angle: Option<f64>,
 ) -> Result<(TrajectorySolver, Option<f64>), SolveErrorEnvelopeV1> {
     let mut solver =
@@ -440,12 +449,12 @@ pub(crate) fn build_zeroed_solver(
     let mut effective_angle = None;
     match (zero_distance_m, explicit_angle) {
         (Some(distance_m), None) => {
+            let frame = match zero_frame {
+                Some(ZeroFrameV1::Level) => crate::cli_api::ZeroTargetFrame::SightLine,
+                Some(ZeroFrameV1::World) | None => crate::cli_api::ZeroTargetFrame::WorldVertical,
+            };
             let angle = solver
-                .calculate_and_set_zero_angle(
-                    distance_m,
-                    target_height_m,
-                    crate::cli_api::ZeroTargetFrame::WorldVertical,
-                )
+                .calculate_and_set_zero_angle(distance_m, target_height_m, frame)
                 .map_err(solve_failed)?;
             if !angle.is_finite() {
                 return Err(solve_failed_message(
@@ -1296,23 +1305,41 @@ fn resolve_shot(
     // LOS datum, where it is referenced to `max_range_m` rather than to `zero_distance_m`, so a
     // default computed at the zero distance would silently slope that datum over the wrong
     // span; and at `shooting_angle_rad == 0` the level form equals `sight_position_m` bit for
-    // bit, which is what keeps that mode untouched here. An inclined zero therefore still has
-    // to state its own target height -- `docs/SOLVE_JSON_V1.md` gives the projection, and
-    // `tests/zero_sight_line_default.rs` pins both halves of that.
+    // bit, which is what keeps that mode untouched here.
+    //
+    // On an inclined shot the default therefore comes with the LEVEL zero frame (`zero_frame`
+    // below): the search flies the rifle level against this level line of sight and the shot is
+    // then flown inclined, which is what `ballistics trajectory --shooting-angle` does. Searched
+    // in the world-vertical frame instead, this level height cancelled the incline: the search
+    // drove the inclined shot to the level sight line's world height, a .308 zeroed at 100 m
+    // with a 0.3 rad incline then sat 30.9 m off its sight line at the zero, and the uphill
+    // sign came out the downhill answer.
+    let inclined = shooting_angle_rad != 0.0;
     let target_height_m = if elevation_search_runs {
         match shot.target_height_m {
             Some(value) => value,
             None => {
                 let line_of_sight_m = muzzle_height_m + rifle.sight_height_m;
-                assumptions.push(notice(
-                    ASSUMPTION_DEFAULT_APPLIED,
+                let message = if inclined {
+                    format!(
+                        "Target height defaulted to the line of sight, {line_of_sight_m} m above \
+                         the local ground datum (muzzle_height_m + sight_height_m), so the rifle, \
+                         zeroed level, crosses the line of sight at zero_distance_m; the shot is \
+                         then flown at shooting_angle_rad. Supply target_height_m explicitly to \
+                         zero against a world-vertical height on the incline instead."
+                    )
+                } else {
                     format!(
                         "Target height defaulted to the line of sight, {line_of_sight_m} m above \
                          the local ground datum (muzzle_height_m + sight_height_m), so the solved \
                          elevation crosses the line of sight at zero_distance_m. Supply \
                          target_height_m explicitly -- 0 included -- to zero against the ground \
                          datum instead."
-                    ),
+                    )
+                };
+                assumptions.push(notice(
+                    ASSUMPTION_DEFAULT_APPLIED,
+                    message,
                     "$.shot.target_height_m",
                 ));
                 line_of_sight_m
@@ -1326,6 +1353,26 @@ fn resolve_shot(
             "Target height defaulted to 0 m above the local ground datum.",
             assumptions,
         )
+    };
+    // The frame the search reads the target height in. A supplied frame is echoed as sent and,
+    // like `target_height_m`, read only when the search runs. Omitted, the search runs in the
+    // world-vertical frame (no echo, as every earlier engine) unless it is an inclined zero with
+    // the line-of-sight default above, which zeroes level, as the CLI does. That default is
+    // echoed so a request rebuilt from `resolved_request` -- whose `target_height_m` is then
+    // stated -- re-zeroes the same way when a perturbation clears its `muzzle_angle_rad`.
+    let zero_frame = match shot.zero_frame {
+        Some(frame) => Some(frame),
+        None if elevation_search_runs && inclined && shot.target_height_m.is_none() => {
+            assumptions.push(notice(
+                ASSUMPTION_DEFAULT_APPLIED,
+                "Zero frame defaulted to level: the elevation search flies the rifle level \
+                 against target_height_m, and the shot is then flown at shooting_angle_rad, as \
+                 the CLI zeroes an inclined shot.",
+                "$.shot.zero_frame",
+            ));
+            Some(ZeroFrameV1::Level)
+        }
+        None => None,
     };
     let ground_threshold_m = literal_default(
         shot.ground_threshold_m,
@@ -1356,6 +1403,7 @@ fn resolve_shot(
         zero_poi_up_m: shot.zero_poi_up_m,
         zero_poi_right_m: shot.zero_poi_right_m,
         drops_reference: shot.drops_reference,
+        zero_frame,
     })
 }
 
@@ -2479,6 +2527,7 @@ mod tests {
                 zero_poi_up_m: None,
                 zero_poi_right_m: None,
                 drops_reference: None,
+                zero_frame: None,
             },
             atmosphere: AtmosphereV1::default(),
             wind: WindV1::default(),
@@ -2876,6 +2925,7 @@ mod tests {
         let time_step_s = prepared.resolved_request.solver.time_step_s;
         let zero_distance_m = prepared.resolved_request.shot.zero_distance_m;
         let target_height_m = prepared.resolved_request.shot.target_height_m;
+        let zero_frame = prepared.resolved_request.shot.zero_frame;
         let (solver, _) = build_zeroed_solver(
             prepared.inputs,
             prepared.wind,
@@ -2885,6 +2935,7 @@ mod tests {
             time_step_s,
             zero_distance_m,
             target_height_m,
+            zero_frame,
             None,
         )
         .expect("zeroed solver");

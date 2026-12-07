@@ -1399,11 +1399,13 @@ pub struct TrajectorySolver {
 /// height) and the rifle zeroes LEVEL, per the MBA-1286 doctrine that a zero is a property of a
 /// level rifle; `shooting_angle` applies to the subsequent shot only. Used by
 /// `calculate_zero_angle_with_conditions` and every legacy surface behind it (bindings, WASM,
-/// FFI, CLI).
+/// FFI, CLI), and by solve-json v1 under `shot.zero_frame: "level"`, which is what an inclined
+/// zero that omits `target_height_m` resolves to.
 ///
-/// `WorldVertical`: solve-json v1's documented contract (docs/SOLVE_JSON_V1.md) — the height is
-/// an absolute world-vertical height above the ground datum; inclined zeroing projects the
-/// shot-frame trajectory into the world frame (MBA-1302 behavior, unchanged).
+/// `WorldVertical`: solve-json v1's contract for a stated `target_height_m`
+/// (docs/SOLVE_JSON_V1.md) — the height is an absolute world-vertical height above the ground
+/// datum; inclined zeroing projects the shot-frame trajectory into the world frame (MBA-1302
+/// behavior, unchanged). The two frames are one search on a level shot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ZeroTargetFrame {
     SightLine,
@@ -1746,8 +1748,9 @@ impl TrajectorySolver {
         // not sight geometry. MBA-1302 left it in the trial while shot_frame_altitude lifted
         // heights into the gravity frame, adding d*sin(shooting_angle) (~9 m at 5.71 deg /
         // 100 yd) against a sight-frame target height, so no inclined legacy caller could
-        // bracket. Zero level; shoot inclined. solve-json v1's WorldVertical contract keeps
-        // the MBA-1302 projection (its callers supply world-frame heights).
+        // bracket. Zero level; shoot inclined. solve-json v1's WorldVertical contract (a stated
+        // `target_height_m`) keeps the MBA-1302 projection (its callers supply world-frame
+        // heights).
         if frame == ZeroTargetFrame::SightLine {
             trial.inputs.shooting_angle = 0.0;
         }

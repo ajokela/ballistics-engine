@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **solve-json zeroes an inclined shot the way the CLI does.** A request with a nonzero
+  `shot.shooting_angle_rad`, a `zero_distance_m` and no `target_height_m` now zeroes the rifle
+  level against its line of sight and then flies the shot inclined, as `ballistics trajectory
+  --auto-zero --shooting-angle` does. It used to search the inclined shot against the world height
+  of a level line of sight, which cancelled the incline, with no warning: for a .308 175 gr G7
+  0.243 at 807.72 m/s with a 0.05 m sight and a 100 m zero, `shooting_angle_rad: 0.3` solved a
+  muzzle angle of -0.2987 rad and a drop of 30.9 m at the zero, and `-0.3` solved +0.3013 rad and
+  -30.9 m. Both now solve the level zero, 0.0012939 rad, and pass 3.6 mm above the sight line at
+  100 m, with drops of 0.1115, 0.4258, 0.9762 and 1.8087 m at 200 to 500 m uphill (0.1113, 0.4245,
+  0.9727 and 1.8011 m downhill), within 0.7 mm of the CLI's. Only inclined requests that omit
+  `target_height_m` move. A stated `target_height_m` still zeroes on the incline in the
+  world-vertical frame, and level shots and requests that supply `muzzle_angle_rad` are
+  byte-identical. Every surface that solves v1 requests agrees: the bridge's `solve`, the C ABI,
+  the WASM `bridge_call`, MCP, and the perturbation kernel behind `error-budget`, `tolerance` and
+  `explain`, which re-zeroes from the resolved request in the same frame. The earlier
+  documentation said an uphill request of this kind failed to converge; it converged on the
+  wrong zero.
+
 ### Fixed
 
 - **A range card ignores a click graduation unless that axis's unit is `clicks`, as the CLI
@@ -45,6 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`shot.zero_frame` in solve-json v1** (`"level"` or `"world"`): the frame the elevation search
+  reads `target_height_m` in. It defaults to `"level"` for an inclined zero that omits
+  `target_height_m`, with a `default_applied` assumption, and to `"world"` otherwise.
+  `resolved_request.shot.zero_frame` echoes it when it was supplied or defaulted to `"level"`, so a
+  request rebuilt from a `resolved_request` re-zeroes the same way; level shots, stated heights
+  and supplied muzzle angles never carry it. `"world"` keeps the old search for an inclined
+  request that omits the height.
 - `ballistics_engine::terminal_commands::boxes`: the box-drawing helpers the CLI and the
   browser terminal now draw their tables with (`grid_rule`, `grid_row`, `SummaryBox`), and
   `misaligned_boxes`, which names every box in a text whose lines do not line up.

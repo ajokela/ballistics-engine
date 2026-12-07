@@ -536,7 +536,8 @@ fn solve_input_schema() -> Value {
                     "ground_threshold_m": {"type": "number"},
                     "zero_poi_up_m": {"type": "number"},
                     "zero_poi_right_m": {"type": "number"},
-                    "drops_reference": {"type": "string", "enum": ["los", "target"]}
+                    "drops_reference": {"type": "string", "enum": ["los", "target"]},
+                    "zero_frame": {"type": "string", "enum": ["level", "world"]}
                 }
             },
             "atmosphere": {

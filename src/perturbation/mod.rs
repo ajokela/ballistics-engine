@@ -94,6 +94,7 @@ pub fn evaluate(req: &SolveRequestV1, ranges_m: &[f64]) -> Result<Vec<Observatio
     let time_step_s = prepared.resolved_request.solver.time_step_s;
     let zero_distance_m = prepared.resolved_request.shot.zero_distance_m;
     let target_height_m = prepared.resolved_request.shot.target_height_m;
+    let zero_frame = prepared.resolved_request.shot.zero_frame;
 
     let (solver, _effective_angle) = crate::solve_v1::build_zeroed_solver(
         prepared.inputs,
@@ -104,6 +105,7 @@ pub fn evaluate(req: &SolveRequestV1, ranges_m: &[f64]) -> Result<Vec<Observatio
         time_step_s,
         zero_distance_m,
         target_height_m,
+        zero_frame,
         req.shot.muzzle_angle_rad,
     )
     .map_err(kernel_solve_error)?;
@@ -408,8 +410,8 @@ mod eval_tests {
     /// present and no explicit `muzzle_angle_rad` was supplied -- not skip it, and not converge
     /// it against the wrong distance.
     ///
-    /// Independent physical check: the zero search converges the bullet's absolute
-    /// world-vertical height at `zero_distance_m` to `shot.target_height_m`, which an omitted
+    /// Independent physical check: the zero search converges the bullet's height above the
+    /// ground datum at `zero_distance_m` to `shot.target_height_m`, which an omitted
     /// field resolves to the line of sight, `muzzle_height_m + sight_height_m` (MBA-1537; see
     /// `docs/SOLVE_JSON_V1.md`'s `target_height_m` row). `drop_m` is `line_of_sight_height_m -
     /// vertical_m`, over the same `line_of_sight_height_m`. This fixture sets
@@ -481,11 +483,8 @@ mod eval_tests {
     fn evaluate_ignores_drops_reference_and_always_reports_los_drop() {
         let shooting_angle_rad: f64 = 30.0_f64.to_radians();
         // An explicit muzzle_angle_rad rather than zero_distance_m: this test is about the
-        // drops_reference transform, not zeroing, and a 30-degree incline combined with a
-        // WorldVertical zero search at only 100 m is not guaranteed to bracket a convergent
-        // angle (the trial trajectory is integrated AT the incline -- see
-        // build_zeroed_solver/zero_trial_height_at -- so it is a materially different search
-        // than a level zero). Supplying the angle directly sidesteps that entirely.
+        // drops_reference transform, not zeroing, so supplying the angle directly keeps the
+        // zero search (and its frame, see build_zeroed_solver) out of the comparison entirely.
         let build = |drops_reference: Option<&str>| -> String {
             let mut shot = serde_json::json!({
                 "max_range_m": 900.0,
