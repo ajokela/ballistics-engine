@@ -398,13 +398,16 @@ mod tests {
         ] {
             let angle = adjustment_display(drop_yd, range_yd, unit, None, bias_mil, cf);
             assert!(angle.quantized.is_none());
-            for got in [
-                adjustment_display(drop_yd, range_yd, unit, Some(click), bias_mil, cf),
-                windage_adjustment_display(drop_yd, range_yd, unit, Some(click), bias_mil, cf),
-            ] {
-                assert_eq!(got.value.to_bits(), angle.value.to_bits(), "{unit:?}");
-                assert!(got.quantized.is_none(), "{unit:?}");
-            }
+            let got = adjustment_display(drop_yd, range_yd, unit, Some(click), bias_mil, cf);
+            assert_eq!(got.value.to_bits(), angle.value.to_bits(), "{unit:?}");
+            assert!(got.quantized.is_none(), "{unit:?}");
+            // The windage entry point subtracts its dial correction from a drift-signed
+            // column; with the correction negated it is the same angle, bit for bit.
+            let wind_angle = adjustment_display(drop_yd, range_yd, unit, None, -bias_mil, cf);
+            let got =
+                windage_adjustment_display(drop_yd, range_yd, unit, Some(click), bias_mil, cf);
+            assert_eq!(got.value.to_bits(), wind_angle.value.to_bits(), "{unit:?}");
+            assert!(got.quantized.is_none(), "{unit:?}");
         }
         let clicks = adjustment_display(
             drop_yd,
@@ -596,8 +599,16 @@ pub fn adjustment_display(
 /// Windage-axis adjustment display (Tier 2 review C1 fix): the click graduation reaches
 /// the cell only when the windage axis itself is `Clicks`, otherwise the angle is returned.
 /// The guard now lives in [`adjustment_display`], for both axes; this is the windage
-/// columns' name for the same boundary (range-table, compare, the PDF dope card's
-/// wind_adj/lead_adj, and the bridge card service).
+/// columns' name for the same boundary (range-table, compare, wind-card, the PDF dope card's
+/// wind_adj/lead_adj, and the bridge card service). Every windage column goes through here.
+///
+/// `windage_bias_mil` is a zero set's windage DIAL correction (MBA-1360), positive = dial
+/// RIGHT more, as `ProfileZeroSet::poi_right_mil` documents it. A windage column has the sign
+/// of the drift, positive = the bullet goes right = dial LEFT, so the correction joins it
+/// SUBTRACTED. (Elevation needs no flip: a drop column is positive = dial UP, the same sign
+/// as `poi_up_mil`.) Up to 0.51.0 it was added, which moved the windage the wrong way: a
+/// load that impacts right, stored as the documented negative correction, was dialed
+/// further right.
 pub fn windage_adjustment_display(
     drift_yd: f64,
     range_yd: f64,
@@ -611,7 +622,7 @@ pub fn windage_adjustment_display(
         range_yd,
         windage_unit,
         windage_click,
-        windage_bias_mil,
+        -windage_bias_mil,
         windage_cf,
     )
 }

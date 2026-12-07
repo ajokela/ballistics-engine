@@ -1233,10 +1233,14 @@ ballistics come-ups --profile mycreedmoor --zero-set suppressed \
 
 Semantics:
 
-* `--poi-up` / `--poi-right` are **dial corrections in MILs**, ADDED to elevation /
+* `--poi-up` / `--poi-right` are **dial corrections in MILs**, applied to elevation /
   windage adjustments when the set is selected: positive = dial UP / RIGHT more. A
   load that impacts 0.25 mil HIGH relative to the master zero therefore stores
-  `--poi-up -0.25`. This is a *constant angular* correction (unlike the
+  `--poi-up -0.25`, and one that impacts 0.1 mil RIGHT stores `--poi-right -0.1`. A Drop
+  column is positive = dial up, so `--poi-up` adds to it; a Wind or drift column is
+  positive for a bullet going right (dial left), so `--poi-right` subtracts from it: the
+  `--poi-right -0.1` load reads 0.1 mil MORE positive drift. Up to 0.51.0 the windage
+  correction was added instead and dialed the wrong way; see the CHANGELOG. This is a *constant angular* correction (unlike the
   linear-at-zero-range `--zero-poi-up` above, which biases the solved zero itself);
   the two compose. In non-MIL display units the correction is rescaled through the
   same locked factor table as every other dial conversion, and with a tracking CF

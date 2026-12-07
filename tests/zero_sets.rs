@@ -479,8 +479,11 @@ fn profile_csv_offsets_form_a_selectable_set() {
 }
 
 /// wind-card and range-table inherit the windage/elevation corrections through the same
-/// shared boundary: selecting a windage-only set shifts every wind-card drift dial by
-/// exactly the stored mils.
+/// shared boundary: selecting a windage-only set shifts every wind-card drift value by
+/// exactly the stored mils, the other way. `--poi-right 0.2` is a dial correction, 0.2 mil
+/// MORE right dial, and a drift column is positive for a bullet going right (dialed left),
+/// so it moves 0.2 mil toward negative. (Up to 0.51.0 it moved +0.2, dialing the
+/// correction the wrong way; this test pinned that.)
 #[test]
 fn wind_card_drift_shifts_by_the_windage_correction() {
     let home = private_home();
@@ -530,7 +533,127 @@ fn wind_card_drift_shifts_by_the_windage_correction() {
     let d0 = get(&base);
     let d1 = get(&sel);
     assert!(
-        ((d1 - d0) - 0.2).abs() < 1e-9,
-        "wind-card drift must shift by exactly +0.2 mil (base {d0}, selected {d1})"
+        ((d1 - d0) + 0.2).abs() < 1e-9,
+        "wind-card drift must shift by exactly -0.2 mil (base {d0}, selected {d1})"
+    );
+}
+
+/// A zero set and the engine's own zero offset describe the same load, so they must move a
+/// card the same way on BOTH axes. A load that impacts 0.1 mil high and 0.1 mil right at a
+/// 100 yd zero is `--zero-poi-up 0.36 --zero-poi-right 0.36` (inches at 100 yd), and, by the
+/// documented dial convention, a zero set storing `--poi-up -0.1 --poi-right -0.1`. Up to
+/// 0.51.0 the windage went opposite ways (-0.55 against -0.75 MIL at 300 yd, from -0.65):
+/// the set added its correction to a drift-signed column.
+#[test]
+fn a_zero_set_moves_the_card_as_the_equivalent_zero_offset_does() {
+    let home = private_home();
+    save_base_profile(&home, "eq");
+    run_ok(
+        &home,
+        &[
+            "profile",
+            "zero-set",
+            "add",
+            "eq",
+            "--name",
+            "high-right",
+            "--poi-up=-0.1",
+            "--poi-right=-0.1",
+        ],
+    );
+    let row = |command: &str, extra: &[&str]| -> serde_json::Value {
+        let mut args = vec![command, "--profile", "eq"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&[
+            "--zero-distance",
+            "100",
+            "--start",
+            "300",
+            "--end",
+            "300",
+            "--step",
+            "100",
+            "--wind-speed",
+            "10",
+            "--wind-direction",
+            "90",
+            "-o",
+            "json",
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&run_ok(&home, &args)).unwrap();
+        v["data"].as_array().unwrap()[0].clone()
+    };
+    let field = |v: &serde_json::Value, key: &str| -> f64 {
+        v[key]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{key} missing: {v}"))
+    };
+
+    let base = row("range-table", &[]);
+    let offset = row(
+        "range-table",
+        &["--zero-poi-up", "0.36", "--zero-poi-right", "0.36"],
+    );
+    let set = row("range-table", &["--zero-set", "high-right"]);
+    // Impacting high is 0.1 mil less drop to dial; impacting right is 0.1 mil more drift
+    // to the right (positive), dialed 0.1 mil further left.
+    for (key, shift) in [("drop_adj", -0.1), ("wind_adj", 0.1)] {
+        let (b, o, s) = (field(&base, key), field(&offset, key), field(&set, key));
+        assert!(
+            (o - b - shift).abs() < 0.002,
+            "{key}: the zero offset moves the column by {shift} mil (base {b}, offset {o})"
+        );
+        assert!(
+            (s - b - shift).abs() < 1e-9,
+            "{key}: the zero set moves it the same way (base {b}, set {s})"
+        );
+    }
+}
+
+/// The bridge card service takes the same dial corrections (`zero_set_*_bias_mil`, positive =
+/// dial UP / RIGHT more) and must apply them the way the CLI does: a windage correction of
+/// -0.1 (a load that impacts 0.1 mil right) moves the range card's and the wind card's
+/// drift-signed columns by +0.1, and an elevation correction of -0.1 moves the drop column
+/// by -0.1.
+#[test]
+fn the_card_service_applies_zero_set_corrections_with_the_cli_signs() {
+    use ballistics_engine::card_service::{range_table_v1, wind_card_v1, CardRequestV1};
+    let request = |elevation: f64, windage: f64, sweep: bool| -> CardRequestV1 {
+        let mut v = serde_json::json!({
+            "units": "imperial",
+            "muzzle_velocity": 2700.0,
+            "ballistic_coefficient": 0.475,
+            "mass": 168.0,
+            "diameter": 0.308,
+            "drag_model": "g1",
+            "zero_distance": 100.0,
+            "wind_speed": 10.0,
+            "wind_direction_deg": 90.0,
+            "start": 300.0,
+            "end": 300.0,
+            "step": 100.0,
+            "adjustment_unit": "mil",
+            "zero_set_elevation_bias_mil": elevation,
+            "zero_set_windage_bias_mil": windage
+        });
+        if sweep {
+            v["wind_speeds"] = serde_json::json!([10.0]);
+        }
+        serde_json::from_value(v).expect("card request")
+    };
+
+    let base = range_table_v1(&request(0.0, 0.0, false)).unwrap().rows[0].clone();
+    let set = range_table_v1(&request(-0.1, -0.1, false)).unwrap().rows[0].clone();
+    let drop_shift = set.drop_adj.unwrap() - base.drop_adj.unwrap();
+    let wind_shift = set.wind_adj.unwrap() - base.wind_adj.unwrap();
+    assert!((drop_shift + 0.1).abs() < 1e-9, "drop moved {drop_shift}");
+    assert!((wind_shift - 0.1).abs() < 1e-9, "wind moved {wind_shift}");
+
+    let base = wind_card_v1(&request(0.0, 0.0, true)).unwrap().rows[0].clone();
+    let set = wind_card_v1(&request(0.0, -0.1, true)).unwrap().rows[0].clone();
+    let card_shift = set.wind_columns[0] - base.wind_columns[0];
+    assert!(
+        (card_shift - 0.1).abs() < 1e-9,
+        "wind card moved {card_shift}"
     );
 }

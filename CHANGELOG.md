@@ -37,6 +37,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A zero set's windage correction is dialed the way it says.** `profile zero-set add
+  --poi-right` is a dial correction, positive = dial RIGHT more, so a load that impacts 0.1 mil
+  right of the master zero stores `-0.1`, as the help says. It was added to the windage
+  columns, which carry the drift's sign (positive = the bullet goes right, dialed left), so it
+  moved them the wrong way: on a 100 yd zero at 300 yd with 10 mph from the right, that set
+  read -0.75 MIL where the same load described by `--zero-poi-right 0.36` reads -0.55, and the
+  shooter dialed 0.1 mil further right instead of 0.1 mil left. The correction is now
+  subtracted from every windage column that takes it (`range-table`'s Wind, `wind-card`, the
+  PDF dope card's Wind, and the card service's `range_table` and `wind` cards), so the set and
+  the zero offset agree on both axes. Elevation was right and does not change. **Numbers
+  change** for any run that selects a set with a nonzero windage correction, including the
+  `a7p-zero` set `profile import --zero-click` writes and the set a profile CSV's
+  `H_OFFSET_MIL` column forms; a set whose sign was flipped by hand to make the old output come
+  out right must be flipped back. `profile zero-set list` now prints "dial up"/"dial right".
 - **A range card ignores a click graduation unless that axis's unit is `clicks`, as the CLI
   does.** `card.come_ups`, `card.range_table`, `card.wind` and `card.pdf` (through the bridge,
   the WASM `bridge_call` and the C ABI) quantized an axis to whole clicks whenever a graduation

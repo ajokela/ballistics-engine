@@ -487,7 +487,9 @@ pub struct CardRequestV1 {
     pub elevation_cf: f64,
     #[serde(default = "default_cf")]
     pub windage_cf: f64,
-    /// Selected zero set's dial corrections, true angular MIL (MBA-1360).
+    /// Selected zero set's dial corrections, true angular MIL (MBA-1360): positive = dial
+    /// UP / RIGHT more, as `ProfileZeroSet::poi_up_mil` / `poi_right_mil` store them. A load
+    /// that impacts high or right of the master zero carries negative values.
     #[serde(default)]
     pub zero_set_elevation_bias_mil: f64,
     #[serde(default)]
@@ -2030,7 +2032,9 @@ pub fn wind_card_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceEr
                     break;
                 };
                 let drift_yd = r.u.distance_from_metric(sample.wind_drift_m);
-                let drift_adj = adjustment_display(
+                // The windage entry point: it flips the zero set's dial correction onto
+                // this drift-signed column (MBA-1360).
+                let drift_adj = windage_adjustment_display(
                     drift_yd,
                     range_display,
                     req.adjustment_unit,

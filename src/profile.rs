@@ -325,9 +325,12 @@ pub struct ProfileData {
 /// (yards imperial / meters metric per the profile's `units` field), and
 /// `ProfileData::converted_to` (in `main.rs`) rescales it identically. `poi_up_mil`/`poi_right_mil`
 /// are constant ANGULAR dial corrections in MILs (unit-invariant, untouched by
-/// `converted_to`), ADDED to the dial outputs (elevation/windage adjustments) when the
+/// `converted_to`), applied to the dial outputs (elevation/windage adjustments) when the
 /// set is selected — positive = dial UP/RIGHT more; a load that impacts high/right
-/// relative to the master zero therefore stores negative values. This is deliberately
+/// relative to the master zero therefore stores negative values. A drop column is
+/// positive = dial up, so `poi_up_mil` is added to it; a windage column has the drift's
+/// sign (positive = the bullet goes right = dial left), so `poi_right_mil` is subtracted
+/// (`adjustment::windage_adjustment_display`). This is deliberately
 /// dial-side (a constant angular correction per the ticket), unlike the MBA-1359
 /// linear-at-zero-range POI offsets, which bias the solved zero itself; the two compose.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

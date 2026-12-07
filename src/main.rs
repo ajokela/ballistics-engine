@@ -1081,9 +1081,9 @@ enum Commands {
         /// V_OFFSET_MIL/H_OFFSET_MIL columns define (named after the row). The set's
         /// zero_distance (if any) feeds the auto-zero exactly as the profile's own
         /// zero would (an explicit --auto-zero still wins); its poi_up_mil/poi_right_mil
-        /// are added to dial outputs (here: the PDF dope card's Drop/Wind columns) as a
-        /// constant angular correction. Unknown names are a hard error listing the
-        /// available sets.
+        /// dial corrections (positive = dial UP/RIGHT more) are applied to dial outputs
+        /// (here: the PDF dope card's Drop/Wind columns) as a constant angular correction.
+        /// Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -3158,7 +3158,8 @@ enum Commands {
         zero_distance: f64,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
-        /// Its poi_right_mil is added to the drift dial values as a constant angular
+        /// Its poi_right_mil (positive = dial RIGHT more) moves the drift values, which are
+        /// positive for a bullet going right, by minus that much as a constant angular
         /// correction; --zero-distance (required here) always wins over the set's own
         /// zero_distance. Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
@@ -3369,7 +3370,8 @@ enum Commands {
         zero_distance: f64,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
-        /// Its poi_up_mil/poi_right_mil are added to the Drop/Wind dial columns as a
+        /// Its poi_up_mil/poi_right_mil (positive = dial UP/RIGHT more) are applied to the
+        /// Drop/Wind dial columns (a Wind value is positive for a bullet going right) as a
         /// constant angular correction; --zero-distance (required here) always wins over
         /// the set's own zero_distance. Unknown names are a hard error listing the
         /// available sets.
@@ -4975,8 +4977,9 @@ enum ZeroSetAction {
         #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         poi_up: Option<f64>,
 
-        /// Windage dial correction in MILs added to windage adjustments when this set
-        /// is selected; positive = dial RIGHT more. A load that impacts 0.1 mil RIGHT
+        /// Windage dial correction in MILs applied to windage adjustments when this set
+        /// is selected; positive = dial RIGHT more, which moves a windage column (positive
+        /// for a bullet going right) toward negative. A load that impacts 0.1 mil RIGHT
         /// relative to the master zero needs -0.1 here.
         #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         poi_right: Option<f64>,
@@ -14379,11 +14382,14 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 if let Some(zd) = s.zero_distance {
                                     parts.push(format!("zero {zd:.0} {dist_unit}"));
                                 }
+                                // Dial corrections (positive = dial UP / RIGHT more), so
+                                // the list says "dial": a bare "right +0.10" could be read
+                                // as the impact.
                                 if let Some(up) = s.poi_up_mil {
-                                    parts.push(format!("up {up:+.2} mil"));
+                                    parts.push(format!("dial up {up:+.2} mil"));
                                 }
                                 if let Some(right) = s.poi_right_mil {
-                                    parts.push(format!("right {right:+.2} mil"));
+                                    parts.push(format!("dial right {right:+.2} mil"));
                                 }
                                 if parts.is_empty() {
                                     parts.push("(empty)".to_string());
@@ -21122,8 +21128,10 @@ fn handle_wind_card(
                 };
                 let drift_yd = UnitConverter::distance_from_metric(sample.wind_drift_m, units);
                 // MBA-1358: windage CF applied once at the conversion boundary.
-                // MBA-1360: zero-set windage bias added before that division.
-                let drift_adj = adjustment_display(
+                // MBA-1360: the zero set's windage dial correction joins before that
+                // division, through the windage entry point (which flips its sign onto
+                // this drift-signed column).
+                let drift_adj = windage_adjustment_display(
                     drift_yd,
                     range_display,
                     adjustment_unit,
