@@ -784,6 +784,46 @@ pub fn check_twist_rate(value: f64) -> Result<f64, String> {
 /// Why [`check_twist_rate`] refuses a twist.
 pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 
+/// One wind direction a terminal was given (`--wind-direction`, or a `--wind-segment` angle), in
+/// the frame `--wind-ref` names, as the shooter-relative wind-FROM degrees the solvers take.
+///
+/// Shooter mode returns `direction_deg` untouched. Compass mode refuses a clock position
+/// (`entered_as_clock`: a clock position is shooter-relative by definition) and a missing
+/// `--shot-direction` (it never treats a bearing as shooter-relative), then re-references the
+/// bearing with [`crate::wind::compass_bearing_to_shooter_relative_deg`]. The CLI and the browser
+/// terminal both resolve every wind direction here, so they refuse in the same words.
+pub fn resolve_wind_reference(
+    reference: crate::wind::WindReference,
+    direction_deg: f64,
+    entered_as_clock: bool,
+    shot_direction_deg: Option<f64>,
+) -> Result<f64, String> {
+    match reference {
+        crate::wind::WindReference::Shooter => Ok(direction_deg),
+        crate::wind::WindReference::Compass => {
+            if entered_as_clock {
+                return Err(
+                    "clock positions are shooter-relative by definition; use degrees \
+                     with --wind-ref compass"
+                        .to_string(),
+                );
+            }
+            let Some(azimuth) = shot_direction_deg else {
+                return Err(
+                    "--wind-ref compass requires --shot-direction (earth-fixed wind \
+                     bearings are re-referenced against the shot azimuth; omitting it would \
+                     silently treat bearings as shooter-relative)"
+                        .to_string(),
+                );
+            };
+            Ok(crate::wind::compass_bearing_to_shooter_relative_deg(
+                direction_deg,
+                azimuth,
+            ))
+        }
+    }
+}
+
 /// What the browser terminal says for a CLI subcommand it does not run: a
 /// [`CommandAvailability::CliOnly`] command, or a browser command this build of the terminal
 /// was built without (its `wasm-*` feature off). Ends in a newline.

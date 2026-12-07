@@ -329,6 +329,26 @@ pub const PARITY_CASES: &[ParityCase] = &[
 /// Every command line both surfaces refuse.
 pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass --shot-direction 0 --wind-speed 10 --wind-direction 3oc",
+        message: "clock positions are shooter-relative by definition; use degrees with --wind-ref compass",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass --shot-direction 0 --wind-segment 10:3oc:400",
+        message: "clock positions are shooter-relative by definition; use degrees with --wind-ref compass",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass --wind-speed 10 --wind-direction 90",
+        message: "--wind-ref compass requires --shot-direction (earth-fixed wind bearings are re-referenced against the shot azimuth; omitting it would silently treat bearings as shooter-relative)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass --wind-segment 10:90:400",
+        message: "--wind-ref compass requires --shot-direction (earth-fixed wind bearings are re-referenced against the shot azimuth; omitting it would silently treat bearings as shooter-relative)",
+        browser_message: None,
+    },
+    RefusalCase {
         command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --wez --target-size 12",
         message: "--target-size: '12' is a single number, which is ambiguous: give circle:DIAMETER or WIDTHxHEIGHT (before 0.52.0, --target-size 12 meant a circle of radius 12, which is circle:24)",
         browser_message: None,

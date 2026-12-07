@@ -2892,23 +2892,14 @@ impl WasmBallistics {
         // converted value. Shooter mode leaves the entered degrees untouched
         // (bit-identical). Clock positions are shooter-relative by definition and are
         // rejected in compass mode; an absent --shot-direction is a hard error (never
-        // a silent treat-as-shooter-relative).
-        if wind_ref == crate::wind::WindReference::Compass {
-            if wind_direction_was_clock {
-                return Err(JsValue::from_str(
-                    "Error: clock positions are shooter-relative by definition; use \
-                     degrees with --wind-ref compass",
-                ));
-            }
-            let Some(azimuth) = shot_direction else {
-                return Err(JsValue::from_str(
-                    "Error: --wind-ref compass requires --shot-direction (earth-fixed \
-                     wind bearings are re-referenced against the shot azimuth)",
-                ));
-            };
-            wind_direction =
-                crate::wind::compass_bearing_to_shooter_relative_deg(wind_direction, azimuth);
-        }
+        // a silent treat-as-shooter-relative). The CLI's resolver, so its words.
+        wind_direction = crate::terminal_commands::resolve_wind_reference(
+            wind_ref,
+            wind_direction,
+            wind_direction_was_clock,
+            shot_direction,
+        )
+        .map_err(|error| JsValue::from_str(&error))?;
         // WindConditions.direction is RADIANS (0=North, PI/2=East); --wind-direction is degrees.
         // Convert (matches native CLI); previously a 90-degree crosswind was fed as 90 radians.
         wind.direction = wind_direction.to_radians();
@@ -3402,25 +3393,13 @@ impl WasmBallistics {
                 let (mut seg, was_clock) =
                     crate::wind::parse_wind_segment_str_detailed(s, imperial)
                         .map_err(|err| JsValue::from_str(&err))?;
-                if wind_ref == crate::wind::WindReference::Compass {
-                    if was_clock {
-                        return Err(JsValue::from_str(
-                            "Error: clock positions are shooter-relative by definition; \
-                             use degrees with --wind-ref compass",
-                        ));
-                    }
-                    let Some(azimuth) = shot_direction else {
-                        return Err(JsValue::from_str(
-                            "Error: --wind-ref compass requires --shot-direction \
-                             (earth-fixed wind bearings are re-referenced against the \
-                             shot azimuth)",
-                        ));
-                    };
-                    seg.angle_deg = crate::wind::compass_bearing_to_shooter_relative_deg(
-                        seg.angle_deg,
-                        azimuth,
-                    );
-                }
+                seg.angle_deg = crate::terminal_commands::resolve_wind_reference(
+                    wind_ref,
+                    seg.angle_deg,
+                    was_clock,
+                    shot_direction,
+                )
+                .map_err(|error| JsValue::from_str(&error))?;
                 segments.push(seg);
             }
             solver.set_wind_segments(segments);

@@ -189,9 +189,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run before its last words; a set of observations with zero spread printed its reason the same
   way. Both reasons now read with single spaces, in the CLI table, in the browser terminal
   (which prints the same line), and in `-o json`'s `uncertainty.message`; the `code` and the
-  numbers do not change. The browser terminal's two compass-wind refusals (`--wind-ref compass`
-  with a clock position, or without `--shot-direction`) carried the same runs of spaces and now
-  read with single spaces too.
+  numbers do not change.
+- **The browser terminal refuses a compass wind in the CLI's words.** `trajectory --wind-ref
+  compass` with a clock position, or without `--shot-direction`, threw `Error: ` and its own
+  wording, with runs of spaces mid-sentence, and the second refusal dropped the CLI's reason:
+  "omitting it would silently treat bearings as shooter-relative". Both refusals, for
+  `--wind-direction` and for a `--wind-segment` angle, now come from the resolver the CLI uses
+  and throw the CLI's message itself, word for word, as the browser's other refusals checked
+  against the CLI do. Every run that solves is unchanged.
 
 ### Added
 
@@ -207,6 +212,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `misaligned_boxes`, which names every box in a text whose lines do not line up.
   `terminal_commands::range_table_unit_line` is the unit row `range-table` and `adaptive-card`
   share.
+- `ballistics_engine::terminal_commands::resolve_wind_reference`: one entered wind direction in
+  the `--wind-ref` frame as the shooter-relative degrees the solvers take, with the refusals of
+  a clock position and of a missing `--shot-direction` in compass mode. The CLI and the browser
+  terminal both call it.
 
 ### Docs
 

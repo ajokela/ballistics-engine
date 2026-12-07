@@ -5138,47 +5138,32 @@ enum WindReferenceArg {
     Compass,
 }
 
-/// Resolves the wind reference frame ONCE at the CLI boundary (MBA-1368): shooter mode
-/// returns the entered value untouched (bit-identical); compass mode requires a shot
-/// azimuth (hard error naming --shot-direction — never a silent
-/// treat-as-shooter-relative, MBA-1425) and rejects clock-position entries (a clock
-/// position is shooter-relative by definition, MBA-1367), then re-references the
-/// bearing as `bearing - shot azimuth`, normalized to [0, 360). Every wind direction a
-/// run consumes — the single --wind-direction (or its CSV fallback) and each
-/// --wind-segment angle — flows through here BEFORE any engine wind structure is
-/// built, so downstream physics never sees a bearing.
+/// Resolves the wind reference frame ONCE at the CLI boundary (MBA-1368), through the one
+/// resolver the browser terminal also calls
+/// ([`ballistics_engine::terminal_commands::resolve_wind_reference`]): shooter mode returns the
+/// entered value untouched (bit-identical); compass mode requires a shot azimuth (hard error
+/// naming --shot-direction — never a silent treat-as-shooter-relative, MBA-1425) and rejects
+/// clock-position entries (a clock position is shooter-relative by definition, MBA-1367), then
+/// re-references the bearing as `bearing - shot azimuth`, normalized to [0, 360). Every wind
+/// direction a run consumes — the single --wind-direction (or its CSV fallback) and each
+/// --wind-segment angle — flows through here BEFORE any engine wind structure is built, so
+/// downstream physics never sees a bearing.
 fn resolve_wind_reference(
     wind_ref: WindReferenceArg,
     direction_deg: f64,
     entered_as_clock: bool,
     shot_direction: Option<f64>,
 ) -> Result<f64, String> {
-    match wind_ref {
-        WindReferenceArg::Shooter => Ok(direction_deg),
-        WindReferenceArg::Compass => {
-            if entered_as_clock {
-                return Err(
-                    "clock positions are shooter-relative by definition; use degrees \
-                     with --wind-ref compass"
-                        .to_string(),
-                );
-            }
-            let Some(azimuth) = shot_direction else {
-                return Err(
-                    "--wind-ref compass requires --shot-direction (earth-fixed wind \
-                     bearings are re-referenced against the shot azimuth; omitting it \
-                     would silently treat bearings as shooter-relative)"
-                        .to_string(),
-                );
-            };
-            Ok(
-                ballistics_engine::wind::compass_bearing_to_shooter_relative_deg(
-                    direction_deg,
-                    azimuth,
-                ),
-            )
-        }
-    }
+    let reference = match wind_ref {
+        WindReferenceArg::Shooter => ballistics_engine::wind::WindReference::Shooter,
+        WindReferenceArg::Compass => ballistics_engine::wind::WindReference::Compass,
+    };
+    ballistics_engine::terminal_commands::resolve_wind_reference(
+        reference,
+        direction_deg,
+        entered_as_clock,
+        shot_direction,
+    )
 }
 
 /// CLI-facing mirror of `ballistics_engine::DropsReference` (MBA-1403), following the
