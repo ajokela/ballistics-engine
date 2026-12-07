@@ -2330,7 +2330,10 @@ and such loads are tagged `[BC segments]` / `[custom drag curve]` in the table l
 The table shows per-load drop (`--adjustment-unit <mil|moa|smoa|iphy|clicks>`, the
 elevation axis) and drift (`--windage-unit`, falling back to `--adjustment-unit` when
 omitted — MBA-1410; see [Turret Adjustment Units](#turret-adjustment-units)), and velocity
-at each range. `clicks` requires `--elevation-click-value`/`--windage-click-value` — since
+at each range. Drop is positive when the bullet is below the line of sight (dial up) and drift
+positive when it drifts right (hold left), in the table, `-o json` and `-o csv` alike; the line
+under the table says so. Up to 0.51.0 that line read "- is down/left", which was backwards for
+drop. `clicks` requires `--elevation-click-value`/`--windage-click-value` — since
 `compare` has no single `--profile`, these always come from the explicit flags, never a
 per-load profile's own graduation. `-o json` adds linear drop/drift, energy, time of
 flight, each load's zero angle, and per-row deltas against load #1 (`delta_drop`,

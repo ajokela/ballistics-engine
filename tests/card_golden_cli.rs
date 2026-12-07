@@ -190,6 +190,36 @@ fn wind_card_json_is_byte_identical() {
     assert_eq!(got, want);
 }
 
+/// The signs `compare`'s legend states, against the numbers it prints: on a 100 yd zero the
+/// bullet is below the line of sight at 300 yd and its drop is POSITIVE (dial up); the default
+/// wind is from the right (90°), which pushes the bullet left, and its drift is NEGATIVE. Up to
+/// 0.51.0 the legend said "- is down/left", backwards for drop.
+#[test]
+fn compare_legend_states_the_signs_the_numbers_have() {
+    let json: serde_json::Value =
+        serde_json::from_str(&stdout_of(&[COMPARE, &["-o", "json"]].concat())).expect("json");
+    let rows = json["compare"]["rows"].as_array().expect("rows");
+    let at_300 = rows
+        .iter()
+        .find(|row| row["range"].as_f64() == Some(300.0))
+        .expect("a 300 yd row");
+    for load in at_300["loads"].as_array().expect("loads") {
+        assert!(load["drop"].as_f64().unwrap() > 0.0, "{load}");
+        assert!(load["drop_adj"].as_f64().unwrap() > 0.0, "{load}");
+        assert!(load["drift"].as_f64().unwrap() < 0.0, "{load}");
+        assert!(load["drift_adj"].as_f64().unwrap() < 0.0, "{load}");
+    }
+    let table = stdout_of(COMPARE);
+    assert!(
+        table.contains(
+            "Drop/Drift in MIL: drop + = the bullet is BELOW the line of sight (dial UP), \
+             drift + = it drifts RIGHT (hold LEFT)."
+        ),
+        "{table}"
+    );
+    assert!(!table.contains("- is down/left"), "{table}");
+}
+
 #[test]
 fn compare_table_is_byte_identical() {
     let got = stdout_of(COMPARE);

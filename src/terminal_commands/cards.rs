@@ -1667,24 +1667,23 @@ pub fn compare(
                 writeln!(out, "{line}")?;
             }
             writeln!(out, "{}", "-".repeat(width))?;
-            // MBA-1410: byte-identical to the pre-per-axis phrasing when both axes share a
-            // unit (the default, and every run before --windage-unit existed); spells out
-            // both units only when they genuinely differ.
-            if elev_label == wind_label {
-                writeln!(
-                    out,
-                    "Drop/Drift in {elev_label} (- is down/left), Vel in {vel_unit}. \
-                     Use -o json or -o csv for linear drop/drift ({drop_unit}), energy \
-                     ({energy_unit}), time of flight, and deltas vs load #1."
-                )?;
+            // MBA-1410: names one unit when both axes share it (the default, and every run
+            // before --windage-unit existed) and both only when they genuinely differ. The
+            // signs are where the bullet is, as `hold-corridor` states them: drop positive
+            // below the line of sight, drift positive to the right. (Up to 0.51.0 this line
+            // said "- is down/left", which was right for drift and backwards for drop.)
+            let units_line = if elev_label == wind_label {
+                format!("Drop/Drift in {elev_label}")
             } else {
-                writeln!(
-                    out,
-                    "Drop in {elev_label}, Drift in {wind_label} (- is down/left), Vel in {vel_unit}. \
-                     Use -o json or -o csv for linear drop/drift ({drop_unit}), energy \
-                     ({energy_unit}), time of flight, and deltas vs load #1."
-                )?;
-            }
+                format!("Drop in {elev_label}, Drift in {wind_label}")
+            };
+            writeln!(
+                out,
+                "{units_line}: drop + = the bullet is BELOW the line of sight (dial UP), \
+                 drift + = it drifts RIGHT (hold LEFT). Vel in {vel_unit}.\n\
+                 Use -o json or -o csv for linear drop/drift ({drop_unit}), energy \
+                 ({energy_unit}), time of flight, and deltas vs load #1."
+            )?;
         }
     }
 

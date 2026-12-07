@@ -17,4 +17,5 @@ Zero: 100 yd | Wind: 10 mph @ 90° | Sight: 2 in | Alt: 0 ft
      700 |     5.88    -1.81     1506 |     4.30    -0.70     2120 |     5.96    -3.24     1164 
      800 |     7.45    -2.17     1368 |     5.23    -0.81     2044 |     8.15    -3.95     1041 
 ------------------------------------------------------------------------------------------------
-Drop/Drift in MIL (- is down/left), Vel in fps. Use -o json or -o csv for linear drop/drift (in), energy (ft-lb), time of flight, and deltas vs load #1.
+Drop/Drift in MIL: drop + = the bullet is BELOW the line of sight (dial UP), drift + = it drifts RIGHT (hold LEFT). Vel in fps.
+Use -o json or -o csv for linear drop/drift (in), energy (ft-lb), time of flight, and deltas vs load #1.

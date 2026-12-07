@@ -83,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it. The DSF window note can now name a window the ground used to hide (a 1700 fps load of the
   bullet above reports "at or beyond 583.6 yd" instead of "no subsonic window inside the solved
   range"). `trajectory` keeps its ground-impact stop.
+- **`compare` states the sign of each column.** The line under its table read "Drop/Drift in
+  MIL (- is down/left)", which is right for drift and backwards for drop: on a 100 yd zero a
+  bullet below the line of sight prints a positive drop (175 gr G7 0.243 at 2650 fps: 0.52 and
+  1.31 MIL at 200 and 300 yd), so a shooter who believed the legend would dial down. It now
+  reads "drop + = the bullet is BELOW the line of sight (dial UP), drift + = it drifts RIGHT
+  (hold LEFT)", the convention `hold-corridor` states, in the CLI and the browser terminal
+  alike. No number changes, in the table, `-o json` or `-o csv`.
 - **`hold-corridor` labels its windage by where the bullet goes.** Its table legend, its
   documentation and the `RobustHoldReportV1` field docs said "windage positive = hold RIGHT",
   but the windage it reports is the drift: positive when the bullet drifts right of the line of
