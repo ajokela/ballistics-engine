@@ -6,12 +6,22 @@
 //! bridge can expose to embedded consumers. The CLI remains the reference
 //! implementation; `tests/card_bridge_golden.rs` asserts row-for-row agreement.
 //!
-//! One default differs from the CLI, on purpose: a request that omits `sight_height` flies
-//! 1.5 in (38 mm), where the CLI's `--sight-height` defaults to 2 in (50 mm). Saved cards
-//! store their request and replay it to regenerate, so this contract's default stays what
-//! stored requests were printed with; a caller that wants the CLI's card for a load sends
-//! `sight_height`. A click graduation applies only on an axis whose unit is `clicks`, as in
-//! the CLI; with any other unit it is ignored.
+//! Four defaults differ from the CLI's for the same input, on purpose. A request that omits
+//! one of these fields does not get the CLI's card:
+//!
+//! | Field omitted | This contract flies | The CLI's card commands fly |
+//! | --- | --- | --- |
+//! | `drag_model` | G7 | `--drag-model g1` |
+//! | `sight_height` | 1.5 in (38 mm) | `--sight-height` 2 in (50 mm) |
+//! | `wind_speed`, `wind_direction_deg` (`range_table`) | still air | `range-table`'s 10 mph (10 m/s metric) from 90° |
+//! | `altitude_unit` | metres, whatever `units` says | `--altitude` in feet under imperial |
+//!
+//! The first is the costly one: a G1 BC sent without its model is flown as a G7 BC (see
+//! [`CardRequestV1::drag_model`] for the numbers). Saved cards store their request and replay
+//! it to regenerate, so each default stays what stored requests were printed with; a caller
+//! that wants the CLI's card for a load sends every one of these fields. A click graduation
+//! applies only on an axis whose unit is `clicks`, as in the CLI; with any other unit it is
+//! ignored.
 //!
 //! ## Unit convention
 //!
@@ -316,6 +326,16 @@ pub struct CardRequestV1 {
     pub mass: f64,
     /// Bullet diameter, in `diameter_unit`.
     pub diameter: f64,
+    /// The drag model `ballistic_coefficient` (and every `bc_segments` band) is referenced to.
+    ///
+    /// Omitted, it is G7, [`DragModelV1`]'s default. That is NOT the CLI's default: its
+    /// `come-ups`, `range-table` and `wind-card` take `--drag-model g1` when it is omitted, so a
+    /// G1 BC sent without its model is flown as a G7 BC. For 2700 fps, BC 0.475, 168 gr,
+    /// 0.308 in, zeroed at 100 yd with a 2 in sight height, the card reads 3.490 MIL at
+    /// 2151 fps at 600 yd, where the CLI reads 4.349 MIL at 1679 fps. A caller that wants the
+    /// CLI's card sends `drag_model`. The default cannot follow the CLI's, for the reason
+    /// `sight_height`'s cannot: a saved card's stored request replays through it, and a stored
+    /// request that omitted this field has to keep producing the card it produced.
     #[serde(default)]
     pub drag_model: DragModelV1,
     /// Sight height over bore, in `sight_height_unit`.
@@ -363,8 +383,17 @@ pub struct CardRequestV1 {
 
     // Wind for the flight (in `wind_speed_unit`; wind-FROM degrees). The wind card ignores
     // these and sweeps its own speed list.
+    /// Wind speed for the flight, in `wind_speed_unit`. Omitted, it is 0, still air, as the
+    /// CLI's `come-ups` default is. The CLI's `range-table` defaults instead to a 10 mph (or
+    /// 10 m/s under `--units metric`) wind from 90°, so a `range_table` request that omits
+    /// `wind_speed` and `wind_direction_deg` has an empty wind column where the CLI's range table
+    /// has a full-value crosswind; a caller that wants the CLI's table sends both. The
+    /// default stays still air so a stored request reprints the card it printed.
     #[serde(default)]
     pub wind_speed: f64,
+    /// Wind-FROM direction for the flight, degrees (90 = from the right). Omitted, it is 0, as
+    /// the CLI's `come-ups` default is; the CLI's `range-table` defaults to 90 (see
+    /// `wind_speed`).
     #[serde(default)]
     pub wind_direction_deg: f64,
 
@@ -650,10 +679,15 @@ fn default_cf() -> f64 {
 }
 
 /// Drag model selector mirroring the CLI's `--drag-model` strings.
+///
+/// Its default, the drag model of a [`CardRequestV1`] that omits `drag_model`, is G7, while the
+/// CLI's card commands default to G1 (see [`CardRequestV1::drag_model`]). It stays G7 so that
+/// a stored card request reprints the card it printed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DragModelV1 {
     G1,
+    /// The default when a card request omits `drag_model`; the CLI's card commands use G1.
     #[default]
     G7,
     G2,

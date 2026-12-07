@@ -1904,6 +1904,25 @@ stderr warning it cannot carry is no notice at all. A card saved by an app and r
 later keeps the notice it was saved with. A card that runs to its requested end prints no
 such line.
 
+### The same cards over the JSON bridge
+
+The bridge's `card.come_ups`, `card.range_table`, `card.wind` and `card.pdf` print these cards
+row for row, given the same inputs. Four of their request fields default to something other
+than these commands' flags when omitted, and stay that way so a saved card reprints unchanged:
+
+| Request field omitted | The bridge card flies | These commands fly |
+| --- | --- | --- |
+| `drag_model` | G7 | `--drag-model g1` |
+| `sight_height` | 1.5 in (38 mm) | `--sight-height` 2 in (50 mm) |
+| `wind_speed`, `wind_direction_deg` (`card.range_table`) | still air | `range-table`'s 10 mph (10 m/s metric) from 90° |
+| `altitude_unit` | metres, whatever `units` says | `--altitude` in feet under imperial |
+
+So a G1 BC sent to the bridge without its `drag_model` is flown as a G7 BC: 2700 fps, BC 0.475,
+168 gr, 0.308 in, `--sight-height 2`, zeroed at 100 yd, reads 4.349 MIL at 1679 fps at 600 yd
+from `come-ups`, and 3.490 MIL at 2151 fps from a `card.come_ups` request that omits
+`drag_model`. A request that sends all four gets the CLI's card. See
+[docs/ANDROID_JNI_BRIDGE.md](docs/ANDROID_JNI_BRIDGE.md#card-defaults-that-differ-from-the-cli).
+
 ### Wind Card
 
 Generate a wind-drift dope card: deflection at a sweep of ranges, one column per wind

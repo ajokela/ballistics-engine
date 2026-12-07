@@ -509,12 +509,28 @@ pub enum DragModelV1 {
 #[serde(deny_unknown_fields)]
 pub struct RifleV1 {
     pub muzzle_velocity_mps: f64,
+    /// Sight height above the bore, meters.
+    ///
+    /// Omitted, it is 0.05 m (1.97 in), with a `default_applied` assumption. That is the
+    /// CLI's metric `--sight-height` default (50 mm) but not its imperial one, 2 in
+    /// (0.0508 m): for 2700 fps, G1 0.475, 168 gr, 0.308 in, zeroed at 100 yd, an omitted
+    /// sight height drops 94.10 in at 600 yd where the CLI's imperial default drops 93.93 in.
+    /// A caller that wants the CLI's imperial answer sends 0.0508.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present"
     )]
     pub sight_height_m: Option<f64>,
+    /// Bore height above the ground reference, meters.
+    ///
+    /// Omitted, it is 0, with a `default_applied` assumption; with `shot.ground_threshold_m`'s
+    /// -100 m default, the flight runs to `max_range_m`. The CLI's `trajectory` instead stands
+    /// the bore 60 in (1.5 m) above the ground and ends the flight where the bullet reaches it
+    /// (`--bore-height`, unless `--ignore-ground-impact`). `sight_height_m`'s 2700 fps load,
+    /// flown to 600 yd, reaches 600 yd with both omitted, and ends at 470.39 m (514 yd) when
+    /// sent `muzzle_height_m: 1.524` and `ground_threshold_m: 0`; its drops agree to 0.06 mm
+    /// at 400 m either way. A caller that wants the CLI's ground sends both.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -648,6 +664,10 @@ pub struct ShotV1 {
         deserialize_with = "deserialize_present"
     )]
     pub target_height_m: Option<f64>,
+    /// Height the flight ends below, meters, on the same ground reference as
+    /// `rifle.muzzle_height_m`. Omitted, it is -100 m, with a `default_applied` assumption,
+    /// so a default request flies to `max_range_m` where the CLI's `trajectory` ends at the
+    /// ground 60 in below its bore; see [`RifleV1::muzzle_height_m`].
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

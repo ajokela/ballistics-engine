@@ -462,6 +462,26 @@ placeholder must omit the field instead: before 0.49.0 the placeholder flew stan
 altitude, and now it flies sea-level air there. A `card.pdf` reprint states the air its stored rows
 flew, so send the stored card's `engine_version`.
 
+## `card.*` defaults that differ from the CLI
+
+`card.come_ups`, `card.range_table`, `card.wind` and `card.pdf` print the CLI's cards, but four
+of their request fields default to something else when omitted, and none will change: a saved
+card replays its stored request, and a stored request that omitted a field has to keep printing
+the card it printed. An app that wants the CLI's card for a load sends every one of them:
+
+| Field omitted | The card flies | The CLI's card commands fly |
+| --- | --- | --- |
+| `drag_model` | G7 | `--drag-model g1` |
+| `sight_height` | 1.5 in (38 mm) | `--sight-height` 2 in (50 mm) |
+| `wind_speed`, `wind_direction_deg` (`card.range_table`) | still air | `range-table`'s 10 mph (10 m/s metric) from 90° |
+| `altitude_unit` | metres, whatever `units` says | `--altitude` in feet under imperial |
+
+The drag model is the costly one: a G1 BC sent without `"drag_model": "g1"` is flown as a G7 BC.
+For 2700 fps, BC 0.475, 168 gr, 0.308 in, a 2 in sight height and a 100 yd zero, `card.come_ups`
+reads 3.490 MIL at 2151 fps at 600 yd without it, and the CLI's 4.349 MIL at 1679 fps with it.
+`solve` has its own short list (sight height, bore height and ground): see
+[Defaults that differ from the CLI](SOLVE_JSON_V1.md#defaults-that-differ-from-the-cli).
+
 ## Turning samples into holds
 
 A `solve` result's `samples` give drop and windage in metres, not holds.

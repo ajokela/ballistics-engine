@@ -524,11 +524,35 @@ overlapping bands, more than 64 bands and any positive band BC.
 | Field | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `muzzle_velocity_mps` | yes | — | Projectile speed at the muzzle. |
-| `sight_height_m` | no | `0.05` | Sight height above the bore. |
-| `muzzle_height_m` | no | `0` | Bore height above the ground reference. |
+| `sight_height_m` | no | `0.05` | Sight height above the bore. The CLI's metric default (50 mm), but not its imperial one (2 in, `0.0508`); see [Defaults that differ from the CLI](#defaults-that-differ-from-the-cli). |
+| `muzzle_height_m` | no | `0` | Bore height above the ground reference. The CLI's `trajectory` stands the bore 60 in (1.5 m) above the ground; see [Defaults that differ from the CLI](#defaults-that-differ-from-the-cli). |
 | `twist_rate_m_per_turn` | no | `0.3048` | Rifling travel per full turn. Omitting it does **not** mean "no twist" and does not disable anything that reads it: the service substitutes `0.3048` m — exactly 1:12 inches — raises a `default_applied` assumption notice, and solves against that barrel. See [Omitting the twist rate](#omitting-the-twist-rate). |
 | `twist_direction` | no | `right` | `left` or `right`. |
 | `sight_offset_lateral_m` | no | `0` | Lateral sight-to-bore mount offset (MBA-1396): positive = sight RIGHT of bore. The trajectory starts that far left of the sight line; with `zero_distance_m` the windage zero converges it onto the sight line at the zero range. Must be finite and smaller than 0.5 m in magnitude. Echoed in `resolved_request.rifle.sight_offset_lateral_m` when supplied; omitting it is byte-identical to requests that predate it, with no assumption notice for its absence. |
+
+#### Defaults that differ from the CLI
+
+Three defaults are not the CLI's for the same input. Each raises a `default_applied` assumption,
+and none changes, so a request keeps its answer; a caller that wants the CLI's answer sends the
+field:
+
+| Field omitted | solve-json flies | The CLI flies |
+| --- | --- | --- |
+| `rifle.sight_height_m` | `0.05` m (1.97 in) | `--sight-height` 2 in (`0.0508` m) under imperial; 50 mm metric, the same |
+| `rifle.muzzle_height_m` | `0` | `trajectory --bore-height` 60 in (1.5 m) |
+| `shot.ground_threshold_m` | `-100` m, so the flight runs to `max_range_m` | the ground: the flight ends where the bullet reaches it, unless `--ignore-ground-impact` |
+
+For 2700 fps, G1 0.475, 168 gr, 0.308 in, zeroed at 100 yd and flown to 600 yd (548.64 m), an
+omitted sight height drops 94.10 in at 600 yd where the CLI's imperial default drops 93.93 in;
+`sight_height_m: 0.0508` gives the CLI's 93.93. The same request with `muzzle_height_m: 1.524` and
+`ground_threshold_m: 0` ends at the ground at 470.39 m (514 yd), where the omitted pair reaches
+600 yd; its drops agree to 0.06 mm at 400 m either way. The other defaults match the CLI's:
+1:12 twist, 50 % humidity, still air, every effect off, and sea-level ICAO air (15 °C,
+1013.25 hPa), which is the CLI's metric default; its imperial 29.92 inHg is 1013.21 hPa, which
+moves this load's 600 yd drop by 0.002 in. The bridge's `card.*` commands have their own
+contract, with their own defaults that differ from the CLI's (G7 when `drag_model` is omitted,
+against the CLI's G1): see
+[ANDROID_JNI_BRIDGE.md](ANDROID_JNI_BRIDGE.md#card-defaults-that-differ-from-the-cli).
 
 #### Omitting the twist rate
 
@@ -588,7 +612,7 @@ its magnitude. It carries its own `default_applied` notice.
 | `shooting_angle_rad` | no | `0` | Uphill/downhill line-of-sight angle. |
 | `cant_angle_rad` | no | `0` | Clockwise rifle cant is positive from the shooter's view. |
 | `target_height_m` | no | the line of sight when a zero is solved, else `0` | Target height above the ground reference, used as the height the elevation search converges on; a supplied value is world-vertical unless `zero_frame` is `"level"`. When the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent) and this field is omitted, it defaults to the LINE OF SIGHT of a level rifle — `rifle.muzzle_height_m + rifle.sight_height_m` — so the solved trajectory crosses the line of sight at the zero distance; on an inclined shot the rifle is zeroed level against it and the shot flown inclined, as the CLI does (`zero_frame: "level"`). Otherwise it defaults to `0`. See the zeroing notes below. |
-| `ground_threshold_m` | no | `-100` | Stop after the projectile falls below this height. |
+| `ground_threshold_m` | no | `-100` | Stop after the projectile falls below this height. The CLI's `trajectory` stops at the ground, 60 in below its bore; see [Defaults that differ from the CLI](#defaults-that-differ-from-the-cli). |
 | `zero_poi_up_m` | no | `0` | Deliberate vertical POI offset AT the zero range (MBA-1359, Kestrel "zero height"): positive = deliberately zeroed to impact HIGH by this much at `zero_distance_m`. Must be finite and smaller than 1 m in magnitude. |
 | `zero_poi_right_m` | no | `0` | Deliberate horizontal POI offset AT the zero range (MBA-1359, Kestrel "zero offset"): positive = impacts RIGHT. Same bounds as `zero_poi_up_m`. |
 | `drops_reference` | no | `"los"` | Which plane sample `drop_m` values are referenced to (MBA-1403). `"los"` = perpendicular to the line of sight (the historical behavior); `"target"` = vertical in the target plane: `drop_m` divided by `cos(shooting_angle_rad)` (JBM's "target plane" reference). |

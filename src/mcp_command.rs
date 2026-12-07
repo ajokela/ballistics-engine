@@ -513,8 +513,17 @@ fn solve_input_schema() -> Value {
                 "required": ["muzzle_velocity_mps"],
                 "properties": {
                     "muzzle_velocity_mps": {"type": "number"},
-                    "sight_height_m": {"type": "number"},
-                    "muzzle_height_m": {"type": "number"},
+                    "sight_height_m": {
+                        "type": "number",
+                        "description": "sight height above the bore, m; omitted = 0.05 m, \
+                            NOT the ballistics CLI's imperial 2 in (0.0508 m)"
+                    },
+                    "muzzle_height_m": {
+                        "type": "number",
+                        "description": "bore height above the ground reference, m; omitted = \
+                            0, where the ballistics CLI's trajectory stands the bore 60 in \
+                            (1.524 m) above the ground"
+                    },
                     "twist_rate_m_per_turn": {"type": "number"},
                     "twist_direction": {"type": "string", "enum": ["left", "right"]},
                     "sight_offset_lateral_m": {"type": "number"}
@@ -533,7 +542,13 @@ fn solve_input_schema() -> Value {
                     "shooting_angle_rad": {"type": "number"},
                     "cant_angle_rad": {"type": "number"},
                     "target_height_m": {"type": "number"},
-                    "ground_threshold_m": {"type": "number"},
+                    "ground_threshold_m": {
+                        "type": "number",
+                        "description": "height the flight ends below, m; omitted = -100 m, so \
+                            the flight runs to max_range_m, where the ballistics CLI's \
+                            trajectory ends at the ground (send muzzle_height_m 1.524 and \
+                            ground_threshold_m 0 for the CLI's)"
+                    },
                     "zero_poi_up_m": {"type": "number"},
                     "zero_poi_right_m": {"type": "number"},
                     "drops_reference": {"type": "string", "enum": ["los", "target"]},

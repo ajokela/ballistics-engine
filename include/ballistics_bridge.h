@@ -132,6 +132,20 @@
  *   reticle.import               -                             none      -
  *   bc5d.info                    -                             none      -
  *
+ * card.* defaults that differ from the CLI. Four card request fields, when
+ * omitted, are not the CLI's card defaults, and none will change (a saved
+ * card replays its stored request): "drag_model" is G7 (the CLI's is G1, so
+ * a G1 BC sent without "drag_model":"g1" is flown as a G7 BC), "sight_height"
+ * is 1.5 in / 38 mm (the CLI's is 2 in / 50 mm), card.range_table flies still
+ * air without "wind_speed" and "wind_direction_deg" (the CLI's range-table
+ * flies 10 mph, or 10 m/s metric, from 90 degrees), and "altitude" is metres
+ * unless "altitude_unit" says otherwise (the CLI's imperial --altitude is
+ * feet). To print the CLI's card, send all four. solve's own: an omitted
+ * "sight_height_m" is 0.05 m (the CLI's imperial default is 2 in, 0.0508 m),
+ * and an omitted "muzzle_height_m" / "ground_threshold_m" (0 / -100 m) flies
+ * to max_range_m where the CLI's trajectory ends at the ground 60 in below
+ * its bore. See docs/ANDROID_JNI_BRIDGE.md and docs/SOLVE_JSON_V1.md.
+ *
  * The profile.* humidity is the stored profile's own "humidity" key.
  * profile.validate reports one outside the band, or stored air that cannot
  * exist, as a warning (valid: false) rather than an error; profile.export_a7p

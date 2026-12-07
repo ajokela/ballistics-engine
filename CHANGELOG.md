@@ -316,6 +316,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default; the CLI's `--sight-height` defaults to 2 in (50 mm). The card's documentation called
   1.5 in the CLI default. A caller that wants a card to match the CLI's output for a load sends
   `sight_height`. The card default does not change.
+- A card request that omits `drag_model` flies G7, where the CLI's `come-ups`, `range-table` and
+  `wind-card` default to `--drag-model g1`, so a G1 BC sent without its model is flown as a G7 BC:
+  2700 fps, BC 0.475, 168 gr, 0.308 in, 2 in sight height, 100 yd zero reads 3.490 MIL at
+  2151 fps at 600 yd from such a request and 4.349 MIL at 1679 fps from the CLI. Nothing said
+  so. The field, the drag-model type, the bridge documentation, the C header and CLI_USAGE now
+  do, beside the card's other defaults that are not the CLI's: still air for a `range_table`
+  that omits its wind (the CLI's `range-table` flies 10 mph, or 10 m/s metric, from 90°), and
+  an altitude in metres whatever `units` says. Solve-json's documentation, and the MCP `solve`
+  tool's schema, now say the same of its `sight_height_m` (0.05 m, not the CLI's imperial
+  2 in: 94.10 in of drop at 600 yd for that load where the CLI's is 93.93 in) and of its
+  `muzzle_height_m` and `ground_threshold_m` (a flight to `max_range_m`, where the CLI's
+  `trajectory` ends at the ground 60 in below its bore). No default changes: saved cards
+  replay their stored requests.
 
 ## [0.51.0] - 2026-12-02
 

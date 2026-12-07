@@ -670,3 +670,114 @@ fn an_omitted_sight_height_flies_the_card_contracts_1_5_in() {
         }
     }
 }
+
+/// A request that omits `drag_model` flies G7, byte-identical to the same request stating
+/// `"g7"`, while the CLI's card commands default to `--drag-model g1`; the card's documentation
+/// says so with these numbers. Like the sight height's, this default must NOT move to the CLI's:
+/// stored requests that omitted the field replay through it.
+#[test]
+fn an_omitted_drag_model_flies_g7_where_the_cli_flies_g1() {
+    let load = json!({
+        "muzzle_velocity": 2700.0, "ballistic_coefficient": 0.475, "mass": 168.0,
+        "diameter": 0.308, "sight_height": 2.0, "zero_distance": 100.0,
+        "start": 600.0, "end": 600.0, "step": 100.0,
+    });
+    let omitted = bridge("card.come_ups", load.clone());
+    let mut g7 = load.clone();
+    g7["drag_model"] = json!("g7");
+    assert_eq!(omitted, bridge("card.come_ups", g7));
+    let row = &omitted["rows"][0];
+    assert_eq!(format!("{:.3}", row["come_up"].as_f64().unwrap()), "3.490");
+    assert_eq!(format!("{:.0}", row["velocity"].as_f64().unwrap()), "2151");
+
+    let mut g1 = load;
+    g1["drag_model"] = json!("g1");
+    let card = bridge("card.come_ups", g1);
+    let cli_card = cli(&[
+        "come-ups",
+        "-v",
+        "2700",
+        "-b",
+        "0.475",
+        "-m",
+        "168",
+        "-d",
+        "0.308",
+        "--sight-height",
+        "2",
+        "--zero-distance",
+        "100",
+        "--start",
+        "600",
+        "--end",
+        "600",
+        "--step",
+        "100",
+        "-o",
+        "json",
+    ]);
+    let cli_row = &cli_card["data"][0];
+    assert_close(&cli_row["come_up"], &card["rows"][0]["come_up"], "come_up");
+    assert_close(
+        &cli_row["velocity"],
+        &card["rows"][0]["velocity"],
+        "velocity",
+    );
+    assert_eq!(
+        format!("{:.3}", cli_row["come_up"].as_f64().unwrap()),
+        "4.349"
+    );
+    assert_eq!(
+        format!("{:.0}", cli_row["velocity"].as_f64().unwrap()),
+        "1679"
+    );
+}
+
+/// A `range_table` request that omits `wind_speed` and `wind_direction_deg` flies still air,
+/// while the CLI's `range-table` defaults to a 10 mph full-value wind from 90°; stating the
+/// CLI's wind gives the CLI's table. The card's documentation says so.
+#[test]
+fn an_omitted_range_table_wind_is_still_air_where_the_cli_flies_10_mph_from_90() {
+    let load = json!({
+        "muzzle_velocity": 2700.0, "ballistic_coefficient": 0.475, "mass": 168.0,
+        "diameter": 0.308, "drag_model": "g1", "sight_height": 2.0, "zero_distance": 100.0,
+        "start": 600.0, "end": 600.0, "step": 100.0,
+    });
+    let still = bridge("card.range_table", load.clone());
+    assert_eq!(still["rows"][0]["wind_adj"].as_f64(), Some(0.0));
+    let mut windy = load;
+    windy["wind_speed"] = json!(10.0);
+    windy["wind_direction_deg"] = json!(90.0);
+    let card = bridge("card.range_table", windy);
+    let cli_card = cli(&[
+        "range-table",
+        "-v",
+        "2700",
+        "-b",
+        "0.475",
+        "-m",
+        "168",
+        "-d",
+        "0.308",
+        "--sight-height",
+        "2",
+        "--zero-distance",
+        "100",
+        "--start",
+        "600",
+        "--end",
+        "600",
+        "--step",
+        "100",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(cli_card["wind_speed"].as_f64(), Some(10.0));
+    assert_eq!(cli_card["wind_direction"].as_f64(), Some(90.0));
+    assert_close(
+        &cli_card["data"][0]["wind_adj"],
+        &card["rows"][0]["wind_adj"],
+        "wind_adj",
+    );
+    assert_ne!(cli_card["data"][0]["wind_adj"].as_f64(), Some(0.0));
+}
