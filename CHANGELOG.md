@@ -57,6 +57,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   warns at 380 yd), and the DSF window note can name a window the ground used to hide (a 1700 fps
   load of the bullet above now reports "at or beyond 583.6 yd" instead of "no subsonic window
   inside the solved range"). `trajectory` keeps its ground-impact stop.
+- **`hold-corridor` labels its windage by where the bullet goes.** Its table legend, its
+  documentation and the `RobustHoldReportV1` field docs said "windage positive = hold RIGHT",
+  but the windage it reports is the drift: positive when the bullet drifts right of the line of
+  sight, which the shooter holds LEFT. A 10 mph wind from the right reads -0.651 mil at 300 yd
+  (2700 fps, G1 0.475, 168 gr, 100 yd zero), a drift to the left that the old legend described
+  as a hold to the left, into the wind's push. The legend now reads "elevation positive = the
+  bullet fell (hold UP), windage positive = the bullet drifts RIGHT (hold LEFT)". No number
+  changes, in the table or in `-o json`.
 - **Every CLI table lines up.** Each line of a box-drawn table now has the same width, with
   its column edges under the junctions of its top border:
   - `come-ups` drew the first two column edges of its header as an ASCII `|`;

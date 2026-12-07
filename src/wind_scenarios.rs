@@ -17,10 +17,16 @@
 //!
 //! # What a "hold" is here
 //!
-//! The same convention the rest of the 0.31.0 reticle work uses (see [`crate::reticle`]):
-//! angular milliradians the shooter must apply, with **elevation positive = hold UP** (the
-//! bullet fell below the line of sight) and **windage positive = hold RIGHT** (the wind
-//! pushed the bullet right).
+//! Angular milliradians, in the signs [`crate::reticle`] reads a firing solution in: where
+//! the bullet goes, not which way to move the aim.
+//!
+//! * **Elevation positive = the bullet fell** below the line of sight: hold UP that much.
+//! * **Windage positive = the bullet drifts RIGHT** of the line of sight: hold LEFT that much.
+//!   A wind from the right (90°) gives a negative windage, a drift to the left held right.
+//!
+//! Every hold, corridor bound and minimax hold in a report is in these signs. Up to 0.51.0 the
+//! documentation and the table's legend said windage positive = hold RIGHT, the opposite of
+//! the numbers; the numbers never changed.
 //!
 //! # Determinism
 //!
@@ -318,13 +324,17 @@ impl Error for WindScenarioError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioHold {
     pub name: String,
-    /// Milliradians the shooter holds UP.
+    /// Milliradians the bullet falls below the line of sight: positive = it fell, so hold UP
+    /// that much.
     pub elevation_mil: f64,
-    /// Milliradians the shooter holds RIGHT.
+    /// Milliradians the bullet drifts: positive = to the RIGHT of the line of sight, so hold
+    /// LEFT that much. A wind from the right gives a negative value.
     pub windage_mil: f64,
 }
 
-/// The corridor and chosen hold at one range.
+/// The corridor and chosen hold at one range, every value in [`ScenarioHold`]'s signs:
+/// elevation positive = the bullet fell (hold up), windage positive = the bullet drifts right
+/// (hold left).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorridorRow {
     pub range_m: f64,
@@ -862,7 +872,8 @@ pub fn solve_robust_hold(
 /// Linearly interpolate `(elevation_mil, windage_mil)` at `range_m`.
 ///
 /// `TrajectorySample::drop_m` is positive BELOW the line of sight and `wind_drift_m`
-/// positive to the RIGHT, so both map straight onto the hold convention. Milliradians use
+/// positive to the RIGHT, and both are reported as they are: elevation positive = the bullet
+/// fell (hold up), windage positive = it drifted right (hold left). Milliradians use
 /// the small-angle definition (1 mil subtends 1/1000 of the range) — the same conversion
 /// every other 0.31.0 surface uses.
 fn interpolate_hold_mil(
@@ -1063,9 +1074,9 @@ pub fn format_robust_hold_report(
                     .push_str("Target:         none — the minimax hold uses the per-axis metric\n"),
             }
             out.push_str(
-                "\nHolds are milliradians: elevation positive = hold UP, windage positive = \
-                 hold RIGHT.\nThe corridor is the span of the scenarios you supplied. It is \
-                 NOT a probability interval.\n\n",
+                "\nHolds are milliradians: elevation positive = the bullet fell (hold UP),\n\
+                 windage positive = the bullet drifts RIGHT (hold LEFT).\nThe corridor is the \
+                 span of the scenarios you supplied. It is NOT a probability interval.\n\n",
             );
 
             for row in &report.rows {
@@ -1227,6 +1238,46 @@ mod tests {
             assert_eq!(row.worst_case_elevation_miss_mil, 0.0);
             assert_eq!(row.worst_case_windage_miss_mil, 0.0);
         }
+    }
+
+    // ---- The signs: where the bullet goes, not which way to aim ----
+    /// A wind from the right (90°) pushes the bullet LEFT, so its windage is negative (held
+    /// right); one from the left (270°) gives the mirror value. Elevation past the zero is
+    /// positive, the bullet below the line of sight (held up). This is what the legend and
+    /// the field docs describe: windage positive = the bullet drifts right, hold left.
+    #[test]
+    fn windage_is_the_drift_a_wind_from_the_right_is_negative() {
+        let report = solve_robust_hold(&request(
+            vec![
+                scenario("from-left", &["10:270:1000"]),
+                scenario("from-right", &["10:90:1000"]),
+            ],
+            None,
+        ))
+        .unwrap();
+        for row in &report.rows {
+            let (left, right) = (&row.scenarios[0], &row.scenarios[1]);
+            assert_eq!(
+                (left.name.as_str(), right.name.as_str()),
+                ("from-left", "from-right")
+            );
+            assert!(right.windage_mil < 0.0, "{row:?}");
+            assert!(left.windage_mil > 0.0, "{row:?}");
+            assert!(
+                (left.windage_mil + right.windage_mil).abs() < 0.01 * left.windage_mil,
+                "{row:?}"
+            );
+            assert!(right.elevation_mil > 0.0, "{row:?}");
+            assert_eq!(row.windage_min_mil, right.windage_mil);
+            assert_eq!(row.windage_max_mil, left.windage_mil);
+        }
+        let text =
+            format_robust_hold_report(&report, RobustHoldFormat::Table, UnitSystem::Imperial);
+        assert!(
+            text.contains("elevation positive = the bullet fell (hold UP),\nwindage positive = the bullet drifts RIGHT (hold LEFT)."),
+            "{text}"
+        );
+        assert!(!text.contains("hold RIGHT"), "{text}");
     }
 
     // ---- Acceptance criterion 4: minimax never loses to the nominal hold ----

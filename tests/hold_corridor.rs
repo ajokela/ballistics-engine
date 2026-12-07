@@ -206,6 +206,65 @@ const THREE_SCENARIOS: &str = r#"{"version":1,"nominal":"low","scenarios":[
   {"name":"high","segments":["14:90:1000"]},
   {"name":"switch","segments":["10:90:400","8:270:1000"]}]}"#;
 
+/// The windage sign, as the table and the JSON print it: a 10 mph wind from the right
+/// (90°) pushes the bullet LEFT, so its windage is negative, -0.651 mil at 300 yd here, and
+/// the shooter holds right. The legend says so: windage positive = the bullet drifts RIGHT
+/// (hold LEFT). Up to 0.51.0 it said "windage positive = hold RIGHT", which read this value
+/// as a hold to the left, into the wind's push.
+#[test]
+fn the_legend_reads_windage_as_the_drift_a_wind_from_the_right_is_negative() {
+    let dir = tempfile_dir();
+    let path = write_scenarios(
+        &dir,
+        r#"{"version":1,"scenarios":[{"name":"from-right","segments":["10:90:1000"]}]}"#,
+    );
+    let p = path.to_str().unwrap();
+    let args = [
+        "hold-corridor",
+        "--scenarios",
+        p,
+        "--ranges",
+        "300",
+        "--target",
+        "rect:18x30",
+        "-v",
+        "2700",
+        "-b",
+        "0.475",
+        "-m",
+        "168",
+        "-d",
+        "0.308",
+        "--zero-distance",
+        "100",
+    ];
+
+    let (table, stderr, ok) = run(&args);
+    assert!(ok, "{stderr}");
+    assert!(
+        table.contains(
+            "Holds are milliradians: elevation positive = the bullet fell (hold UP),\n\
+             windage positive = the bullet drifts RIGHT (hold LEFT).\n"
+        ),
+        "{table}"
+    );
+    assert!(!table.contains("hold RIGHT"), "{table}");
+    assert!(
+        table.contains("  from-right                1.248     -0.651\n"),
+        "{table}"
+    );
+
+    let mut json_args = args.to_vec();
+    json_args.extend(["-o", "json"]);
+    let (json, stderr, ok) = run(&json_args);
+    assert!(ok, "{stderr}");
+    let report: RobustHoldReportV1 = serde_json::from_str(&json).expect("report");
+    let hold = &report.rows[0].scenarios[0];
+    assert_eq!(hold.windage_mil, -0.6514619802899152);
+    assert_eq!(hold.elevation_mil, 1.2477396840984525);
+    assert_eq!(report.rows[0].minimax_windage_mil, hold.windage_mil);
+}
+
 /// The CLI renders both shapes, and `-o json` really is the versioned report schema.
 #[test]
 fn cli_emits_the_table_and_the_versioned_json() {

@@ -3480,8 +3480,12 @@ grammar, one parser.
 
 #### What it reports, per range
 
-- **Every scenario's hold**, in milliradians: elevation positive = hold UP, windage
-  positive = hold RIGHT.
+- **Every scenario's hold**, in milliradians, signed by where the bullet goes: elevation
+  positive = the bullet fell (hold UP that much), windage positive = the bullet drifts RIGHT
+  (hold LEFT that much). A wind from the right gives a negative windage. Up to 0.51.0 this
+  page and the table's legend said windage positive = hold RIGHT, the opposite of the
+  numbers, which have not changed. The corridor, minimax hold and `-o json` use the same
+  signs.
 - **The corridor** — the min and max over the scenarios, on each axis.
 - **The minimax hold** — the Chebyshev center of the scenario holds under the target's
   metric, and the **worst-case miss** from it, naming the scenario that produces it.
