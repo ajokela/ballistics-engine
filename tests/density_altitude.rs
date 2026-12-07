@@ -100,14 +100,17 @@ const PINNED_JSON_BASELINE: &str = r#"{
   }
 }"#;
 
+// The four value lines below were one column short of the box's right border until the
+// summary boxes were made to line up; one space before each `║` is the only change since the
+// pre-MBA-1366 capture.
 const PINNED_TABLE_BASELINE: &str = "╔════════════════════════════════════════╗
 ║         TRAJECTORY RESULTS             ║
 ╠════════════════════════════════════════╣
-║ Max Range:           446.23 yd        ║
-║ Max Height:            1.67 yd        ║
+║ Max Range:           446.23 yd         ║
+║ Max Height:            1.67 yd         ║
 ║ Time of Flight:       0.589 s          ║
-║ Impact Velocity:    1912.67 fps       ║
-║ Impact Energy:      1364.45 ft-lb     ║
+║ Impact Velocity:    1912.67 fps        ║
+║ Impact Energy:      1364.45 ft-lb      ║
 ╠════════════════════════════════════════╣
 ║ Stability (SG):        2.00            ║
 ║ Status:             assumed            ║

@@ -148,6 +148,11 @@ use ballistics_engine::terminal_commands::{
     CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, StabilityRequest,
     UnitConverter, TRAJECTORY_DEFAULT_BC,
 };
+// Box-drawn tables and summary boxes whose every line lines up.
+use ballistics_engine::terminal_commands::boxes::{
+    column_width, grid_row, grid_rule, pad_right, SummaryBox,
+};
+use ballistics_engine::terminal_commands::range_table_unit_line;
 // MBA-1349: robust hold corridors over named segmented-wind scenarios.
 use ballistics_engine::wind_scenarios::{
     format_robust_hold_report, parse_target_spec, parse_wind_scenario_set, solve_robust_hold,
@@ -10418,27 +10423,53 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 local_solver.solve().ok()
                             };
 
-                            // Display API results with ML info
-                            println!("╔════════════════════════════════════════╗");
-                            println!("║     COMPARISON: LOCAL vs API           ║");
-                            println!("╠════════════════════════════════════════╣");
+                            // Display API results with ML info. The box is as wide as the
+                            // drop grid at its foot (four 10-wide columns, 43 inside), so the
+                            // lines above the grid are padded, and truncated, to that width.
+                            const COMPARISON_INNER: usize = 43;
+                            // A line too long for the box (an API correction's name, say)
+                            // continues on the next line, indented, rather than pushing the
+                            // right border out or being cut short.
+                            let text_line = |text: &str| {
+                                let chars: Vec<char> = text.trim_end().chars().collect();
+                                let mut start = 0;
+                                loop {
+                                    let indent = if start == 0 { "" } else { "       " };
+                                    let room = COMPARISON_INNER - indent.len();
+                                    let end = (start + room).min(chars.len());
+                                    let piece: String = chars[start..end].iter().collect();
+                                    println!(
+                                        "║{}║",
+                                        pad_right(&format!("{indent}{piece}"), COMPARISON_INNER)
+                                    );
+                                    start = end;
+                                    if start >= chars.len() {
+                                        break;
+                                    }
+                                }
+                            };
+                            let section_rule = || println!("╠{}╣", "═".repeat(COMPARISON_INNER));
+                            println!("╔{}╗", "═".repeat(COMPARISON_INNER));
+                            text_line("     COMPARISON: LOCAL vs API");
 
+                            // Each optional section draws the rule above itself, so none ends in
+                            // a rule that would double the grid's opening one.
                             if let Some(ref corrections) = api_response.ml_corrections_applied {
                                 if !corrections.is_empty() {
-                                    println!("║ ML Corrections Applied:                ║");
+                                    section_rule();
+                                    text_line(" ML Corrections Applied:");
                                     for correction in corrections {
-                                        println!("║   - {:32} ║", correction);
+                                        text_line(&format!("   - {:32}", correction));
                                     }
-                                    println!("╠════════════════════════════════════════╣");
                                 }
                             }
 
                             if let Some(confidence) = api_response.bc_confidence {
-                                println!(
-                                    "║ BC Confidence:     {:>8.1}%           ║",
+                                section_rule();
+                                text_line(&format!(
+                                    " BC Confidence:     {:>8.1}%",
                                     confidence * 100.0
-                                );
-                                println!("╠════════════════════════════════════════╣");
+                                ));
                             }
 
                             let (dist_unit, _drop_unit, _vel_unit) = match cli.units {
@@ -10446,7 +10477,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 UnitSystem::Imperial => ("yd", "in", "fps"),
                             };
 
-                            println!("║ Range {} │ API Drop │Local Drop│  Δ Drop  ║", dist_unit);
+                            // The rule above the grid opens its columns (╤), the rule below its
+                            // header crosses them (╪) and the foot closes them (╧).
+                            println!("╠══════════╤══════════╤══════════╤══════════╣");
+                            println!(
+                                "║{}│ API Drop │Local Drop│  Δ Drop  ║",
+                                pad_right(&format!(" Range {}", dist_unit), 10)
+                            );
                             println!("╠══════════╪══════════╪══════════╪══════════╣");
 
                             for point in api_response.trajectory.iter().take(10) {
@@ -13993,16 +14030,53 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         println!("No saved profiles. Use 'ballistics profile save <name> ...' to create one.");
                     } else {
                         println!("Saved Profiles:");
-                        println!("┌────────────────────┬────────┬───────┬────────┬──────────┬──────────┐");
-                        println!("│ Name               │ Vel    │ BC    │ Mass   │ Diameter │ Drag     │");
-                        println!("├────────────────────┼────────┼───────┼────────┼──────────┼──────────┤");
-                        for p in &profiles {
-                            println!(
-                                "│ {:<18} │{:>7.0} │{:>6.3} │{:>7.1} │{:>9.3} │ {:<8} │",
-                                p.name, p.velocity, p.bc, p.mass, p.diameter, p.drag_model
-                            );
+                        // Every cell keeps one space each side; a long profile name or drag
+                        // model widens its column rather than pushing its row's border out.
+                        let rows: Vec<[String; 6]> = profiles
+                            .iter()
+                            .map(|p| {
+                                [
+                                    p.name.clone(),
+                                    format!("{:>6.0}", p.velocity),
+                                    format!("{:>5.3}", p.bc),
+                                    format!("{:>6.1}", p.mass),
+                                    format!("{:>8.3}", p.diameter),
+                                    p.drag_model.to_string(),
+                                ]
+                            })
+                            .collect();
+                        let headers = ["Name", "Vel", "BC", "Mass", "Diameter", "Drag"];
+                        let minimums = [18, 6, 5, 6, 8, 8];
+                        let widths: Vec<usize> = (0..6)
+                            .map(|j| {
+                                column_width(
+                                    minimums[j],
+                                    rows.iter().map(|r| r[j].as_str()).chain([headers[j]]),
+                                ) + 2
+                            })
+                            .collect();
+                        let cells = |row: &[String]| -> Vec<String> {
+                            row.iter()
+                                .enumerate()
+                                .map(|(j, cell)| {
+                                    // Numbers right-aligned, words left-aligned.
+                                    if (1..5).contains(&j) {
+                                        format!(" {:>w$} ", cell, w = widths[j] - 2)
+                                    } else {
+                                        format!(" {}", cell)
+                                    }
+                                })
+                                .collect()
+                        };
+                        let header_cells: Vec<String> =
+                            headers.iter().map(|h| format!(" {h}")).collect();
+                        println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                        println!("{}", grid_row(&header_cells, &widths));
+                        println!("{}", grid_rule('├', '┼', '┤', &widths));
+                        for row in &rows {
+                            println!("{}", grid_row(&cells(row), &widths));
                         }
-                        println!("└────────────────────┴────────┴───────┴────────┴──────────┴──────────┘");
+                        println!("{}", grid_rule('└', '┴', '┘', &widths));
                     }
                 }
 
@@ -14010,116 +14084,119 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     let profile = inspect_profile(&name)?;
                     println!();
                     println!("Profile: {}", profile.name);
-                    println!("╔════════════════════════════════════════╗");
-                    println!(
-                        "║  Velocity:      {:>10.1} {:<10}  ║",
+                    let mut summary_box = SummaryBox::new(40);
+                    summary_box.line(format!(
+                        "  Velocity:      {:>10.1} {:<10}",
                         profile.velocity,
                         if profile.units == "metric" {
                             "m/s"
                         } else {
                             "fps"
                         }
-                    );
+                    ));
                     if profile.drag_curve.is_some() {
                         // No scalar BC applies to a full drag curve — see
                         // map_a7p_to_profile's CUSTOM handling. Printing the inert 0.0
                         // sentinel here would read as a real coefficient, so it is
                         // replaced by the "Drag curve:" summary line below instead.
-                        println!("║  BC:            {:<23}║", "not applicable (CUSTOM)");
+                        summary_box.line(format!(
+                            "  BC:            {:<23}",
+                            "not applicable (CUSTOM)"
+                        ));
                     } else {
-                        println!("║  BC:            {:>10.4}             ║", profile.bc);
+                        summary_box.line(format!("  BC:            {:>10.4}", profile.bc));
                     }
-                    println!(
-                        "║  Mass:          {:>10.1} {:<10}  ║",
+                    summary_box.line(format!(
+                        "  Mass:          {:>10.1} {:<10}",
                         profile.mass,
                         if profile.units == "metric" { "g" } else { "gr" }
-                    );
-                    println!(
-                        "║  Diameter:      {:>10.3} {:<10}  ║",
+                    ));
+                    summary_box.line(format!(
+                        "  Diameter:      {:>10.3} {:<10}",
                         profile.diameter,
                         if profile.units == "metric" {
                             "mm"
                         } else {
                             "in"
                         }
-                    );
-                    println!("║  Drag model:    {:>10}             ║", profile.drag_model);
+                    ));
+                    summary_box.line(format!("  Drag model:    {:>10}", profile.drag_model));
                     if let Some(tw) = profile.twist_rate {
-                        println!("║  Twist rate:    {:>10.1}             ║", tw);
+                        summary_box.line(format!("  Twist rate:    {:>10.1}", tw));
                     }
                     if let Some(sh) = profile.sight_height {
-                        println!(
-                            "║  Sight height:  {:>10.2} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Sight height:  {:>10.2} {:<10}",
                             sh,
                             if profile.units == "metric" {
                                 "mm"
                             } else {
                                 "in"
                             }
-                        );
+                        ));
                     }
                     if let Some(zd) = profile.zero_distance {
-                        println!(
-                            "║  Zero distance: {:>10.0} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Zero distance: {:>10.0} {:<10}",
                             zd,
                             if profile.units == "metric" { "m" } else { "yd" }
-                        );
+                        ));
                     }
                     if let Some(ref bn) = profile.bullet_name {
-                        println!("║  Bullet:        {:<24}  ║", bn);
+                        summary_box.line(format!("  Bullet:        {:<24}", bn));
                     }
                     if let Some(ws) = profile.wind_speed {
-                        println!(
-                            "║  Wind speed:    {:>10.1} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Wind speed:    {:>10.1} {:<10}",
                             ws,
                             if profile.units == "metric" {
                                 "m/s"
                             } else {
                                 "mph"
                             }
-                        );
+                        ));
                     }
                     if let Some(wd) = profile.wind_direction {
-                        println!("║  Wind dir:      {:>10.1}°            ║", wd);
+                        summary_box.line(format!("  Wind dir:      {:>10.1}°", wd));
                     }
                     if let Some(sa) = profile.shooting_angle {
-                        println!("║  Shoot angle:   {:>10.1}°            ║", sa);
+                        summary_box.line(format!("  Shoot angle:   {:>10.1}°", sa));
                     }
                     if let Some(az) = profile.auto_zero {
-                        println!(
-                            "║  Auto-zero:     {:>10.0} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Auto-zero:     {:>10.0} {:<10}",
                             az,
                             if profile.units == "metric" { "m" } else { "yd" }
-                        );
+                        ));
                     }
                     if let Some(tr) = profile.twist_right {
-                        println!(
-                            "║  Twist:         {:>10}             ║",
+                        summary_box.line(format!(
+                            "  Twist:         {:>10}",
                             if tr { "Right" } else { "Left" }
-                        );
+                        ));
                     }
                     if let Some(ubc) = profile.use_bc_segments {
-                        println!(
-                            "║  BC segments:   {:>10}             ║",
+                        summary_box.line(format!(
+                            "  BC segments:   {:>10}",
                             if ubc { "Enabled" } else { "Disabled" }
-                        );
+                        ));
                     }
                     if let Some(bl) = profile.bullet_length {
-                        println!(
-                            "║  Bullet length: {:>10.3} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Bullet length: {:>10.3} {:<10}",
                             bl,
                             if profile.units == "metric" {
                                 "mm"
                             } else {
                                 "in"
                             }
-                        );
+                        ));
                     }
                     if let Some(ref ec) = profile.elevation_click {
-                        println!("║  Elev click:    {:<23}║", ec);
+                        summary_box.line(format!("  Elev click:    {:<23}", ec));
                     }
                     if let Some(ref wc) = profile.windage_click {
-                        println!("║  Wind click:    {:<23}║", wc);
+                        summary_box.line(format!("  Wind click:    {:<23}", wc));
                     }
                     // MBA-1323 Phase 2: velocity-BC bands / Mach-Cd drag curve summaries
                     // (count + range). velocity_mps is always SI (see ProfileBcSegment).
@@ -14132,10 +14209,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             .iter()
                             .map(|s| s.velocity_mps)
                             .fold(f64::NEG_INFINITY, f64::max);
-                        println!(
-                            "║  BC bands:      {:<23}║",
+                        summary_box.line(format!(
+                            "  BC bands:      {:<23}",
                             format!("{} rows, {:.0}-{:.0} m/s", segs.len(), vmin, vmax)
-                        );
+                        ));
                     }
                     if let Some(ref curve) = profile.drag_curve {
                         let mmin = curve.iter().map(|p| p.mach).fold(f64::INFINITY, f64::min);
@@ -14143,44 +14220,44 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             .iter()
                             .map(|p| p.mach)
                             .fold(f64::NEG_INFINITY, f64::max);
-                        println!(
-                            "║  Drag curve:    {:<23}║",
+                        summary_box.line(format!(
+                            "  Drag curve:    {:<23}",
                             format!("{} pts, Mach {:.2}-{:.2}", curve.len(), mmin, mmax)
-                        );
+                        ));
                     }
-                    println!(
-                        "║  Temperature:   {:>10.1} {:<10}  ║",
+                    summary_box.line(format!(
+                        "  Temperature:   {:>10.1} {:<10}",
                         profile.temperature,
                         if profile.units == "metric" {
                             "°C"
                         } else {
                             "°F"
                         }
-                    );
-                    println!(
-                        "║  Pressure:      {:>10.2} {:<10}  ║",
+                    ));
+                    summary_box.line(format!(
+                        "  Pressure:      {:>10.2} {:<10}",
                         profile.pressure,
                         if profile.units == "metric" {
                             "hPa"
                         } else {
                             "inHg"
                         }
-                    );
+                    ));
                     // The stored value, signless at zero, and what a stored
                     // band reading flies as.
-                    println!(
-                        "║  Humidity:      {:>10.1}%            ║",
+                    summary_box.line(format!(
+                        "  Humidity:      {:>10.1}%",
                         profile.humidity + 0.0
-                    );
+                    ));
                     if let Some(flown) = profile.flown_humidity_note() {
-                        println!("║    flies as:    {:>10.1}%            ║", flown);
+                        summary_box.line(format!("    flies as:    {:>10.1}%", flown));
                     }
-                    println!(
-                        "║  Altitude:      {:>10.0} {:<10}  ║",
+                    summary_box.line(format!(
+                        "  Altitude:      {:>10.0} {:<10}",
                         profile.altitude,
                         if profile.units == "metric" { "m" } else { "ft" }
-                    );
-                    println!("╚════════════════════════════════════════╝");
+                    ));
+                    print!("{}", summary_box.render());
 
                     // MBA-1357: DSF (drop-scale-factor) table, one line per point. Printed
                     // outside the fixed-width box above since the row count varies (1-6).
@@ -15552,55 +15629,55 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
             };
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║         TRAJECTORY RESULTS             ║");
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Max Range:         {:>8.2} {:3}       ║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("         TRAJECTORY RESULTS");
+            summary_box.rule();
+            summary_box.line(format!(
+                " Max Range:         {:>8.2} {:3}",
                 range_display, range_unit
-            );
-            println!(
-                "║ Max Height:        {:>8.2} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Max Height:        {:>8.2} {:3}",
                 height_display, range_unit
-            );
+            ));
             if let Some(zero_deg) = solved_zero_angle_deg {
-                println!("║ Zero Angle:        {:>8.4}°          ║", zero_deg);
+                summary_box.line(format!(" Zero Angle:        {:>8.4}°", zero_deg));
             }
             if reached_time_cap {
                 // Integration stopped at the time cap, not at an impact: the
                 // "impact" velocity/energy/ToF are the capped state, not a real
                 // terminal-ballistics result, so don't label them as impact.
-                println!(
-                    "║ Final Velocity:    {:>8.2} {:3}       ║",
+                summary_box.line(format!(
+                    " Final Velocity:    {:>8.2} {:3}",
                     velocity_display, velocity_unit
-                );
-                println!(
-                    "║ Time at Cap:       {:>8.3} s          ║",
+                ));
+                summary_box.line(format!(
+                    " Time at Cap:       {:>8.3} s",
                     result.time_of_flight
-                );
-                println!("║ Impact:            No impact (cap)     ║");
+                ));
+                summary_box.line(" Impact:            No impact (cap)");
             } else {
-                println!(
-                    "║ Time of Flight:    {:>8.3} s          ║",
+                summary_box.line(format!(
+                    " Time of Flight:    {:>8.3} s",
                     result.time_of_flight
-                );
-                println!(
-                    "║ Impact Velocity:   {:>8.2} {:3}       ║",
+                ));
+                summary_box.line(format!(
+                    " Impact Velocity:   {:>8.2} {:3}",
                     velocity_display, velocity_unit
-                );
-                println!(
-                    "║ Impact Energy:     {:>8.2} {:5}     ║",
+                ));
+                summary_box.line(format!(
+                    " Impact Energy:     {:>8.2} {:5}",
                     energy_display, energy_unit
-                );
+                ));
             }
             if stability > 0.0 {
-                println!("╠════════════════════════════════════════╣");
-                println!("║ Stability (SG):    {:>8.2}            ║", stability);
+                summary_box.rule();
+                summary_box.line(format!(" Stability (SG):    {:>8.2}", stability));
                 if twist_assumed {
                     // MBA-1135: the twist was synthesized (shooter omitted --twist-rate), so this
                     // Sg is essentially the design target of the assumed twist. Do NOT present a
                     // hard STABLE/UNSTABLE verdict; a note after the box explains the assumption.
-                    println!("║ Status:            {:>8}            ║", "assumed");
+                    summary_box.line(format!(" Status:            {:>8}", "assumed"));
                 } else {
                     let stability_status = if stability < 1.0 {
                         "UNSTABLE"
@@ -15609,24 +15686,24 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     } else {
                         "STABLE  "
                     };
-                    println!("║ Status:            {:>8}            ║", stability_status);
+                    summary_box.line(format!(" Status:            {:>8}", stability_status));
                 }
             }
             if spin_drift.abs() > 0.0001 {
                 let drift_display = UnitConverter::distance_from_metric(spin_drift.abs(), units);
                 let direction = if spin_drift > 0.0 { "Right" } else { "Left" };
-                println!("╠════════════════════════════════════════╣");
-                println!(
-                    "║ Spin Drift:        {:>8.2} {:3}       ║",
+                summary_box.rule();
+                summary_box.line(format!(
+                    " Spin Drift:        {:>8.2} {:3}",
                     drift_display, range_unit
-                );
-                println!("║ Direction:         {:>8}            ║", direction);
+                ));
+                summary_box.line(format!(" Direction:         {:>8}", direction));
             }
 
             // Display pitch damping analysis if available
             if let Some(min_damping) = result.min_pitch_damping {
-                println!("╠════════════════════════════════════════╣");
-                println!("║ Min Pitch Damping: {:>8.3}            ║", min_damping);
+                summary_box.rule();
+                summary_box.line(format!(" Min Pitch Damping: {:>8.3}", min_damping));
                 let stability_warning = if min_damping > 0.0 {
                     "UNSTABLE" // Positive damping in transonic can cause instability
                 } else if min_damping > -2.0 {
@@ -15634,42 +15711,42 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 } else {
                     "STABLE  "
                 };
-                println!("║ Transonic Status:  {:>8}            ║", stability_warning);
+                summary_box.line(format!(" Transonic Status:  {:>8}", stability_warning));
                 if let Some(mach) = result.transonic_mach {
-                    println!("║ Entered at Mach:   {:>8.2}            ║", mach);
+                    summary_box.line(format!(" Entered at Mach:   {:>8.2}", mach));
                 }
             }
 
             // Display angular motion analysis if available
             if let Some(ref angular_state) = result.angular_state {
-                println!("╠════════════════════════════════════════╣");
-                println!("║       Angular Motion Analysis          ║");
-                println!("╠════════════════════════════════════════╣");
-                println!(
-                    "║ Final Pitch Angle: {:>8.4} rad        ║",
+                summary_box.rule();
+                summary_box.line("       Angular Motion Analysis");
+                summary_box.rule();
+                summary_box.line(format!(
+                    " Final Pitch Angle: {:>8.4} rad",
                     angular_state.pitch_angle
-                );
-                println!(
-                    "║ Final Yaw Angle:   {:>8.4} rad        ║",
+                ));
+                summary_box.line(format!(
+                    " Final Yaw Angle:   {:>8.4} rad",
                     angular_state.yaw_angle
-                );
+                ));
                 if let Some(max_yaw) = result.max_yaw_angle {
-                    println!("║ Max Yaw Angle:     {:>8.4} rad        ║", max_yaw);
-                    println!(
-                        "║                   ({:>8.2}°)          ║",
+                    summary_box.line(format!(" Max Yaw Angle:     {:>8.4} rad", max_yaw));
+                    summary_box.line(format!(
+                        "                   ({:>8.2}°)",
                         max_yaw.to_degrees()
-                    );
+                    ));
                 }
                 if let Some(max_prec) = result.max_precession_angle {
-                    println!("║ Max Precession:    {:>8.4} rad        ║", max_prec);
+                    summary_box.line(format!(" Max Precession:    {:>8.4} rad", max_prec));
                 }
-                println!(
-                    "║ Nutation Phase:    {:>8.2} rad        ║",
+                summary_box.line(format!(
+                    " Nutation Phase:    {:>8.2} rad",
                     angular_state.nutation_phase
-                );
+                ));
             }
 
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
 
             // MBA-1135: be explicit when the twist was synthesized rather than supplied. The Sg
             // (and any spin-drift) above are estimates computed from an assumed twist, not values
@@ -15754,28 +15831,46 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     1
                 };
 
-                // Mover ring (MBA-1325) is a whole extra column, so the table is rendered
-                // as two distinct layouts rather than splicing a conditional cell into a
-                // fixed format string — this keeps the ring_enabled == false path (the
-                // default) byte-identical to the pre-MBA-1325 table.
+                // Mover ring (MBA-1325) is a whole extra column, present only with a target
+                // speed. A column is 10 wide, or as wide as its header needs ("Energy(ft-lb)"
+                // is 13, "Ring(clicks)" 12 with its leading space), so the header row and
+                // the data rows share one set of edges.
+                let energy_header = format!("Energy{}", energy_hdr);
+                let energy_w = energy_header.chars().count().max(10);
+                let mut widths = vec![10, 10, 10, 10, energy_w];
+                let mut headers = vec![
+                    " Time (s)".to_string(),
+                    format!("  X {:5}", dist_hdr),
+                    format!("  Y {:5}", dist_hdr),
+                    format!(" Vel{:5}", vel_hdr),
+                    energy_header,
+                ];
+                let ring_header = format!(" {}", ring_hdr);
+                let ring_w = ring_header.chars().count().max(10);
                 if ring_enabled {
-                    println!("┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐");
-                    println!(
-                        "│ Time (s) │  X {:5} │  Y {:5} │ Vel{:5} │Energy{:5}│ {}│",
-                        dist_hdr, dist_hdr, vel_hdr, energy_hdr, ring_hdr
-                    );
-                    println!("├──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤");
+                    widths.push(ring_w);
+                    headers.push(ring_header);
+                }
+                println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                println!("{}", grid_row(&headers, &widths));
+                println!("{}", grid_rule('├', '┼', '┤', &widths));
 
-                    for (i, p) in result.points.iter().enumerate() {
-                        if i % step == 0 || i == result.points.len() - 1 {
-                            let x_display =
-                                UnitConverter::distance_from_metric(p.position.x, units); // X column = downrange (position.x; McCoy frame)
-                            let y_display =
-                                UnitConverter::distance_from_metric(p.position.y, units);
-                            let vel_display =
-                                UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
-                            let energy_display =
-                                UnitConverter::energy_from_metric(p.kinetic_energy, units);
+                for (i, p) in result.points.iter().enumerate() {
+                    if i % step == 0 || i == result.points.len() - 1 {
+                        let x_display = UnitConverter::distance_from_metric(p.position.x, units); // X column = downrange (position.x; McCoy frame)
+                        let y_display = UnitConverter::distance_from_metric(p.position.y, units);
+                        let vel_display =
+                            UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
+                        let energy_display =
+                            UnitConverter::energy_from_metric(p.kinetic_energy, units);
+                        let mut cells = vec![
+                            format!(" {:>8.3} ", p.time),
+                            format!(" {:>8.2} ", x_display),
+                            format!(" {:>8.2} ", y_display),
+                            format!(" {:>8.2} ", vel_display),
+                            format!(" {:>w$.2} ", energy_display, w = energy_w - 2),
+                        ];
+                        if ring_enabled {
                             let (_, ring_mil) = ballistics_engine::mover_ring(
                                 target_speed_mps,
                                 p.time,
@@ -15797,46 +15892,12 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                                 },
                                 None => format!("{:>8}", "-"),
                             };
-
-                            println!(
-                                "│ {:>8.3} │ {:>8.2} │ {:>8.2} │ {:>8.2} │ {:>8.2} │ {} │",
-                                p.time,
-                                x_display,
-                                y_display,
-                                vel_display,
-                                energy_display,
-                                ring_cell
-                            );
+                            cells.push(format!(" {:>w$} ", ring_cell, w = ring_w - 2));
                         }
+                        println!("{}", grid_row(&cells, &widths));
                     }
-                    println!("└──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘");
-                } else {
-                    println!("┌──────────┬──────────┬──────────┬──────────┬──────────┐");
-                    println!(
-                        "│ Time (s) │  X {:5} │  Y {:5} │ Vel{:5} │Energy{:5}│",
-                        dist_hdr, dist_hdr, vel_hdr, energy_hdr
-                    );
-                    println!("├──────────┼──────────┼──────────┼──────────┼──────────┤");
-
-                    for (i, p) in result.points.iter().enumerate() {
-                        if i % step == 0 || i == result.points.len() - 1 {
-                            let x_display =
-                                UnitConverter::distance_from_metric(p.position.x, units); // X column = downrange (position.x; McCoy frame)
-                            let y_display =
-                                UnitConverter::distance_from_metric(p.position.y, units);
-                            let vel_display =
-                                UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
-                            let energy_display =
-                                UnitConverter::energy_from_metric(p.kinetic_energy, units);
-
-                            println!(
-                                "│ {:>8.3} │ {:>8.2} │ {:>8.2} │ {:>8.2} │ {:>8.2} │",
-                                p.time, x_display, y_display, vel_display, energy_display
-                            );
-                        }
-                    }
-                    println!("└──────────┴──────────┴──────────┴──────────┴──────────┘");
                 }
+                println!("{}", grid_rule('└', '┴', '┘', &widths));
             }
 
             // Display sampled trajectory points if available
@@ -15858,31 +15919,55 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     };
 
                     // MBA-1403: label the drop column with the active drops reference.
-                    // The target-plane variant needs a wider column for its label; the
-                    // LOS branch prints the historical header byte-identically.
+                    // The target-plane variant needs a wider column for its label. The Flags
+                    // column widens for a sample carrying several flags ("Zero,Apex"), so
+                    // every row keeps the header's edges.
                     let target_drops = drops_reference == DropsReferenceArg::Target;
-                    if target_drops {
-                        println!(
-                            "┌──────────┬───────────────────┬──────────┬──────────┬──────────┐"
-                        );
-                        println!(
-                            "│ Dist{:4} │ {:>17} │Drift{:4} │ Vel{:5} │  Flags   │",
-                            dist_hdr,
-                            format!("Drop (target){}", drop_hdr),
-                            drift_hdr,
-                            vel_hdr
-                        );
-                        println!(
-                            "├──────────┼───────────────────┼──────────┼──────────┼──────────┤"
-                        );
+                    let flags_of = |sample: &trajectory_sampling::TrajectorySample| {
+                        let flags = sample
+                            .flags
+                            .iter()
+                            .map(|f| match f {
+                                trajectory_sampling::TrajectoryFlag::ZeroCrossing => "Zero",
+                                trajectory_sampling::TrajectoryFlag::MachTransition => "Mach",
+                                trajectory_sampling::TrajectoryFlag::Apex => "Apex",
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if flags.is_empty() {
+                            "-".to_string()
+                        } else {
+                            flags
+                        }
+                    };
+                    let flags_w = samples
+                        .iter()
+                        .map(|sample| flags_of(sample).chars().count() + 2)
+                        .max()
+                        .unwrap_or(0)
+                        .max(10);
+                    let drop_w = if target_drops { 19 } else { 10 };
+                    let widths = [10, drop_w, 10, 10, flags_w];
+                    let drop_header = if target_drops {
+                        format!(" {:>17}", format!("Drop (target){}", drop_hdr))
                     } else {
-                        println!("┌──────────┬──────────┬──────────┬──────────┬──────────┐");
-                        println!(
-                            "│ Dist{:4} │ Drop{:4} │Drift{:4} │ Vel{:5} │  Flags   │",
-                            dist_hdr, drop_hdr, drift_hdr, vel_hdr
-                        );
-                        println!("├──────────┼──────────┼──────────┼──────────┼──────────┤");
-                    }
+                        format!(" Drop{:4}", drop_hdr)
+                    };
+                    println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                    println!(
+                        "{}",
+                        grid_row(
+                            &[
+                                format!(" Dist{:4}", dist_hdr),
+                                drop_header,
+                                format!("Drift{:4}", drift_hdr),
+                                format!(" Vel{:5}", vel_hdr),
+                                "  Flags".to_string(),
+                            ],
+                            &widths
+                        )
+                    );
+                    println!("{}", grid_rule('├', '┼', '┤', &widths));
 
                     for sample in samples.iter() {
                         let dist_display =
@@ -15900,53 +15985,22 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                         let vel_display =
                             UnitConverter::velocity_from_metric(sample.velocity_mps, units);
 
-                        let flags_str = sample
-                            .flags
-                            .iter()
-                            .map(|f| match f {
-                                trajectory_sampling::TrajectoryFlag::ZeroCrossing => "Zero",
-                                trajectory_sampling::TrajectoryFlag::MachTransition => "Mach",
-                                trajectory_sampling::TrajectoryFlag::Apex => "Apex",
-                            })
-                            .collect::<Vec<_>>()
-                            .join(",");
-
-                        if target_drops {
-                            println!(
-                                "│ {:>8.1} │ {:>17.2} │ {:>8.2} │ {:>8.1} │ {:8} │",
-                                dist_display,
-                                drop_display,
-                                drift_display,
-                                vel_display,
-                                if flags_str.is_empty() {
-                                    "-"
-                                } else {
-                                    &flags_str
-                                }
-                            );
-                        } else {
-                            println!(
-                                "│ {:>8.1} │ {:>8.2} │ {:>8.2} │ {:>8.1} │ {:8} │",
-                                dist_display,
-                                drop_display,
-                                drift_display,
-                                vel_display,
-                                if flags_str.is_empty() {
-                                    "-"
-                                } else {
-                                    &flags_str
-                                }
-                            );
-                        }
-                    }
-
-                    if target_drops {
                         println!(
-                            "└──────────┴───────────────────┴──────────┴──────────┴──────────┘"
+                            "{}",
+                            grid_row(
+                                &[
+                                    format!(" {:>8.1} ", dist_display),
+                                    format!(" {:>w$.2} ", drop_display, w = drop_w - 2),
+                                    format!(" {:>8.2} ", drift_display),
+                                    format!(" {:>8.1} ", vel_display),
+                                    format!(" {}", flags_of(sample)),
+                                ],
+                                &widths
+                            )
                         );
-                    } else {
-                        println!("└──────────┴──────────┴──────────┴──────────┴──────────┘");
                     }
+
+                    println!("{}", grid_rule('└', '┴', '┘', &widths));
                 }
             }
 
@@ -16282,65 +16336,62 @@ fn display_api_trajectory_result(
                 UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
             };
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║    TRAJECTORY RESULTS (API/ML)         ║");
-            println!("╠════════════════════════════════════════╣");
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("    TRAJECTORY RESULTS (API/ML)");
+            summary_box.rule();
 
             // Display ML corrections if available
             if let Some(ref corrections) = response.ml_corrections_applied {
                 if !corrections.is_empty() {
-                    println!("║ ML Corrections Applied:                ║");
+                    summary_box.line(" ML Corrections Applied:");
                     for correction in corrections.iter().take(3) {
                         let truncated: String = correction.chars().take(32).collect();
-                        println!("║   • {:32} ║", truncated);
+                        summary_box.line(format!("   • {:32}", truncated));
                     }
-                    println!("╠════════════════════════════════════════╣");
+                    summary_box.rule();
                 }
             }
 
             // Display BC confidence if available
             if let Some(confidence) = response.bc_confidence {
-                println!(
-                    "║ BC Confidence:     {:>8.1}%           ║",
-                    confidence * 100.0
-                );
-                println!("╠════════════════════════════════════════╣");
+                summary_box.line(format!(" BC Confidence:     {:>8.1}%", confidence * 100.0));
+                summary_box.rule();
             }
 
-            println!(
-                "║ Time of Flight:    {:>8.3} s          ║",
+            summary_box.line(format!(
+                " Time of Flight:    {:>8.3} s",
                 response.time_of_flight
-            );
-            println!(
-                "║ Zero Angle:        {:>8.4}°          ║",
+            ));
+            summary_box.line(format!(
+                " Zero Angle:        {:>8.4}°",
                 response.zero_angle.to_degrees()
-            );
+            ));
 
             if let Some(max_ord) = response.max_ordinate {
                 let max_ord_display = UnitConverter::distance_from_metric(max_ord, units);
-                println!(
-                    "║ Max Ordinate:      {:>8.2} {:3}       ║",
+                summary_box.line(format!(
+                    " Max Ordinate:      {:>8.2} {:3}",
                     max_ord_display, range_unit
-                );
+                ));
             }
 
             if let Some(impact_vel) = response.impact_velocity {
                 let vel_display = UnitConverter::velocity_from_metric(impact_vel, units);
-                println!(
-                    "║ Impact Velocity:   {:>8.2} {:3}       ║",
+                summary_box.line(format!(
+                    " Impact Velocity:   {:>8.2} {:3}",
                     vel_display, vel_unit
-                );
+                ));
             }
 
             if let Some(impact_e) = response.impact_energy {
                 let energy_display = UnitConverter::energy_from_metric(impact_e, units);
-                println!(
-                    "║ Impact Energy:     {:>8.2} {:5}     ║",
+                summary_box.line(format!(
+                    " Impact Energy:     {:>8.2} {:5}",
                     energy_display, energy_unit
-                );
+                ));
             }
 
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
 
             // Display trajectory points if full mode
             if full && !response.trajectory.is_empty() {
@@ -16461,7 +16512,7 @@ fn print_wez_summary(result: &WezResult, units: UnitSystem) {
     );
     println!("┌────────────┬──────────┬───────────────┬───────────┬───────────┬───────────┐");
     println!(
-        "│ Range ({dist_unit:>3}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │"
+        "│ Range ({dist_unit:>2}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │"
     );
     println!("├────────────┼──────────┼───────────────┼───────────┼───────────┼───────────┤");
     for row in &result.rows {
@@ -16758,27 +16809,27 @@ fn run_monte_carlo(
 
     match output {
         MonteCarloOutput::Summary => {
-            println!("╔════════════════════════════════════════╗");
-            println!("║      MONTE CARLO RESULTS               ║");
-            println!("║      {} simulations                   ║", num_sims);
-            println!("╠════════════════════════════════════════╣");
-            println!("║ Mean Range:        {:>8.2} m          ║", mean_range);
-            println!("║ Std Dev Range:     {:>8.2} m          ║", std_range);
-            println!("║ Mean Impact Vel:   {:>8.2} m/s        ║", mean_velocity);
-            println!("║ Std Dev Velocity:  {:>8.2} m/s        ║", std_velocity);
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("      MONTE CARLO RESULTS");
+            summary_box.line(format!("      {} simulations", num_sims));
+            summary_box.rule();
+            summary_box.line(format!(" Mean Range:        {:>8.2} m", mean_range));
+            summary_box.line(format!(" Std Dev Range:     {:>8.2} m", std_range));
+            summary_box.line(format!(" Mean Impact Vel:   {:>8.2} m/s", mean_velocity));
+            summary_box.line(format!(" Std Dev Velocity:  {:>8.2} m/s", std_velocity));
             if let Some(cep) = cep {
-                println!("║ CEP (arrivals):    {:>8.2} m          ║", cep);
+                summary_box.line(format!(" CEP (arrivals):    {:>8.2} m", cep));
             } else {
-                println!("║ CEP (arrivals):         N/A            ║");
+                summary_box.line(" CEP (arrivals):         N/A");
             }
-            println!(
-                "║ Target Shortfall:  {:>8.1} %          ║",
+            summary_box.line(format!(
+                " Target Shortfall:  {:>8.1} %",
                 target_shortfall_fraction * 100.0
-            );
+            ));
             if let Some(prob) = hit_probability {
-                println!("║ Hit Probability:   {:>8.1} %          ║", prob * 100.0);
+                summary_box.line(format!(" Hit Probability:   {:>8.1} %", prob * 100.0));
             }
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
             // MBA-1352: additive line, printed after the box (not padded into its fixed-width
             // frame -- [lo, hi] has no fixed width, unlike every field the box itself prints).
             // Probability units throughout, matching --target-ci-half-width's own units rule.
@@ -17267,39 +17318,39 @@ fn run_zero_calculation(
                 UnitSystem::Imperial => "yd",
             };
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║          ZERO CALCULATION              ║");
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Target Distance:   {:>8.1} {:3}       ║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("          ZERO CALCULATION");
+            summary_box.rule();
+            summary_box.line(format!(
+                " Target Distance:   {:>8.1} {:3}",
                 target_dist_display, dist_unit
-            );
-            println!(
-                "║ Target Height:     {:>8.2} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Target Height:     {:>8.2} {:3}",
                 target_height_display, dist_unit
-            );
-            println!(
-                "║ Sight Height:      {:>8.3} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Sight Height:      {:>8.3} {:3}",
                 sight_height_display, dist_unit
-            );
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Zero Angle:        {:>8.4}°          ║",
+            ));
+            summary_box.rule();
+            summary_box.line(format!(
+                " Zero Angle:        {:>8.4}°",
                 zero_angle.to_degrees()
-            );
-            println!(
-                "║ Zero Angle (MOA):  {:>8.2} MOA        ║",
+            ));
+            summary_box.line(format!(
+                " Zero Angle (MOA):  {:>8.2} MOA",
                 zero_angle.to_degrees() * 60.0 / elevation_cf
-            );
-            println!(
-                "║ Zero Angle (mrad): {:>8.2} mrad       ║",
+            ));
+            summary_box.line(format!(
+                " Zero Angle (mrad): {:>8.2} mrad",
                 zero_angle * 1000.0 / elevation_cf
-            );
-            println!(
-                "║ Max Ordinate:      {:>8.3} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Max Ordinate:      {:>8.3} {:3}",
                 max_ordinate_display, dist_unit
-            );
-            println!("╚════════════════════════════════════════╝");
+            ));
+            print!("{}", summary_box.render());
         }
 
         OutputFormat::Pdf => {
@@ -17594,45 +17645,57 @@ fn run_zero_range_calculation(
             let max_ordinate_display =
                 UnitConverter::distance_from_metric(trajectory.max_height, units);
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║     ZERO RANGE FROM STORED ANGLE       ║");
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Input Zero Angle:  {:>8.4}°          ║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("     ZERO RANGE FROM STORED ANGLE");
+            summary_box.rule();
+            summary_box.line(format!(
+                " Input Zero Angle:  {:>8.4}°",
                 zero_angle_rad.to_degrees()
-            );
+            ));
             // MBA-1358: the MOA/mrad representations are dial units and scale with the
             // CF, matching this path's own JSON/CSV zero_angle_moa/mrad; the degrees
             // echo above stays the raw stored bore angle.
-            println!(
-                "║ Input Zero Angle:  {:>8.2} MOA        ║",
+            summary_box.line(format!(
+                " Input Zero Angle:  {:>8.2} MOA",
                 zero_angle_rad.to_degrees() * 60.0 / elevation_cf
-            );
-            println!(
-                "║ Input Zero Angle:  {:>8.2} mrad       ║",
+            ));
+            summary_box.line(format!(
+                " Input Zero Angle:  {:>8.2} mrad",
                 zero_angle_rad * 1000.0 / elevation_cf
-            );
-            println!("╠════════════════════════════════════════╣");
+            ));
+            summary_box.rule();
             // Tier 2 review C2: a bore angle generally crosses the line of sight twice --
             // report both, clearly labelled, rather than silently picking one.
             match near_range_display {
                 Some(near) => {
-                    println!("║ Near Zero (ascending): {:>8.1} {:3}   ║", near, dist_unit)
+                    summary_box.line(format!(
+                        " Near Zero (ascending): {:>8.1} {:3}",
+                        near, dist_unit
+                    ));
                 }
-                None => println!("║ Near Zero:  not in solved range        ║"),
+                None => {
+                    summary_box.line(" Near Zero:  not in solved range");
+                }
             }
             match far_range_display {
-                Some(far) => println!("║ Far Zero (descending): {:>8.1} {:3}   ║", far, dist_unit),
-                None => println!("║ Far Zero:   not in solved range        ║"),
+                Some(far) => {
+                    summary_box.line(format!(
+                        " Far Zero (descending): {:>8.1} {:3}",
+                        far, dist_unit
+                    ));
+                }
+                None => {
+                    summary_box.line(" Far Zero:   not in solved range");
+                }
             }
-            println!(
-                "║ Target Height:     {:>8.2} {:3}       ║",
+            summary_box.line(format!(
+                " Target Height:     {:>8.2} {:3}",
                 target_height_display, dist_unit
-            );
-            println!(
-                "║ Sight Height:      {:>8.3} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Sight Height:      {:>8.3} {:3}",
                 sight_height_display, dist_unit
-            );
+            ));
             // Tier 2 re-review N2: the diagnostics solve is sized off the primary crossing, so
             // a truncated solve reports the height at the truncation point rather than the real
             // apex -- a 5 deg launch reported 0.167 yd.
@@ -17643,14 +17706,14 @@ fn run_zero_range_calculation(
             // accepted was a real G1 apex, not truncation. The proxy it defended withheld real
             // apexes in every near-only case that turned over.
             if apex_is_contained {
-                println!(
-                    "║ Max Ordinate:      {:>8.3} {:3}       ║",
+                summary_box.line(format!(
+                    " Max Ordinate:      {:>8.3} {:3}",
                     max_ordinate_display, dist_unit
-                );
+                ));
             } else {
-                println!("║ Max Ordinate:  still climbing at limit ║");
+                summary_box.line(" Max Ordinate:  still climbing at limit");
             }
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
         }
 
         OutputFormat::Pdf => {
@@ -17733,19 +17796,19 @@ fn run_bc_segment_generation(
         }
 
         OutputFormat::Table => {
-            println!("╔════════════════════════════════════════╗");
-            println!("║        BC SEGMENT GENERATION           ║");
-            println!("╠════════════════════════════════════════╣");
-            println!("║ Base BC:         {:.3}                 ║", bc);
-            println!("║ Caliber:         {:.3} inches          ║", caliber_inches);
-            println!("║ Weight:          {:.1} grains          ║", weight_grains);
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("        BC SEGMENT GENERATION");
+            summary_box.rule();
+            summary_box.line(format!(" Base BC:         {:.3}", bc));
+            summary_box.line(format!(" Caliber:         {:.3} inches", caliber_inches));
+            summary_box.line(format!(" Weight:          {:.1} grains", weight_grains));
             if !model.is_empty() {
-                println!("║ Model:           {:20}  ║", model);
+                summary_box.line(format!(" Model:           {:20}", model));
             }
-            println!("║ Drag Model:      {:20}  ║", drag_model);
-            println!("╠════════════════════════════════════════╣");
-            println!("║         VELOCITY SEGMENTS              ║");
-            println!("╠════════════════════════════════════════╣");
+            summary_box.line(format!(" Drag Model:      {:20}", drag_model));
+            summary_box.rule();
+            summary_box.line("         VELOCITY SEGMENTS");
+            summary_box.rule();
 
             for segment in &segments {
                 let vel_display = if units == UnitSystem::Imperial {
@@ -17760,10 +17823,10 @@ fn run_bc_segment_generation(
                         segment.velocity_max / 3.28084
                     )
                 };
-                println!("║ {:18} → BC: {:.4}     ║", vel_display, segment.bc_value);
+                summary_box.line(format!(" {:18} → BC: {:.4}", vel_display, segment.bc_value));
             }
 
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
         }
 
         OutputFormat::Pdf => {
@@ -18118,55 +18181,46 @@ fn display_true_velocity_result(
         }
         OutputFormat::Table => {
             println!();
-            println!("╔════════════════════════════════════════════════════════════╗");
-            println!("║           VELOCITY TRUING RESULTS                          ║");
-            println!("╠════════════════════════════════════════════════════════════╣");
-            println!(
-                "║  Effective Muzzle Velocity: {:>8.1} {:>4}                 ║",
+            let mut summary_box = SummaryBox::new(60);
+            summary_box.line("           VELOCITY TRUING RESULTS");
+            summary_box.rule();
+            summary_box.line(format!(
+                "  Effective Muzzle Velocity: {:>8.1} {:>4}",
                 effective_vel, vel_unit
-            );
+            ));
             if let Some(adj) = velocity_adjustment {
                 let adj_display = match units {
                     UnitSystem::Imperial => adj,
                     UnitSystem::Metric => adj * 0.3048,
                 };
-                println!(
-                    "║  Adjustment from Chrono:    {:>+8.1} {:>4}                 ║",
+                summary_box.line(format!(
+                    "  Adjustment from Chrono:    {:>+8.1} {:>4}",
                     adj_display, vel_unit
-                );
+                ));
                 if let Some(pct) = adjustment_percent {
-                    println!(
-                        "║  Adjustment Percentage:     {:>+8.2}%                      ║",
-                        pct
-                    );
+                    summary_box.line(format!("  Adjustment Percentage:     {:>+8.2}%", pct));
                 }
             }
-            println!("╠════════════════════════════════════════════════════════════╣");
-            println!(
-                "║  Confidence:                {:>8}                        ║",
-                confidence
-            );
-            println!(
-                "║  Iterations:                {:>8}                        ║",
-                iterations
-            );
-            println!(
-                "║  Final Error:               {:>8.4} MIL                  ║",
+            summary_box.rule();
+            summary_box.line(format!("  Confidence:                {:>8}", confidence));
+            summary_box.line(format!("  Iterations:                {:>8}", iterations));
+            summary_box.line(format!(
+                "  Final Error:               {:>8.4} MIL",
                 final_error_mil
-            );
-            println!(
-                "║  Calculated Drop:           {:>8.2} MIL                  ║",
+            ));
+            summary_box.line(format!(
+                "  Calculated Drop:           {:>8.2} MIL",
                 calculated_drop_mil
-            );
-            println!(
-                "║  Measured Drop:             {:>8.2} MIL                  ║",
+            ));
+            summary_box.line(format!(
+                "  Measured Drop:             {:>8.2} MIL",
                 measured_drop
-            );
+            ));
             if used_bc_table {
-                println!("╠════════════════════════════════════════════════════════════╣");
-                println!("║  BC5D Table:                     Yes                       ║");
+                summary_box.rule();
+                summary_box.line("  BC5D Table:                     Yes");
             }
-            println!("╚════════════════════════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
             println!();
         }
 
@@ -19774,36 +19828,36 @@ fn handle_mpbr(
                 "MPBR Analysis (vital zone: {:.1} {})",
                 vital_zone_display, size_unit
             );
-            println!("╔════════════════════════════════════════╗");
-            println!(
-                "║  MPBR:            {:>6.0} {:<14}║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line(format!(
+                "  MPBR:            {:>6.0} {:<14}",
                 mpbr_display, dist_unit
-            );
-            println!(
-                "║  Optimal zero:    {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Optimal zero:    {:>6.0} {:<14}",
                 optimal_zero_display, dist_unit
-            );
-            println!(
-                "║  Near zero:       {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Near zero:       {:>6.0} {:<14}",
                 near_zero_display, dist_unit
-            );
-            println!(
-                "║  Far zero:        {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Far zero:        {:>6.0} {:<14}",
                 far_zero_display, dist_unit
-            );
-            println!(
-                "║  Max ordinate:    {:>6.1} {} at {:.0} {}  ║",
+            ));
+            summary_box.line(format!(
+                "  Max ordinate:    {:>6.1} {} at {:.0} {}",
                 max_ord_display, size_unit, max_ord_dist_display, dist_unit
-            );
-            println!(
-                "║  Impact velocity: {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Impact velocity: {:>6.0} {:<14}",
                 impact_vel_display, vel_unit
-            );
-            println!(
-                "║  Impact energy:   {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Impact energy:   {:>6.0} {:<14}",
                 impact_energy_display, energy_unit
-            );
-            println!("╚════════════════════════════════════════╝");
+            ));
+            print!("{}", summary_box.render());
         }
     }
 
@@ -20819,90 +20873,67 @@ fn handle_lead(
             println!("Positive lead = hold in the direction of target travel.");
             println!();
 
+            // The dial column is as wide as its header needs ("Lead (CLICKS)" is 13), so the
+            // header row and the data rows share one set of edges.
+            let lead_header = format!("Lead ({:>3})", adj_label);
+            let lead_w = lead_header.chars().count().max(10);
+            let mut widths = vec![10, 10, 10, lead_w, 10];
+            let mut headers = vec![
+                format!("Range ({:>2})", dist_unit),
+                "TOF (s)".to_string(),
+                format!("Lead ({:>3})", dist_unit),
+                lead_header,
+                "Intercept".to_string(),
+            ];
             if has_bodies {
-                println!("┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐");
-                println!(
-                    "│Range ({:>2})│TOF (s)   │Lead ({:>3})│Lead ({:>3})│Intercept │Bodies    │",
-                    dist_unit, dist_unit, adj_label
-                );
-                println!("├──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤");
-                for r in &rows {
-                    match &r.result {
-                        Ok(sol) => {
-                            let lead_disp = UnitConverter::distance_from_metric(sol.lead_m, units);
-                            // MBA-1358: dialed quantity — divided by the windage CF,
-                            // exactly once.
-                            let lead_adj = match adjustment_unit {
-                                AdjustmentUnit::Mil => sol.lead_mil / windage_cf,
-                                AdjustmentUnit::Moa => sol.lead_moa / windage_cf,
-                                AdjustmentUnit::Smoa | AdjustmentUnit::Iphy => {
-                                    sol.lead_mil * smoa_per_mil() / windage_cf
-                                }
-                                AdjustmentUnit::Clicks => windage_click
-                                    .map(|c| clicks_for(lead_disp / windage_cf, r.range, &c) as f64)
-                                    .unwrap_or(sol.lead_mil / windage_cf),
-                            };
-                            let intercept_disp =
-                                UnitConverter::distance_from_metric(sol.corrected_range_m, units);
-                            println!(
-                                "│{:>9.0} │{:>9.3} │{:>9.2} │{:>9.3} │{:>9.1} │{:>9.2} │",
-                                r.range,
-                                sol.time_of_flight_s,
-                                lead_disp,
-                                lead_adj,
-                                intercept_disp,
-                                r.bodies.unwrap_or(0.0)
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "│{:>9.0} │{:>9} │{:>9} │{:>9} │{:>9} │{:>9} │  {}",
-                                r.range, "--", "--", "--", "--", "--", e
-                            );
-                        }
-                    }
-                }
-                println!("└──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘");
-            } else {
-                println!("┌──────────┬──────────┬──────────┬──────────┬──────────┐");
-                println!(
-                    "│Range ({:>2})│TOF (s)   │Lead ({:>3})│Lead ({:>3})│Intercept │",
-                    dist_unit, dist_unit, adj_label
-                );
-                println!("├──────────┼──────────┼──────────┼──────────┼──────────┤");
-                for r in &rows {
-                    match &r.result {
-                        Ok(sol) => {
-                            let lead_disp = UnitConverter::distance_from_metric(sol.lead_m, units);
-                            // MBA-1358: dialed quantity — divided by the windage CF,
-                            // exactly once.
-                            let lead_adj = match adjustment_unit {
-                                AdjustmentUnit::Mil => sol.lead_mil / windage_cf,
-                                AdjustmentUnit::Moa => sol.lead_moa / windage_cf,
-                                AdjustmentUnit::Smoa | AdjustmentUnit::Iphy => {
-                                    sol.lead_mil * smoa_per_mil() / windage_cf
-                                }
-                                AdjustmentUnit::Clicks => windage_click
-                                    .map(|c| clicks_for(lead_disp / windage_cf, r.range, &c) as f64)
-                                    .unwrap_or(sol.lead_mil / windage_cf),
-                            };
-                            let intercept_disp =
-                                UnitConverter::distance_from_metric(sol.corrected_range_m, units);
-                            println!(
-                                "│{:>9.0} │{:>9.3} │{:>9.2} │{:>9.3} │{:>9.1} │",
-                                r.range, sol.time_of_flight_s, lead_disp, lead_adj, intercept_disp
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "│{:>9.0} │{:>9} │{:>9} │{:>9} │{:>9} │  {}",
-                                r.range, "--", "--", "--", "--", e
-                            );
-                        }
-                    }
-                }
-                println!("└──────────┴──────────┴──────────┴──────────┴──────────┘");
+                widths.push(10);
+                headers.push("Bodies".to_string());
             }
+            println!("{}", grid_rule('┌', '┬', '┐', &widths));
+            println!("{}", grid_row(&headers, &widths));
+            println!("{}", grid_rule('├', '┼', '┤', &widths));
+            for r in &rows {
+                match &r.result {
+                    Ok(sol) => {
+                        let lead_disp = UnitConverter::distance_from_metric(sol.lead_m, units);
+                        // MBA-1358: dialed quantity — divided by the windage CF,
+                        // exactly once.
+                        let lead_adj = match adjustment_unit {
+                            AdjustmentUnit::Mil => sol.lead_mil / windage_cf,
+                            AdjustmentUnit::Moa => sol.lead_moa / windage_cf,
+                            AdjustmentUnit::Smoa | AdjustmentUnit::Iphy => {
+                                sol.lead_mil * smoa_per_mil() / windage_cf
+                            }
+                            AdjustmentUnit::Clicks => windage_click
+                                .map(|c| clicks_for(lead_disp / windage_cf, r.range, &c) as f64)
+                                .unwrap_or(sol.lead_mil / windage_cf),
+                        };
+                        let intercept_disp =
+                            UnitConverter::distance_from_metric(sol.corrected_range_m, units);
+                        let mut cells = vec![
+                            format!("{:>9.0} ", r.range),
+                            format!("{:>9.3} ", sol.time_of_flight_s),
+                            format!("{:>9.2} ", lead_disp),
+                            format!("{:>w$.3} ", lead_adj, w = lead_w - 1),
+                            format!("{:>9.1} ", intercept_disp),
+                        ];
+                        if has_bodies {
+                            cells.push(format!("{:>9.2} ", r.bodies.unwrap_or(0.0)));
+                        }
+                        println!("{}", grid_row(&cells, &widths));
+                    }
+                    Err(e) => {
+                        let mut cells = vec![format!("{:>9.0} ", r.range)];
+                        cells.extend(
+                            widths[1..]
+                                .iter()
+                                .map(|&w| format!("{:>w$} ", "--", w = w - 1)),
+                        );
+                        println!("{}  {}", grid_row(&cells, &widths), e);
+                    }
+                }
+            }
+            println!("{}", grid_rule('└', '┴', '┘', &widths));
         }
     }
 
@@ -21211,46 +21242,64 @@ fn handle_wind_card(
                     );
                 }
 
-                // Header
-                let col_width = 10;
+                // Every cell is right-aligned with one space before the column's right edge;
+                // a column is 10 wide, or as wide as its header or widest drift needs, so the
+                // header row (`5 mph`) and the drift rows share one set of edges.
                 let range_header = format!("Range ({:>2})", dist_unit);
-                let mut header = format!("┌{:─>w$}", "", w = col_width);
-                for _ in wind_speeds {
-                    header += &format!("┬{:─>w$}", "", w = col_width);
+                let range_cells: Vec<String> = wind_rows
+                    .iter()
+                    .map(|r| format!("{:.0}", r.range))
+                    .collect();
+                let speed_headers: Vec<String> = wind_speeds
+                    .iter()
+                    .map(|ws| format!("{} {}", ws, wind_unit))
+                    .collect();
+                let drift_cells: Vec<Vec<String>> = wind_rows
+                    .iter()
+                    .map(|r| {
+                        r.wind_columns
+                            .iter()
+                            .map(|d| {
+                                let d = if d.abs() < 1e-9 { 0.0 } else { *d };
+                                format!("{:.1}", d)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                // The range header fills its column; every other cell keeps one trailing space.
+                let mut widths = vec![range_cells
+                    .iter()
+                    .map(|c| c.chars().count() + 1)
+                    .chain([range_header.chars().count(), 10])
+                    .max()
+                    .unwrap_or(10)];
+                for (j, header) in speed_headers.iter().enumerate() {
+                    let widest = drift_cells
+                        .iter()
+                        .filter_map(|row| row.get(j))
+                        .chain(std::iter::once(header))
+                        .map(|c| c.chars().count() + 1)
+                        .max()
+                        .unwrap_or(0);
+                    widths.push(widest.max(10));
                 }
-                header += "┐";
-                println!("{}", header);
+                let right = |text: &str, width: usize| format!("{:>w$} ", text, w = width - 1);
 
-                let mut label_row = format!("│{:<w$}", range_header, w = col_width);
-                for ws in wind_speeds {
-                    label_row += &format!("│{:>8} {} ", ws, wind_unit);
+                println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                let mut header_cells = vec![range_header.clone()];
+                for (j, header) in speed_headers.iter().enumerate() {
+                    header_cells.push(right(header, widths[j + 1]));
                 }
-                label_row += "│";
-                println!("{}", label_row);
-
-                let mut sep = format!("├{:─>w$}", "", w = col_width);
-                for _ in wind_speeds {
-                    sep += &format!("┼{:─>w$}", "", w = col_width);
-                }
-                sep += "┤";
-                println!("{}", sep);
-
-                for r in &wind_rows {
-                    let mut row_str = format!("│{:>9.0} ", r.range);
-                    for d in &r.wind_columns {
-                        let d = if d.abs() < 1e-9 { 0.0 } else { *d };
-                        row_str += &format!("│{:>9.1} ", d);
+                println!("{}", grid_row(&header_cells, &widths));
+                println!("{}", grid_rule('├', '┼', '┤', &widths));
+                for (range_cell, row) in range_cells.iter().zip(&drift_cells) {
+                    let mut cells = vec![right(range_cell, widths[0])];
+                    for (j, cell) in row.iter().enumerate() {
+                        cells.push(right(cell, widths[j + 1]));
                     }
-                    row_str += "│";
-                    println!("{}", row_str);
+                    println!("{}", grid_row(&cells, &widths));
                 }
-
-                let mut footer = format!("└{:─>w$}", "", w = col_width);
-                for _ in wind_speeds {
-                    footer += &format!("┴{:─>w$}", "", w = col_width);
-                }
-                footer += "┘";
-                println!("{}", footer);
+                println!("{}", grid_rule('└', '┴', '┘', &widths));
             }
         }
     }
@@ -23435,10 +23484,11 @@ mod adjustment_unit_tests {
     fn default_trajectory_header_is_stable() {
         // Pin the come-ups table header line for the default unit (Mil, imperial) so a
         // future change to the Clicks formatting branch can't silently reformat the
-        // existing MIL/MOA/SMOA/IPHY header text.
+        // existing MIL/MOA/SMOA/IPHY header text. Every column edge is `│`: the first two
+        // were an ASCII `|` until 0.51.0.
         assert_eq!(
             ballistics_engine::terminal_commands::come_up_header_line("yd", "MIL", "fps"),
-            "│Range (yd)|Drop (MIL)|Come-Up   │ Vel (fps)│Energy    │ Time (s) │"
+            "│Range (yd)│Drop (MIL)│Come-Up   │ Vel (fps)│Energy    │ Time (s) │"
         );
     }
 }
@@ -27866,8 +27916,15 @@ fn handle_adaptive_card(
                 "│Range  │Drop     │Drop     │Wind     │Wind     │Vel      │Energy   │ToF    │"
             );
             println!(
-                "│({:>2})   │({:>2})     │({:>3})    │({:>2})     │({:>3})    │({:>3})    │({:>4})   │(s)    │",
-                dist_unit, drop_unit, unit_label, drop_unit, unit_label, vel_unit, energy_unit
+                "{}",
+                range_table_unit_line(
+                    dist_unit,
+                    drop_unit,
+                    unit_label,
+                    unit_label,
+                    vel_unit,
+                    energy_unit
+                )
             );
             println!(
                 "├───────┼─────────┼─────────┼─────────┼─────────┼─────────┼─────────┼───────┤"

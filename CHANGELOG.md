@@ -21,6 +21,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule lives in `adjustment::adjustment_display`, which `windage_adjustment_display` and every
   card and table call, so the elevation and windage axes follow it on every surface. A stored
   card request that carried a graduation beside an angular unit reprints in that unit.
+- **Every CLI table lines up.** Each line of a box-drawn table now has the same width, with
+  its column edges under the junctions of its top border:
+  - `come-ups` drew the first two column edges of its header as an ASCII `|`;
+  - `wind-card`'s speed headers (`5 mph`) were three columns wider than the drift cells under
+    them;
+  - header labels overflowed their columns in `range-table` and `adaptive-card` (`(ft-lb)`,
+    `(SMOA)`, `(IPHY)`, `(CLICKS)`), `lead` (`Lead (SMOA)`, `Lead (CLICKS)`), `trajectory
+    --full` (`Energy(ft-lb)`, `Ring(clicks)`) and `monte-carlo --wez` (`Range ( yd)`), and cells
+    overflowed in `trajectory --sample-trajectory` (a sample with two flags) and `profile list`
+    (a name longer than 18 characters);
+  - most lines of the summary boxes of `trajectory`, `zero`, `mpbr`, `stability`,
+    `monte-carlo`, `generate-bc-segments`, `true-velocity` and `profile show` were a column
+    short of their frame, and `trajectory --compare`'s frame was three columns narrower than
+    its grid of drops.
+
+  A column is now as wide as its widest header or cell, so some tables are wider than before:
+  in imperial units `trajectory --full`'s Energy column is 13 wide. The values printed do not
+  change, only the spaces and box characters around them, and CSV and JSON output does not
+  change at all. The browser terminal's `come-ups`, `range-table` and `stability` print the
+  CLI's new bytes, as before, and its `monte-carlo --wez` and `true-velocity` tables are fixed
+  the same way.
+
+### Added
+
+- `ballistics_engine::terminal_commands::boxes`: the box-drawing helpers the CLI and the
+  browser terminal now draw their tables with (`grid_rule`, `grid_row`, `SummaryBox`), and
+  `misaligned_boxes`, which names every box in a text whose lines do not line up.
+  `terminal_commands::range_table_unit_line` is the unit row `range-table` and `adaptive-card`
+  share.
 
 ### Docs
 

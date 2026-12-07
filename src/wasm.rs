@@ -1165,7 +1165,7 @@ fn format_wez_summary(result: &crate::wez::WezResult, units: UnitSystem) -> Stri
     ));
     out.push_str("┌────────────┬──────────┬───────────────┬───────────┬───────────┬───────────┐\n");
     out.push_str(&format!(
-        "│ Range ({dist_unit:>3}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │\n"
+        "│ Range ({dist_unit:>2}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │\n"
     ));
     out.push_str("├────────────┼──────────┼───────────────┼───────────┼───────────┼───────────┤\n");
     for row in &result.rows {
@@ -1516,11 +1516,11 @@ fn format_true_velocity_result(
         }
         OutputFormat::Table => {
             out.push('\n');
-            out.push_str("╔════════════════════════════════════════════════════════════╗\n");
-            out.push_str("║           VELOCITY TRUING RESULTS                          ║\n");
-            out.push_str("╠════════════════════════════════════════════════════════════╣\n");
-            out.push_str(&format!(
-                "║  Effective Muzzle Velocity: {:>8.1} {:>4}                 ║\n",
+            let mut summary_box = crate::terminal_commands::boxes::SummaryBox::new(60);
+            summary_box.line("           VELOCITY TRUING RESULTS");
+            summary_box.rule();
+            summary_box.line(format!(
+                "  Effective Muzzle Velocity: {:>8.1} {:>4}",
                 effective_vel, vel_unit
             ));
             if let Some(adj) = velocity_adjustment {
@@ -1528,43 +1528,34 @@ fn format_true_velocity_result(
                     UnitSystem::Imperial => adj,
                     UnitSystem::Metric => adj * 0.3048,
                 };
-                out.push_str(&format!(
-                    "║  Adjustment from Chrono:    {:>+8.1} {:>4}                 ║\n",
+                summary_box.line(format!(
+                    "  Adjustment from Chrono:    {:>+8.1} {:>4}",
                     adj_display, vel_unit
                 ));
                 if let Some(pct) = adjustment_percent {
-                    out.push_str(&format!(
-                        "║  Adjustment Percentage:     {:>+8.2}%                      ║\n",
-                        pct
-                    ));
+                    summary_box.line(format!("  Adjustment Percentage:     {:>+8.2}%", pct));
                 }
             }
-            out.push_str("╠════════════════════════════════════════════════════════════╣\n");
-            out.push_str(&format!(
-                "║  Confidence:                {:>8}                        ║\n",
-                confidence
-            ));
-            out.push_str(&format!(
-                "║  Iterations:                {:>8}                        ║\n",
-                iterations
-            ));
-            out.push_str(&format!(
-                "║  Final Error:               {:>8.4} MIL                  ║\n",
+            summary_box.rule();
+            summary_box.line(format!("  Confidence:                {:>8}", confidence));
+            summary_box.line(format!("  Iterations:                {:>8}", iterations));
+            summary_box.line(format!(
+                "  Final Error:               {:>8.4} MIL",
                 final_error_mil
             ));
-            out.push_str(&format!(
-                "║  Calculated Drop:           {:>8.2} MIL                  ║\n",
+            summary_box.line(format!(
+                "  Calculated Drop:           {:>8.2} MIL",
                 calculated_drop_mil
             ));
-            out.push_str(&format!(
-                "║  Measured Drop:             {:>8.2} MIL                  ║\n",
+            summary_box.line(format!(
+                "  Measured Drop:             {:>8.2} MIL",
                 measured_drop
             ));
             if used_bc_table {
-                out.push_str("╠════════════════════════════════════════════════════════════╣\n");
-                out.push_str("║  BC5D Table:                     Yes                       ║\n");
+                summary_box.rule();
+                summary_box.line("  BC5D Table:                     Yes");
             }
-            out.push_str("╚════════════════════════════════════════════════════════════╝\n");
+            out.push_str(&summary_box.render());
             out.push('\n');
         }
     }

@@ -3,6 +3,7 @@
 //!
 //! Moved here from the CLI binary unchanged, so both surfaces print the same bytes.
 
+use super::boxes::SummaryBox;
 use super::{CommandFormat, UnitConverter};
 use crate::cli_api::UnitSystem;
 use crate::BallisticInputs;
@@ -178,25 +179,25 @@ pub fn stability(
         }
         CommandFormat::Table | CommandFormat::Pdf => {
             writeln!(out)?;
-            writeln!(out, "╔════════════════════════════════════════╗")?;
-            writeln!(out, "║         Stability Analysis            ║")?;
-            writeln!(out, "╠════════════════════════════════════════╣")?;
-            writeln!(out, "║ Stability Factor (Sg):  {:>12.2}  ║", sg)?;
-            writeln!(out, "║ Status:              {:>14}  ║", status)?;
-            writeln!(out, "║ Twist Rate:          {:>14}  ║", twist_display)?;
-            writeln!(out, "║ Min Twist (Sg=1.5):  {:>14}  ║", min15_display)?;
-            writeln!(out, "║ Min Twist (Sg=1.0):  {:>14}  ║", min10_display)?;
-            writeln!(
-                out,
-                "║ Bullet Length:     {:>12.3}{:>4}  ║",
-                length, len_unit
-            )?;
-            writeln!(
-                out,
-                "║ Muzzle Velocity:     {:>10.0} {:<3}  ║",
-                velocity, vel_unit
-            )?;
-            writeln!(out, "╚════════════════════════════════════════╝")?;
+            // Every value ends two columns inside the right border.
+            let mut summary = SummaryBox::new(40);
+            summary
+                .line("         Stability Analysis")
+                .rule()
+                .line(format!(" Stability Factor (Sg):  {:>13.2}", sg))
+                .line(format!(" Status:              {:>16}", status))
+                .line(format!(" Twist Rate:          {:>16}", twist_display))
+                .line(format!(" Min Twist (Sg=1.5):  {:>16}", min15_display))
+                .line(format!(" Min Twist (Sg=1.0):  {:>16}", min10_display))
+                .line(format!(
+                    " Bullet Length:     {:>14.3}{:>4}",
+                    length, len_unit
+                ))
+                .line(format!(
+                    " Muzzle Velocity:     {:>12.0} {:<3}",
+                    velocity, vel_unit
+                ));
+            out.push_str(&summary.render());
         }
     }
 

@@ -14,6 +14,8 @@
 //! - `compare`: [`compare`]
 //! - `stability`: [`stability`]
 //!
+//! [`boxes`] draws their box-drawn tables and summary boxes, so every line of one lines up.
+//!
 //! [`CLI_COMMANDS`] lists every `ballistics` subcommand and whether the browser terminal runs
 //! it, so a command that exists only in the installed CLI is answered as one, never as an
 //! unknown word.
@@ -21,6 +23,7 @@
 //! No feature gate: this module compiles for `wasm32-unknown-unknown` with no default features
 //! (no `fs`, no `clap`, no `pdf`).
 
+pub mod boxes;
 mod cards;
 mod stability;
 
@@ -28,8 +31,8 @@ pub use cards::{
     card_distance_unit, card_no_rows_error, card_row_sample, card_truncation, card_truncation_json,
     check_compare_loads, come_up_drop_label_width, come_up_header_line, come_up_row_line, come_ups,
     compare, dsf_table_summary, parse_compare_load_spec, range_table, range_table_row_line,
-    windage_click_value_noop_warning, ComeUpsRequest, CompareLoad, CompareRequest,
-    RangeTableRequest,
+    range_table_unit_line, windage_click_value_noop_warning, ComeUpsRequest, CompareLoad,
+    CompareRequest, RangeTableRequest,
 };
 pub use stability::{stability, StabilityRequest};
 

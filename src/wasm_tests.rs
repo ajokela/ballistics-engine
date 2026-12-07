@@ -3330,6 +3330,57 @@ Impact Velocity: 2510 fps\n";
         assert!(v["mv_window_end_m"].is_null(), "{v}");
     }
 
+    /// Every box the browser terminal draws lines up: each line of a table or summary box has
+    /// the same display width, with its column edges where its top border's junctions are and
+    /// no ASCII `|`. The WEZ table's `Range (yd)` header was one column wider than its rows,
+    /// the truing box one short of its frame, `come-ups` drew two header edges as `|`, and
+    /// `range-table`'s `(ft-lb)`/`(CLICKS)` labels overflowed (the last two through the code the
+    /// CLI shares; `tests/table_borders.rs` holds the CLI's own tables to the same check).
+    #[wasm_bindgen_test]
+    fn every_box_the_browser_draws_lines_up() {
+        let terminal = WasmBallistics::new();
+        let mut commands = vec![
+            "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez --target-size 18x30 \
+             -n 50 --wez-start 200 --wez-end 400 --wez-step 100"
+                .to_string(),
+            "--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 --wez \
+             --target-size 45x75 -n 50 --wez-start 200 --wez-end 400 --wez-step 100"
+                .to_string(),
+            "true-velocity --range 300 --measured-drop 1.8 --bc 0.475 -m 168 -d 0.308 \
+             --zero-distance 100 --chrono-velocity 2700"
+                .to_string(),
+            "stability -m 168 -d 0.308 -l 1.215 -t 10".to_string(),
+            "--units metric stability -m 10.9 -d 7.82 -l 31 -t 254".to_string(),
+        ];
+        for unit in ["mil", "moa", "smoa", "iphy", "clicks"] {
+            for units in ["imperial", "metric"] {
+                commands.push(format!(
+                    "--units {units} come-ups -v 2650 -b 0.262 --drag-model g7 -m 175 -d 0.308 \
+                     --zero-distance 100 --end 500 --step 100 --adjustment-unit {unit} \
+                     --elevation-click-value 0.1mil"
+                ));
+                commands.push(format!(
+                    "--units {units} range-table -v 2650 -b 0.262 --drag-model g7 -m 175 \
+                     -d 0.308 --zero-distance 100 --end 500 --step 100 --adjustment-unit {unit} \
+                     --elevation-click-value 0.1mil"
+                ));
+            }
+        }
+        for command in &commands {
+            let out = terminal.run_command(command).unwrap();
+            assert!(out.contains('┌') || out.contains('╔'), "{command}: {out}");
+            let problems = crate::terminal_commands::boxes::misaligned_boxes(&out);
+            assert!(problems.is_empty(), "{command}: {problems:?}\n{out}");
+        }
+        let wez = terminal.run_command(&commands[0]).unwrap();
+        assert!(
+            wez.contains(
+                "│ Range (yd) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │"
+            ),
+            "{wez}"
+        );
+    }
+
     /// WEZ summary parity: the seeded sweep (fixed per-step seed in the shared core)
     /// is deterministic, so the sims/step banner and the 200 yd P(hit) row must
     /// match the native binary's output for identical args verbatim.

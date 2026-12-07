@@ -379,9 +379,14 @@ fn no_flag_table_has_no_ring_column() {
         !out.contains("Ring"),
         "Ring column must not appear without --target-speed"
     );
-    // The original 5-column border must be exactly preserved (byte-identical width).
-    assert!(out.contains("┌──────────┬──────────┬──────────┬──────────┬──────────┐"));
-    assert!(!out.contains("┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐"));
+    // The table keeps its original five columns. (The Energy column is as wide as its
+    // "Energy(ft-lb)" header, 13, so its border is no longer five 10-wide columns.)
+    assert!(out.contains("┌──────────┬──────────┬──────────┬──────────┬─────────────┐"));
+    let top = out
+        .lines()
+        .find(|l| l.starts_with('┌'))
+        .expect("a Trajectory Points table");
+    assert_eq!(top.matches('┬').count(), 4, "{top}");
 }
 
 #[test]

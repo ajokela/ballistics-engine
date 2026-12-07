@@ -505,11 +505,12 @@ pub fn come_up_drop_label_width(adj_label: &str) -> usize {
 /// Come-ups Table header line, extracted so its exact text for the default unit can be
 /// pinned by a test without spinning up the whole CLI (MBA-1355 regression guard: a
 /// future Clicks-formatting change must not silently reformat the existing MIL/MOA/
-/// SMOA/IPHY header).
+/// SMOA/IPHY header). Its column edges are the box character `│`, like every other line of
+/// the table (the first two were an ASCII `|` until 0.51.0).
 pub fn come_up_header_line(dist_unit: &str, adj_label: &str, vel_unit: &str) -> String {
     let w = come_up_drop_label_width(adj_label);
     format!(
-        "│Range ({:>2})|Drop ({:>w$})|Come-Up   │ Vel ({:>3})│Energy    │ Time (s) │",
+        "│Range ({:>2})│Drop ({:>w$})│Come-Up   │ Vel ({:>3})│Energy    │ Time (s) │",
         dist_unit,
         adj_label,
         vel_unit,
@@ -926,8 +927,15 @@ pub fn range_table(
             )?;
             writeln!(
                 out,
-                "│({:>2})   │({:>2})     │({:>3})    │({:>2})     │({:>3})    │({:>3})    │({:>4})   │(s)    │",
-                dist_unit, drop_unit, elev_label, drop_unit, wind_label, vel_unit, energy_unit
+                "{}",
+                range_table_unit_line(
+                    dist_unit,
+                    drop_unit,
+                    &elev_label,
+                    &wind_label,
+                    vel_unit,
+                    energy_unit
+                )
             )?;
             writeln!(
                 out,
@@ -950,6 +958,37 @@ pub fn range_table(
             .map(|truncation| card_truncated_warning(truncation, units))
             .collect(),
     })
+}
+
+/// The Range Table's column widths, inside the borders: the range and time columns 7, the six
+/// between them 9. [`range_table_row_line`] fills exactly these.
+const RANGE_TABLE_WIDTHS: [usize; 8] = [7, 9, 9, 9, 9, 9, 9, 7];
+
+/// The Range Table's second header line, the units under each column title: `(yd)`, `(in)`,
+/// the elevation and windage dial labels, `(fps)`, `(ft-lb)`, `(s)`. Each label is padded to its
+/// column, so a longer one (`(ft-lb)`, `(SMOA)`, `(CLICKS)`) no longer pushes the line's right
+/// border out of line with the rows. The adaptive card prints the same header.
+pub fn range_table_unit_line(
+    dist_unit: &str,
+    drop_unit: &str,
+    elevation_label: &str,
+    windage_label: &str,
+    vel_unit: &str,
+    energy_unit: &str,
+) -> String {
+    super::boxes::grid_row(
+        &[
+            format!("({dist_unit:>2})"),
+            format!("({drop_unit:>2})"),
+            format!("({elevation_label:>3})"),
+            format!("({drop_unit:>2})"),
+            format!("({windage_label:>3})"),
+            format!("({vel_unit:>3})"),
+            format!("({energy_unit:>4})"),
+            "(s)".to_string(),
+        ],
+        &RANGE_TABLE_WIDTHS,
+    )
 }
 
 /// Range Table data row, extracted (0.33.0 decision-support Task 9) so the range/drop-
