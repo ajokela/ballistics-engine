@@ -170,6 +170,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change at all. The browser terminal's `come-ups`, `range-table` and `stability` print the
   CLI's new bytes, as before, and its `monte-carlo --wez` and `true-velocity` tables are fixed
   the same way.
+- **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
+  given, the line read `95% interval:        none — a single observation with no measurement
+  sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another
+  run before its last words; a set of observations with zero spread printed its reason the same
+  way. Both reasons now read with single spaces, in the CLI table, in the browser terminal
+  (which prints the same line), and in `-o json`'s `uncertainty.message`; the `code` and the
+  numbers do not change. The browser terminal's two compass-wind refusals (`--wind-ref compass`
+  with a clock position, or without `--shot-direction`) carried the same runs of spaces and now
+  read with single spaces too.
 
 ### Added
 

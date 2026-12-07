@@ -5487,6 +5487,47 @@ Impact Velocity: 2510 fps\n";
         assert_eq!(metric["summary"]["max_range_meters"], 1000.0);
         assert_eq!(metric["trajectory"][0]["velocity_mps"], 853.44);
     }
+
+    /// Sentences the browser prints read with single spaces. Each of these used to carry a run
+    /// of 22 or 30 spaces mid-sentence, where a line continuation had lost its backslash: the
+    /// true-wind reason no interval can be given (the shared formatter's line, pinned natively
+    /// in `tests/wind_truing_cli.rs`) and both compass-wind refusals.
+    #[wasm_bindgen_test]
+    fn messages_read_without_runs_of_spaces_mid_sentence() {
+        let wasm = WasmBallistics::new();
+        let out = wasm
+            .run_command(
+                "true-wind --miss 500:10 -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g7 \
+                 --twist-rate 11",
+            )
+            .unwrap();
+        let line = "  95% interval:        none — a single observation with no measurement \
+                    sigma gives nothing to estimate an interval from — shoot more observations, \
+                    or supply a sigma on this one";
+        assert!(out.lines().any(|l| l == line), "{out}");
+
+        let clock = "Error: clock positions are shooter-relative by definition; use degrees \
+                     with --wind-ref compass";
+        let no_azimuth = "Error: --wind-ref compass requires --shot-direction (earth-fixed wind \
+                          bearings are re-referenced against the shot azimuth)";
+        let load = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass";
+        for (rest, want) in [
+            (
+                "--shot-direction 0 --wind-speed 10 --wind-direction 3oc",
+                clock,
+            ),
+            ("--shot-direction 0 --wind-segment 10:3oc:400", clock),
+            ("--wind-speed 10 --wind-direction 90", no_azimuth),
+        ] {
+            let line = format!("{load} {rest}");
+            let thrown = wasm
+                .run_command(&line)
+                .expect_err(&line)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(thrown, want, "{line}");
+        }
+    }
 }
 
 /// Coverage for the surface that survives every command gate: the `Calculator` API, the

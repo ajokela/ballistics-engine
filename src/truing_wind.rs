@@ -530,13 +530,17 @@ fn build_wind_uncertainty(
             let (code, message) = if n < 2 {
                 (
                     WindUncertaintyFailureCodeV1::SingleObservation,
-                    "a single observation with no measurement sigma gives nothing to                      estimate an interval from — shoot more observations, or supply a                      sigma on this one"
+                    "a single observation with no measurement sigma gives nothing to \
+                     estimate an interval from — shoot more observations, or supply a \
+                     sigma on this one"
                         .to_string(),
                 )
             } else {
                 (
                     WindUncertaintyFailureCodeV1::NoUsableEstimate,
-                    "the observations agree exactly and no measurement sigma was supplied,                      so the spread is zero — this reflects too few distinct observations,                      not a perfectly known wind"
+                    "the observations agree exactly and no measurement sigma was supplied, \
+                     so the spread is zero — this reflects too few distinct observations, \
+                     not a perfectly known wind"
                         .to_string(),
                 )
             };
@@ -1806,7 +1810,13 @@ mod tests {
             panic!("one shot with no sigma cannot yield an interval");
         };
         assert_eq!(f.code, WindUncertaintyFailureCodeV1::SingleObservation);
-        assert!(!f.message.is_empty());
+        // One sentence with single spaces: the wording used to carry two runs of 22 spaces
+        // where a line continuation had lost its backslash, and printed them mid-sentence.
+        assert_eq!(
+            f.message,
+            "a single observation with no measurement sigma gives nothing to estimate an \
+             interval from — shoot more observations, or supply a sigma on this one"
+        );
     }
 
     #[test]
@@ -1829,6 +1839,12 @@ mod tests {
             panic!("zero spread must not be reported as a zero-width interval");
         };
         assert_eq!(f.code, WindUncertaintyFailureCodeV1::NoUsableEstimate);
+        assert_eq!(
+            f.message,
+            "the observations agree exactly and no measurement sigma was supplied, so the \
+             spread is zero — this reflects too few distinct observations, not a perfectly \
+             known wind"
+        );
     }
 
     #[test]

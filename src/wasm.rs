@@ -2896,12 +2896,14 @@ impl WasmBallistics {
         if wind_ref == crate::wind::WindReference::Compass {
             if wind_direction_was_clock {
                 return Err(JsValue::from_str(
-                    "Error: clock positions are shooter-relative by definition; use                      degrees with --wind-ref compass",
+                    "Error: clock positions are shooter-relative by definition; use \
+                     degrees with --wind-ref compass",
                 ));
             }
             let Some(azimuth) = shot_direction else {
                 return Err(JsValue::from_str(
-                    "Error: --wind-ref compass requires --shot-direction (earth-fixed                      wind bearings are re-referenced against the shot azimuth)",
+                    "Error: --wind-ref compass requires --shot-direction (earth-fixed \
+                     wind bearings are re-referenced against the shot azimuth)",
                 ));
             };
             wind_direction =
@@ -3403,12 +3405,15 @@ impl WasmBallistics {
                 if wind_ref == crate::wind::WindReference::Compass {
                     if was_clock {
                         return Err(JsValue::from_str(
-                            "Error: clock positions are shooter-relative by definition;                              use degrees with --wind-ref compass",
+                            "Error: clock positions are shooter-relative by definition; \
+                             use degrees with --wind-ref compass",
                         ));
                     }
                     let Some(azimuth) = shot_direction else {
                         return Err(JsValue::from_str(
-                            "Error: --wind-ref compass requires --shot-direction                              (earth-fixed wind bearings are re-referenced against the                              shot azimuth)",
+                            "Error: --wind-ref compass requires --shot-direction \
+                             (earth-fixed wind bearings are re-referenced against the \
+                             shot azimuth)",
                         ));
                     };
                     seg.angle_deg = crate::wind::compass_bearing_to_shooter_relative_deg(

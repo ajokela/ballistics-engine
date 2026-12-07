@@ -282,6 +282,31 @@ fn native_stdout_is_exactly_the_shared_formatter_output() {
     }
 }
 
+/// When no interval can be given, the table says why in one sentence on one line. The reason
+/// used to carry two runs of 22 spaces mid-sentence (a line continuation that had lost its
+/// backslash), on this line and in the JSON `uncertainty.message`; the browser terminal prints
+/// the same formatter's bytes, so (e) above carries this line to it.
+#[test]
+fn an_interval_that_cannot_be_given_says_why_in_one_sentence() {
+    const REASON: &str = "a single observation with no measurement sigma gives nothing to \
+                          estimate an interval from — shoot more observations, or supply a \
+                          sigma on this one";
+
+    let mut args: Vec<&str> = vec!["true-wind", "--miss", "500:10"];
+    args.extend_from_slice(LOAD);
+    let stdout = String::from_utf8(run_ok(&args).stdout).expect("utf8");
+    let line = format!("  95% interval:        none — {REASON}");
+    assert!(
+        stdout.lines().any(|l| l == line),
+        "expected the line {line:?} in:\n{stdout}"
+    );
+
+    let json = wind_json(&["--miss", "500:10"]);
+    assert_eq!(json["uncertainty"]["status"], "unavailable");
+    assert_eq!(json["uncertainty"]["code"], "single_observation");
+    assert_eq!(json["uncertainty"]["message"], REASON);
+}
+
 /// (f) Design R5-DIRECTION: the tracking correction factor applies to DIALED observations
 /// only. `--miss` is a linear tape measurement off the target, so this command exposes no
 /// CF flag at all — both spellings are rejected as unknown arguments.
