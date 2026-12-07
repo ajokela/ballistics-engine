@@ -52,8 +52,9 @@
 //!   its `iphy` spelling) is already one of the values they take.
 //! * **Clicks** is not a units dimension. A click is meaningless without a graduation, and
 //!   this module already enforces that: `adjustment_unit == Clicks` without an
-//!   `elevation_click_value` is a refusal. The graduation belongs beside the turret's
-//!   MIL/MOA/SMOA marking, not in a units picker.
+//!   `elevation_click_value` is a refusal (on the wind card, which prints only drift, without
+//!   either graduation). The graduation belongs beside the turret's MIL/MOA/SMOA marking, not
+//!   in a units picker.
 //! * **Twist rate** is a dimension of the design but not of this request — a card request
 //!   carries no twist, so there is nothing here for a twist unit to denominate.
 //!
@@ -473,8 +474,10 @@ pub struct CardRequestV1 {
     ///
     /// A graduation is used only on an axis whose unit is `clicks`, as the CLI uses it: on a
     /// MIL/MOA/SMOA/IPHY axis it is parsed (a malformed one is still refused) and otherwise
-    /// ignored, so the axis prints its angle. The wind card's one matrix unit is
-    /// `adjustment_unit`, so there the windage graduation applies when that is `clicks`.
+    /// ignored, so the axis prints its angle. The wind card's one matrix is drift in
+    /// `adjustment_unit`, so when that is `clicks` it is quantized with the windage
+    /// graduation, `elevation_click_value` when `windage_click_value` is absent, as the CLI's
+    /// `wind-card` uses `--windage-click-value`; it takes either one alone.
     #[serde(default)]
     pub elevation_click_value: Option<String>,
     #[serde(default)]
@@ -1213,7 +1216,20 @@ struct Resolved {
 }
 
 fn resolve(req: &CardRequestV1) -> Result<Resolved, CardServiceError> {
-    resolve_inner(req, true)
+    resolve_inner(req, true, ClickAxes::ElevationAndWindage)
+}
+
+/// Which turret graduations a card prints with, and so which it must be given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickAxes {
+    /// Come-ups, range table and the printable card: an elevation axis in `adjustment_unit`
+    /// and a windage axis in `windage_unit`, each needing its own graduation when in clicks.
+    ElevationAndWindage,
+    /// The wind card: one matrix of crosswind drift in `adjustment_unit`, quantized with the
+    /// windage graduation (which falls back to the elevation one), as the CLI's `wind-card`
+    /// quantizes with `--windage-click-value`. It prints no elevation, so it needs no
+    /// elevation graduation.
+    Windage,
 }
 
 /// [`resolve`] WITHOUT the BC-schedule step — the request's declared axes, click
@@ -1227,7 +1243,7 @@ fn resolve(req: &CardRequestV1) -> Result<Resolved, CardServiceError> {
 /// neither is used for the footer on that path (the stored card's own are).
 #[cfg(feature = "pdf")]
 fn resolve_axes_only(req: &CardRequestV1) -> Result<Resolved, CardServiceError> {
-    resolve_inner(req, false)
+    resolve_inner(req, false, ClickAxes::ElevationAndWindage)
 }
 
 /// The card request's station air refused in the card's own words, or `None` when it flies:
@@ -1322,6 +1338,7 @@ pub fn air_refusal(req: &CardRequestV1) -> Option<AirRefusal> {
 fn resolve_inner(
     req: &CardRequestV1,
     load_bc_schedule: bool,
+    click_axes: ClickAxes,
 ) -> Result<Resolved, CardServiceError> {
     let u = Units::resolve(req);
 
@@ -1396,10 +1413,22 @@ fn resolve_inner(
     let windage_click =
         parse_click("windage_click_value", &req.windage_click_value)?.or(elevation_click);
 
-    if req.adjustment_unit == AdjustmentUnit::Clicks && elevation_click.is_none() {
-        return Err(CardServiceError::InvalidRequest(
-            "adjustment_unit 'clicks' requires elevation_click_value".into(),
-        ));
+    if req.adjustment_unit == AdjustmentUnit::Clicks {
+        match click_axes {
+            ClickAxes::ElevationAndWindage if elevation_click.is_none() => {
+                return Err(CardServiceError::InvalidRequest(
+                    "adjustment_unit 'clicks' requires elevation_click_value".into(),
+                ));
+            }
+            ClickAxes::Windage if windage_click.is_none() => {
+                return Err(CardServiceError::InvalidRequest(
+                    "adjustment_unit 'clicks' requires windage_click_value or \
+                     elevation_click_value"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
     }
     let windage_unit = req.windage_unit.unwrap_or(req.adjustment_unit);
     if windage_unit == AdjustmentUnit::Clicks && windage_click.is_none() {
@@ -1962,7 +1991,9 @@ pub fn wind_card_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceEr
             "wind_card requires at least one entry in wind_speeds".into(),
         ));
     }
-    let r = resolve(req)?;
+    // The matrix is drift, so it is quantized with the windage graduation (elevation's when
+    // no windage one is given) and needs no elevation graduation of its own.
+    let r = resolve_inner(req, true, ClickAxes::Windage)?;
     let zero_angle = solve_zero(&r)?;
 
     let angles: Vec<f64> = if req.wind_angles_deg.is_empty() {

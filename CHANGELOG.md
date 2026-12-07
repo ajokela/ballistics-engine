@@ -41,6 +41,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rule lives in `adjustment::adjustment_display`, which `windage_adjustment_display` and every
   card and table call, so the elevation and windage axes follow it on every surface. A stored
   card request that carried a graduation beside an angular unit reprints in that unit.
+- **A wind card in clicks takes the windage graduation alone.** `card.wind` (through the
+  bridge, the WASM `bridge_call` and the C ABI) prints one matrix of crosswind drift, quantized
+  in clicks with `windage_click_value`, falling back to `elevation_click_value`, as the CLI's
+  `wind-card` uses `--windage-click-value`. It nonetheless refused a request in clicks that gave
+  only `windage_click_value` ("adjustment_unit 'clicks' requires elevation_click_value"). It now
+  takes either graduation alone: for 2650 fps, G7 0.262, 175 gr, 0.308 in, a 1.5 in sight and a
+  100 yd zero, `windage_click_value: "0.25moa"` prints -1/-3, -3/-5, -4/-8, -6/-11 and -7/-15
+  clicks for 5 and 10 mph at 100 to 500 yd, the CLI's values. A request that gives only
+  `elevation_click_value` prints the card it always did, and one that gives both is quantized
+  with the windage graduation, as it already was. With neither it is still refused, now naming
+  both fields; `card.come_ups` and `card.range_table` in clicks still need
+  `elevation_click_value` for their elevation axis.
 - **`dsf` and the bridge's `true.dsf` no longer end their flight at the ground.** The flight a
   DSF point is derived from stopped where the bullet fell to the ground under the profile's
   bore height (60 in for a saved profile and for `true.dsf`), so the transonic ranges DSF exists

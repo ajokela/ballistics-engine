@@ -475,6 +475,102 @@ fn a_click_value_with_an_angular_unit_changes_no_card() {
     }
 }
 
+/// The bridge's raw envelope, `ok` or not.
+fn bridge_envelope(command: &str, request: Value) -> Value {
+    let envelope = json!({"api_version": 1, "command": command, "request": request});
+    serde_json::from_str(&ballistics_engine::bridge::bridge_call(
+        &envelope.to_string(),
+    ))
+    .expect("bridge output parses")
+}
+
+/// A wind card prints only drift, so in clicks it is quantized with the windage graduation,
+/// as the CLI's `wind-card --windage-click-value` is, and takes that graduation alone: it was
+/// refused with "adjustment_unit 'clicks' requires elevation_click_value". Given only
+/// `elevation_click_value` it falls back to it, the card it always printed; given both, the
+/// windage one quantizes the matrix, as it already did.
+#[test]
+fn a_wind_card_in_clicks_takes_the_windage_graduation_alone() {
+    let wind_card = |elevation: Option<&str>, windage: Option<&str>| {
+        let mut request = parity_load();
+        request["adjustment_unit"] = json!("clicks");
+        request["wind_speeds"] = json!([5.0, 10.0]);
+        if let Some(click) = elevation {
+            request["elevation_click_value"] = json!(click);
+        }
+        if let Some(click) = windage {
+            request["windage_click_value"] = json!(click);
+        }
+        request
+    };
+    let columns = |card: &Value| -> Vec<Value> {
+        card["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .map(|row| row["wind_columns"].clone())
+            .collect()
+    };
+
+    let windage_only = bridge("card.wind", wind_card(None, Some("0.25moa")));
+    let cli_out = cli(&parity_load_args(
+        "wind-card",
+        &[
+            "--adjustment-unit",
+            "clicks",
+            "--windage-click-value",
+            "0.25moa",
+            "--wind-speeds",
+            "5,10",
+        ],
+    ));
+    let cli_rows = cli_out["data"].as_array().expect("CLI rows");
+    assert_eq!(cli_rows.len(), 5);
+    let card_columns = columns(&windage_only);
+    for (c, card_row) in cli_rows.iter().zip(&card_columns) {
+        assert_eq!(c["wind_5"], card_row[0], "{c}");
+        assert_eq!(c["wind_10"], card_row[1], "{c}");
+    }
+    // The CLI's 0.25 MOA clicks, read off its output, at 100 to 500 yd.
+    assert_eq!(
+        card_columns,
+        [
+            json!([-1.0, -3.0]),
+            json!([-3.0, -5.0]),
+            json!([-4.0, -8.0]),
+            json!([-6.0, -11.0]),
+            json!([-7.0, -15.0])
+        ]
+    );
+
+    let elevation_only = bridge("card.wind", wind_card(Some("0.25moa"), None));
+    assert_eq!(row_values(&elevation_only), row_values(&windage_only));
+    let both = bridge("card.wind", wind_card(Some("0.1mil"), Some("0.25moa")));
+    assert_eq!(row_values(&both), row_values(&windage_only));
+    assert_eq!(both["units"], windage_only["units"]);
+
+    // With neither graduation it is still refused, naming both fields it would take.
+    let neither = bridge_envelope("card.wind", wind_card(None, None));
+    assert_eq!(neither["ok"], false, "{neither}");
+    let message = neither["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(
+            "adjustment_unit 'clicks' requires windage_click_value or elevation_click_value"
+        ),
+        "{message}"
+    );
+    // A card with an elevation axis still needs the elevation graduation for it.
+    for command in ["card.come_ups", "card.range_table"] {
+        let refused = bridge_envelope(command, wind_card(None, Some("0.25moa")));
+        assert_eq!(refused["ok"], false, "{command}: {refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("adjustment_unit 'clicks' requires elevation_click_value"),
+            "{command}: {message}"
+        );
+    }
+}
+
 /// `clicks` still quantizes: whole clicks, the nearest to the angle over the graduation.
 #[test]
 fn a_clicks_card_still_counts_whole_clicks() {
