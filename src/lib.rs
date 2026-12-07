@@ -288,6 +288,12 @@ pub mod credentials;
 #[cfg(feature = "online")]
 pub mod bc_table_download;
 
+// What keeps this package's tests off the network and out of the user's home directory: the
+// CLI and the library ask it for the home and cache directories and before every request.
+#[cfg(any(feature = "online", feature = "pdf", feature = "cli"))]
+#[doc(hidden)]
+pub mod harness_guard;
+
 // BC correction table for offline mode
 pub mod bc_table;
 

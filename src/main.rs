@@ -222,7 +222,8 @@ struct TosAcceptance {
 /// Get the path to the TOS acceptance file
 #[cfg(feature = "online")]
 fn get_tos_file_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".ballistics").join("tos.json"))
+    ballistics_engine::harness_guard::home_dir()
+        .map(|home| home.join(".ballistics").join("tos.json"))
 }
 
 /// Check if the user has already accepted the current TOS
@@ -253,6 +254,7 @@ fn check_tos_accepted() -> bool {
 /// Fetch the TOS text from the server
 #[cfg(feature = "online")]
 fn fetch_tos_text() -> Result<String, String> {
+    ballistics_engine::harness_guard::check_url(TOS_URL)?;
     let mut response = ureq::get(TOS_URL)
         .config()
         .timeout_global(Some(std::time::Duration::from_secs(10)))
@@ -6106,7 +6108,7 @@ impl LocationCsvNumbers {
 
 /// Get the profiles directory (~/.ballistics/profiles/)
 fn get_profiles_dir() -> Result<PathBuf, Box<dyn Error>> {
-    let home = dirs::home_dir().ok_or("Could not determine home directory")?;
+    let home = ballistics_engine::harness_guard::home_dir_or_reason()?;
     let dir = home.join(".ballistics").join("profiles");
     fs::create_dir_all(&dir)?;
     Ok(dir)

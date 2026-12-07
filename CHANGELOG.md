@@ -197,6 +197,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--wind-direction` and for a `--wind-segment` angle, now come from the resolver the CLI uses
   and throw the CLI's message itself, word for word, as the browser's other refusals checked
   against the CLI do. Every run that solves is unchanged.
+- **The test suite never reaches the network or reads your home directory.** One CLI test ran
+  `true-velocity` without `--offline`, so `cargo test` called the live online service, reading
+  the Terms of Service acceptance and any saved token from the real home directory, and on a
+  machine that had not accepted the terms it downloaded them. It now compares the local solve
+  with a loopback stand-in for the service. A guard keeps the whole class out: while Cargo runs
+  this package's tests (it marks each one with `CARGO_BIN_EXE_ballistics`, which every
+  `ballistics` process a test spawns inherits, and which `cargo run` and an installed binary
+  never have), the CLI and the library refuse every host but loopback, before connecting, use a
+  home or cache directory only inside the temp dir, and ignore `BALLISTICS_API_TOKEN`. A test
+  that forgets `--offline`, a mock `--api-url` or a private `HOME` now fails instead of
+  reaching out. Nothing changes outside the test harness.
 
 ### Added
 

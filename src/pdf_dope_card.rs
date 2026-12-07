@@ -401,8 +401,8 @@ fn find_font_file(font_name: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>
         }
     }
 
-    // Try home directory
-    if let Some(home) = dirs::home_dir() {
+    // Try home directory (under this package's test harness, only a private temporary one)
+    if let Some(home) = crate::harness_guard::home_dir() {
         let font_path = home.join(".ballistics").join("fonts").join(&ttf);
         if font_path.exists() {
             return Ok(std::fs::read(font_path)?);

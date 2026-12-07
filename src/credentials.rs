@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 
 const ENV_VAR: &str = "BALLISTICS_API_TOKEN";
 
-/// Path to the credentials file (`~/.ballistics/credentials.toml`).
+/// Path to the credentials file (`~/.ballistics/credentials.toml`). Under this package's test
+/// harness, only inside a private temporary home ([`crate::harness_guard`]).
 pub fn credentials_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".ballistics").join("credentials.toml"))
+    crate::harness_guard::home_dir().map(|home| home.join(".ballistics").join("credentials.toml"))
 }
 
 fn save_token_at(path: &Path, token: &str) -> io::Result<()> {
@@ -50,15 +51,27 @@ pub fn save_token(token: &str) -> io::Result<()> {
     save_token_at(&path, token)
 }
 
-/// Resolve the token: `BALLISTICS_API_TOKEN` env var first, then the credentials file.
+/// Resolve the token: `BALLISTICS_API_TOKEN` env var first, then the credentials file. Under this
+/// package's test harness the variable is ignored, so a test can find only a token it wrote into
+/// its own private home ([`crate::harness_guard`]).
 pub fn load_token() -> Option<String> {
-    if let Ok(t) = std::env::var(ENV_VAR) {
+    let from_env = if crate::harness_guard::under_test_harness() {
+        None
+    } else {
+        std::env::var(ENV_VAR).ok()
+    };
+    resolve_token(from_env, credentials_path())
+}
+
+/// The token from the environment's value when it holds one, else from the file at `path`.
+fn resolve_token(from_env: Option<String>, path: Option<PathBuf>) -> Option<String> {
+    if let Some(t) = from_env {
         let t = t.trim().to_string();
         if !t.is_empty() {
             return Some(t);
         }
     }
-    load_token_from(&credentials_path()?)
+    load_token_from(&path?)
 }
 
 /// Remove the credentials file if present.
@@ -99,9 +112,14 @@ mod tests {
 
     #[test]
     fn env_var_takes_precedence_over_file() {
-        std::env::set_var(ENV_VAR, "bpat_env");
-        assert_eq!(load_token().as_deref(), Some("bpat_env"));
-        std::env::remove_var(ENV_VAR);
+        let path = temp_path("precedence");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        save_token_at(&path, "bpat_file").unwrap();
+        let resolve = |env: Option<&str>| resolve_token(env.map(String::from), Some(path.clone()));
+        assert_eq!(resolve(Some("bpat_env")).as_deref(), Some("bpat_env"));
+        assert_eq!(resolve(Some("  ")).as_deref(), Some("bpat_file"));
+        assert_eq!(resolve(None).as_deref(), Some("bpat_file"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[cfg(unix)]

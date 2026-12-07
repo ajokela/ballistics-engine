@@ -1263,84 +1263,139 @@ fn test_true_velocity_offline_custom_atmosphere() {
     );
 }
 
-/// Test that offline and online modes produce similar results
-/// This test requires the online feature and network access
+/// A one-shot HTTP stand-in for the online service on a loopback port: it answers one request
+/// with `body` and hands back the request's head and body.
+#[cfg(feature = "online")]
+fn one_shot_json_service(body: String) -> (String, thread::JoinHandle<(String, String)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let body_start = loop {
+            let bytes = stream.read(&mut buffer).unwrap();
+            assert!(bytes > 0, "connection closed before the headers ended");
+            request.extend_from_slice(&buffer[..bytes]);
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let head = String::from_utf8(request[..body_start].to_vec()).unwrap();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+        while request.len() < body_start + length {
+            let bytes = stream.read(&mut buffer).unwrap();
+            assert!(bytes > 0, "connection closed before the body ended");
+            request.extend_from_slice(&buffer[..bytes]);
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+        .unwrap();
+        let request_body =
+            String::from_utf8(request[body_start..body_start + length].to_vec()).unwrap();
+        (head, request_body)
+    });
+    (url, server)
+}
+
+/// The local solve and the online path report one result in one shape, and the online path
+/// sends the inputs the local solve used. The online run goes to a loopback stand-in for the
+/// service, never the live one, from a private HOME that has accepted the Terms of Service and
+/// holds no credentials. The stand-in answers with the local solve's own numbers, so the two
+/// JSON documents must agree field for field.
 #[test]
 #[cfg(feature = "online")]
 fn test_true_velocity_offline_vs_online_consistency() {
-    // Run offline calculation
+    let args = [
+        "true-velocity",
+        "--measured-drop",
+        "5.1",
+        "--range",
+        "600",
+        "--bc",
+        "0.27",
+        "--drag-model",
+        "g7",
+        "--mass",
+        "140",
+        "--diameter",
+        "0.264",
+        "--output",
+        "json",
+    ];
+    let home = accepted_tos_home();
+
     let offline_output = Command::new(get_cli_binary())
-        .args([
-            "true-velocity",
-            "--measured-drop",
-            "5.1",
-            "--range",
-            "600",
-            "--bc",
-            "0.27",
-            "--drag-model",
-            "g7",
-            "--mass",
-            "140",
-            "--diameter",
-            "0.264",
-            "--offline",
-            "--output",
-            "json",
-        ])
+        .env("HOME", &home)
+        .args(args)
+        .arg("--offline")
         .output()
         .expect("Failed to execute offline command");
-
-    assert!(offline_output.status.success(), "Offline should succeed");
-    let offline_stdout = String::from_utf8_lossy(&offline_output.stdout);
+    assert!(
+        offline_output.status.success(),
+        "offline: {}",
+        String::from_utf8_lossy(&offline_output.stderr)
+    );
     let offline_json: Value =
-        serde_json::from_str(&offline_stdout).expect("Offline should produce valid JSON");
-    let offline_velocity = offline_json["effective_velocity"].as_f64().unwrap();
+        serde_json::from_slice(&offline_output.stdout).expect("Offline should produce valid JSON");
 
-    // Run online calculation
+    let service_answer = serde_json::json!({
+        "effective_velocity_fps": offline_json["effective_velocity"],
+        "confidence": offline_json["confidence"],
+        "iterations": offline_json["iterations"],
+        "final_error_mil": offline_json["final_error_mil"],
+        "calculated_drop_mil": offline_json["calculated_drop_mil"],
+    });
+    let (url, server) = one_shot_json_service(service_answer.to_string());
     let online_output = Command::new(get_cli_binary())
-        .args([
-            "true-velocity",
-            "--measured-drop",
-            "5.1",
-            "--range",
-            "600",
-            "--bc",
-            "0.27",
-            "--drag-model",
-            "g7",
-            "--mass",
-            "140",
-            "--diameter",
-            "0.264",
-            "--output",
-            "json",
-        ])
+        .env("HOME", &home)
+        .args(args)
+        .args(["--api-url", &url])
         .output()
         .expect("Failed to execute online command");
+    let (head, body) = server.join().unwrap();
+    fs::remove_dir_all(home).unwrap();
 
-    // Online might fail due to network issues, so check conditionally
-    if online_output.status.success() {
-        let online_stdout = String::from_utf8_lossy(&online_output.stdout);
-        if let Ok(online_json) = serde_json::from_str::<Value>(&online_stdout) {
-            if let Some(online_velocity) = online_json["effective_velocity"].as_f64() {
-                // Calculate percentage difference
-                let diff_percent =
-                    ((offline_velocity - online_velocity) / online_velocity * 100.0).abs();
+    assert!(
+        online_output.status.success(),
+        "online: {}",
+        String::from_utf8_lossy(&online_output.stderr)
+    );
+    let online_json: Value =
+        serde_json::from_slice(&online_output.stdout).expect("Online should produce valid JSON");
+    assert_eq!(online_json, offline_json);
 
-                // The remote service may lag local numerical corrections, so keep this as a
-                // broad consistency check rather than a tight golden comparison.
-                assert!(
-                    diff_percent < 15.0,
-                    "Offline ({:.1} fps) and online ({:.1} fps) should be within 15%, got {:.2}%",
-                    offline_velocity,
-                    online_velocity,
-                    diff_percent
-                );
-            }
-        }
+    assert!(
+        head.starts_with("POST /v1/true-velocity HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        !head.to_ascii_lowercase().contains("\nauthorization:"),
+        "a private HOME with no credentials sent a token"
+    );
+    let sent: Value = serde_json::from_str(&body).unwrap();
+    for (field, value) in [
+        ("measured_drop_mil", serde_json::json!(5.1)),
+        ("range_yd", serde_json::json!(600.0)),
+        ("bc", serde_json::json!(0.27)),
+        ("drag_model", serde_json::json!("G7")),
+        ("weight_gr", serde_json::json!(140.0)),
+        ("caliber", serde_json::json!(0.264)),
+    ] {
+        assert_eq!(sent[field], value, "{field} in {body}");
     }
-    // If online fails, we just skip the comparison (network not available)
 }
 
 /// Test consistency across multiple runs (deterministic)

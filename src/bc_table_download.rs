@@ -252,6 +252,7 @@ impl Bc5dDownloader {
     #[cfg(feature = "online")]
     fn fetch_manifest(&self) -> Result<Bc5dManifest, Bc5dDownloadError> {
         let url = format!("{}/{}", self.base_url, MANIFEST_FILE);
+        crate::harness_guard::check_url(&url).map_err(Bc5dDownloadError::NetworkError)?;
 
         let mut response = ureq::get(&url)
             .config()
@@ -335,6 +336,7 @@ impl Bc5dDownloader {
     ) -> Result<(), Bc5dDownloadError> {
         let url = format!("{}/{}", self.base_url, filename);
 
+        crate::harness_guard::check_url(&url).map_err(Bc5dDownloadError::NetworkError)?;
         eprintln!("Downloading BC5D table: {}...", filename);
 
         let response = ureq::get(&url)
@@ -395,15 +397,27 @@ impl Bc5dDownloader {
     }
 }
 
-/// Get the platform-specific cache directory for BC5D tables
+/// Get the platform-specific cache directory for BC5D tables. Under this package's test
+/// harness, only a private temporary cache or home counts ([`crate::harness_guard`]).
 pub fn get_cache_directory() -> Result<PathBuf, Bc5dDownloadError> {
+    cache_directory_in(
+        crate::harness_guard::cache_dir(),
+        crate::harness_guard::home_dir(),
+    )
+}
+
+/// The BC5D cache directory inside the user's `cache` directory, or else inside `home`.
+fn cache_directory_in(
+    cache: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, Bc5dDownloadError> {
     // Try to use the dirs crate for platform-specific directories
-    if let Some(cache_dir) = dirs::cache_dir() {
+    if let Some(cache_dir) = cache {
         return Ok(cache_dir.join("ballistics-engine").join("bc5d"));
     }
 
     // Fallback to home directory
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home {
         #[cfg(target_os = "macos")]
         return Ok(home
             .join("Library")
@@ -483,10 +497,15 @@ mod tests {
 
     #[test]
     fn test_cache_directory() {
-        let cache_dir = get_cache_directory();
-        assert!(cache_dir.is_ok());
-        let path = cache_dir.unwrap();
-        assert!(path.to_string_lossy().contains("bc5d"));
+        let temp = std::env::temp_dir();
+        let path = cache_directory_in(Some(temp.join("cache")), None).unwrap();
+        assert_eq!(
+            path,
+            temp.join("cache").join("ballistics-engine").join("bc5d")
+        );
+        let path = cache_directory_in(None, Some(temp.join("home"))).unwrap();
+        assert!(path.starts_with(temp.join("home")) && path.ends_with("bc5d"));
+        assert!(cache_directory_in(None, None).is_err());
     }
 
     #[test]

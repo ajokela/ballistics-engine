@@ -374,6 +374,7 @@ impl ApiClient {
         )?;
         // Flask API uses GET /v1/calculate with query parameters (imperial units)
         let url = format!("{}/v1/calculate", self.base_url);
+        crate::harness_guard::check_url(&url).map_err(ApiError::RequestError)?;
 
         // Convert metric values to imperial for API
         let velocity_fps = request.muzzle_velocity / 0.3048; // m/s to fps
@@ -627,6 +628,7 @@ impl ApiClient {
     #[cfg(feature = "online")]
     pub fn health_check(&self) -> Result<bool, ApiError> {
         let url = format!("{}/health", self.base_url);
+        crate::harness_guard::check_url(&url).map_err(ApiError::RequestError)?;
 
         let response = ureq::get(&url)
             .config()
@@ -671,6 +673,7 @@ impl ApiClient {
         };
         let body = serde_json::to_string(&request)
             .map_err(|e| ApiError::RequestError(format!("Failed to serialize request: {}", e)))?;
+        crate::harness_guard::check_url(&url).map_err(ApiError::RequestError)?;
 
         let mut req = ureq::post(&url)
             .config()
@@ -712,6 +715,7 @@ impl ApiClient {
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, ApiError> {
         let url = format!("{}{}", self.base_url, path);
+        crate::harness_guard::check_url(&url).map_err(ApiError::RequestError)?;
         let body_str = serde_json::to_string(body)
             .map_err(|e| ApiError::RequestError(format!("Failed to serialize request: {}", e)))?;
         let mut req = ureq::post(&url)
@@ -749,6 +753,7 @@ impl ApiClient {
         params: &[(String, String)],
     ) -> Result<serde_json::Value, ApiError> {
         let url = format!("{}{}", self.base_url, path);
+        crate::harness_guard::check_url(&url).map_err(ApiError::RequestError)?;
         let mut req = ureq::get(&url)
             .config()
             .timeout_global(Some(self.timeout))
