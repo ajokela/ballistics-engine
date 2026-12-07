@@ -2881,12 +2881,21 @@ effective_wind_std = sqrt(wind_std^2 + wind_call_error^2)
 dispersion sources contribute), matching the base command's existing behavior when `--wez` is
 not set.
 
-**Target size** (`--target-size WIDTHxHEIGHT` or `--target-size RADIUS`):
-- `18x30` — a rectangle, 18" wide x 30" tall (cm under `--units metric`), centered on the line
-  of sight.
-- `12` — a single number falls back to a circular hit radius (same units, same "distance from
-  point of aim" semantics as the base command's `--target-radius`), just expressed in
-  target-size units (inches/cm) instead of range units (yards/meters).
+**Target size** (`--target-size WIDTHxHEIGHT`, `rect:WIDTHxHEIGHT` or `circle:DIAMETER`), the
+grammar every target-size flag shares (`hold-corridor`, `error-budget` and `tolerance`
+`--target` read the same three forms), centered on the line of sight, in inches (cm under
+`--units metric`):
+- `18x30` or `rect:18x30` — a rectangle, 18" wide x 30" tall.
+- `circle:24` — a circle 24" across. A hit is within half that, 12", of the point of aim (the
+  base command's `--target-radius` test, in target-size units instead of range units).
+- A bare number is **refused** (0.52.0). Up to 0.51.0, `--target-size 12` meant a circle of
+  RADIUS 12 while `--target circle:12` meant a DIAMETER of 12; reading it either way now would
+  silently change someone's results, so the error gives the conversion: `12` is `circle:24`,
+  which gives exactly the hit probabilities the bare `12` gave. `WIDTHxHEIGHT` results did not
+  change.
+
+`-o full` echoes the target in meters: `width_m`/`height_m` for a rectangle, and for a circle
+both `radius_m` (as before) and `diameter_m` (0.52.0).
 
 **Variance attribution.** Each row's `Dominant` column and the three share columns (`Wind
 call`, `MV SD`, `Other/grp`) report which uncertainty source contributes the most to the miss
@@ -3513,7 +3522,7 @@ grammar, one parser.
 
 | `--target` | Metric | Minimax hold | Worst case |
 |---|---|---|---|
-| `rect:WIDTHxHEIGHT` or omitted | per-axis (L∞) | the **midpoint of the extremes on each axis independently** | the larger per-axis half-span |
+| `WIDTHxHEIGHT`, `rect:WIDTHxHEIGHT` or omitted | per-axis (L∞) | the **midpoint of the extremes on each axis independently** | the larger per-axis half-span |
 | `circle:DIAMETER` | Euclidean (L2) | the center of the **minimum enclosing circle** of the scenario holds | that circle's radius |
 
 The rectangle's axes are independent, so the per-axis midpoint is optimal for each and
@@ -3522,7 +3531,9 @@ the answer is the 1-center of the point set — computed exhaustively over the c
 circles (one point, a pair's diameter, a triple's circumcircle), which with ≤8 scenarios is
 under a hundred candidates and, unlike the usual randomized construction, **deterministic**.
 With no `--target` there is no shape to judge against, so the per-axis metric is used and
-no fit is reported. Target dimensions are inches (imperial) or centimeters (metric).
+no fit is reported. Target dimensions are inches (imperial) or centimeters (metric), and the
+grammar is the one every target-size flag shares (`monte-carlo --target-size` too): a bare
+`WIDTHxHEIGHT` is a rectangle (0.52.0) and a bare number is refused.
 
 #### Guarantees
 
@@ -4199,7 +4210,8 @@ difference `scheme` (the table names it only when it is not the ordinary central
 `unavailable_sources[].code`/`.reason`.
 
 **Units.** Two conventions are in play in the example above: `--target` follows `--units`
-(inches under imperial, cm under metric -- matching `tolerance --target` below), while `--ranges`
+(inches under imperial, cm under metric -- matching `tolerance --target` below; `WIDTHxHEIGHT`,
+`rect:WIDTHxHEIGHT` or `circle:DIAMETER`, the grammar every target-size flag shares), while `--ranges`
 and every `--sigma` value are always in solve-json v1's own SI unit (meters, m/s, radians, ...),
 regardless of `--units`. The relative humidity is the request's fraction too:
 `--sigma relative-humidity=0.05` is 5 percentage points. A sigma of 1 or more is refused (it is

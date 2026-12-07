@@ -300,7 +300,8 @@ fn monte_carlo_converts_before_sampling_seeded_wez_equality() {
             "10",
             "--wez",
             "--target-size",
-            "2",
+            // A 2 in radius (a bare "2" up to 0.51.0, refused since 0.52.0).
+            "circle:4",
             "--wez-start",
             "200",
             "--wez-end",

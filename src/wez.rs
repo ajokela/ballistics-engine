@@ -34,60 +34,25 @@ use crate::{
 pub enum TargetSize {
     /// Full width (lateral) x height (vertical), e.g. an 18"x30" plate.
     Rect { width: f64, height: f64 },
-    /// A circular radius, matching `--target-radius`'s existing hit semantics but expressed in
-    /// target-size units instead of range units.
+    /// A circle, held by its RADIUS (the hit test is "within this distance of the point of
+    /// aim"). `--target-size circle:D` parses to `Radius(D / 2)`.
     Radius(f64),
 }
 
-/// Parse a `--target-size` argument: `WIDTHxHEIGHT` (e.g. `18x30`) for a rectangle, or a bare
-/// number (e.g. `12`) for a circular radius fallback. Case-insensitive on the `x` separator.
+/// Parse a `--target-size` argument with the shared grammar
+/// ([`crate::target_shape::parse_target_shape`]): `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` for a
+/// rectangle, `circle:DIAMETER` for a circle. A bare number is refused (0.52.0): it used to
+/// mean a RADIUS here while every other target input reads a circle by its diameter, and the
+/// refusal names the conversion (`12` was `circle:24`).
 pub fn parse_target_size(spec: &str) -> Result<TargetSize, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("expected a size like \"18x30\" or a single radius like \"12\"".to_string());
-    }
-
-    let x_positions: Vec<usize> = trimmed
-        .char_indices()
-        .filter(|(_, c)| *c == 'x' || *c == 'X')
-        .map(|(i, _)| i)
-        .collect();
-
-    match x_positions.len() {
-        0 => {
-            let radius: f64 = trimmed
-                .parse()
-                .map_err(|_| format!("\"{trimmed}\" is not a number or a WIDTHxHEIGHT pair"))?;
-            if !(radius.is_finite() && radius > 0.0) {
-                return Err(format!(
-                    "radius must be a positive, finite number, got {radius}"
-                ));
-            }
-            Ok(TargetSize::Radius(radius))
+    Ok(match crate::target_shape::parse_target_shape(spec)? {
+        crate::target_shape::TargetShape::Rect { width, height } => {
+            TargetSize::Rect { width, height }
         }
-        1 => {
-            let idx = x_positions[0];
-            let width_str = &trimmed[..idx];
-            let height_str = &trimmed[idx + 1..];
-            let width: f64 = width_str
-                .trim()
-                .parse()
-                .map_err(|_| format!("\"{}\" is not a valid width", width_str.trim()))?;
-            let height: f64 = height_str
-                .trim()
-                .parse()
-                .map_err(|_| format!("\"{}\" is not a valid height", height_str.trim()))?;
-            if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
-                return Err(format!(
-                    "width and height must be positive, finite numbers, got {width}x{height}"
-                ));
-            }
-            Ok(TargetSize::Rect { width, height })
-        }
-        _ => Err(format!(
-            "\"{trimmed}\" has more than one 'x' separator; expected WIDTHxHEIGHT or a single radius"
-        )),
-    }
+        // Halving is exact in binary floating point, so `circle:24` is bit for bit the
+        // radius the bare `12` used to give.
+        crate::target_shape::TargetShape::Circle { diameter } => TargetSize::Radius(diameter / 2.0),
+    })
 }
 
 /// A [`TargetSize`] converted to meters, ready for [`MonteCarloResults`]'s
@@ -598,8 +563,12 @@ pub struct WezTargetSizeJson {
     pub width_m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height_m: Option<f64>,
+    /// A circle target's radius, meters (kept for existing readers).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub radius_m: Option<f64>,
+    /// A circle target's DIAMETER, meters: what `--target-size circle:DIAMETER` gave (0.52.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diameter_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -921,11 +890,13 @@ pub fn compute_wez_with_humidity(
                 width_m: Some(width_m),
                 height_m: Some(height_m),
                 radius_m: None,
+                diameter_m: None,
             },
             TargetSizeMetric::Radius { radius_m } => WezTargetSizeJson {
                 width_m: None,
                 height_m: None,
                 radius_m: Some(radius_m),
+                diameter_m: Some(2.0 * radius_m),
             },
         },
         wind_speed_std_mps: wind_std,
@@ -1003,10 +974,40 @@ mod wez_tests {
         );
     }
 
+    /// 0.52.0: a circle is `circle:DIAMETER`, held as half that radius, and a bare number (which
+    /// up to 0.51.0 was a RADIUS here) is refused with the conversion. `circle:D` must be the
+    /// old bare `D/2` bit for bit, so a script moved to the new spelling keeps its P(hit).
     #[test]
-    fn parse_target_size_accepts_a_single_radius() {
-        assert_eq!(parse_target_size("12").unwrap(), TargetSize::Radius(12.0));
-        assert_eq!(parse_target_size(" 0.5 ").unwrap(), TargetSize::Radius(0.5));
+    fn parse_target_size_reads_a_circle_by_its_diameter_and_refuses_a_bare_number() {
+        for (diameter, old_radius) in [
+            ("24", "12"),
+            ("1", "0.5"),
+            ("12.3", "6.15"),
+            ("0.7", "0.35"),
+        ] {
+            let old: f64 = old_radius.parse().unwrap();
+            let TargetSize::Radius(radius) =
+                parse_target_size(&format!("circle:{diameter}")).unwrap()
+            else {
+                panic!("circle:{diameter} is a circle");
+            };
+            assert_eq!(radius.to_bits(), old.to_bits(), "circle:{diameter}");
+            for units in [UnitSystem::Imperial, UnitSystem::Metric] {
+                assert_eq!(
+                    TargetSize::Radius(radius).to_metric(units),
+                    TargetSize::Radius(old).to_metric(units)
+                );
+            }
+        }
+        assert_eq!(
+            parse_target_size("rect:18x30").unwrap(),
+            parse_target_size("18x30").unwrap()
+        );
+        let refusal = parse_target_size("12").unwrap_err();
+        assert!(
+            refusal.contains("meant a circle of radius 12, which is circle:24"),
+            "{refusal}"
+        );
     }
 
     #[test]

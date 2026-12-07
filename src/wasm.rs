@@ -10214,10 +10214,12 @@ Monte Carlo Command:
     -a, --angle <ANGLE>          Launch (elevation) angle in degrees, held for
                                  every sweep step (from `ballistics zero`,
                                  typically) [default: 0]
-    --target-size <WxH|R>        WEZ target size: WIDTHxHEIGHT (inches imperial,
-                                 cm metric; e.g. 18x30) for a rectangle centered
-                                 on the point of aim, or a single number for a
-                                 circular radius. Required with --wez
+    --target-size <WxH|circle:D> WEZ target size (inches imperial, cm metric),
+                                 centered on the point of aim: WIDTHxHEIGHT or
+                                 rect:WIDTHxHEIGHT (e.g. 18x30), or
+                                 circle:DIAMETER (e.g. circle:24). A bare number
+                                 is refused (it was a radius: 12 is circle:24).
+                                 Required with --wez
     --wind-call-error <ERR>      Shooter's wind CALL error (mph/m/s): uncertainty
                                  in the shooter's own wind estimate, composed with
                                  the wind std in quadrature [default: 0]

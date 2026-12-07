@@ -1677,11 +1677,12 @@ enum Commands {
         #[arg(long)]
         wez: bool,
 
-        /// WEZ target size: `WIDTHxHEIGHT` (inches for imperial, cm for metric; e.g. `18x30`)
-        /// for a rectangle centered on the point of aim, or a single number for a circular
-        /// radius (same units; same semantics as `--target-radius`, just in target-size units).
-        /// Required with `--wez`.
-        #[arg(long, value_name = "WxH|R", requires = "wez")]
+        /// WEZ target size, centered on the point of aim (inches for imperial, cm for metric):
+        /// `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` for a rectangle (e.g. `18x30`), or
+        /// `circle:DIAMETER` for a circle (e.g. `circle:24`) -- the grammar every target-size
+        /// flag shares. A bare number is refused: up to 0.51.0 it meant a circle's RADIUS here,
+        /// so `12` is now `circle:24`. Required with `--wez`.
+        #[arg(long, value_name = "WxH|circle:D", requires = "wez")]
         target_size: Option<String>,
 
         /// Shooter's wind CALL error (mph for imperial, m/s for metric): the uncertainty in the
@@ -3691,8 +3692,9 @@ enum Commands {
         #[arg(long, value_name = "R1,R2,...")]
         ranges: String,
 
-        /// Target to judge the corridor against: "rect:WIDTHxHEIGHT" or "circle:DIAMETER"
-        /// (inches imperial / cm metric). Omit it and no fit is reported; the minimax hold
+        /// Target to judge the corridor against: "WIDTHxHEIGHT" or "rect:WIDTHxHEIGHT" for a
+        /// rectangle, "circle:DIAMETER" for a circle (inches imperial / cm metric; the grammar
+        /// every target-size flag shares). Omit it and no fit is reported; the minimax hold
         /// then uses the per-axis metric.
         #[arg(long, value_name = "SPEC")]
         target: Option<String>,
@@ -3938,9 +3940,10 @@ enum Commands {
         #[arg(long)]
         range: f64,
 
-        /// Target geometry: rect:WIDTHxHEIGHT or circle:DIAMETER (inches imperial / cm
-        /// metric, per --units -- same convention as hold-corridor --target and
-        /// mpbr --vital-zone; converted to meters internally)
+        /// Target geometry: WIDTHxHEIGHT or rect:WIDTHxHEIGHT for a rectangle, circle:DIAMETER
+        /// for a circle (inches imperial / cm metric, per --units -- the grammar every
+        /// target-size flag shares, as hold-corridor --target and monte-carlo --target-size;
+        /// a circle is its diameter, as mpbr --vital-zone; converted to meters internally)
         #[arg(long)]
         target: String,
 
@@ -4013,8 +4016,8 @@ enum Commands {
         sigmas: Vec<String>,
 
         /// Optional target geometry for the hit-probability / value-of-information columns:
-        /// rect:WIDTHxHEIGHT or circle:DIAMETER (inches imperial / cm metric, per --units --
-        /// same convention as tolerance --target; converted to meters internally). Omitted:
+        /// WIDTHxHEIGHT, rect:WIDTHxHEIGHT or circle:DIAMETER (inches imperial / cm metric, per
+        /// --units -- same grammar as tolerance --target; converted to meters internally). Omitted:
         /// sources are still ranked, just without a hit probability.
         #[arg(long)]
         target: Option<String>,

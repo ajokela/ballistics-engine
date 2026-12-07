@@ -472,48 +472,26 @@ pub fn parse_wind_scenario_set(
     })
 }
 
-/// Parse a `rect:WxH` or `circle:D` target specification.
+/// Parse a target specification with the shared grammar
+/// ([`crate::target_shape::parse_target_shape`]): `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` for a
+/// rectangle, `circle:DIAMETER` for a circle. A bare number is refused.
 ///
 /// Dimensions are inches (imperial) or centimeters (metric), matching `mpbr --vital-zone`.
 pub fn parse_target_spec(spec: &str, units: UnitSystem) -> Result<TargetSpec, WindScenarioError> {
-    let invalid = |message: String| WindScenarioError::InvalidTarget { message };
     let to_m = |value: f64| match units {
         UnitSystem::Imperial => value * 0.0254,
         UnitSystem::Metric => value * 0.01,
     };
-    let (shape, rest) = spec.split_once(':').ok_or_else(|| {
-        invalid(format!(
-            "'{spec}': expected rect:WIDTHxHEIGHT or circle:DIAMETER"
-        ))
-    })?;
-    let positive = |token: &str, what: &str| -> Result<f64, WindScenarioError> {
-        let value: f64 = token
-            .trim()
-            .parse()
-            .map_err(|_| invalid(format!("'{spec}': {what} '{token}' is not a number")))?;
-        if !value.is_finite() || value <= 0.0 {
-            return Err(invalid(format!(
-                "'{spec}': {what} must be finite and greater than zero"
-            )));
-        }
-        Ok(value)
-    };
-    match shape.trim().to_lowercase().as_str() {
-        "rect" | "rectangle" => {
-            let (w, h) = rest
-                .split_once(['x', 'X'])
-                .ok_or_else(|| invalid(format!("'{spec}': expected rect:WIDTHxHEIGHT")))?;
-            Ok(TargetSpec::Rect {
-                width_m: to_m(positive(w, "width")?),
-                height_m: to_m(positive(h, "height")?),
-            })
-        }
-        "circle" | "circ" => Ok(TargetSpec::Circle {
-            diameter_m: to_m(positive(rest, "diameter")?),
+    match crate::target_shape::parse_target_shape(spec)
+        .map_err(|message| WindScenarioError::InvalidTarget { message })?
+    {
+        crate::target_shape::TargetShape::Rect { width, height } => Ok(TargetSpec::Rect {
+            width_m: to_m(width),
+            height_m: to_m(height),
         }),
-        other => Err(invalid(format!(
-            "'{spec}': unknown shape '{other}' (expected rect or circle)"
-        ))),
+        crate::target_shape::TargetShape::Circle { diameter } => Ok(TargetSpec::Circle {
+            diameter_m: to_m(diameter),
+        }),
     }
 }
 
@@ -1618,10 +1596,18 @@ mod tests {
             "blob:3",
             "rect:0x5",
             "circle:abc",
+            "12",
         ] {
             assert!(
                 parse_target_spec(bad, UnitSystem::Imperial).is_err(),
                 "'{bad}' should be rejected"
+            );
+        }
+        // 0.52.0: the bare WIDTHxHEIGHT `--target-size` takes is a rectangle here too.
+        for units in [UnitSystem::Imperial, UnitSystem::Metric] {
+            assert_eq!(
+                parse_target_spec("12x18", units).unwrap(),
+                parse_target_spec("rect:12x18", units).unwrap()
             );
         }
     }

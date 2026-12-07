@@ -329,6 +329,11 @@ pub const PARITY_CASES: &[ParityCase] = &[
 /// Every command line both surfaces refuse.
 pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --wez --target-size 12",
+        message: "--target-size: '12' is a single number, which is ambiguous: give circle:DIAMETER or WIDTHxHEIGHT (before 0.52.0, --target-size 12 meant a circle of radius 12, which is circle:24)",
+        browser_message: None,
+    },
+    RefusalCase {
         command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --pressure=-1",
         message: "--pressure -1 inHg is at or below zero",
         browser_message: None,

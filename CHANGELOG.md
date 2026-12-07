@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Every target size reads one way: `WIDTHxHEIGHT`, `rect:WIDTHxHEIGHT` or `circle:DIAMETER`
+  (breaking for a bare `--target-size` number).** `monte-carlo --wez --target-size 12` read a
+  bare number as a circle's RADIUS, while `hold-corridor`, `error-budget` and `tolerance`
+  `--target circle:12` mean a DIAMETER, so "12" was a target twice as wide on one command as on
+  the other. One parser now reads every target-size input, in the CLI and the browser terminal:
+  `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` is a rectangle (full width by full height), and
+  `circle:DIAMETER` a circle by its diameter. `--target-size` gains `circle:` and `rect:`, and
+  `--target` gains the bare `WIDTHxHEIGHT`. A bare number is refused rather than read either
+  way, and the refusal gives the conversion: `--target-size 12` meant a circle of radius 12,
+  which is now `circle:24`, and `circle:24` gives exactly the hit probabilities the bare `12`
+  gave. Units are unchanged (inches imperial, cm metric), and `WIDTHxHEIGHT` results do not
+  change. `monte-carlo --target-radius` (a radius in range units) and `mpbr --vital-zone` (a
+  diameter) are separate flags and unchanged. The WEZ JSON's `target_size` keeps `radius_m` for
+  a circle and adds `diameter_m` beside it.
 - **solve-json zeroes an inclined shot the way the CLI does.** A request with a nonzero
   `shot.shooting_angle_rad`, a `zero_distance_m` and no `target_height_m` now zeroes the rifle
   level against its line of sight and then flies the shot inclined, as `ballistics trajectory
@@ -29,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (Rust API)
 
+- **`wez::WezTargetSizeJson` gained a public field, `diameter_m: Option<f64>`** (set beside
+  `radius_m` for a circle target, `None` for a rectangle). It is not `#[non_exhaustive]`, so
+  code that builds it with a struct literal must add the field. `wez::parse_target_size` now
+  refuses a bare number, which it used to return as `TargetSize::Radius(n)`; `circle:D` returns
+  `TargetSize::Radius(D / 2)`, so the enum is unchanged. Its grammar lives in the new
+  `target_shape` module (`parse_target_shape`, `TargetShape`), which
+  `wind_scenarios::parse_target_spec` uses too.
 - **`solve_json::ShotV1` and `solve_json::ResolvedShotV1` gain the public field `zero_frame:
   Option<ZeroFrameV1>`.** Neither struct is `#[non_exhaustive]` or implements `Default`, so Rust
   code that builds either with a struct literal must add `zero_frame: None` (or fill the rest
