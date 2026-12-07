@@ -381,6 +381,42 @@ mod tests {
             );
         }
     }
+
+    /// A graduation handed to an angular axis is ignored: the value is the angle, bit for bit,
+    /// with or without the graduation, on both axes' entry points. Only a `Clicks` axis counts
+    /// clicks. (The card service used to pass its graduation for every unit, so a MIL card with
+    /// a click value printed whole click counts under "MIL".)
+    #[test]
+    fn a_graduation_quantizes_only_a_clicks_axis() {
+        let click = parse_click_value("0.1mil").unwrap();
+        let (drop_yd, range_yd, bias_mil, cf) = (0.37, 300.0, 0.25, 0.97);
+        for unit in [
+            AdjustmentUnit::Mil,
+            AdjustmentUnit::Moa,
+            AdjustmentUnit::Smoa,
+            AdjustmentUnit::Iphy,
+        ] {
+            let angle = adjustment_display(drop_yd, range_yd, unit, None, bias_mil, cf);
+            assert!(angle.quantized.is_none());
+            for got in [
+                adjustment_display(drop_yd, range_yd, unit, Some(click), bias_mil, cf),
+                windage_adjustment_display(drop_yd, range_yd, unit, Some(click), bias_mil, cf),
+            ] {
+                assert_eq!(got.value.to_bits(), angle.value.to_bits(), "{unit:?}");
+                assert!(got.quantized.is_none(), "{unit:?}");
+            }
+        }
+        let clicks = adjustment_display(
+            drop_yd,
+            range_yd,
+            AdjustmentUnit::Clicks,
+            Some(click),
+            bias_mil,
+            cf,
+        );
+        assert!(clicks.quantized.is_some());
+        assert_eq!(clicks.value, clicks.value.round());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +521,13 @@ pub struct AdjustmentDisplay {
 /// The one boundary where zero-set bias, tracking CF, and click quantization compose —
 /// the order is load-bearing (see main.rs's `zero_set_bias_applies_before_the_cf_division`
 /// and `clicks_arm_order_of_operations_is_load_bearing` tests) and must not move.
+///
+/// `click` quantizes only an axis displayed in [`AdjustmentUnit::Clicks`]. On a MIL, MOA,
+/// SMOA or IPHY axis a graduation is ignored and the angle is returned: a count of clicks
+/// printed under an angular label is a wrong number, and the CLI, which resolves a graduation
+/// only for `clicks`, prints the angle. Every column of every surface (the CLI, the browser
+/// terminal, the card service and the PDF dope card) comes through here, so a caller holding
+/// a graduation it did not need cannot turn an angle into a click count.
 pub fn adjustment_display(
     drop_yd: f64,
     range_yd: f64,
@@ -493,6 +536,11 @@ pub fn adjustment_display(
     bias_mil: f64,
     cf: f64,
 ) -> AdjustmentDisplay {
+    let click = if unit == AdjustmentUnit::Clicks {
+        click
+    } else {
+        None
+    };
     match click {
         // Clicks convert from RAW drop (not from the angular value), so the CF is
         // applied to the input drop — correcting the angle before click quantization.
@@ -545,11 +593,11 @@ pub fn adjustment_display(
     }
 }
 
-/// Windage-axis adjustment display (Tier 2 review C1 fix): only pass the click
-/// graduation through to `adjustment_display` when the windage axis itself is `Clicks`;
-/// otherwise this collapses to the angular path. All windage columns (range-table,
-/// wind-card, compare, the PDF dope card's wind_adj/lead_adj, and the bridge card
-/// service) go through this one function so the guard cannot be dropped again.
+/// Windage-axis adjustment display (Tier 2 review C1 fix): the click graduation reaches
+/// the cell only when the windage axis itself is `Clicks`, otherwise the angle is returned.
+/// The guard now lives in [`adjustment_display`], for both axes; this is the windage
+/// columns' name for the same boundary (range-table, compare, the PDF dope card's
+/// wind_adj/lead_adj, and the bridge card service).
 pub fn windage_adjustment_display(
     drift_yd: f64,
     range_yd: f64,
@@ -558,16 +606,11 @@ pub fn windage_adjustment_display(
     windage_bias_mil: f64,
     windage_cf: f64,
 ) -> AdjustmentDisplay {
-    let click = if windage_unit == AdjustmentUnit::Clicks {
-        windage_click
-    } else {
-        None
-    };
     adjustment_display(
         drift_yd,
         range_yd,
         windage_unit,
-        click,
+        windage_click,
         windage_bias_mil,
         windage_cf,
     )

@@ -5,6 +5,30 @@ All notable changes to the ballistics-engine project will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A range card ignores a click graduation unless that axis's unit is `clicks`, as the CLI
+  does.** `card.come_ups`, `card.range_table`, `card.wind` and `card.pdf` (through the bridge,
+  the WASM `bridge_call` and the C ABI) quantized an axis to whole clicks whenever a graduation
+  came with the request, whatever unit the axis was in. A MIL card sent with
+  `elevation_click_value: "0.1mil"` printed click counts under its MIL heading: for 2650 fps, G7
+  0.262, 175 gr, 0.308 in, a 1.5 in sight height and a 100 yd zero, 6, 14, 23 and 33 at 200, 300,
+  400 and 500 yd, where the card now prints 0.578, 1.373, 2.291 and 3.325 MIL, the CLI's
+  `come-ups` values. A click value sent with a MIL, MOA, SMOA or IPHY unit is now ignored, as the
+  CLI ignores it; a malformed one is still refused, and so is `clicks` without a graduation. The
+  rule lives in `adjustment::adjustment_display`, which `windage_adjustment_display` and every
+  card and table call, so the elevation and windage axes follow it on every surface. A stored
+  card request that carried a graduation beside an angular unit reprints in that unit.
+
+### Docs
+
+- A card request that omits `sight_height` flies 1.5 in (38 mm), the card contract's own
+  default; the CLI's `--sight-height` defaults to 2 in (50 mm). The card's documentation called
+  1.5 in the CLI default. A caller that wants a card to match the CLI's output for a load sends
+  `sight_height`. The card default does not change.
+
 ## [0.51.0] - 2026-12-02
 
 ### Added

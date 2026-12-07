@@ -212,3 +212,365 @@ fn wind_card_matches_cli() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// One load, every card kind, against the CLI's own come-ups / range-table / wind-card: a
+// 175 gr .308 at 2650 fps, G7 0.262, 1.5 in sight, 100 yd zero, 100-500 yd in 100s. Run in
+// each angular unit, in clicks, and in an angular unit WITH a click value, which the CLI
+// ignores and the card service used to quantize into whole clicks under the angular label.
+// ---------------------------------------------------------------------------------------
+
+/// The load as a card request, `adjustment_unit` and click values added by each case.
+fn parity_load() -> Value {
+    json!({
+        "units": "imperial",
+        "muzzle_velocity": 2650.0,
+        "ballistic_coefficient": 0.262,
+        "mass": 175.0,
+        "diameter": 0.308,
+        "drag_model": "g7",
+        "sight_height": 1.5,
+        "zero_distance": 100.0,
+        "wind_speed": 10.0,
+        "wind_direction_deg": 90.0,
+        "start": 100.0,
+        "end": 500.0,
+        "step": 100.0
+    })
+}
+
+/// The load as CLI flags, `extra` appended (the unit and any click flag, then `-o json`).
+fn parity_load_args<'a>(command: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        command,
+        "--velocity",
+        "2650",
+        "--bc",
+        "0.262",
+        "--drag-model",
+        "g7",
+        "--mass",
+        "175",
+        "--diameter",
+        "0.308",
+        "--sight-height",
+        "1.5",
+        "--zero-distance",
+        "100",
+        "--start",
+        "100",
+        "--end",
+        "500",
+        "--step",
+        "100",
+    ];
+    if command != "wind-card" {
+        args.extend_from_slice(&["--wind-speed", "10", "--wind-direction", "90"]);
+    }
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["-o", "json"]);
+    args
+}
+
+/// One parity case: the unit both surfaces print in, and the click value each is given (the
+/// CLI's flag for that command; the card's `elevation_click_value`, which windage falls back
+/// to).
+struct ParityCase {
+    unit: &'static str,
+    click: Option<&'static str>,
+}
+
+const PARITY_CASES: [ParityCase; 7] = [
+    ParityCase {
+        unit: "mil",
+        click: None,
+    },
+    ParityCase {
+        unit: "moa",
+        click: None,
+    },
+    ParityCase {
+        unit: "smoa",
+        click: None,
+    },
+    ParityCase {
+        unit: "clicks",
+        click: Some("0.1mil"),
+    },
+    ParityCase {
+        unit: "clicks",
+        click: Some("0.25moa"),
+    },
+    // An angular unit with a click value: the CLI ignores the value; so must the card.
+    ParityCase {
+        unit: "mil",
+        click: Some("0.1mil"),
+    },
+    ParityCase {
+        unit: "moa",
+        click: Some("0.25moa"),
+    },
+];
+
+fn parity_request(case: &ParityCase) -> Value {
+    let mut request = parity_load();
+    request["adjustment_unit"] = json!(case.unit);
+    if let Some(click) = case.click {
+        request["elevation_click_value"] = json!(click);
+    }
+    request
+}
+
+fn parity_cli_extra(case: &ParityCase, click_flag: &'static str) -> Vec<&'static str> {
+    let mut extra = vec!["--adjustment-unit", case.unit];
+    if let Some(click) = case.click {
+        extra.extend_from_slice(&[click_flag, click]);
+    }
+    extra
+}
+
+#[test]
+fn the_2650_load_come_ups_match_the_cli_in_every_unit() {
+    for case in &PARITY_CASES {
+        let label = format!("{} {:?}", case.unit, case.click);
+        let cli_out = cli(&parity_load_args(
+            "come-ups",
+            &parity_cli_extra(case, "--elevation-click-value"),
+        ));
+        let card = bridge("card.come_ups", parity_request(case));
+        let cli_rows = cli_out["data"].as_array().expect("CLI rows");
+        let card_rows = card["rows"].as_array().expect("card rows");
+        assert_eq!(cli_rows.len(), 5, "{label}");
+        assert_eq!(cli_rows.len(), card_rows.len(), "{label}: row count");
+        for (c, b) in cli_rows.iter().zip(card_rows) {
+            assert_close(&c["range"], &b["range"], &format!("{label} range"));
+            assert_close(&c["drop"], &b["drop_adj"], &format!("{label} drop_adj"));
+            assert_close(&c["come_up"], &b["come_up"], &format!("{label} come_up"));
+            assert_close(&c["velocity"], &b["velocity"], &format!("{label} velocity"));
+            assert_close(&c["energy"], &b["energy"], &format!("{label} energy"));
+            assert_close(&c["time"], &b["time"], &format!("{label} time"));
+        }
+    }
+}
+
+#[test]
+fn the_2650_load_range_table_matches_the_cli_in_every_unit() {
+    for case in &PARITY_CASES {
+        let label = format!("{} {:?}", case.unit, case.click);
+        let cli_out = cli(&parity_load_args(
+            "range-table",
+            &parity_cli_extra(case, "--elevation-click-value"),
+        ));
+        let card = bridge("card.range_table", parity_request(case));
+        let cli_rows = cli_out["data"].as_array().expect("CLI rows");
+        let card_rows = card["rows"].as_array().expect("card rows");
+        assert_eq!(cli_rows.len(), 5, "{label}");
+        assert_eq!(cli_rows.len(), card_rows.len(), "{label}: row count");
+        for (c, b) in cli_rows.iter().zip(card_rows) {
+            assert_close(&c["range"], &b["range"], &format!("{label} range"));
+            assert_close(&c["drop"], &b["drop_linear"], &format!("{label} drop"));
+            assert_close(&c["drop_adj"], &b["drop_adj"], &format!("{label} drop_adj"));
+            assert_close(
+                &c["wind_drift"],
+                &b["wind_linear"],
+                &format!("{label} wind"),
+            );
+            assert_close(&c["wind_adj"], &b["wind_adj"], &format!("{label} wind_adj"));
+            assert_close(&c["velocity"], &b["velocity"], &format!("{label} velocity"));
+            assert_close(&c["energy"], &b["energy"], &format!("{label} energy"));
+            assert_close(&c["time"], &b["time"], &format!("{label} time"));
+        }
+    }
+}
+
+#[test]
+fn the_2650_load_wind_card_matches_the_cli_in_every_unit() {
+    let speeds = [5.0_f64, 10.0];
+    for case in &PARITY_CASES {
+        let label = format!("{} {:?}", case.unit, case.click);
+        let mut extra = parity_cli_extra(case, "--windage-click-value");
+        extra.extend_from_slice(&["--wind-speeds", "5,10"]);
+        let cli_out = cli(&parity_load_args("wind-card", &extra));
+        let mut request = parity_request(case);
+        request["wind_speeds"] = json!(speeds);
+        let card = bridge("card.wind", request);
+        let cli_rows = cli_out["data"].as_array().expect("CLI rows");
+        let card_rows = card["rows"].as_array().expect("card rows");
+        assert_eq!(cli_rows.len(), 5, "{label}");
+        assert_eq!(cli_rows.len(), card_rows.len(), "{label}: row count");
+        for (c, b) in cli_rows.iter().zip(card_rows) {
+            assert_close(&c["range"], &b["range"], &format!("{label} range"));
+            let columns = b["wind_columns"].as_array().expect("wind_columns");
+            assert_eq!(columns.len(), speeds.len(), "{label}");
+            for (i, speed) in speeds.iter().enumerate() {
+                let key = format!("wind_{speed}");
+                assert_close(&c[&key], &columns[i], &format!("{label} {key}"));
+            }
+        }
+    }
+}
+
+/// Every row value of a card response, in order, for an exact comparison of two cards.
+fn row_values(card: &Value) -> Vec<Value> {
+    let mut values = Vec::new();
+    for row in card["rows"].as_array().expect("rows") {
+        for key in [
+            "range",
+            "drop_linear",
+            "drop_adj",
+            "come_up",
+            "wind_linear",
+            "wind_adj",
+            "velocity",
+            "energy",
+            "time",
+            "wind_columns",
+        ] {
+            values.push(row[key].clone());
+        }
+    }
+    values
+}
+
+/// A click value sent with an angular unit is ignored, on both axes and on every card kind:
+/// the card equals, value for value, the same request without it. It used to be applied, so a
+/// MIL card with `"elevation_click_value": "0.1mil"` printed 6, 14, 23 ... under "MIL".
+#[test]
+fn a_click_value_with_an_angular_unit_changes_no_card() {
+    for unit in ["mil", "moa", "smoa", "iphy"] {
+        for command in ["card.come_ups", "card.range_table", "card.wind"] {
+            let mut plain = parity_load();
+            plain["adjustment_unit"] = json!(unit);
+            plain["wind_speeds"] = json!([5.0, 10.0]);
+            let mut with_clicks = plain.clone();
+            with_clicks["elevation_click_value"] = json!("0.1mil");
+            with_clicks["windage_click_value"] = json!("0.25moa");
+            let a = bridge(command, plain);
+            let b = bridge(command, with_clicks);
+            assert_eq!(row_values(&a), row_values(&b), "{command} {unit}");
+            assert_eq!(a["units"], b["units"], "{command} {unit}");
+        }
+    }
+    // An angular elevation axis beside a clicks windage axis: the elevation graduation (which
+    // the windage axis also falls back to) quantizes the Wind column only.
+    let mut mixed = parity_load();
+    mixed["adjustment_unit"] = json!("mil");
+    mixed["windage_unit"] = json!("clicks");
+    mixed["elevation_click_value"] = json!("0.1mil");
+    let mut mil_only = parity_load();
+    mil_only["adjustment_unit"] = json!("mil");
+    let mixed = bridge("card.range_table", mixed);
+    let mil_only = bridge("card.range_table", mil_only);
+    for (m, a) in mixed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(mil_only["rows"].as_array().unwrap())
+    {
+        assert_eq!(m["drop_adj"], a["drop_adj"], "elevation stays angular");
+        let wind_clicks = m["wind_adj"].as_f64().unwrap();
+        assert_eq!(wind_clicks, wind_clicks.round(), "windage counts clicks");
+        let wind_mil = a["wind_adj"].as_f64().unwrap();
+        assert_eq!(wind_clicks, (wind_mil / 0.1).round(), "{wind_mil} mil");
+    }
+}
+
+/// `clicks` still quantizes: whole clicks, the nearest to the angle over the graduation.
+#[test]
+fn a_clicks_card_still_counts_whole_clicks() {
+    let mut mil = parity_load();
+    mil["adjustment_unit"] = json!("mil");
+    mil["wind_speeds"] = json!([5.0, 10.0]);
+    let mut clicks = mil.clone();
+    clicks["adjustment_unit"] = json!("clicks");
+    clicks["elevation_click_value"] = json!("0.1mil");
+    for command in ["card.come_ups", "card.range_table", "card.wind"] {
+        let angle = bridge(command, mil.clone());
+        let counted = bridge(command, clicks.clone());
+        assert_eq!(counted["units"]["elevation_adjustment"], "CLICKS");
+        let rows = angle["rows"].as_array().unwrap();
+        let counted_rows = counted["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), counted_rows.len());
+        let mut nonzero = 0;
+        for (a, c) in rows.iter().zip(counted_rows) {
+            let mut pairs = Vec::new();
+            for key in ["drop_adj", "wind_adj"] {
+                if let (Some(x), Some(y)) = (a[key].as_f64(), c[key].as_f64()) {
+                    pairs.push((x, y));
+                }
+            }
+            let no_columns = Vec::new();
+            let columns = |row: &Value| {
+                row["wind_columns"]
+                    .as_array()
+                    .unwrap_or(&no_columns)
+                    .clone()
+            };
+            for (x, y) in columns(a).iter().zip(&columns(c)) {
+                pairs.push((x.as_f64().unwrap(), y.as_f64().unwrap()));
+            }
+            for (mil_value, click_count) in pairs {
+                assert_eq!(click_count, click_count.round(), "{command}: {click_count}");
+                assert_eq!(
+                    click_count,
+                    (mil_value / 0.1).round(),
+                    "{command}: {mil_value}"
+                );
+                if click_count != 0.0 {
+                    nonzero += 1;
+                }
+            }
+        }
+        assert!(nonzero > 0, "{command}: the fixture must count some clicks");
+    }
+}
+
+/// A request that omits `sight_height` flies exactly the card contract's own 1.5 in (38 mm
+/// metric, 3.8 cm): byte-identical to the same request stating it.
+///
+/// This must NOT move to the CLI's 2 in / 50 mm `--sight-height` default. Saved cards store
+/// their request and replay it to regenerate, and requests that omitted the field exist; moving
+/// the default would silently reprint every one of those cards with half an inch more sight
+/// height. A caller that wants the CLI's card for a load sends `sight_height` (as the parity
+/// tests above do).
+#[test]
+fn an_omitted_sight_height_flies_the_card_contracts_1_5_in() {
+    let cases = [
+        ("imperial", None, 1.5),
+        ("metric", None, 38.0),
+        ("metric", Some("cm"), 3.8),
+        ("imperial", Some("mm"), 38.0),
+    ];
+    for (units, sight_unit, explicit) in cases {
+        for command in ["card.come_ups", "card.range_table", "card.wind"] {
+            let mut omitted = parity_load();
+            omitted["units"] = json!(units);
+            omitted["wind_speeds"] = json!([5.0, 10.0]);
+            omitted.as_object_mut().unwrap().remove("sight_height");
+            if let Some(unit) = sight_unit {
+                omitted["sight_height_unit"] = json!(unit);
+            }
+            let mut stated = omitted.clone();
+            stated["sight_height"] = json!(explicit);
+            let mut cli_default = omitted.clone();
+            cli_default["sight_height"] = json!(if units == "imperial" && sight_unit.is_none() {
+                2.0
+            } else if sight_unit == Some("cm") {
+                5.0
+            } else {
+                50.0
+            });
+            let a = bridge(command, omitted);
+            let b = bridge(command, stated);
+            assert_eq!(a, b, "{command} {units} {sight_unit:?}");
+            if command != "card.wind" {
+                let c = bridge(command, cli_default);
+                assert_ne!(
+                    row_values(&a),
+                    row_values(&c),
+                    "{command} {units} {sight_unit:?}: the card default is not the CLI's"
+                );
+            }
+        }
+    }
+}

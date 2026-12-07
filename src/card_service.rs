@@ -6,6 +6,13 @@
 //! bridge can expose to embedded consumers. The CLI remains the reference
 //! implementation; `tests/card_bridge_golden.rs` asserts row-for-row agreement.
 //!
+//! One default differs from the CLI, on purpose: a request that omits `sight_height` flies
+//! 1.5 in (38 mm), where the CLI's `--sight-height` defaults to 2 in (50 mm). Saved cards
+//! store their request and replay it to regenerate, so this contract's default stays what
+//! stored requests were printed with; a caller that wants the CLI's card for a load sends
+//! `sight_height`. A click graduation applies only on an axis whose unit is `clicks`, as in
+//! the CLI; with any other unit it is ignored.
+//!
 //! ## Unit convention
 //!
 //! Unlike solve-json (explicit SI), card requests are denominated in the shooter's own
@@ -310,7 +317,13 @@ pub struct CardRequestV1 {
     pub diameter: f64,
     #[serde(default)]
     pub drag_model: DragModelV1,
-    /// Sight height over bore, in `sight_height_unit`; CLI default 1.5 in.
+    /// Sight height over bore, in `sight_height_unit`.
+    ///
+    /// Omitted, it is this contract's own default: 1.5 in (38 mm, 3.8 cm). That is NOT the
+    /// CLI's default, which is 2 in / 50 mm for `--sight-height`, so a caller that wants a card
+    /// to match the CLI's output for a load sends `sight_height`. The default cannot follow
+    /// the CLI's, because a saved card's stored request replays through it: a stored request
+    /// that omitted this field has to keep producing the card it produced.
     #[serde(default = "sight_height_unset")]
     pub sight_height: f64,
 
@@ -457,6 +470,11 @@ pub struct CardRequestV1 {
     pub windage_unit: Option<AdjustmentUnit>,
     /// Turret graduations as suffixed strings ("0.1mil", "0.25moa"); required when
     /// the corresponding axis unit is `clicks`. Windage falls back to elevation.
+    ///
+    /// A graduation is used only on an axis whose unit is `clicks`, as the CLI uses it: on a
+    /// MIL/MOA/SMOA/IPHY axis it is parsed (a malformed one is still refused) and otherwise
+    /// ignored, so the axis prints its angle. The wind card's one matrix unit is
+    /// `adjustment_unit`, so there the windage graduation applies when that is `clicks`.
     #[serde(default)]
     pub elevation_click_value: Option<String>,
     #[serde(default)]
@@ -1123,9 +1141,15 @@ impl Units {
 
     // --- defaults that are themselves denominated ---
 
-    /// The CLI's 1.5-inch sight height, restated in this request's `sight_height_unit`.
-    /// The millimetre figure is the module's long-standing 38.0 (a rounded 1.5 in, not a
-    /// conversion of it), and the centimetre figure is that same length, exactly.
+    /// The card contract's own sight height for a request that omits `sight_height`: 1.5 in,
+    /// restated in this request's `sight_height_unit`. The millimetre figure is the module's
+    /// long-standing 38.0 (a rounded 1.5 in, not a conversion of it), and the centimetre
+    /// figure is that same length, exactly.
+    ///
+    /// This is NOT the CLI's `--sight-height` default (2 in / 50 mm), and it must not be
+    /// moved to it: saved cards store their request and replay it to regenerate, and a stored
+    /// request without `sight_height` has to keep flying the sight height it was printed
+    /// with. A caller that wants CLI parity sends `sight_height`.
     fn default_sight_height(&self) -> f64 {
         match self.sight_height {
             CardLinearUnit::Inches => 1.5,
@@ -1343,9 +1367,10 @@ fn resolve_inner(
     })?;
 
     // Each of these three defaults is itself denominated, so it is taken from the dimension
-    // that governs the field rather than from the preset (`Units` restates the CLI's own
-    // figures per unit). `sight_height`'s sentinel is NaN because a serde field default
-    // cannot see the request it belongs to.
+    // that governs the field rather than from the preset (`Units` restates each figure per
+    // unit: the CLI's own standard temperature and pressure, and this contract's own 1.5 in
+    // sight height, which is not the CLI's 2 in). `sight_height`'s sentinel is NaN because a
+    // serde field default cannot see the request it belongs to.
     let sight_height = if req.sight_height.is_nan() {
         u.default_sight_height()
     } else {
