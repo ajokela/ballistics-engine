@@ -47,6 +47,7 @@ use crate::cli_api::{
     BcReferenceStandard, DropsReference, TrajectoryPoint, TrajectoryResult, TrajectorySolver,
     WindConditions,
 };
+use crate::trajectory_observation::TrajectoryTermination;
 use crate::truing::{fallback_bullet_length_m, DragModelArg, TruingModelInputsV1};
 use crate::DragModel;
 
@@ -341,8 +342,8 @@ pub fn interpolate_position_and_velocity(
 
 /// Whether an observation range is beyond 90% of the trajectory's solved max range —
 /// past this point the solution's reliability degrades (short-range extrapolation of a
-/// trajectory that terminated just past the observation). The `dsf` flight has no ground
-/// stop, so its solved max range is the solve envelope unless the flight ends sooner.
+/// trajectory that terminated just past the observation). Meaningful only for a flight that
+/// ended short of its solve envelope; see [`dsf_flight_warrants_90pct_warning`].
 ///
 /// Moved out of `main.rs` alongside [`dsf_observation_warrants_90pct_warning`] (MBA-1357
 /// Task 8): it isn't one of that task's four named helpers, but
@@ -393,7 +394,9 @@ pub fn mach_1_crossing_range_m(result: &TrajectoryResult) -> Option<f64> {
     None
 }
 
-/// Whether the `dsf` verb's "solution reliability degrades" warning should fire.
+/// The range and Mach gates of the `dsf` verb's "solution reliability degrades" warning;
+/// [`dsf_flight_warrants_90pct_warning`] adds the third, that the flight ended early, and is
+/// what a derivation asks.
 ///
 /// Two independent gates, BOTH required (MBA-1357 Task 2 review, Critical #1): a solve
 /// envelope sized to comfortably exceed a typical observation made the 90%-of-solved-
@@ -411,6 +414,26 @@ pub fn dsf_observation_warrants_90pct_warning(
         .map(|crossing_m| range_m > crossing_m)
         .unwrap_or(false);
     beyond_mach_1_crossing && dsf_observation_beyond_90pct(range_m, solved_max_range_m)
+}
+
+/// Whether a `dsf` derivation at `range_m` from the flight `result` warns that the solution's
+/// reliability degrades: the flight ENDED SHORT of its solve envelope (any termination but
+/// reaching the max range: the time limit, a velocity floor, a ground stop), and the
+/// observation is past both its Mach 1.0 crossing and 90% of where it ended
+/// ([`dsf_observation_warrants_90pct_warning`]).
+///
+/// A flight that runs to the envelope did not terminate early: the observation is
+/// interpolated between solved points on both sides of it, and the envelope is only where
+/// the solve was asked to stop (5% past an observation beyond 1000 yd), so the warning would
+/// otherwise fire for every subsonic observation there. Until the `dsf` flight lost its ground
+/// stop every early end was the ground; with no ground stop, the time limit is the usual one.
+pub fn dsf_flight_warrants_90pct_warning(range_m: f64, result: &TrajectoryResult) -> bool {
+    result.termination != TrajectoryTermination::MaxRange
+        && dsf_observation_warrants_90pct_warning(
+            range_m,
+            mach_1_crossing_range_m(result),
+            result.max_range,
+        )
 }
 
 /// Full input set for [`solve_for_dsf`] — the scalar-BC model (mirroring
@@ -1377,6 +1400,87 @@ mod tests {
                 ),
             }
         }
+    }
+
+    /// A G1 .308 168 gr with a 2 in sight, 60 in above the ground in a standard day.
+    fn g1_model(
+        muzzle_velocity_fps: f64,
+        ballistic_coefficient: f64,
+        zero_distance_yd: f64,
+    ) -> DsfSolveInputs {
+        let model = TruingModelInputsV1 {
+            muzzle_velocity_fps,
+            ballistic_coefficient,
+            drag_model: DragModelArg::G1,
+            mass_gr: 168.0,
+            diameter_in: 0.308,
+            zero_distance_yd,
+            sight_height_in: 2.0,
+            temperature_f: StationReading::omitted(59.0),
+            pressure_inhg: StationReading::omitted(29.92),
+            humidity_pct: 50.0,
+            altitude_ft: 0.0,
+        };
+        (&model).into()
+    }
+
+    /// The reliability warning needs a flight that ENDED SHORT of its solve envelope. A
+    /// 1300 fps G1 0.4 load zeroed at 300 yd reaches its envelope, so subsonic observations
+    /// in the envelope's last 10% (950 yd of 1000) or past 1000 yd (1100 yd, envelope 1155 yd)
+    /// pass the range and Mach gates and still do not warn. Two real early ends do: the same
+    /// load flown with the old ground stop (ending at ~403 yd, observed at 380 yd), and a
+    /// BC 0.02 copy that reaches the 100 s time limit at 456 yd (observed at 440 yd).
+    #[test]
+    fn the_90pct_warning_needs_a_flight_that_ended_short_of_its_envelope() {
+        use crate::truing_service::derive_dsf_point_from_solve_v1;
+        let warns = |result: &TrajectoryResult, range_yd: f64| {
+            let range_m = range_yd * 0.9144;
+            let derived = derive_dsf_point_from_solve_v1(result, range_m, 20.0, DropUnit::In)
+                .expect("derives");
+            assert_eq!(
+                derived.warnings.is_empty(),
+                !dsf_flight_warrants_90pct_warning(range_m, result)
+            );
+            !derived.warnings.is_empty()
+        };
+        let gates_alone = |result: &TrajectoryResult, range_yd: f64| {
+            dsf_observation_warrants_90pct_warning(
+                range_yd * 0.9144,
+                mach_1_crossing_range_m(result),
+                result.max_range,
+            )
+        };
+
+        let load = g1_model(1300.0, 0.4, 300.0);
+        for (range_yd, envelope_yd) in [(950.0, 1000.0), (1100.0, 1155.0)] {
+            let result = solve_for_dsf_checked(&load, envelope_yd * 0.9144).unwrap();
+            assert_eq!(result.termination, TrajectoryTermination::MaxRange);
+            assert!(gates_alone(&result, range_yd), "{range_yd} yd");
+            assert!(
+                !warns(&result, range_yd),
+                "{range_yd} yd reached the envelope"
+            );
+        }
+
+        let grounded = ground_stopped_flight(&load, 1000.0 * 0.9144);
+        assert_eq!(grounded.termination, TrajectoryTermination::GroundThreshold);
+        assert!(
+            (grounded.max_range / 0.9144 - 403.0).abs() < 1.0,
+            "{}",
+            grounded.max_range
+        );
+        assert!(warns(&grounded, 380.0));
+        assert!(!warns(&grounded, 340.0), "short of 90% of where it ended");
+
+        let draggy = g1_model(1300.0, 0.02, 100.0);
+        let timed_out = solve_for_dsf_checked(&draggy, 1000.0 * 0.9144).unwrap();
+        assert_eq!(timed_out.termination, TrajectoryTermination::TimeLimit);
+        assert!(
+            (timed_out.max_range / 0.9144 - 456.0).abs() < 1.0,
+            "{}",
+            timed_out.max_range
+        );
+        assert!(warns(&timed_out, 440.0));
     }
 
     #[test]

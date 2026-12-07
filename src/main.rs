@@ -8089,9 +8089,9 @@ fn solve_profile_for_dsf(
 /// command's units: yards for imperial, meters for metric) — the envelope
 /// `trajectory --saved-profile NAME`/`come-ups --profile NAME` solve by default, absent
 /// an explicit `--max-range`. `dsf` has no `--max-range` flag of its own; its solve
-/// envelope reuses this same default so the 90%-of-solved-range gate (MBA-1357 Task 2
-/// review, Critical #1) reflects the profile's real reach rather than an envelope sized
-/// to the requested observation.
+/// envelope reuses this same default (MBA-1357 Task 2 review, Critical #1). The
+/// 90%-of-solved-range warning fires only when the flight ends short of the envelope
+/// ([`ballistics_engine::truing_dsf::dsf_flight_warrants_90pct_warning`]).
 const DSF_DEFAULT_SOLVE_ENVELOPE: f64 = 1000.0;
 
 /// Exact text for the `dsf` verb's supersonic-observation rejection gate: the target
@@ -12608,10 +12608,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // --max-range (MBA-1357 Task 2 review, Critical #1: sizing this to the
             // observation itself made the 90%-of-solved-range gate below fire
             // unconditionally). Only extend it — with the pre-existing 5% headroom so the
-            // solved points bracket the requested range even when it lands exactly on a
-            // natural stopping point — when the observation lies beyond that default
-            // envelope; in that case the observation legitimately being "near/beyond the
-            // solved max" is real signal, not an artifact of how far we chose to solve.
+            // solved points bracket the requested range — when the observation lies beyond
+            // that default envelope. The 90% gate now fires only for a flight that ended
+            // short of the envelope, so where the envelope sits no longer decides it.
             let default_envelope_m =
                 UnitConverter::distance_to_metric(DSF_DEFAULT_SOLVE_ENVELOPE, cli.units);
             let solve_max_range_m = if range_m > default_envelope_m {

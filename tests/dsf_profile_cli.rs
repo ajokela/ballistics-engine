@@ -622,22 +622,22 @@ fn supersonic_observation_is_rejected_with_exact_error_and_not_saved() {
     assert!(saved.get("dsf_points").is_none(), "{saved}");
 }
 
-/// MBA-1357 Task 2 review, Critical #1: the 90%-of-solved-range warning must require
-/// BOTH (a) the observation being beyond the trajectory's Mach-1.0 crossing and (b)
-/// beyond 90% of the trajectory's OWN solved max range — not merely "close to however
-/// far we chose to solve". `save_test_profile`'s load (v=1300 fps, BC 0.4, .308/168gr,
-/// 300 yd zero) solves (with no `--max-range` of its own — `dsf` has none — the solve
-/// envelope defaults to the profile's own configured max range, 1000 yd, same as
-/// `trajectory --saved-profile`) to that 1000 yd, and crosses Mach 1.0 around 165 yd.
-/// Before the fix, the solve envelope was sized to `--range * 1.05`, so
-/// `range / solved_max` was always in [0.952, 1.0] — this warning fired unconditionally,
-/// including at the 340 yd mid-range point below.
+/// The 90%-of-solved-range warning ("solution reliability degrades") fires only for a flight
+/// that ENDED SHORT of its solve envelope, with the observation past both its Mach 1.0
+/// crossing and 90% of where it ended. MBA-1357 Task 2 review, Critical #1 added the Mach
+/// gate, because a ratio against an envelope sized to the observation fired unconditionally;
+/// the early-end gate came when the `dsf` flight lost its ground stop. A flight that reaches
+/// the envelope did not terminate near the observation: the observation is interpolated
+/// between solved points on both sides, and the envelope is only where the solve stopped
+/// (1000 yd, or 5% past a farther observation, where the ratio alone is always 0.952).
 ///
-/// Until the `dsf` flight lost its ground stop, this load "hit the ground" (fell 60 in
-/// below the bore) around 403 yd and the solved range was that, so the far point was
-/// 380 yd; the solved range is now the envelope, and the far point sits in its last 10%.
+/// `save_test_profile`'s load (1300 fps, G1 0.4, .308/168 gr, 300 yd zero) crosses Mach 1.0
+/// around 165 yd and reaches its envelope, so no observation warns: not 340 yd, not 950 yd in
+/// the last 10% of the 1000 yd envelope, and not 1100 yd past it. (Until the flight lost its
+/// ground stop it "hit the ground" around 403 yd, and 380 yd warned.) A BC 0.02 copy of it
+/// ends at the 100 s time limit at 456 yd, and an observation at 440 yd warns.
 #[test]
-fn beyond_90pct_warning_requires_both_gates_not_just_range_ratio() {
+fn beyond_90pct_warning_needs_a_flight_that_ended_short_of_its_envelope() {
     let home = tempfile_dir();
     let save = save_test_profile(&home, "dsf-90pct-gate");
     assert!(
@@ -645,57 +645,69 @@ fn beyond_90pct_warning_requires_both_gates_not_just_range_ratio() {
         "{}",
         String::from_utf8_lossy(&save.stderr)
     );
+    let dsf = |profile: &str, range: &str, drop: &str| {
+        cli()
+            .env("HOME", &home)
+            .args(["dsf", "--saved-profile", profile, "--range", range])
+            .arg(format!("--observed-drop={drop}"))
+            .output()
+            .expect("spawn dsf")
+    };
 
-    // Mid-range: subsonic (well past the ~165 yd Mach-1 crossing) but well under 90% of
-    // the profile's own solved max range (1000 yd -> 90% = 900 yd). Must NOT warn.
-    let mid = cli()
+    // Each observed drop is about 1.03-1.05 times the predicted one, so each derives a point.
+    for (range, drop) in [("340", "20.7in"), ("950", "1190.0in"), ("1100", "1750in")] {
+        let out = dsf("dsf-90pct-gate", range, drop);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{range} yd: {stderr}");
+        assert!(
+            !stderr.contains("beyond 90%"),
+            "{range} yd on a flight that reached its envelope must NOT warn: {stderr}"
+        );
+    }
+
+    let save = cli()
         .env("HOME", &home)
         .args([
-            "dsf",
-            "--saved-profile",
-            "dsf-90pct-gate",
-            "--range",
-            "340",
-            "--observed-drop",
-            "20.7in",
+            "profile",
+            "save",
+            "dsf-time-limit",
+            "-v",
+            "1300",
+            "-b",
+            "0.02",
+            "-m",
+            "168",
+            "-d",
+            "0.308",
+            "--drag-model",
+            "g1",
+            "--zero-distance",
+            "100",
+            "--sight-height",
+            "2.0",
         ])
         .output()
-        .expect("spawn dsf mid-range");
+        .expect("spawn profile save");
     assert!(
-        mid.status.success(),
+        save.status.success(),
         "{}",
-        String::from_utf8_lossy(&mid.stderr)
+        String::from_utf8_lossy(&save.stderr)
     );
-    let mid_stderr = String::from_utf8_lossy(&mid.stderr);
+    let reach = dsf("dsf-time-limit", "999", "100in");
+    let reach_stderr = String::from_utf8_lossy(&reach.stderr);
     assert!(
-        !mid_stderr.contains("beyond 90%"),
-        "mid-range subsonic observation on a long-range profile must NOT warn: {mid_stderr}"
+        reach_stderr.contains("does not reach 999 yd (solved to 456 yd)"),
+        "the BC 0.02 flight ends at the time limit, 456 yd: {reach_stderr}"
     );
-
-    // Beyond 90% of the same profile's solved max range (and still subsonic, past the
-    // crossing). Must warn.
-    let far = cli()
-        .env("HOME", &home)
-        .args([
-            "dsf",
-            "--saved-profile",
-            "dsf-90pct-gate",
-            "--range",
-            "950",
-            "--observed-drop",
-            "1190.0in",
-        ])
-        .output()
-        .expect("spawn dsf near-envelope");
+    let early = dsf("dsf-time-limit", "440", "9500in");
+    let early_stderr = String::from_utf8_lossy(&early.stderr);
+    assert!(early.status.success(), "{early_stderr}");
     assert!(
-        far.status.success(),
-        "{}",
-        String::from_utf8_lossy(&far.stderr)
-    );
-    let far_stderr = String::from_utf8_lossy(&far.stderr);
-    assert!(
-        far_stderr.contains("beyond 90%"),
-        "observation beyond 90% of the solved range must warn: {far_stderr}"
+        early_stderr.contains(
+            "warning: observation at 440 yd is beyond 90% of the solved range; solution \
+             reliability degrades past this point"
+        ),
+        "an observation near where the flight ended early must warn: {early_stderr}"
     );
 }
 

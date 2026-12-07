@@ -63,12 +63,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (1000 yd, or 5% past a farther observation): 600 and 900 yd are refused only as supersonic
   (Mach 1.60 and 1.23), and 1100 yd derives a point (Mach 1.01). The zero is solved as before,
   and the flight is the same step for step up to where it used to stop, so a point that derived
-  before derives the same values and saves the same profile. Two advisory lines can change,
-  because they read how far the flight went: the 90%-of-solved-range warning now measures
-  against the envelope rather than the ground (a 1300 fps G1 0.4 load zeroed at 300 yd no longer
-  warns at 380 yd), and the DSF window note can name a window the ground used to hide (a 1700 fps
-  load of the bullet above now reports "at or beyond 583.6 yd" instead of "no subsonic window
-  inside the solved range"). `trajectory` keeps its ground-impact stop.
+  before derives the same values and saves the same profile.
+
+  The 90%-of-solved-range warning ("solution reliability degrades") now fires only for a
+  flight that ended short of its solve envelope (with no ground stop, in practice the 100 s
+  time limit on a very high-drag load), for an observation past both its Mach 1.0 crossing and
+  90% of where it ended. A flight that reaches the envelope interpolates the observation
+  between solved points on both sides, so it does not warn: a 1300 fps G1 0.4 load zeroed at
+  300 yd no longer warns at 380 yd, as it did against its old ground stop at 403 yd, and a
+  subsonic observation past 1000 yd no longer trips the check because the envelope sits 5% past
+  it. The DSF window note can now name a window the ground used to hide (a 1700 fps load of the
+  bullet above reports "at or beyond 583.6 yd" instead of "no subsonic window inside the solved
+  range"). `trajectory` keeps its ground-impact stop.
 - **`hold-corridor` labels its windage by where the bullet goes.** Its table legend, its
   documentation and the `RobustHoldReportV1` field docs said "windage positive = hold RIGHT",
   but the windage it reports is the drift: positive when the bullet drifts right of the line of

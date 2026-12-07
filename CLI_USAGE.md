@@ -3665,11 +3665,13 @@ as typed (see [Typed and omitted atmosphere](#typed-and-omitted-atmosphere)).
      ```
      error: observation is supersonic (Mach 1.35); calibrate muzzle velocity first (true-velocity), then collect DSF points at Mach <= 1.2
      ```
-   - A warning (not fatal) when the observation range is beyond 90% of the trajectory's
-     solved max range (the solve envelope above) and past its Mach 1.0 crossing — the
-     solution's reliability degrades past this point:
+   - A warning (not fatal) when the solve ended SHORT of the envelope above (in practice at
+     its 100 s time limit, on a very high-drag load) and the observation is past both its
+     Mach 1.0 crossing and 90% of where it ended — the solution's reliability degrades past
+     this point. A solve that reaches the envelope never warns: the observation lies between
+     solved points, and the envelope is only where the solve stopped.
      ```
-     warning: observation at 950 yd is beyond 90% of the solved range; solution reliability degrades past this point
+     warning: observation at 440 yd is beyond 90% of the solved range; solution reliability degrades past this point
      ```
    - A warning (not fatal) when the table's highest-Mach point still sits below Mach 0.9
      — nothing in the table covers the 0.9-1.2 transonic band:

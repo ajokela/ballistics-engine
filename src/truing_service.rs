@@ -47,8 +47,8 @@ use crate::optic::{
 };
 use crate::truing::{DropUnit, TruingModelInputsV1};
 use crate::truing_dsf::{
-    dsf_observation_warrants_90pct_warning, interpolate_position_and_velocity,
-    mach_1_crossing_range_m, DsfSolveInputs, DSF_MACH_CEILING,
+    dsf_flight_warrants_90pct_warning, interpolate_position_and_velocity, DsfSolveInputs,
+    DSF_MACH_CEILING,
 };
 
 /// Request for a tall-target correction-factor computation.
@@ -281,9 +281,10 @@ pub fn derive_dsf_point_v1(
 /// from the CLI exactly:
 /// - A supersonic observation (`mach > DSF_MACH_CEILING`) is an error — that's
 ///   `true-velocity`'s job, not DSF's.
-/// - The "beyond Mach 1 AND beyond 90% of the solved range" case (a COMPOUND condition,
-///   not the 90% ratio alone) is a warning appended to the result's `warnings`, not a
-///   failure.
+/// - The "flight ended short of its solve envelope, AND the observation is beyond Mach 1 AND
+///   beyond 90% of where it ended" case (a COMPOUND condition, not the 90% ratio alone; see
+///   [`crate::truing_dsf::dsf_flight_warrants_90pct_warning`]) is a warning appended to the
+///   result's `warnings`, not a failure.
 /// - A zero or non-finite predicted drop is an error; no DSF ratio exists.
 pub fn derive_dsf_point_from_solve_v1(
     result: &TrajectoryResult,
@@ -314,12 +315,11 @@ pub fn derive_dsf_point_from_solve_v1(
         });
     }
 
-    // Gate 2: warn when the observation is BOTH beyond the trajectory's Mach-1.0 crossing
-    // AND beyond 90% of the solved max range (a compound condition, not the 90% ratio
-    // alone — see dsf_observation_warrants_90pct_warning's own doc comment).
+    // Gate 2: warn when the flight ended short of its solve envelope AND the observation is
+    // beyond both the trajectory's Mach-1.0 crossing and 90% of where it ended (a compound
+    // condition, not the 90% ratio alone — see dsf_flight_warrants_90pct_warning).
     let mut warnings = Vec::new();
-    let crossing_m = mach_1_crossing_range_m(result);
-    if dsf_observation_warrants_90pct_warning(range_m, crossing_m, result.max_range) {
+    if dsf_flight_warrants_90pct_warning(range_m, result) {
         warnings.push(format!(
             "observation at {range_yd:.0} yd is beyond 90% of the solved range; solution \
              reliability degrades past this point"
