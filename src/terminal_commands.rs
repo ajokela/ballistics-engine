@@ -25,6 +25,7 @@
 
 pub mod boxes;
 mod cards;
+mod short_flight;
 mod stability;
 
 pub use cards::{
@@ -34,6 +35,7 @@ pub use cards::{
     range_table_unit_line, windage_click_value_noop_warning, ComeUpsRequest, CompareLoad,
     CompareRequest, RangeTableRequest,
 };
+pub use short_flight::{short_flight, ShortFlight, ShortFlightCause};
 pub use stability::{stability, StabilityRequest};
 
 use crate::adjustment::{parse_click_value, AdjustmentUnit, ClickValue};

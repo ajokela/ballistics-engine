@@ -4744,6 +4744,21 @@ a matching `zero_angle_degrees,<value>,degrees` row under the same condition; th
 summary adds a `Zero Angle: <value>°` line. Every surface is additive: with auto-zero absent,
 output is byte-identical to before this field existed.
 
+**`truncated`**: present only when the flight ended short of `--max-range`, appended last so
+every other document is byte-identical. `requested_end` and `reach` are in the document's
+distance unit, `cause` is `"ground"` (the bullet struck the ground plane, `--bore-height` below
+the bore) or `"time_cap"` (the 100 s integration cap, possible only with
+`--ignore-ground-impact` or a very high bore), and `message` is the sentence `-o json`, `-o csv`
+and `-o pdf` also print to stderr as a `warning:`, for example:
+
+```text
+warning: trajectory ends at 515 yd: 1000 yd was requested, but the bullet strikes the ground there, 60 in below the bore; raise --bore-height, or pass --ignore-ground-impact to fly on through the ground plane
+```
+
+The table says the same in its closing line (`Bullet struck ground at 515 yd`, or the time cap),
+and `-o pdf` prints it in the dope card's footer. The browser terminal's JSON carries the same
+block; its CSV stays pure, with no warning.
+
 **Note:** `--auto-zero` itself is not a new flag. This means every existing `--auto-zero`
 invocation gains a new table line / JSON key / CSV row / WASM banner term as of this
 release, on a flag that predates it — anything already parsing `trajectory --auto-zero`
@@ -4886,6 +4901,10 @@ Generate a printable dope card with two-column layout, color-coded values, and a
   for an omitted pressure or temperature, a typed one as typed, and the station pressure for
   `--pressure-type qnh` (MBA-1593)
 - Footer with timestamp, load data, BC, and velocity
+- A card that ends short of `--max-range` says where and why in a red footer line, for
+  example `TRUNCATED at 514 yd: 1000 yd requested, the bullet strikes the ground at 515 yd
+  from a 60 in bore (--bore-height, --ignore-ground-impact)`; the rows are the ones the flight
+  reached
 - Every line fits inside the page's 10 mm margins at every `--font-scale` (0.5 to 3.0): a
   header or footer line too wide for the page shortens the names in it (`--profile-row`,
   `--location-name`, `--powder`, `--bullet-name`), each ending `...`, and never the readings
@@ -5411,6 +5430,7 @@ available whenever the `online` feature is enabled (on by default).
 - BC values are dimensionless (same for G1 and G7)
 - Wind direction: 0° = headwind, 90° = from right, 180° = tailwind, 270° = from left
 - Trajectory stops at ground impact or max range (so a `--bore-height` of 0 or less needs
-  `--ignore-ground-impact`)
+  `--ignore-ground-impact`); a run that stops short of `--max-range` says why in every output
+  format (see `truncated` under the JSON format)
 - Sight height default is 1.8 inches (0.05 yards) above bore
 - Bore height default is 5 feet (1.5 meters) above ground - adjust for shooting position (e.g., 2ft prone, 4ft sitting, 5ft standing)

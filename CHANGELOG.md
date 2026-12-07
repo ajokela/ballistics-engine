@@ -216,6 +216,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `offline` for the same card depending on the build that embedded it. Every card now reads
   `Solver: offline`, the word builds without the feature already printed, from the new public
   `pdf_dope_card::LOCAL_SOLVER_LABEL`. No other text and no number changes.
+- **A `trajectory` that ends short of `--max-range` says so, and why, in every output form.**
+  The flight stops at the requested range, at the ground plane (`--bore-height` below the bore),
+  or at the 100 s integration cap. Only the table said which; `-o json` and `-o csv` gave a
+  shorter `max_range` and nothing else, and `-o pdf` printed the rows the flight reached with no
+  note, so `trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1000 --auto-zero 100
+  --sample-trajectory -o pdf` printed rows 109 to 514 yd as if that were the card. Now:
+  - `-o json`, `-o csv` and `-o pdf` print `warning: trajectory ends at 515 yd: 1000 yd was
+    requested, but the bullet strikes the ground there, 60 in below the bore; raise
+    --bore-height, or pass --ignore-ground-impact to fly on through the ground plane` to stderr
+    (or the time cap in its place);
+  - the JSON gains a `truncated` block (`requested_end`, `reach`, `cause` `"ground"` or
+    `"time_cap"`, and that `message`), present only on a short flight, in the browser terminal
+    too;
+  - the dope card prints `TRUNCATED at 514 yd: 1000 yd requested, the bullet strikes the ground
+    at 515 yd from a 60 in bore (--bore-height, --ignore-ground-impact)` in red in its footer on
+    every page, as the `adaptive-card` and `card.pdf` cards do.
+
+  Both tables now take their closing line from the same rule, what actually ended the flight,
+  instead of the last point's height. So a full-range `--ignore-ground-impact` flight that ends
+  below the ground plane no longer reads `Bullet struck ground at 1000 yd` (`... 1000 yards` in
+  the browser), as both tables said. No number and no row changes, and a flight that reaches
+  its range prints nothing new. The browser's CSV stays pure, as all its CSV does, with no
+  warning.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another

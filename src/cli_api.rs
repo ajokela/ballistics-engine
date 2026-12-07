@@ -1222,7 +1222,7 @@ const RK45_TOLERANCE: f64 = 1e-6;
 const RK45_SAFETY_FACTOR: f64 = 0.9;
 const RK45_MAX_DT: f64 = 0.01;
 const RK45_MIN_DT: f64 = 1e-6;
-const TRAJECTORY_TIME_LIMIT_S: f64 = 100.0;
+pub(crate) const TRAJECTORY_TIME_LIMIT_S: f64 = 100.0;
 
 /// Hard ceiling for points retained by a single [`TrajectorySolver`] result.
 ///

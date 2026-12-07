@@ -1119,10 +1119,9 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn ignore_ground_impact_reaches_full_range_where_default_truncates() {
-        // Reads the number out of the table's trailing "Max Range: <N> yards" line —
-        // more robust than the table's own "Bullet struck ground" heuristic, which only
-        // fires when the last recorded point lands within 0.01m of the ground and can
-        // miss a truncation that stopped a hair above that (as it does for these inputs).
+        // Reads the number out of the table's trailing "Max Range: <N> yards" line. The
+        // table's "Bullet struck ground" line, and the JSON's `truncated` block, are pinned
+        // by `a_short_flight_says_why_in_the_table_and_the_json` below.
         fn parse_max_range_yards(output: &str) -> f64 {
             output
                 .lines()
@@ -1157,6 +1156,46 @@ mod tests {
             ignore_max_range >= 999.0,
             "expected --ignore-ground-impact to reach ~1000 yd, got {ignore_max_range}"
         );
+    }
+
+    /// A flight that ends short of --max-range says why, by the CLI's rule: the table's
+    /// closing line and the JSON's `truncated` block (the same block, from the same shared
+    /// function, as native's). A flight that reaches its range says neither, even one that
+    /// ends below the ground plane under --ignore-ground-impact.
+    #[wasm_bindgen_test]
+    fn a_short_flight_says_why_in_the_table_and_the_json() {
+        let wasm = WasmBallistics::new();
+        let flat = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1000";
+        let table = wasm.run_command(flat).unwrap();
+        assert!(
+            table.contains("Bullet struck ground at 446 yards\n"),
+            "{table}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&wasm.run_command(&format!("{flat} -o json")).unwrap()).unwrap();
+        let block = &json["truncated"];
+        assert_eq!(block["cause"], "ground", "{block}");
+        assert_eq!(block["requested_end"], 1000.0, "{block}");
+        assert_eq!(
+            block["message"],
+            "trajectory ends at 446 yd: 1000 yd was requested, but the bullet strikes the \
+             ground there, 60 in below the bore; raise --bore-height, or pass \
+             --ignore-ground-impact to fly on through the ground plane",
+            "{block}"
+        );
+        let csv = wasm.run_command(&format!("{flat} -o csv")).unwrap();
+        assert!(
+            !csv.contains("trajectory ends"),
+            "the CSV stays pure: {csv}"
+        );
+
+        let reached = format!("{flat} --ignore-ground-impact");
+        let table = wasm.run_command(&reached).unwrap();
+        assert!(!table.contains("struck ground"), "{table}");
+        let json: serde_json::Value =
+            serde_json::from_str(&wasm.run_command(&format!("{reached} -o json")).unwrap())
+                .unwrap();
+        assert!(json.get("truncated").is_none(), "{json}");
     }
 
     #[wasm_bindgen_test]

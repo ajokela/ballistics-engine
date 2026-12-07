@@ -142,11 +142,11 @@ use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
     card_truncation_json, check_compare_loads, check_twist_rate, come_ups, compare,
     default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
-    resolve_click_values, resolve_tracking_cf, resolve_windage_unit,
+    resolve_click_values, resolve_tracking_cf, resolve_windage_unit, short_flight,
     sight_offset_display_to_metric, stability, trajectory_default_velocity,
     windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
-    CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, StabilityRequest,
-    UnitConverter, TRAJECTORY_DEFAULT_BC,
+    CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause,
+    StabilityRequest, UnitConverter, TRAJECTORY_DEFAULT_BC,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
 use ballistics_engine::terminal_commands::boxes::{
@@ -5282,6 +5282,12 @@ struct TrajectoryResult {
     /// how the unit/axis text was derived (empirically, from controlled crosswind/no-wind
     /// runs) and CLI_USAGE.md's JSON Format section for the same text with worked examples.
     legend: TrajectoryLegend,
+    /// Present only when the flight ended short of `--max-range`: the requested and reached
+    /// range, the cause (`"ground"` or `"time_cap"`) and the sentence stderr also prints,
+    /// from `terminal_commands::ShortFlight::json`. Appended after `legend` so every document
+    /// of a flight that reached its range is byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    truncated: Option<serde_json::Value>,
 }
 
 /// Concrete unit labels and `trajectory[]` axis semantics for one [`TrajectoryResult`]
@@ -15366,14 +15372,17 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     // disabled, so the bullet keeps "falling" past the ground and the only
     // terminator left is the time cap. Without this the summary prints the
     // capped state as a bogus ground impact (e.g. y = -12390 yd at t = 99.99 s).
+    //
+    // Why the flight ended short of --max-range, if it did, is decided once, by the same
+    // shared rule the browser terminal uses: the table names it in its closing line, and
+    // every other form carries it as a stderr warning, the JSON's `truncated` block or the
+    // dope card's footer note.
     const INTEGRATION_TIME_CAP_S: f64 = 100.0;
-    let reached_max_range = result.max_range >= max_range - (max_range.abs() * 1e-3).max(1e-6);
-    let reached_time_cap = result
-        .points
-        .last()
-        .map(|p| p.time >= INTEGRATION_TIME_CAP_S - 0.05)
-        .unwrap_or(false)
-        && !reached_max_range;
+    let short = short_flight(&result, max_range, bore_height);
+    let reached_time_cap = short.is_some_and(|short| short.cause == ShortFlightCause::TimeCap);
+    if let Some(short) = short.filter(|_| !matches!(output, OutputFormat::Table)) {
+        eprintln!("warning: {}", short.message(units));
+    }
 
     // Format output
     match output {
@@ -15464,6 +15473,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     vec![]
                 },
                 legend: TrajectoryLegend::for_units(units),
+                truncated: short.map(|short| short.json(units)),
             };
             println!("{}", serde_json::to_string_pretty(&trajectory_result)?);
         }
@@ -15778,19 +15788,20 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                      or remove --ignore-ground-impact).",
                     INTEGRATION_TIME_CAP_S
                 );
-            } else if let Some(last_point) = result.points.last() {
-                let last_height = last_point.position.y;
-                let last_range = last_point.position.x;
-
-                // Ground threshold is typically around 0, so if y is close to or below 0, it hit ground
-                if last_height <= 0.001 {
-                    println!();
-                    let range_display = UnitConverter::distance_from_metric(last_range, units);
-                    println!(
-                        "Bullet struck ground at {:.0} {}",
-                        range_display, range_unit
-                    );
-                }
+            } else if let (Some(_), Some(last_point)) = (
+                short.filter(|short| short.cause == ShortFlightCause::Ground),
+                result.points.last(),
+            ) {
+                // What ended the flight (the shared rule), not the last point's height, which
+                // called a full-range --ignore-ground-impact flight that ended below the ground
+                // plane a ground strike.
+                println!();
+                let range_display =
+                    UnitConverter::distance_from_metric(last_point.position.x, units);
+                println!(
+                    "Bullet struck ground at {:.0} {}",
+                    range_display, range_unit
+                );
             }
 
             // MBA-1395: equivalent horizontal range (BDC shoot-to) for inclined shots —
@@ -16152,7 +16163,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
             );
 
             // Build PDF config
-            let pdf_config = DopeCardConfig {
+            let mut pdf_config = DopeCardConfig {
                 rifle_name: pdf_meta.rifle_name.clone(),
                 location: pdf_meta.location_name.clone(),
                 density_altitude_ft: header_air.density_altitude_ft,
@@ -16184,9 +16195,8 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 // correction-table version is knowable here, so none is claimed.
                 engine_version: env!("CARGO_PKG_VERSION").to_string(),
                 table_version: String::new(),
-                // `trajectory -o pdf` prints the sampled points the solve produced, from the
-                // zero range out to wherever the flight ended — there is no requested last
-                // row for it to fall short of, so there is nothing to declare.
+                // Set below, once the last row is known, when the flight ended short of
+                // --max-range: the card says where it stops and why.
                 truncation_note: String::new(),
             };
 
@@ -16213,6 +16223,9 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
 
             if rows.is_empty() {
                 return Err("No trajectory data available for PDF output. Ensure --sample-trajectory is enabled and range > 100 yards.".into());
+            }
+            if let (Some(short), Some(last_row)) = (short, rows.last()) {
+                pdf_config.truncation_note = short.printed_note(last_row.range, units);
             }
 
             // Generate PDF. Dope-card ranges are always yards (see the range_yd

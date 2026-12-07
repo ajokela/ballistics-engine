@@ -3489,6 +3489,14 @@ impl WasmBallistics {
                 } else {
                     None
                 };
+                // Why the flight ended short of --max-range, by the rule the CLI uses: the
+                // table's closing line and the JSON's `truncated` block. The CSV stays pure, as
+                // every CSV here does.
+                let short = crate::terminal_commands::short_flight(
+                    &result,
+                    max_range_m,
+                    inputs.muzzle_height,
+                );
                 let output = match output_format {
                     OutputFormat::Table => self.format_trajectory_table(
                         &result,
@@ -3500,6 +3508,7 @@ impl WasmBallistics {
                         ring_unit,
                         target_drops_cos,
                         windage_cf,
+                        short,
                     ),
                     OutputFormat::Json => self.format_trajectory_json(
                         &result,
@@ -3510,6 +3519,7 @@ impl WasmBallistics {
                         with_drag_coefficient,
                         target_drops_cos,
                         windage_cf,
+                        short,
                     ),
                     // MBA-1433: two CSV forms, as native has — the point table by default
                     // (unchanged), the `metric,value,unit` summary under --csv-summary.
@@ -6898,6 +6908,8 @@ impl WasmBallistics {
         // dialed quantity, divided by the CF); /1.0 is bit-exact — byte-identical
         // without a CF.
         ring_windage_cf: f64,
+        // Why the flight ended short of --max-range (the shared rule): the closing line.
+        short: Option<crate::terminal_commands::ShortFlight>,
     ) -> String {
         // Mover ring (MBA-1325): additive "Ring" column, only when --target-speed > 0.
         let ring_enabled = target_speed_mps > 0.0;
@@ -7067,44 +7079,25 @@ impl WasmBallistics {
             }
         ));
 
-        // Check termination reason
-        if let Some(last_point) = result.points.last() {
-            // Debug info about last point
-            // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
-            let last_height = last_point.position.y;
+        // Termination: what actually ended the flight (the shared rule, the CLI's), not the
+        // last point's height. That heuristic missed a ground strike whose last point sat a
+        // hair above 0.01 m, and called a full-range --ignore-ground-impact flight that ended
+        // below the ground plane a ground strike.
+        if let (Some(short), Some(last_point)) = (short, result.points.last()) {
             let last_range = last_point.position.x; // X is downrange (McCoy)
-            let last_time = last_point.time;
-
-            // Ground threshold is typically around 0.01m (1cm), so if y is close to or below that, it hit ground
-            if last_height <= 0.01 {
-                output.push_str(&format!(
-                    "Bullet struck ground at {:.0} {}\n",
-                    if units == UnitSystem::Imperial {
-                        last_range * 1.09361
-                    } else {
-                        last_range
-                    },
-                    if units == UnitSystem::Imperial {
-                        "yards"
-                    } else {
-                        "meters"
-                    }
-                ));
-            } else if last_time >= 99.0 {
-                output.push_str(&format!(
-                    "Trajectory timeout at {:.0} {} (time limit reached)\n",
-                    if units == UnitSystem::Imperial {
-                        last_range * 1.09361
-                    } else {
-                        last_range
-                    },
-                    if units == UnitSystem::Imperial {
-                        "yards"
-                    } else {
-                        "meters"
-                    }
-                ));
-            }
+            let (range, unit) = if units == UnitSystem::Imperial {
+                (last_range * 1.09361, "yards")
+            } else {
+                (last_range, "meters")
+            };
+            output.push_str(&match short.cause {
+                crate::terminal_commands::ShortFlightCause::Ground => {
+                    format!("Bullet struck ground at {range:.0} {unit}\n")
+                }
+                crate::terminal_commands::ShortFlightCause::TimeCap => {
+                    format!("Trajectory timeout at {range:.0} {unit} (time limit reached)\n")
+                }
+            });
         }
 
         output.push_str(&format!(
@@ -7718,6 +7711,8 @@ impl WasmBallistics {
         // MBA-1358: windage tracking CF for mover_ring_mil (dial-unit, divided by
         // the CF); mover_ring_m stays raw meters. /1.0 is bit-exact.
         ring_windage_cf: f64,
+        // A flight that ended short of --max-range: appended as `truncated`, as native does.
+        short: Option<crate::terminal_commands::ShortFlight>,
     ) -> String {
         // LOS height is cant-invariant (see format_trajectory_table).
         let los_height = los_height_m;
@@ -7858,6 +7853,11 @@ impl WasmBallistics {
         // consumer that never uses auto-zero sees a byte-identical document.
         if let Some(degrees) = zero_angle_degrees {
             output["zero_angle_degrees"] = serde_json::json!(degrees);
+        }
+        // Last, and only on a flight that ended short of --max-range, so every document of a
+        // flight that reached its range is byte-identical.
+        if let Some(short) = short {
+            output["truncated"] = short.json(units.engine());
         }
 
         serde_json::to_string_pretty(&output)
