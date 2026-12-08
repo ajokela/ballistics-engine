@@ -146,7 +146,7 @@ use ballistics_engine::terminal_commands::{
     sight_offset_display_to_metric, stability, trajectory_default_velocity,
     windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
     CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause,
-    StabilityRequest, UnitConverter, TRAJECTORY_DEFAULT_BC,
+    StabilityRequest, UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
 use ballistics_engine::terminal_commands::boxes::{
@@ -2872,8 +2872,8 @@ enum Commands {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Sight height above bore (inches for imperial, mm for metric)
-        #[arg(long)]
+        /// Refused: lead solves no zero, so a sight height cannot change its answer
+        #[arg(long, hide = true)]
         sight_height: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -12782,6 +12782,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             windage_cf,
             output,
         } => {
+            // A typed sight height would be silently ignored: lead solves no zero, so none can
+            // move its answer (a saved profile's own sight height is just the rifle, not an ask).
+            if sight_height.is_some() {
+                return Err(LEAD_SIGHT_HEIGHT_REFUSAL.into());
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -12837,8 +12842,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     eprintln!("Error: --diameter is required (or use --profile)");
                     std::process::exit(1);
                 });
-            let final_sight_height = sight_height
-                .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
+            let final_sight_height = profile_data
+                .as_ref()
+                .and_then(|p| p.sight_height)
                 .unwrap_or(default_sight_height(cli.units));
             let final_drag_model = match (&profile_data, velocity) {
                 (Some(p), None) => parse_drag_model_arg(&p.drag_model),

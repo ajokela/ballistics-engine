@@ -1470,7 +1470,7 @@ mod tests {
 
         let with_curve = wasm
             .run_command(
-                "lead -v 2700 -b 0.19 -m 77 -d 0.224 --drag-model g7 --sight-height 2.48 \
+                "lead -v 2700 -b 0.19 -m 77 -d 0.224 --drag-model g7 \
                  --powder-temp-curve 40:2620,70:2700,100:2760 --powder-temp 55 \
                  --target-speed 5 --range 300 -o json",
             )
@@ -1478,7 +1478,7 @@ mod tests {
         let manual = wasm
             .run_command(&format!(
                 "lead -v {resolved_velocity} -b 0.19 -m 77 -d 0.224 --drag-model g7 \
-                 --sight-height 2.48 --target-speed 5 --range 300 -o json"
+                 --target-speed 5 --range 300 -o json"
             ))
             .unwrap();
 

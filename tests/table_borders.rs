@@ -104,6 +104,11 @@ fn line(units: &str, command: &str, extra: &[&str]) -> Vec<String> {
     } else {
         LOAD_IMPERIAL
     };
+    // lead refuses --sight-height (it solves no zero), so its line flies the load without one.
+    let load = match (command, load) {
+        ("lead", [rest @ .., "--sight-height", _]) => rest,
+        _ => load,
+    };
     ["--units", units, command]
         .iter()
         .chain(load)

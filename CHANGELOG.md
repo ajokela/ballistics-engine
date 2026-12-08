@@ -56,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from an existing value with `..`). `None` is the old behaviour except for the inclined zero
   under Changed. JSON requests are unaffected: the field is optional on the wire.
 
+### Breaking (CLI)
+
+- **`lead` refuses `--sight-height`, on the CLI and in the browser terminal.** Lead flies the
+  bore level and solves no zero, so the flag never changed its answer: `lead --target-speed 5
+  -v 2700 -b 0.475 -m 168 -d 0.308` printed the same bytes with any `--sight-height`. A typed
+  value now exits 1 with "lead solves no zero, so a sight height cannot change its answer; leave
+  --sight-height off". A saved profile's sight height is not refused. The flag is gone from
+  lead's help and CLI_USAGE's list of its options.
+
 ### Fixed
 
 - **A zero set's windage correction is dialed the way it says.** `profile zero-set add

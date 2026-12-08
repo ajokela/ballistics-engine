@@ -367,10 +367,11 @@ fn consumers(scenarios: &str, reticle: &str) -> Vec<Consumer> {
             strings(&[&["lead", "--target-speed", "4", "--end", "600"], json]),
             "--profile",
             true,
+            // No --sight-height: lead refuses one (it solves no zero), and the profile's own
+            // sight height cannot move it either.
             Some(strings(&[
                 &["lead", "--target-speed", "4", "--end", "600"],
                 load,
-                &["--sight-height", "2"],
                 json,
             ])),
         ),

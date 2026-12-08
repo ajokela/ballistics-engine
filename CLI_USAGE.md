@@ -1470,8 +1470,8 @@ subcommand.
 ```
 
 Besides the usual load/atmosphere/wind arguments shared with `trajectory` (`-v -b -m -d
---drag-model --sight-height --temperature --pressure --humidity --altitude --wind-speed
---wind-direction`, plus `--profile`), `lead` also accepts `trajectory`'s powder-temperature
+--drag-model --temperature --pressure --humidity --altitude --wind-speed --wind-direction`,
+plus `--profile`), `lead` also accepts `trajectory`'s powder-temperature
 flags — `--use-powder-sensitivity`, `--powder-temp-sensitivity`, `--powder-temp`, and
 `--powder-temp-curve` — plumbed identically (MBA-1325: both commands build the same
 `BallisticInputs` and resolve the correction in the same place,
@@ -1479,6 +1479,10 @@ flags — `--use-powder-sensitivity`, `--powder-temp-sensitivity`, `--powder-tem
 velocity without a separate `trajectory` call first. See the [Trajectory
 Command](#trajectory-command) parameters table for their units/defaults; omitting all four is
 unchanged from before (`-v` used verbatim).
+
+`lead` refuses `--sight-height` (exit 1, on both terminals): it flies the bore level and solves
+no zero, so a sight height cannot change its answer, and a typed one would be an input silently
+ignored. A saved profile's own sight height is not refused.
 
 `lead` then adds its own moving-target arguments:
 

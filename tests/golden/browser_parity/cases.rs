@@ -453,6 +453,16 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         message: "--mass is required (or use --profile)",
         browser_message: Some("--mass is required"),
     },
+    RefusalCase {
+        command: "lead --target-speed 5 -v 2700 -b 0.475 -m 168 -d 0.308 --sight-height 2",
+        message: "lead solves no zero, so a sight height cannot change its answer; leave --sight-height off",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "--units metric lead --target-speed 5 -v 823 -b 0.475 -m 10.9 -d 7.82 --sight-height 50",
+        message: "lead solves no zero, so a sight height cannot change its answer; leave --sight-height off",
+        browser_message: None,
+    },
 ];
 
 /// One command line the CLI's parser refuses before running anything (exit status 2), and the

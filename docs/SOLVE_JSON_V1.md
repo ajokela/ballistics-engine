@@ -1383,7 +1383,7 @@ The representative request above, with `effects` all `false` (the `card.*` comma
 
   ```text
   ballistics lead -u metric -v 823 -b 0.243 --drag-model g7 -m 11.34 -d 6.71 \
-    --sight-height 38.1 --temperature 18 --pressure 985 --humidity 50 --altitude 250 \
+    --temperature 18 --pressure 985 --humidity 50 --altitude 250 \
     --wind-speed 4.4704 --wind-direction 90 --target-speed 3 --target-angle 90 \
     --start 300 --end 300 -o json
   ```

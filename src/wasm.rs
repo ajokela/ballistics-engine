@@ -4255,7 +4255,8 @@ impl WasmBallistics {
         let mut mass = default_mass;
         let mut diameter = default_diameter;
         let mut drag_model = "G1";
-        let mut sight_height = crate::terminal_commands::default_sight_height(units.engine());
+        // Flown, never typed: `--sight-height` is refused (lead solves no zero).
+        let sight_height = crate::terminal_commands::default_sight_height(units.engine());
         let mut target_speed: Option<f64> = None;
         let mut target_angle = 90.0;
         let mut range = 500.0;
@@ -4363,11 +4364,12 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--sight-height" => {
+                    // Refused as native refuses it: lead solves no zero, so no sight height
+                    // can change its answer. The value is still required first, as clap does.
                     require_value("lead", args, i)?;
-                    sight_height = args[i + 1]
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                    i += 1;
+                    return Err(JsValue::from_str(
+                        crate::terminal_commands::LEAD_SIGHT_HEIGHT_REFUSAL,
+                    ));
                 }
                 "--temperature" => {
                     require_value("lead", args, i)?;
@@ -10332,7 +10334,6 @@ Lead Command:
     --cd-scale <FACTOR>            Whole-curve drag scale for a loaded drag table
                                   (1.0 = neutral, typical 0.90-1.10). Requires a
                                   drag table (loadDragTable)
-    --sight-height <HEIGHT>       Sight height above bore (inches/mm)
     --temperature <T>             Air temperature (°F/°C). Omitted: ICAO standard at
                                   --altitude; a typed value flies as typed
     --pressure <P>                Barometric pressure (inHg/hPa). Omitted: ICAO
@@ -10368,7 +10369,9 @@ Lead Command:
     -o, --output <FORMAT>         Output format (table/json) [default: table]
 
   Time of flight is solved under the supplied wind/atmosphere (wind-aware lead);
-  the lead figure itself is pure target motion — wind hold stays separate."#,
+  the lead figure itself is pure target motion — wind hold stays separate.
+  --sight-height is refused: lead solves no zero, so a sight height cannot
+  change its answer."#,
         );
         #[cfg(feature = "wasm-powder")]
         help.push_str(

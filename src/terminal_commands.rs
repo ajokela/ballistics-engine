@@ -790,6 +790,12 @@ pub fn check_twist_rate(value: f64) -> Result<f64, String> {
 /// Why [`check_twist_rate`] refuses a twist.
 pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 
+/// Why `lead` refuses `--sight-height` on both terminals. Lead flies the bore level and solves
+/// no zero, and its answer is a time of flight and the lateral lead it gives, so no sight height
+/// can move it: a typed one would be an input silently ignored.
+pub const LEAD_SIGHT_HEIGHT_REFUSAL: &str =
+    "lead solves no zero, so a sight height cannot change its answer; leave --sight-height off";
+
 /// One wind direction a terminal was given (`--wind-direction`, or a `--wind-segment` angle), in
 /// the frame `--wind-ref` names, as the shooter-relative wind-FROM degrees the solvers take.
 ///

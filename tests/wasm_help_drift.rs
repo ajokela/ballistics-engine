@@ -44,6 +44,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "native-only; the help says so and the arm refuses it",
     ),
     (
+        "lead",
+        "--sight-height",
+        "refused, as native refuses it: lead solves no zero, so a sight height cannot change its answer",
+    ),
+    (
         "reticle",
         "--range",
         "native-only; the help says so and the arm refuses it",
