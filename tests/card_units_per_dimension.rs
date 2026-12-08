@@ -621,3 +621,34 @@ fn a_reprint_matches_the_stored_labels_against_the_resolved_axes() {
         "the refusal must name both labels: {err}"
     );
 }
+
+/// A card request's drag model is read in any case, as the CLI's `--drag-model` and solve-json
+/// read it (through 0.52.0 `"G7"` was refused as an unknown variant), and prints the same card.
+#[test]
+fn a_card_requests_drag_model_is_read_in_any_case() {
+    let card = |spelling: &str| {
+        let mut request = pre_1519_imperial();
+        request["drag_model"] = json!(spelling);
+        let request: CardRequestV1 = serde_json::from_value(request)
+            .unwrap_or_else(|e| panic!("drag_model {spelling:?} must be read: {e}"));
+        serde_json::to_value(come_ups_v1(&request).expect("card")).unwrap()
+    };
+    let lower = card("g7");
+    assert_eq!(card("G7"), lower);
+    assert_ne!(card("G1"), lower);
+
+    let model: ballistics_engine::card_service::DragModelV1 =
+        serde_json::from_value(json!("RA4")).expect("RA4");
+    assert_eq!(
+        serde_json::to_value(model).unwrap(),
+        json!("ra4"),
+        "written in lower case, as before"
+    );
+
+    let mut bogus = pre_1519_imperial();
+    bogus["drag_model"] = json!("G4");
+    let err = serde_json::from_value::<CardRequestV1>(bogus)
+        .expect_err("G4 is no drag model")
+        .to_string();
+    assert!(err.contains("unknown variant `G4`"), "{err}");
+}

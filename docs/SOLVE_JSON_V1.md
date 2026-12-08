@@ -269,7 +269,9 @@ sources.
 | `bc_segments` | no | A velocity-banded BC ladder, the wire form of the CLI's `--bc-segment`; see below. |
 
 All nine built-in reference drag models are backed by distinct tables and are accepted by v1.
-The enum spellings are exact and case-sensitive.
+`drag_model` is read in any case (`"g7"`, `"Ra4"`), as the CLI's `--drag-model` reads it, and a
+response writes it in the capitals above; through 0.52.0 it was refused in any other case. Every
+other enum spelling is exact and case-sensitive.
 
 ### `projectile.drag_table` (MBA-1597)
 
