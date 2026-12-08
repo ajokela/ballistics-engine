@@ -24,7 +24,17 @@ use crate::reticle::ReticleDescription;
 use crate::truing_dsf::DsfPoint;
 
 /// Saved ballistic profile for quick recall
+///
+/// `temperature` and `pressure`, when a document omits them, are the standard air in the
+/// profile's own `units`: 59 °F and 29.92 inHg in an imperial profile, 15 °C and 1013.25 hPa in
+/// a metric one (through 0.52.0 a metric profile got 59 °C and 29.92 hPa, air that does not
+/// exist). The filled air is not a reading (`temperature_supplied`/`pressure_supplied` stay
+/// false), so at a real altitude it flies the standard air there.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+// The derived (de)serializers become inherent functions that the trait impls below call, so
+// deserialization can fill the omitted air from `units`, a field it cannot see from a serde
+// `default`.
+#[serde(remote = "Self")]
 pub struct ProfileData {
     pub name: String,
     pub velocity: f64,
@@ -373,11 +383,35 @@ pub struct ProfileDragPoint {
 fn default_unit_system() -> String {
     "imperial".to_string()
 }
+// An omitted temperature or pressure reads as NaN, which no JSON document can hold, until
+// `ProfileData`'s `Deserialize` impl replaces it with the standard air of the profile's units.
 fn default_temperature() -> f64 {
-    59.0
+    f64::NAN
 }
 fn default_pressure() -> f64 {
-    29.92
+    f64::NAN
+}
+
+impl Serialize for ProfileData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ProfileData::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProfileData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut profile = ProfileData::deserialize(deserializer)?;
+        // An unsupported `units` is refused wherever the profile's units are read
+        // (`unit_system`); until then its omitted air is the imperial standard, as before.
+        let metric = profile.units.trim().eq_ignore_ascii_case("metric");
+        if profile.temperature.is_nan() {
+            profile.temperature = if metric { 15.0 } else { 59.0 };
+        }
+        if profile.pressure.is_nan() {
+            profile.pressure = if metric { 1013.25 } else { 29.92 };
+        }
+        Ok(profile)
+    }
 }
 fn default_humidity() -> f64 {
     crate::atmosphere::DEFAULT_HUMIDITY_PERCENT
@@ -391,36 +425,33 @@ fn default_humidity() -> f64 {
 /// "not recorded" — exactly the silent fabrication `OpticProfile`'s own doc comments
 /// warn against — so an incomplete pair is rejected by name instead of guessed at.
 ///
-/// `a_flag`/`b_flag` name the CLI FLAGS (e.g. `"--travel-up"`), not the internal
-/// `ProfileData` struct fields (MBA-1348 review fix I2): the field↔flag mapping is not
-/// mechanical (`--travel-up` drops the axis prefix `elevation_travel_up_mil` carries;
-/// `--turret-elev` abbreviates `turret_elevation_dialed_mil`), and a user who typed
-/// `--travel-up` has no reason to recognize `elevation_travel_up_mil` in an error. This
-/// matches the convention two call sites above already use
-/// (`"--elevation-click '{v}' is invalid"`).
+/// `a_name`/`b_name` name the two values as the caller's reader knows them:
+/// [`ProfileData::optic_profile`] passes the profile's field names
+/// (`elevation_travel_up_mil`), which is what a bridge or binding caller sets; the CLI maps
+/// them onto the flags its user typed (`--travel-up`) where it calls in (through 0.52.0 the
+/// library named the CLI's flags to every caller).
 pub fn require_angular_pair(
-    a_flag: &'static str,
+    a_name: &'static str,
     a: Option<f64>,
-    b_flag: &'static str,
+    b_name: &'static str,
     b: Option<f64>,
 ) -> Result<Option<(f64, f64)>, String> {
     match (a, b) {
         (None, None) => Ok(None),
         (Some(a), Some(b)) => Ok(Some((a, b))),
         (Some(_), None) => Err(format!(
-            "{a_flag} is set but {b_flag} is not — both are required together (or neither)"
+            "{a_name} is set but {b_name} is not — both are required together (or neither)"
         )),
         (None, Some(_)) => Err(format!(
-            "{b_flag} is set but {a_flag} is not — both are required together (or neither)"
+            "{b_name} is set but {a_name} is not — both are required together (or neither)"
         )),
     }
 }
 
 /// The `require_angular_pair` all-or-nothing rule extended to `HoldBounds`' four fields
 /// (MBA-1348): all four or none, any other combination is a named-field `Err` (same
-/// no-silent-fabrication rationale — see `require_angular_pair`). Names the four CLI
-/// FLAGS in any error, not the internal struct fields (MBA-1348 review fix I2) — see
-/// `require_angular_pair`'s own doc comment for why that distinction matters.
+/// no-silent-fabrication rationale — see `require_angular_pair`). Names the four profile
+/// fields (`hold_bound_up_mil` ...) in any error; the CLI maps them onto its flags.
 pub fn require_hold_bounds(
     up: Option<f64>,
     down: Option<f64>,
@@ -428,10 +459,10 @@ pub fn require_hold_bounds(
     right: Option<f64>,
 ) -> Result<Option<HoldBounds>, String> {
     let flags = [
-        ("--hold-up", up),
-        ("--hold-down", down),
-        ("--hold-left", left),
-        ("--hold-right", right),
+        ("hold_bound_up_mil", up),
+        ("hold_bound_down_mil", down),
+        ("hold_bound_left_mil", left),
+        ("hold_bound_right_mil", right),
     ];
     let set_count = flags.iter().filter(|(_, v)| v.is_some()).count();
     if set_count == 0 {
@@ -444,8 +475,9 @@ pub fn require_hold_bounds(
             .map(|(name, _)| *name)
             .collect();
         return Err(format!(
-            "reticle hold bounds are incomplete — missing {} (all four of --hold-up/\
-             --hold-down/--hold-left/--hold-right are required together, or none)",
+            "reticle hold bounds are incomplete — missing {} (all four of hold_bound_up_mil/\
+             hold_bound_down_mil/hold_bound_left_mil/hold_bound_right_mil are required \
+             together, or none)",
             missing.join(", ")
         ));
     }
@@ -474,6 +506,14 @@ pub fn validate_tracking_cf(value: f64, source: &str) -> Result<(), String> {
     }
 }
 
+/// [`ProfileData::optic_profile`]'s refusal of turret/hold fields set without an
+/// `elevation_click`, in the profile's field names. A caller with other names for them (the
+/// CLI's flags) matches it and words its own.
+pub const TURRET_WITHOUT_ELEVATION_CLICK: &str =
+    "turret/hold fields are set but elevation_click is not — a turret model needs a click \
+     graduation to be usable at all; set elevation_click, or clear the other turret/hold \
+     fields (clicks_per_revolution, zero_stop, the travel, turret-state and hold-bound fields)";
+
 impl ProfileData {
     /// Assembles this profile's `OpticProfile` (MBA-1348) from `elevation_click`/
     /// `windage_click` (parsed via `parse_click_value`, windage falling back to the
@@ -499,9 +539,9 @@ impl ProfileData {
         // skipped every one of these checks via the early `Ok(None)` return, silently
         // persisting an incomplete pair no downstream code could ever have used anyway).
         let elevation_travel = require_angular_pair(
-            "--travel-up",
+            "elevation_travel_up_mil",
             self.elevation_travel_up_mil,
-            "--travel-down",
+            "elevation_travel_down_mil",
             self.elevation_travel_down_mil,
         )?
         .map(|(up, down)| TravelLimits {
@@ -510,9 +550,9 @@ impl ProfileData {
         });
 
         let windage_travel = require_angular_pair(
-            "--windage-travel-left",
+            "windage_travel_left_mil",
             self.windage_travel_left_mil,
-            "--windage-travel-right",
+            "windage_travel_right_mil",
             self.windage_travel_right_mil,
         )?
         .map(|(left, right)| TravelLimits {
@@ -521,9 +561,9 @@ impl ProfileData {
         });
 
         let turret_state = require_angular_pair(
-            "--turret-elev",
+            "turret_elevation_dialed_mil",
             self.turret_elevation_dialed_mil,
-            "--turret-wind",
+            "turret_windage_dialed_mil",
             self.turret_windage_dialed_mil,
         )?
         .map(|(elevation_mil, windage_mil)| TurretState {
@@ -553,19 +593,14 @@ impl ProfileData {
                 || turret_state.is_some()
                 || reticle_hold_bounds.is_some()
             {
-                return Err(
-                    "turret/hold fields are set but --elevation-click is not -- a turret \
-                     model needs a click graduation to be usable at all; supply \
-                     --elevation-click, or also pass --clear-turret to clear the other \
-                     fields (e.g. after --clear-click removed the click alone)"
-                        .to_string(),
-                );
+                return Err(TURRET_WITHOUT_ELEVATION_CLICK.to_string());
             }
             return Ok(None);
         };
-        let elevation_click = parse_click_value(elev_str)?;
+        let elevation_click =
+            parse_click_value(elev_str).map_err(|err| format!("elevation_click: {err}"))?;
         let windage_click = match &self.windage_click {
-            Some(s) => parse_click_value(s)?,
+            Some(s) => parse_click_value(s).map_err(|err| format!("windage_click: {err}"))?,
             None => elevation_click,
         };
 
@@ -1211,9 +1246,49 @@ mod tests {
             warnings.iter().any(|w| w.contains("unsupported units")),
             "{warnings:?}"
         );
+        // The library names the profile's fields; only the CLI names its flags.
         assert!(
-            warnings.iter().any(|w| w.contains("--travel-down")),
+            warnings
+                .iter()
+                .any(|w| w.contains("elevation_travel_down_mil")),
             "{warnings:?}"
         );
+        assert!(
+            warnings.iter().all(|w| !w.contains("--travel")),
+            "{warnings:?}"
+        );
+    }
+
+    /// A document with no temperature or pressure reads as the standard air of its own units,
+    /// and that air is no reading. Through 0.52.0 a metric document read as 59 °C and 29.92 hPa.
+    #[test]
+    fn omitted_air_is_the_standard_air_of_the_documents_units() {
+        let doc = |units: &str| {
+            format!(
+                r#"{{"name": "p", "velocity": 826.0, "bc": 0.326, "mass": 9.07,
+                    "diameter": 6.71, "drag_model": "G7", "units": "{units}"}}"#
+            )
+        };
+        let metric: ProfileData = serde_json::from_str(&doc("metric")).unwrap();
+        assert_eq!(metric.temperature.to_bits(), 15.0f64.to_bits());
+        assert_eq!(metric.pressure.to_bits(), 1013.25f64.to_bits());
+        assert!(!metric.temperature_supplied && !metric.pressure_supplied);
+        assert_eq!(metric.air_refusal().map(|r| r.message().to_string()), None);
+        let metric_any_case: ProfileData = serde_json::from_str(&doc(" Metric ")).unwrap();
+        assert_eq!(metric_any_case.temperature.to_bits(), 15.0f64.to_bits());
+        let imperial: ProfileData = serde_json::from_str(&doc("imperial")).unwrap();
+        assert_eq!(imperial.temperature.to_bits(), 59.0f64.to_bits());
+        assert_eq!(imperial.pressure.to_bits(), 29.92f64.to_bits());
+
+        // A stored value is kept whatever the units, and the document round-trips.
+        let stored: ProfileData = serde_json::from_str(
+            &doc("metric").replace("\"units\"", "\"temperature\": 59.0, \"units\""),
+        )
+        .unwrap();
+        assert_eq!(stored.temperature.to_bits(), 59.0f64.to_bits());
+        let again: ProfileData =
+            serde_json::from_str(&serde_json::to_string(&metric).unwrap()).unwrap();
+        assert_eq!(again.temperature.to_bits(), 15.0f64.to_bits());
+        assert_eq!(again.pressure.to_bits(), 1013.25f64.to_bits());
     }
 }

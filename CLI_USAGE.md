@@ -495,7 +495,11 @@ The qualifiers travel with the value they describe:
 - **A stored temperature or pressure** keeps its presence marker, so one typed when the profile
   was saved flies as typed. The 59 °F / 29.92 inHg `profile save` stores for an omitted flag is
   no reading, so the run flies its own default instead: a profile saved in imperial with no
-  weather flies 1013.25 hPa in a metric run, as no profile does.
+  weather flies 1013.25 hPa in a metric run, as no profile does. A profile file with no
+  `temperature` or `pressure` at all reads as the standard air of its own `units`, also no
+  reading: 59 °F / 29.92 inHg in an imperial file, 15 °C / 1013.25 hPa in a metric one (through
+  0.52.0 a metric file read as 59 °C and 29.92 hPa, air no flight could fly, so the run was
+  refused).
 - **The zero** is solved in the same air. `trajectory --auto-zero` inherits the resolved shot
   day for every `--zero-*` flag left out; the other commands zero in the air they fly.
 - **`stability`** reads the stored temperature, pressure, altitude and density altitude. Its

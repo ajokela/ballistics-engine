@@ -37,7 +37,7 @@ use ballistics_engine::optic::{OpticProfile, TravelLimits, TurretState};
 // via the ProfileDataUnitExt trait below) stay here.
 use ballistics_engine::profile::{
     require_angular_pair, require_hold_bounds, validate_tracking_cf, ProfileBcSegment, ProfileData,
-    ProfileDragPoint, ProfileZeroSet,
+    ProfileDragPoint, ProfileZeroSet, TURRET_WITHOUT_ELEVATION_CLICK,
 };
 // The A7pDocument -> ProfileData mapping shared with the bridge's profile.import_a7p.
 #[cfg(feature = "profile-import")]
@@ -8204,6 +8204,36 @@ const DSF_DEFAULT_SOLVE_ENVELOPE: f64 = 1000.0;
 /// Exact text for the `dsf` verb's supersonic-observation rejection gate: the target
 /// range's predicted Mach is at or above [`ballistics_engine::truing_dsf::DSF_MACH_CEILING`] (1.2) — that's MV-truing
 /// territory (`true-velocity`), not the DSF table's domain.
+/// `ProfileData::optic_profile` and `require_hold_bounds` name the profile's fields
+/// (`elevation_travel_up_mil`), as every library caller sets them; the CLI's user typed flags,
+/// so where the CLI hands its flags in it names those instead (`--travel-up`).
+fn optic_error_in_flags(error: String) -> String {
+    if error == TURRET_WITHOUT_ELEVATION_CLICK {
+        return "turret/hold fields are set but --elevation-click is not -- a turret model needs \
+                a click graduation to be usable at all; supply --elevation-click, or also pass \
+                --clear-turret to clear the other fields (e.g. after --clear-click removed the \
+                click alone)"
+            .to_string();
+    }
+    const FLAGS: [(&str, &str); 12] = [
+        ("elevation_travel_up_mil", "--travel-up"),
+        ("elevation_travel_down_mil", "--travel-down"),
+        ("windage_travel_left_mil", "--windage-travel-left"),
+        ("windage_travel_right_mil", "--windage-travel-right"),
+        ("turret_elevation_dialed_mil", "--turret-elev"),
+        ("turret_windage_dialed_mil", "--turret-wind"),
+        ("hold_bound_up_mil", "--hold-up"),
+        ("hold_bound_down_mil", "--hold-down"),
+        ("hold_bound_left_mil", "--hold-left"),
+        ("hold_bound_right_mil", "--hold-right"),
+        ("elevation_click", "--elevation-click"),
+        ("windage_click", "--windage-click"),
+    ];
+    FLAGS
+        .iter()
+        .fold(error, |text, (field, flag)| text.replace(field, flag))
+}
+
 fn dsf_supersonic_error(mach: f64) -> String {
     format!(
         "error: observation is supersonic (Mach {mach:.2}); calibrate muzzle velocity first \
@@ -14140,7 +14170,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     // travel, a non-positive click size, or an incomplete travel/hold pair.
                     if let Some(optic) = profile
                         .optic_profile()
-                        .map_err(|e| format!("optic profile: {e}"))?
+                        .map_err(|e| format!("optic profile: {}", optic_error_in_flags(e)))?
                     {
                         optic
                             .validate()
@@ -22652,7 +22682,11 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
+        assert!(err.contains("elevation_click"), "{err}");
+        assert!(!err.contains("--"), "the library names fields: {err}");
+        let err = optic_error_in_flags(err);
         assert!(err.contains("--elevation-click"), "{err}");
+        assert!(err.contains("--clear-turret"), "{err}");
     }
 
     /// The specific scenario the smoke test caught: a complete travel pair AND a
@@ -22669,7 +22703,8 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
-        assert!(err.contains("--elevation-click"), "{err}");
+        assert!(err.contains("elevation_click"), "{err}");
+        assert!(optic_error_in_flags(err).contains("--elevation-click"));
     }
 
     /// The save-time guarantee (MBA-1348): a dialed turret state outside its own
@@ -22697,9 +22732,9 @@ mod profile_unit_tests {
 
     /// A travel pair set on only one side is a named-field `Err`, not a silent "0.0 on
     /// the other side" guess (see `require_angular_pair`'s own doc comment for why).
-    /// Names the FLAG the user would type (MBA-1348 review fix I2) -- `--travel-up`, not
-    /// the internal `elevation_travel_up_mil` struct field the flag maps onto -- since
-    /// that mapping drops the "elevation" axis prefix and isn't otherwise mechanical.
+    /// The library names the profile fields a library caller sets; the CLI names the FLAG
+    /// its user typed -- `--travel-up`, not `elevation_travel_up_mil` -- since that mapping
+    /// drops the "elevation" axis prefix and isn't otherwise mechanical.
     #[test]
     fn optic_profile_errors_naming_the_flag_when_a_travel_pair_is_incomplete() {
         let profile = ProfileData {
@@ -22708,6 +22743,9 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
+        assert!(err.contains("elevation_travel_up_mil"), "{err}");
+        assert!(err.contains("elevation_travel_down_mil"), "{err}");
+        let err = optic_error_in_flags(err);
         assert!(err.contains("--travel-up"), "{err}");
         assert!(err.contains("--travel-down"), "{err}");
         assert!(!err.contains("elevation_travel_up_mil"), "{err}");
@@ -22725,6 +22763,9 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
+        assert!(err.contains("hold_bound_down_mil"), "{err}");
+        assert!(!err.contains("--"), "{err}");
+        let err = optic_error_in_flags(err);
         assert!(err.contains("--hold-down"), "{err}");
         assert!(err.contains("--hold-right"), "{err}");
         assert!(!err.contains("hold_bound_down_mil"), "{err}");
@@ -27631,7 +27672,8 @@ fn handle_dial_plan(
                         windage_mil,
                     });
             let reticle_hold_bounds =
-                require_hold_bounds(hold_up, hold_down, hold_left, hold_right)?;
+                require_hold_bounds(hold_up, hold_down, hold_left, hold_right)
+                    .map_err(optic_error_in_flags)?;
             let optic = OpticProfile {
                 elevation_click: elevation_click_v,
                 windage_click: windage_click_v,
