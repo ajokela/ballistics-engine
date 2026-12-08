@@ -105,6 +105,7 @@ src/fast_trajectory.rs
 src/ffi.rs
 src/form_factor.rs
 src/gravity.rs
+src/harness_guard.rs
 src/hold_curve.rs
 src/humidity_byte_identity_tests.rs
 src/lib.rs
@@ -147,9 +148,13 @@ src/spin_drift_advanced.rs
 src/spin_drift.rs
 src/stability_advanced.rs
 src/stability.rs
+src/target_shape.rs
 src/terminal_commands.rs
+src/terminal_commands/boxes.rs
 src/terminal_commands/cards.rs
+src/terminal_commands/short_flight.rs
 src/terminal_commands/stability.rs
+src/terminal_commands/usage.rs
 src/terminal_plot.rs
 src/tolerance.rs
 src/trajectory_integration.rs
