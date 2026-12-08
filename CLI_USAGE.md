@@ -2439,8 +2439,11 @@ for a high-BC load) at the loose end of that range.
 ### Load Comparison (`compare`)
 
 Run several loads side by side. Each load is zeroed independently at the shared
-`--zero-distance`, then solved twice (a no-wind pass for pure drop, a wind pass for drift),
-exactly like `range-table`. A `--load` spec flies the typed `--temperature`, `--pressure`,
+`--zero-distance`, then flown once through the wind, which every column reads (drop, drift,
+velocity, energy and time), exactly like `range-table`. Before 0.53.0 both commands read drop,
+velocity, energy and time from a second, windless flight, so a head- or tailwind moved only the
+Wind column, and `range-table`'s header called every wind a crosswind; it now names a wind
+from any other bearing, `20 mph from 0°`. A `--load` spec flies the typed `--temperature`, `--pressure`,
 `--humidity` and `--altitude`, or their defaults; a `--profile` load flies the profile's stored
 weather for each one not typed (0.50.0; see
 [A saved profile's weather](#a-saved-profiles-weather-0500)), so type them to fly every load in

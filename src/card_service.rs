@@ -1887,8 +1887,9 @@ pub fn come_ups_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceErr
 }
 
 /// Range table: drop and wind on possibly different display axes.
-/// Mirrors the CLI's `range-table` command row-for-row (two solves: with wind for
-/// drift, without wind for the pure elevation axis).
+/// Mirrors the CLI's `range-table` command row-for-row: one flight through the wind gives
+/// every column (up to 0.52.0 the drop, velocity, energy and time came from a second,
+/// windless flight, so a head- or tailwind moved only the drift).
 pub fn range_table_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceError> {
     // Discards the PDF-only extras; see `range_table_rows`.
     range_table_rows(req, None).map(|(card, _lead, _bc)| card)
@@ -1923,9 +1924,7 @@ fn range_table_rows(
         req.wind_direction_deg,
         zero_angle,
     )?;
-    let no_wind_flight = sampled(&r, 0.0, 0.0, zero_angle)?;
-    // Both flights feed every row, so the card can only run as far as the shorter of them.
-    let reach_m = wind_flight.reach_m.min(no_wind_flight.reach_m);
+    let reach_m = wind_flight.reach_m;
     let lead_speed_mps = lead_target_speed.map(|speed| r.u.wind_to_metric(speed));
 
     let mut rows: Vec<CardRowV1> = Vec::new();
@@ -1934,10 +1933,7 @@ fn range_table_rows(
     let mut current_range = req.start;
     while current_range <= req.end + 0.1 {
         let range_m = r.u.distance_to_metric(current_range);
-        let (Some(nw), Some(w)) = (
-            row_sample(&no_wind_flight.samples, range_m),
-            row_sample(&wind_flight.samples, range_m),
-        ) else {
+        let Some(w) = row_sample(&wind_flight.samples, range_m) else {
             let Some(last) = rows.last() else {
                 return Err(no_rows_error(current_range, reach_m, &r.u));
             };
@@ -1946,7 +1942,7 @@ fn range_table_rows(
         };
         // MBA-1476: the row's OWN range on both axes.
         let range_display = current_range;
-        let drop_yd = r.u.distance_from_metric(nw.drop_m);
+        let drop_yd = r.u.distance_from_metric(w.drop_m);
         let drop_adj = adjustment_display(
             drop_yd,
             range_display,
@@ -1968,14 +1964,14 @@ fn range_table_rows(
         .value;
         // Lead is the windage-axis hold for a full-value 90° crossing target:
         // `speed * time-of-flight` (MBA-1287's shared moving-target math), on the
-        // no-wind sample whose time this row already reports. It is a COMPONENT
+        // sample whose time this row already reports. It is a COMPONENT
         // hold composed on top of the wind dial, which already carries the
         // zero-set bias, so it stays bias-free (bias 0.0) while still being
         // divided by the windage tracking CF — the same treatment
         // `main.rs::dope_card_row_from_sample` gives the CLI's Lead column.
         lead_adj.push(lead_speed_mps.map(|speed_mps| {
             let lead_display = r.u.distance_from_metric(
-                crate::lead_from_tof(speed_mps, 90.0, nw.time_s, nw.distance_m).lead_m,
+                crate::lead_from_tof(speed_mps, 90.0, w.time_s, w.distance_m).lead_m,
             );
             windage_adjustment_display(
                 lead_display,
@@ -1989,14 +1985,14 @@ fn range_table_rows(
         }));
         rows.push(CardRowV1 {
             range: current_range,
-            drop_linear: Some(r.u.drop_linear_from_metric(nw.drop_m)),
+            drop_linear: Some(r.u.drop_linear_from_metric(w.drop_m)),
             drop_adj: Some(drop_adj),
             come_up: None,
             wind_linear: Some(r.u.drop_linear_from_metric(w.wind_drift_m)),
             wind_adj: Some(wind_adj),
-            velocity: Some(r.u.velocity_from_metric(nw.velocity_mps)),
-            energy: Some(r.u.energy_from_metric(nw.energy_j)),
-            time: Some(nw.time_s),
+            velocity: Some(r.u.velocity_from_metric(w.velocity_mps)),
+            energy: Some(r.u.energy_from_metric(w.energy_j)),
+            time: Some(w.time_s),
             wind_columns: Vec::new(),
         });
         current_range += req.step;

@@ -168,7 +168,9 @@ fn cli_card(name: &str, args: &[&str]) -> Vec<u8> {
 
 /// The bridge's `card.pdf`, the path the apps print through: a .22-class load asked out to
 /// 1200 yd that flies about 872, so the card is truncated and carries its red footer note,
-/// at the tightest font scale.
+/// at the tightest font scale. Its golden was re-captured in 0.53.0, when the range table's
+/// drop and time of flight came to be read from the flight through its 10 mph crosswind:
+/// twelve Drop and Lead cells moved by 0.1 (the 550 yd lead 82.7 -> 82.8), nothing else.
 #[cfg(feature = "bridge")]
 fn bridge_card() -> Vec<u8> {
     use serde_json::{json, Value};
