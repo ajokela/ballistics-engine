@@ -1201,7 +1201,8 @@ enum Commands {
         #[arg(long)]
         enable_magnus: bool,
 
-        /// Enable Coriolis effect (requires latitude)
+        /// Enable the Coriolis effect. Requires --latitude (refused without one: the latitude
+        /// has no default); --shot-direction defaults to 0, a shot due north
         #[arg(long)]
         enable_coriolis: bool,
 
@@ -8615,6 +8616,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         || wind_vertical != 0.0,
                     wind_segments: !wind_segment.is_empty(),
                 },
+            )?;
+            // Coriolis needs a latitude, which has no default: refused before anything is
+            // read or sent, in the browser terminal's words.
+            ballistics_engine::terminal_commands::check_trajectory_coriolis(
+                enable_coriolis,
+                latitude,
             )?;
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =

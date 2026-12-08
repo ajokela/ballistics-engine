@@ -3122,6 +3122,30 @@ Impact Velocity: 2510 fps\n";
         }
     }
 
+    /// `--enable-coriolis` without `--latitude` flew no Coriolis and said nothing; it is
+    /// refused in the CLI's words, and a latitude still flies.
+    #[wasm_bindgen_test]
+    fn enable_coriolis_needs_a_latitude() {
+        let wasm = WasmBallistics::new();
+        let shot = "trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --auto-zero 100 \
+                    --max-range 1000 --ignore-ground-impact";
+        for extra in ["--enable-coriolis", "--enable-coriolis --shot-direction 90"] {
+            let refused = wasm
+                .run_command(&format!("{shot} {extra}"))
+                .expect_err(extra)
+                .as_string()
+                .unwrap();
+            assert_eq!(
+                refused,
+                crate::terminal_commands::CORIOLIS_NEEDS_LATITUDE,
+                "{extra}"
+            );
+        }
+        assert!(wasm
+            .run_command(&format!("{shot} --enable-coriolis --latitude 40"))
+            .is_ok());
+    }
+
     #[wasm_bindgen_test]
     fn test_auto_zero_ignores_shot_coriolis() {
         // Fix-half of MBA-1384: the zero is torn on a known range without Coriolis

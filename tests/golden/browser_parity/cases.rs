@@ -470,6 +470,11 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         browser_message: None,
     },
     RefusalCase {
+        command: "trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --enable-coriolis --shot-direction 90",
+        message: "--enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the shot is taken as due north)",
+        browser_message: None,
+    },
+    RefusalCase {
         command: "compare --load \"175 SMK:g7:0.243:175:2650\" --zero-distance 100",
         message: "compare needs at least 2 loads (via --load and/or --profile)",
         browser_message: Some("compare needs at least 2 loads (via --load)"),

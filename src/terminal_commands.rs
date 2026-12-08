@@ -957,6 +957,27 @@ pub fn check_trajectory_wind_shear(flags: TrajectoryWindShearFlags<'_>) -> Resul
     Ok(())
 }
 
+/// `trajectory --enable-coriolis` without `--latitude`, refused in the flags' words. Shared by
+/// the CLI and the browser terminal ([`check_trajectory_coriolis`]).
+pub const CORIOLIS_NEEDS_LATITUDE: &str =
+    "--enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, \
+     which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the \
+     shot is taken as due north)";
+
+/// Whether `trajectory`'s Coriolis flags can be flown: `--enable-coriolis` needs `--latitude`.
+/// Up to 0.52.0 the flag alone flew no Coriolis at all and said nothing (the solver applies
+/// Coriolis only with a latitude), though its help said it required one. Shared by the CLI and
+/// the browser terminal, so they refuse alike, before anything is solved or sent.
+pub fn check_trajectory_coriolis(
+    enable_coriolis: bool,
+    latitude_deg: Option<f64>,
+) -> Result<(), String> {
+    if enable_coriolis && latitude_deg.is_none() {
+        return Err(CORIOLIS_NEEDS_LATITUDE.to_string());
+    }
+    Ok(())
+}
+
 /// What the browser terminal says for a CLI subcommand it does not run: a
 /// [`CommandAvailability::CliOnly`] command, or a browser command this build of the terminal
 /// was built without (its `wasm-*` feature off). Ends in a newline.

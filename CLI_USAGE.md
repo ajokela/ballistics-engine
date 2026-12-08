@@ -5439,6 +5439,17 @@ between. The horizontal (left/right) Coriolis drift is essentially direction-ind
 in the northern hemisphere (always to the right). Prior to 0.21.0 `--shot-direction` was
 ignored by the local solver, so east and west gave identical output.
 
+**`--enable-coriolis` needs `--latitude`** (0.53.0). The deflection follows from the latitude,
+which has no default, so `trajectory --enable-coriolis` without one is refused, in the CLI and the
+browser terminal alike:
+
+```
+Error: --enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the shot is taken as due north)
+```
+
+Before 0.53.0 it flew no Coriolis at all and said nothing (0.00 in of drift at 1000 yd where
+`--latitude 40` gives 2.52 in). `--shot-direction` keeps its default of 0, due north.
+
 **The zero leaves Coriolis out.** `--auto-zero` solves the rifle's zero without the shot's
 Coriolis, so `--enable-coriolis`, `--latitude` and `--shot-direction` move the trajectory and
 not the zero angle: a rifle is zeroed once and carried to every shot. Every surface follows

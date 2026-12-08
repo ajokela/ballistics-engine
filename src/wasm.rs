@@ -2785,6 +2785,9 @@ impl WasmBallistics {
             },
         )
         .map_err(|error| JsValue::from_str(&error))?;
+        // Coriolis needs a latitude, which has no default: refused in the CLI's words.
+        crate::terminal_commands::check_trajectory_coriolis(enable_coriolis, latitude)
+            .map_err(|error| JsValue::from_str(&error))?;
 
         // MBA-1433: --csv-summary changes the shape of a CSV document and has no meaning for
         // the other two formats. Refuse it rather than accept-and-ignore, which is how the
@@ -10348,7 +10351,8 @@ Trajectory Command:
 
   Advanced Physics:
     --enable-magnus              Enable Magnus effect
-    --enable-coriolis            Enable Coriolis effect
+    --enable-coriolis            Enable Coriolis effect (needs --latitude;
+                                 --shot-direction defaults to 0, north)
     --enable-spin-drift          Enable empirical Litz spin drift
     --enable-wind-shear          Enable altitude-dependent wind
     --wind-shear-model <MODEL>   Shear model with --enable-wind-shear: power_law,
