@@ -66,6 +66,13 @@ pub const PARITY_CASES: &[ParityCase] = &[
         stderr_first: false,
     },
     ParityCase {
+        name: "monte_carlo_wez_auto_zero_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 40 --wez --target-size 18x30 --wez-start 200 --wez-end 400 --wez-step 100 --auto-zero 300",
+        stdout: include_str!("monte_carlo_wez_auto_zero_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
         name: "come_ups_table",
         command: "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --start 100 --end 300 --step 100",
         stdout: include_str!("../come_ups_table.txt"),
@@ -467,6 +474,16 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
         command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --adjustment-unit clicks --elevation-click-value 0.25",
         message: "click value '0.25' needs a unit suffix: mil, moa, smoa, or iphy (e.g. 0.1mil, 0.25moa)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --adjustment-unit mil --windage-click-value 0.25",
+        message: "click value '0.25' needs a unit suffix: mil, moa, smoa, or iphy (e.g. 0.1mil, 0.25moa)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --enable-coriolis --shot-direction 90",
+        message: "--enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the shot is taken as due north)",
         browser_message: None,
     },
     RefusalCase {

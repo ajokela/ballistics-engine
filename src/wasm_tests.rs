@@ -3133,6 +3133,99 @@ Impact Velocity: 2510 fps\n";
         }
     }
 
+    /// `--enable-coriolis` without `--latitude` flew no Coriolis and said nothing; it is
+    /// refused in the CLI's words, and a latitude still flies.
+    #[wasm_bindgen_test]
+    fn enable_coriolis_needs_a_latitude() {
+        let wasm = WasmBallistics::new();
+        let shot = "trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --auto-zero 100 \
+                    --max-range 1000 --ignore-ground-impact";
+        for extra in ["--enable-coriolis", "--enable-coriolis --shot-direction 90"] {
+            let refused = wasm
+                .run_command(&format!("{shot} {extra}"))
+                .expect_err(extra)
+                .as_string()
+                .unwrap();
+            assert_eq!(
+                refused,
+                crate::terminal_commands::CORIOLIS_NEEDS_LATITUDE,
+                "{extra}"
+            );
+        }
+        assert!(wasm
+            .run_command(&format!("{shot} --enable-coriolis --latitude 40"))
+            .is_ok());
+    }
+
+    /// A malformed click graduation is refused whatever the adjustment unit, in the CLI's
+    /// words: 0.52.0 ignored one beside another unit.
+    #[wasm_bindgen_test]
+    fn a_malformed_click_value_is_refused_beside_any_unit() {
+        let wasm = WasmBallistics::new();
+        let load = "-v 2700 -b 0.462 -m 168 -d 0.308";
+        let refusal = "click value 'bogus' needs a unit suffix: mil, moa, smoa, or iphy \
+                       (e.g. 0.1mil, 0.25moa)";
+        for command in [
+            format!("trajectory {load} --max-range 300"),
+            format!("come-ups {load} --zero-distance 100 --end 300"),
+            format!("range-table {load} --zero-distance 100 --end 300 --step 100"),
+            "compare --load A:g1:0.462:168:2700:0.308 --load B:g1:0.5:175:2650:0.308 \
+             --zero-distance 100 --end 300"
+                .to_string(),
+        ] {
+            for flag in ["--elevation-click-value", "--windage-click-value"] {
+                let line = format!("{command} --adjustment-unit mil {flag} bogus");
+                let refused = wasm.run_command(&line).expect_err(&line);
+                assert_eq!(refused.as_string().unwrap(), refusal, "{line}");
+            }
+        }
+        let lead = format!(
+            "lead {load} --target-speed 5 --range 300 --adjustment-unit moa \
+             --windage-click-value bogus"
+        );
+        let refused = wasm.run_command(&lead).expect_err(&lead);
+        assert_eq!(refused.as_string().unwrap(), refusal);
+        // A well-formed one beside another unit changes nothing.
+        let table = format!("range-table {load} --zero-distance 100 --end 300 --step 100");
+        assert_eq!(
+            wasm.run_command(&table).unwrap(),
+            wasm.run_command(&format!("{table} --elevation-click-value 0.1mil"))
+                .unwrap()
+        );
+    }
+
+    /// `monte-carlo --auto-zero` zeroes the rifle before the shots fly, as the CLI does: a WEZ
+    /// sweep at 600 yd from the level bore and from a 600 yd zero are different answers, the
+    /// zeroed one byte for byte the native one, and a range that is no range is refused.
+    #[wasm_bindgen_test]
+    fn monte_carlo_auto_zero_zeroes_the_rifle() {
+        let wasm = WasmBallistics::new();
+        let sweep = "monte-carlo -v 2700 -b 0.462 -m 168 -d 0.308 --wez --target-size 18x30 \
+                     -n 100 --wez-start 600 --wez-end 600 -o statistics";
+        let level = wasm.run_command(sweep).unwrap();
+        let zeroed = wasm
+            .run_command(&format!("{sweep} --auto-zero 600"))
+            .unwrap();
+        assert_ne!(level, zeroed);
+        // --auto-zero overrides --angle.
+        assert_eq!(
+            zeroed,
+            wasm.run_command(&format!("{sweep} --auto-zero 600 --angle 3"))
+                .unwrap()
+        );
+        for bad in ["0", "-100", "inf"] {
+            let line = format!("{sweep} --auto-zero {bad}");
+            assert_eq!(
+                wasm.run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap(),
+                "--auto-zero must be a positive, finite range",
+                "{line}"
+            );
+        }
+    }
+
     #[wasm_bindgen_test]
     fn test_auto_zero_ignores_shot_coriolis() {
         // Fix-half of MBA-1384: the zero is torn on a known range without Coriolis
@@ -5537,11 +5630,12 @@ Impact Velocity: 2510 fps\n";
     }
 
     /// `monte-carlo --wez`: the native bytes at a typed sight height (imperial table, metric
-    /// full) and a typed `--drag-model g7`, each moving the sweep from its default.
+    /// full), a typed `--drag-model g7` and an `--auto-zero`, each moving the sweep from its
+    /// default.
     #[wasm_bindgen_test]
     fn monte_carlo_wez_prints_the_native_bytes() {
         let (table, _, _) = check_parity_cases("monte-carlo");
-        assert!(table >= 3, "{table}");
+        assert!(table >= 4, "{table}");
     }
 
     /// This terminal has no `--cant`, so outside `--wez` a typed sight height cannot move the

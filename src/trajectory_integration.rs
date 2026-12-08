@@ -10,7 +10,7 @@ use crate::gravity::Gravity;
 use nalgebra::{Vector3, Vector6};
 use std::collections::HashMap;
 
-use crate::atmosphere::{AtmosphereError, KernelAtmosphere};
+use crate::atmosphere::{AloftRefusal, AtmosphereError, FlightAboveAtmosphere, KernelAtmosphere};
 use crate::derivatives::compute_derivatives_with_gravity;
 use crate::wind::{WindSegment, WindSegmentError};
 use crate::wind_shear::{KernelShear, WindLayer, WindShearError};
@@ -24,9 +24,14 @@ pub enum KernelInputError {
     /// A malformed wind segment (MBA-1338).
     #[error(transparent)]
     Wind(#[from] WindSegmentError),
-    /// A downrange atmosphere zone that [`crate::AtmoSock::validate`] refuses.
+    /// A downrange atmosphere zone that [`crate::AtmoSock::validate`] refuses, or air that cannot
+    /// exist aloft, which the flight found.
     #[error(transparent)]
     Atmosphere(#[from] AtmosphereError),
+    /// A flight that left the atmosphere this engine models: its muzzle velocity or wind is
+    /// wrong (0.53.0; up to 0.52.0 refused as [`Self::Atmosphere`] on the temperature).
+    #[error(transparent)]
+    FlightAboveAtmosphere(#[from] FlightAboveAtmosphere),
     /// Wind shear that cannot be flown: an unknown model name, `ekman_spiral` without a usable
     /// latitude, `custom_layers` without valid layers or beside a nonzero wind segment, or
     /// layers with another model (0.52.0).
@@ -687,7 +692,8 @@ pub fn try_integrate_trajectory(
         0.0,
     );
     match flight.refusal {
-        Some(refusal) => Err(KernelInputError::Atmosphere(refusal)),
+        Some(AloftRefusal::Air(refusal)) => Err(KernelInputError::Atmosphere(refusal)),
+        Some(AloftRefusal::Flight(flight)) => Err(KernelInputError::FlightAboveAtmosphere(flight)),
         None => Ok(flight.trajectory),
     }
 }
@@ -787,8 +793,9 @@ pub(crate) struct Flight {
     pub(crate) trajectory: Vec<(f64, Vector6<f64>)>,
     /// Whether a step failed to a non-finite state, ending the flight before it, for any cause.
     pub(crate) failed_step: bool,
-    /// When that step failed because it reached air that cannot exist aloft, its refusal.
-    pub(crate) refusal: Option<AtmosphereError>,
+    /// When that step failed because it reached air that cannot exist aloft, or left the
+    /// modelled atmosphere, its refusal.
+    pub(crate) refusal: Option<AloftRefusal>,
 }
 
 /// The flight behind [`integrate_trajectory_from_muzzle_height`], with how it ended when a step
@@ -857,6 +864,14 @@ pub(crate) fn integrate_trajectory_flight(
     // The refusal of a step from `state` over `dt` that failed: air below absolute zero within
     // its reach, at the altitude the derivative kernel measures (the station plus the state's
     // world-vertical height).
+    // The flight's speeds, which a flight out of the atmosphere is refused on: the launch speed
+    // and the fastest wind any segment or layer blows.
+    let wind_speed_mps = params
+        .wind_segments
+        .iter()
+        .map(|segment| segment.speed_kmh.abs() / 3.6 + segment.vertical_mps.abs())
+        .chain(params.wind_layers.iter().map(|layer| layer.speed_mps.abs()))
+        .fold(0.0_f64, f64::max);
     let aloft_refusal = |state: &Vector6<f64>, dt: f64| {
         let speed = Vector3::new(state[3], state[4], state[5]).norm();
         crate::atmosphere::air_aloft_refusal(
@@ -870,6 +885,8 @@ pub(crate) fn integrate_trajectory_flight(
                 inputs.shooting_angle,
             ),
             2.0 * dt * (speed + 10.0),
+            muzzle_velocity_mps,
+            wind_speed_mps,
         )
     };
     let mut refusal = None;

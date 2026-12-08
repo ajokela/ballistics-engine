@@ -603,8 +603,10 @@ pub struct RangeTableRequest {
     pub sight_offset_lateral_m: f64,
 }
 
-/// `range-table`: solve the zero, a flight with the wind (for drift) and one without (for
-/// drop), and print each row's drop, wind, velocity, energy and time of flight in `format`.
+/// `range-table`: solve the zero, fly the wind, and print each row's drop, wind, velocity,
+/// energy and time of flight in `format`, every column from that one flight. Up to 0.52.0 the
+/// drop, velocity, energy and time came from a second, windless flight, so a head- or tailwind
+/// moved nothing but the header (0.53.0).
 ///
 /// The air is refused up front, before any solve. A flight that reaches none of the rows is an
 /// error; one that reaches some of them prints those and adds a truncation warning.
@@ -693,7 +695,8 @@ pub fn range_table(
     )
     .map_err(|e| station.flight_error(e, units))?;
 
-    // Run trajectory WITH wind (for wind drift values)
+    // The flight every column reads: the wind's drift, and the drop, velocity, energy and time
+    // its head or tail component moves.
     // range-table does not yet consume saved-profile bc_segments/drag_curve (MBA-1323
     // Phase 2 follow-up) — see CLI_USAGE.md's a7p import section.
     let wind_flight = run_sampled_flight_with_station_presence(
@@ -726,37 +729,6 @@ pub fn range_table(
     )
     .map_err(|e| station.flight_error(e, units))?;
 
-    // Run trajectory WITHOUT wind (for pure drop)
-    let no_wind_flight = run_sampled_flight_with_station_presence(
-        velocity_m,
-        bc,
-        mass_kg,
-        diameter_m,
-        drag_model,
-        sight_height_m,
-        temperature_c,
-        pressure_hpa,
-        humidity,
-        altitude_m,
-        0.0,
-        0.0,
-        // MBA-1476: at least one whole grid cell past the last row asked for — see
-        // card_sample_max_range_m for why that headroom decides reachability.
-        card_sample_max_range_m(end_m),
-        // MBA-1476: the engine's own card grid, never the requested row spacing.
-        CARD_SAMPLE_INTERVAL_M,
-        zero_angle,
-        None,
-        None,
-        None,
-        zero_poi_vertical_m,
-        zero_poi_horizontal_m,
-        sight_offset_lateral_m,
-        Some(zero_distance_m),
-        station_presence,
-    )
-    .map_err(|e| station.flight_error(e, units))?;
-
     // Build output rows. MBA-1410: Drop is the elevation axis, Wind the (possibly
     // different) windage axis.
     let elev_label = adjustment_unit_label(adjustment_unit);
@@ -767,18 +739,14 @@ pub fn range_table(
         UnitSystem::Metric => ("m", "m/s", "J", "mm", "m/s"),
     };
 
-    // Both flights feed every row, so the card can only run as far as the shorter of them.
-    let reach_m = wind_flight.reach_m.min(no_wind_flight.reach_m);
+    let reach_m = wind_flight.reach_m;
 
     let mut rows: Vec<CardRow> = Vec::new();
     let mut truncation: Option<CardTruncation> = None;
     let mut current_range = start;
 
     while current_range <= end + 0.1 {
-        let (Some(nw), Some(w)) = (
-            card_row_sample(&no_wind_flight.samples, current_range, units),
-            card_row_sample(&wind_flight.samples, current_range, units),
-        ) else {
+        let Some(w) = card_row_sample(&wind_flight.samples, current_range, units) else {
             // MBA-1476 follow-up: the rows the flight DOES reach are still the shooter's
             // card. Stop here, print them, and say what was left out.
             let Some(last) = rows.last() else {
@@ -791,11 +759,11 @@ pub fn range_table(
         let range_display = current_range;
 
         let drop_linear = match units {
-            UnitSystem::Imperial => nw.drop_m / 0.0254,
-            UnitSystem::Metric => nw.drop_m * 1000.0,
+            UnitSystem::Imperial => w.drop_m / 0.0254,
+            UnitSystem::Metric => w.drop_m * 1000.0,
         };
 
-        let drop_yd = UnitConverter::distance_from_metric(nw.drop_m, units);
+        let drop_yd = UnitConverter::distance_from_metric(w.drop_m, units);
         let drop_adj = adjustment_display(
             drop_yd,
             range_display,
@@ -829,9 +797,9 @@ pub fn range_table(
             come_up: None,
             wind_linear: Some(wind_linear),
             wind_adj: Some(wind_adj),
-            velocity: Some(UnitConverter::velocity_from_metric(nw.velocity_mps, units)),
-            energy: Some(UnitConverter::energy_from_metric(nw.energy_j, units)),
-            time: Some(nw.time_s),
+            velocity: Some(UnitConverter::velocity_from_metric(w.velocity_mps, units)),
+            energy: Some(UnitConverter::energy_from_metric(w.energy_j, units)),
+            time: Some(w.time_s),
             lead_adj: None,
             wind_columns: Vec::new(),
         });
@@ -914,8 +882,10 @@ pub fn range_table(
             writeln!(out)?;
             writeln!(
                 out,
-                "Range Table (zero: {:.0} {}, {:.0} {} crosswind)",
-                zero_distance, dist_unit, wind_speed, wind_unit_label
+                "Range Table (zero: {:.0} {}, {})",
+                zero_distance,
+                dist_unit,
+                range_table_wind_words(wind_speed, wind_direction, wind_unit_label)
             )?;
             writeln!(
                 out,
@@ -958,6 +928,18 @@ pub fn range_table(
             .map(|truncation| card_truncated_warning(truncation, units))
             .collect(),
     })
+}
+
+/// The Range Table header's wind: `10 mph crosswind` for a wind from 90 or 270 degrees, as it
+/// always read, else `10 mph from 45°`, the direction it blows from (0 = head). Up to 0.52.0
+/// every wind read `crosswind`, a headwind included.
+fn range_table_wind_words(speed: f64, direction_deg: f64, unit: &str) -> String {
+    let from = direction_deg.rem_euclid(360.0);
+    if from == 90.0 || from == 270.0 {
+        format!("{speed:.0} {unit} crosswind")
+    } else {
+        format!("{speed:.0} {unit} from {from:.0}\u{b0}")
+    }
 }
 
 /// The Range Table's column widths, inside the borders: the range and time columns 7, the six
@@ -1165,7 +1147,8 @@ pub struct CompareRequest {
 
 /// `compare`: zero every load independently at the shared zero distance, fly each through the
 /// same wind, and print them side by side, with per-row deltas against the first load in JSON.
-/// Rows mirror `range-table` (pure drop from a no-wind pass, drift from the wind pass).
+/// Rows mirror `range-table`: every column from the one flight through the wind (up to 0.52.0
+/// the drop, velocity, energy and time came from a windless second pass).
 ///
 /// A `--load` spec flies `shared_air`; a load from a saved profile flies its own
 /// ([`CompareLoad::air`]). Every load's air is refused up front. When the loads fly different
@@ -1331,49 +1314,14 @@ pub fn compare(
         )
         .map_err(|e| air.flight_error(e, units))
         .map_err(|e| format!("load '{}': {e}", load.name))?;
-        let no_wind_flight = run_sampled_flight_with_station_presence(
-            velocity_m,
-            load.bc,
-            mass_kg,
-            diameter_m,
-            load.drag_model,
-            sight_height_m,
-            temperature_c,
-            pressure_hpa,
-            humidity,
-            altitude_m,
-            0.0,
-            0.0,
-            // MBA-1476: at least one whole grid cell past the last row asked for — see
-            // card_sample_max_range_m for why that headroom decides reachability.
-            card_sample_max_range_m(end_m),
-            // MBA-1476: the engine's own card grid, never the requested row spacing.
-            CARD_SAMPLE_INTERVAL_M,
-            zero_angle,
-            load.bc_segments_data.clone(),
-            load.custom_drag_table.clone(),
-            None,
-            zero_poi_vertical_m,
-            zero_poi_horizontal_m,
-            sight_offset_lateral_m,
-            Some(zero_distance_m),
-            station_presence,
-        )
-        .map_err(|e| air.flight_error(e, units))
-        .map_err(|e| format!("load '{}': {e}", load.name))?;
-
-        // Both flights feed every row, so this load can only run as far as the shorter.
-        let reach_m = wind_flight.reach_m.min(no_wind_flight.reach_m);
+        let reach_m = wind_flight.reach_m;
 
         let mut rows: Vec<CardRow> = Vec::new();
         for &range_display in &ranges {
             // MBA-1476: interpolated exactly at the requested range, never the nearest
             // sample. A range this load's flight does not span ends ITS column here; the
             // shared range axis is trimmed to the shortest column once every load is solved.
-            let (Some(nw), Some(w)) = (
-                card_row_sample(&no_wind_flight.samples, range_display, units),
-                card_row_sample(&wind_flight.samples, range_display, units),
-            ) else {
+            let Some(w) = card_row_sample(&wind_flight.samples, range_display, units) else {
                 if rows.is_empty() {
                     return Err(format!(
                         "load '{}': {}",
@@ -1385,10 +1333,10 @@ pub fn compare(
                 break;
             };
             let drop_linear = match units {
-                UnitSystem::Imperial => nw.drop_m / 0.0254,
-                UnitSystem::Metric => nw.drop_m * 1000.0,
+                UnitSystem::Imperial => w.drop_m / 0.0254,
+                UnitSystem::Metric => w.drop_m * 1000.0,
             };
-            let drop_yd = UnitConverter::distance_from_metric(nw.drop_m, units);
+            let drop_yd = UnitConverter::distance_from_metric(w.drop_m, units);
             // MBA-1360: compare has no --zero-set (multiple loads, no single profile to
             // look a set up in — the MBA-1358 flag-only precedent), so its bias is 0.0.
             let drop_adj = adjustment_display(
@@ -1421,9 +1369,9 @@ pub fn compare(
                 come_up: None,
                 wind_linear: Some(wind_linear),
                 wind_adj: Some(wind_adj),
-                velocity: Some(UnitConverter::velocity_from_metric(nw.velocity_mps, units)),
-                energy: Some(UnitConverter::energy_from_metric(nw.energy_j, units)),
-                time: Some(nw.time_s),
+                velocity: Some(UnitConverter::velocity_from_metric(w.velocity_mps, units)),
+                energy: Some(UnitConverter::energy_from_metric(w.energy_j, units)),
+                time: Some(w.time_s),
                 lead_adj: None,
                 wind_columns: Vec::new(),
             });

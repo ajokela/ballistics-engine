@@ -335,14 +335,15 @@ pub(crate) fn fast_integrate_with_gravity(
 /// why the flight failed: a step that fails to a non-finite state ends the flight there, as a
 /// failed solution (`success = false`) holding the states before it, never a NaN state; when the
 /// air within that step's reach falls to absolute zero
-/// ([`crate::atmosphere::air_aloft_refusal`]), the refusal says so. The lean Monte Carlo
-/// reports it; the public entry points report the failed solution.
+/// ([`crate::atmosphere::air_aloft_refusal`]), the refusal says so: the air's, or, past the
+/// modelled atmosphere, the flight's. The lean Monte Carlo reports it; the public entry points
+/// report the failed solution.
 pub(crate) fn fast_integrate_flight(
     inputs: &BallisticInputs,
     wind_sock: &WindSock,
     params: FastIntegrationParams,
     gravity: Gravity,
-) -> (FastSolution, Option<crate::atmosphere::AtmosphereError>) {
+) -> (FastSolution, Option<crate::atmosphere::AloftRefusal>) {
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
     // station is valid by construction (KernelAtmosphere). Shear that cannot be flown is never
     // flown as other shear or as none.
@@ -613,6 +614,13 @@ pub(crate) fn fast_integrate_flight(
         if !new_state.iter().all(|value| value.is_finite()) {
             failed = true;
             let speed = (state[3] * state[3] + state[4] * state[4] + state[5] * state[5]).sqrt();
+            // The flight's speeds, which a flight out of the atmosphere is refused on: the
+            // launch speed and the fastest wind any segment or layer blows.
+            let wind_speed_mps = inputs
+                .wind_layers
+                .iter()
+                .map(|layer| layer.speed_mps.abs())
+                .fold(wind_sock.max_speed_mps(), f64::max);
             refusal = crate::atmosphere::air_aloft_refusal(
                 atmosphere,
                 atmo_sock,
@@ -624,6 +632,8 @@ pub(crate) fn fast_integrate_flight(
                     inputs.shooting_angle,
                 ),
                 2.0 * dt * (speed + 10.0),
+                inputs.muzzle_velocity,
+                wind_speed_mps,
             );
             break;
         }

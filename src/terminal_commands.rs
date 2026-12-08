@@ -45,8 +45,8 @@ pub use stability::{stability, StabilityRequest};
 use crate::adjustment::{parse_click_value, AdjustmentUnit, ClickValue};
 use crate::atmosphere::{
     check_altitude_flag, check_pressure_flag, check_temperature_flag, AirField, AirUnits,
-    AtmosphereError, PressureReferenceMode, StationAtmospherePresence, StationOrigin,
-    DEFAULT_HUMIDITY_PERCENT,
+    AtmosphereError, FlightAboveAtmosphere, PressureReferenceMode, StationAtmospherePresence,
+    StationOrigin, DEFAULT_HUMIDITY_PERCENT,
 };
 use crate::cli_api::{AtmosphericConditions, BallisticsError, UnitSystem};
 use crate::constants::GRAINS_TO_KG;
@@ -272,6 +272,18 @@ pub fn resolve_tracking_cf(
     Ok(value)
 }
 
+/// Refuse a malformed turret click graduation the run was given (`--elevation-click-value`,
+/// `--windage-click-value`), whatever the adjustment unit, in the parser's words, as the clicks
+/// path refuses it and as the card service refuses one. A well-formed one beside another unit
+/// is read only by `--adjustment-unit clicks` and changes nothing. Up to 0.52.0 a malformed one
+/// beside another unit was silently ignored. Shared by the CLI and the browser terminal.
+pub fn check_click_value_flags(values: &[Option<&str>]) -> Result<(), String> {
+    for raw in values.iter().flatten() {
+        parse_click_value(raw)?;
+    }
+    Ok(())
+}
+
 /// Resolves the per-axis turret click graduations for `--adjustment-unit clicks` (MBA-1355).
 ///
 /// Precedence per axis: an explicit CLI flag beats the saved profile's field. Windage
@@ -451,13 +463,21 @@ pub fn apply_pressure_mode(
 
 /// A failed command's error as a terminal states it: a refusal of air that cannot exist aloft
 /// names the temperature by `temperature_label`, in the run's `units`
-/// ([`BallisticsError::in_terminal_words`]); any other error, and one already stated so,
-/// unchanged.
+/// ([`BallisticsError::in_terminal_words`]); a flight that left the modelled atmosphere names
+/// its speeds in the run's units ([`FlightAboveAtmosphere::message_in`]); any other error, and
+/// one already stated so, unchanged.
 pub fn in_terminal_words(
     error: Box<dyn Error>,
     units: UnitSystem,
     temperature_label: &str,
 ) -> Box<dyn Error> {
+    if let Some(flight) = FlightAboveAtmosphere::in_error(&*error) {
+        // Stated once in the run's units; a message that already says more (a load's name, a
+        // flag) keeps its own words around it.
+        let words = flight.message_in(matches!(units, UnitSystem::Imperial));
+        let message = error.to_string().replace(&flight.to_string(), &words);
+        return message.into();
+    }
     // An inner solve may already have applied its own station (notably the zero day).
     if let Some(named) = error.downcast_ref::<BallisticsError>() {
         if named
@@ -795,7 +815,43 @@ pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 /// unperturbed one, so the sight height cancels unless `--cant` turns the bore about the line of
 /// sight or a `--wez` sweep centers its target box on that line. Disclosed, not refused: the flag
 /// is a real input whenever either is in play.
-pub const MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE: &str = "note: --sight-height changes nothing on a level shot outside --wez: monte-carlo solves no zero, so it moves only a canted shot or the --wez target box";
+pub const MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE: &str = "note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box";
+
+/// `monte-carlo --auto-zero`: the bore angle, degrees, that zeroes the command's rifle at
+/// `zero_range_m`, the angle every shot then disperses about, as `trajectory --auto-zero`
+/// zeroes: `inputs` is the command's unperturbed shot (its bore height above the ground, its
+/// sight height, its load and its air, the 15 °C / 1013.25 hPa sea-level air every Monte Carlo
+/// shot flies), zeroed level (no cant) through `wind`, the line of sight
+/// `inputs.sight_height` above the bore. Shared by the CLI and the browser terminal.
+///
+/// Up to 0.52.0 the command had no zero: its default `--angle 0` holds the bore level from
+/// 1.5 m above the ground, so every shot at a target past about 400 m fell short.
+pub fn monte_carlo_zero_angle_deg(
+    inputs: &crate::BallisticInputs,
+    wind: &crate::WindConditions,
+    zero_range_m: f64,
+) -> Result<f64, BallisticsError> {
+    let zero_inputs = crate::BallisticInputs {
+        muzzle_angle: 0.0,
+        cant_angle: 0.0,
+        ..inputs.clone()
+    };
+    let atmosphere = AtmosphericConditions {
+        temperature: zero_inputs.temperature,
+        pressure: zero_inputs.pressure,
+        humidity: zero_inputs.humidity_percent,
+        altitude: zero_inputs.altitude,
+    };
+    let line_of_sight_m = zero_inputs.muzzle_height + zero_inputs.sight_height;
+    crate::calculate_zero_angle_with_resolved_conditions(
+        zero_inputs,
+        zero_range_m,
+        line_of_sight_m,
+        wind.clone(),
+        atmosphere,
+    )
+    .map(f64::to_degrees)
+}
 
 /// Why `lead` refuses `--sight-height` on both terminals. Lead flies the bore level and solves
 /// no zero, and its answer is a time of flight and the lateral lead it gives, so no sight height
@@ -945,6 +1001,27 @@ pub fn check_trajectory_wind_shear(flags: TrajectoryWindShearFlags<'_>) -> Resul
                 .map_err(|error| format!("--latitude: {error}"))?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// `trajectory --enable-coriolis` without `--latitude`, refused in the flags' words. Shared by
+/// the CLI and the browser terminal ([`check_trajectory_coriolis`]).
+pub const CORIOLIS_NEEDS_LATITUDE: &str =
+    "--enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, \
+     which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the \
+     shot is taken as due north)";
+
+/// Whether `trajectory`'s Coriolis flags can be flown: `--enable-coriolis` needs `--latitude`.
+/// Up to 0.52.0 the flag alone flew no Coriolis at all and said nothing (the solver applies
+/// Coriolis only with a latitude), though its help said it required one. Shared by the CLI and
+/// the browser terminal, so they refuse alike, before anything is solved or sent.
+pub fn check_trajectory_coriolis(
+    enable_coriolis: bool,
+    latitude_deg: Option<f64>,
+) -> Result<(), String> {
+    if enable_coriolis && latitude_deg.is_none() {
+        return Err(CORIOLIS_NEEDS_LATITUDE.to_string());
     }
     Ok(())
 }

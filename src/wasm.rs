@@ -938,13 +938,20 @@ fn refuse_resolved_terminal_air(
     }
 }
 
-/// Carry the same station labels into failures discovered by a flight or a search.
+/// Carry the same station labels into failures discovered by a flight or a search; a flight
+/// that left the modelled atmosphere names its speeds in the run's units.
 fn terminal_flight_error(
     error: &(dyn std::error::Error + 'static),
     units: UnitSystem,
     labels: [&str; 4],
     origin: Option<StationOrigin>,
 ) -> String {
+    if let Some(flight) = crate::atmosphere::FlightAboveAtmosphere::in_error(error) {
+        return error.to_string().replace(
+            &flight.to_string(),
+            &flight.message_in(units == UnitSystem::Imperial),
+        );
+    }
     match crate::atmosphere::AtmosphereError::in_error(error) {
         Some(air) => air
             .temperature_refusal_from(
@@ -2834,6 +2841,9 @@ impl WasmBallistics {
             },
         )
         .map_err(|error| JsValue::from_str(&error))?;
+        // Coriolis needs a latitude, which has no default: refused in the CLI's words.
+        crate::terminal_commands::check_trajectory_coriolis(enable_coriolis, latitude)
+            .map_err(|error| JsValue::from_str(&error))?;
 
         // MBA-1433: --csv-summary changes the shape of a CSV document and has no meaning for
         // the other two formats. Refuse it rather than accept-and-ignore, which is how the
@@ -3696,6 +3706,12 @@ impl WasmBallistics {
         // graduation (--elevation-click-value or nothing else — WASM has no --profile),
         // mirroring native's resolve_click_values/reject_clicks_out_of_scope split
         // (trajectory is one of the two commands where clicks actually resolves).
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let adjustment_unit_lower = adjustment_unit.to_lowercase();
         let ring_unit = match adjustment_unit_lower.as_str() {
             "mil" => RingDisplayUnit::Factor(1.0, "mil"),
@@ -4884,6 +4900,9 @@ impl WasmBallistics {
         // --windage-click-value -- lead's single column is windage-like (a horizontal
         // hold), same axis native resolves it against. WASM has no --profile, so there is
         // no elevation_click/profile fallback here, only the explicit flag.
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[windage_click_value])
+            .map_err(|e| JsValue::from_str(&e))?;
         let adjustment_unit_lower = adjustment_unit.to_lowercase();
         let windage_click: Option<crate::adjustment::ClickValue> = match adjustment_unit_lower
             .as_str()
@@ -5180,6 +5199,8 @@ impl WasmBallistics {
 
         let mut velocity = default_velocity;
         let mut angle = 0.0;
+        // --auto-zero RANGE (yd/m): the native flag; overrides --angle.
+        let mut auto_zero: Option<f64> = None;
         let mut bc = 0.475;
         let mut bc_reference_standard = BcReferenceStandard::Icao;
         let mut mass = default_mass;
@@ -5234,6 +5255,18 @@ impl WasmBallistics {
                     angle = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid angle"))?;
+                    i += 1;
+                }
+                "--auto-zero" => {
+                    let range: f64 = require_value("monte-carlo", args, i)?
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid auto-zero range"))?;
+                    if !(range.is_finite() && range > 0.0) {
+                        return Err(JsValue::from_str(
+                            "--auto-zero must be a positive, finite range",
+                        ));
+                    }
+                    auto_zero = Some(range);
                     i += 1;
                 }
                 "-b" | "--bc" => {
@@ -5400,6 +5433,47 @@ impl WasmBallistics {
         if !sight_height_m.is_finite() {
             return Err(JsValue::from_str("--sight-height must be a finite number"));
         }
+        // --auto-zero: the bore angle both paths below disperse about, zeroed on this
+        // command's own unperturbed shot (its 1.5 m bore, sight height, load and sea-level air,
+        // no wind: this terminal's monte-carlo flies none), as native zeroes it.
+        if let Some(range) = auto_zero {
+            let (velocity_mps, mass_kg, diameter_m, range_m) = match units {
+                UnitSystem::Imperial => (
+                    velocity * 0.3048,
+                    mass * crate::constants::GRAINS_TO_KG,
+                    diameter * 0.0254,
+                    range * 0.9144,
+                ),
+                UnitSystem::Metric => (velocity, mass * 0.001, diameter * 0.001, range),
+            };
+            let unperturbed = InternalBallisticInputs {
+                muzzle_velocity: velocity_mps,
+                bc_value: bc,
+                bc_type: DragModel::from_str(drag_model)
+                    .ok_or_else(|| JsValue::from_str("Invalid drag model"))?,
+                bc_reference_standard,
+                bullet_mass: mass_kg,
+                bullet_diameter: diameter_m,
+                muzzle_height: 1.5,
+                ground_threshold: 0.0,
+                custom_drag_table: self.drag_table.borrow().clone(),
+                cd_scale: cd_scale.unwrap_or(1.0),
+                sight_height: sight_height_m,
+                humidity_percent: humidity,
+                ..Default::default()
+            };
+            angle = crate::terminal_commands::monte_carlo_zero_angle_deg(
+                &unperturbed,
+                &crate::WindConditions::default(),
+                range_m,
+            )
+            .map_err(|e| {
+                JsValue::from_str(&format!(
+                    "--auto-zero {range}: {}",
+                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
+                ))
+            })?;
+        }
         // MBA-1343 Phase C: WEZ sweep mode. Mirrors the native dispatch
         // (Commands::MonteCarlo with `wez: true` in main.rs): convert to metric, run
         // the shared seeded compute (ballistics_engine::wez::compute_wez_with_sight_height), and
@@ -5496,9 +5570,9 @@ impl WasmBallistics {
         }
 
         inputs.sight_height = sight_height_m;
-        // This terminal has no --cant, so outside --wez a typed sight height never moves the
-        // answer: disclosed in the native note's words, never silently taken.
-        let sight_height_note = sight_height.map(|_| {
+        // This terminal has no --cant, so outside --wez and --auto-zero a typed sight height
+        // never moves the answer: disclosed in the native note's words, never silently taken.
+        let sight_height_note = sight_height.filter(|_| auto_zero.is_none()).map(|_| {
             format!(
                 "{}\n\n",
                 crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE
@@ -9619,6 +9693,12 @@ impl WasmBallistics {
         }
         let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
             .map_err(|e| JsValue::from_str(&e))?;
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         // come-ups has no windage column, so the resolved windage graduation is discarded
         // (a typo'd one is still refused, as native resolves it).
         let elevation_click = if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
@@ -9850,6 +9930,12 @@ impl WasmBallistics {
             zero_distance.ok_or_else(|| missing_argument("range-table", "--zero-distance"))?;
         let station = air.station(units)?;
 
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
             .map_err(|e| JsValue::from_str(&e))?;
         let (elevation_click, windage_click) =
@@ -10069,6 +10155,12 @@ impl WasmBallistics {
         let shared_air = air.station(units)?;
         let engine_units = units.engine();
 
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
             .map_err(|e| JsValue::from_str(&e))?;
         let (elevation_click, windage_click) =
@@ -10247,6 +10339,7 @@ impl WasmBallistics {
                 temperature: station.temperature,
                 pressure: station.pressure,
                 altitude: station.altitude,
+                presence: station.presence,
             },
             engine_units,
             format,
@@ -10485,7 +10578,8 @@ Trajectory Command:
 
   Advanced Physics:
     --enable-magnus              Enable Magnus effect
-    --enable-coriolis            Enable Coriolis effect
+    --enable-coriolis            Enable Coriolis effect (needs --latitude;
+                                 --shot-direction defaults to 0, north)
     --enable-spin-drift          Enable empirical Litz spin drift
     --enable-wind-shear          Enable altitude-dependent wind
     --wind-shear-model <MODEL>   Shear model with --enable-wind-shear: power_law,
@@ -10680,16 +10774,20 @@ Monte Carlo Command:
                                  simulation and the WEZ sweep [default: 50]; a
                                  sensor reading up to 5 outside is read as 0 or 100
     --sight-height <H>           Sight height above bore (in/mm) [default: 2/50].
-                                 No zero is solved, so it moves only the --wez
-                                 target box, centered on the line of sight (this
-                                 terminal has no --cant)
+                                 Without --auto-zero no zero is solved, so it
+                                 moves only the --wez target box, centered on the
+                                 line of sight (this terminal has no --cant)
+    --auto-zero <RANGE>          Zero the rifle at this range first (yd/m), as
+                                 trajectory --auto-zero does: every shot and the
+                                 --wez sweep disperse about that bore angle.
+                                 Overrides --angle
 
   WEZ (Weapon Employment Zone) sweep:
     --wez                        WEZ sweep mode: hit probability vs range for a
                                  target size instead of a single summary
     -a, --angle <ANGLE>          Launch (elevation) angle in degrees, held for
                                  every sweep step (from `ballistics zero`,
-                                 typically) [default: 0]
+                                 typically; --auto-zero solves it) [default: 0]
     --target-size <WxH|circle:D> WEZ target size (inches imperial, cm metric),
                                  centered on the point of aim: WIDTHxHEIGHT or
                                  rect:WIDTHxHEIGHT (e.g. 18x30), or
@@ -11194,9 +11292,11 @@ Stability Command:
                                  [required]
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2700 fps /
                                  823 m/s]
-    --temperature <TEMP>         Temperature (F/C) [default: 59 F / 15 C]
-    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: 29.92 inHg /
-                                 1013.25 hPa]
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude, 59 F / 15 C at sea level]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude, 29.92 inHg / 1013.25 hPa at sea
+                                 level]
     --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
                                  setting is reduced against --altitude
     --altitude <ALT>             Altitude (feet/meters) [default: 0]

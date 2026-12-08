@@ -92,19 +92,31 @@ fn every_run_path_flies_the_typed_sight_height() {
 }
 
 /// A level shot outside `--wez` prints the same results whatever the sight height, so a typed
-/// one is disclosed on stderr (stdout, JSON included, stays the results alone).
+/// one is disclosed on stderr (stdout, JSON included, stays the results alone), ahead of the
+/// note every unzeroed run that falls short of `--target-distance` prints (0.53.0).
 #[test]
 fn a_level_shot_outside_wez_discloses_that_the_sight_height_moves_nothing() {
     let level = format!("{LOAD} -n 300 --seed 7 --target-distance 500");
     for output in ["", " -o full"] {
         let line = format!("{level}{output}");
         let omitted = run(&line);
-        assert!(omitted.stderr.is_empty(), "{line}");
+        let shortfall = String::from_utf8(omitted.stderr).unwrap();
+        assert!(
+            shortfall.starts_with("note: ") && shortfall.contains("--auto-zero 500"),
+            "{line}: {shortfall}"
+        );
+        assert!(!shortfall.contains(NOTE), "{line}");
         for typed in ["0", "2", "10"] {
             let out = run(&format!("{line} --sight-height {typed}"));
             assert_eq!(out.stdout, omitted.stdout, "{line} --sight-height {typed}");
-            assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{NOTE}\n"));
+            assert_eq!(
+                String::from_utf8(out.stderr).unwrap(),
+                format!("{NOTE}\n{shortfall}")
+            );
         }
+        // Zeroed, the sight height moves the zero, so neither note is printed.
+        let zeroed = run(&format!("{line} --auto-zero 500 --sight-height 3"));
+        assert!(zeroed.stderr.is_empty(), "{line}");
     }
     // Where it does act, no note.
     for line in [canted(LOAD), adaptive(LOAD), wez(LOAD)] {

@@ -171,7 +171,13 @@ All dimensional input and result fields use SI units, made explicit by their suf
   aloft would fall below absolute zero: from this temperature the standard lapse reaches 0 K at
   1539 m above mean sea level, which this flight reaches (check the temperature and its unit)`.
   0.49.0 failed such a flight as `solve_failed`, a non-finite integration state that pointed
-  first at the bore height.
+  first at the bore height. Only a height inside the modelled atmosphere (up to 84000 m, where
+  the ICAO table ends) blames the temperature: a flight carried past it, by an absurd muzzle
+  velocity or wind, is the flight's fault, a `solve_failed` (exit status 3) with no path that
+  names both speeds: `trajectory failed: at a muzzle velocity of 1.000e9 m/s and a wind of
+  0.0 m/s the flight leaves the modelled atmosphere, which ends 84000 m above mean sea level
+  (check the muzzle velocity, the wind and their units)`. Up to 0.52.0 that flight too was an
+  `invalid_value` at `$.atmosphere.temperature_k`, blaming a 293.15 K station.
 - Wind angles are wind-from directions relative to the shot axis: `0` is a headwind and positive
   `pi / 2` is wind from the shooter's right.
 - `drop_m` is positive below the line of sight.

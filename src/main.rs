@@ -143,8 +143,8 @@ use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirecti
 // converter, the flown station and the card helpers live there with them.
 use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
-    card_truncation_json, check_compare_loads, check_twist_rate, come_ups, compare,
-    default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
+    card_truncation_json, check_click_value_flags, check_compare_loads, check_twist_rate, come_ups,
+    compare, default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
     resolve_click_values, resolve_tracking_cf, resolve_windage_unit, short_flight,
     sight_offset_display_to_metric, stability, trajectory_default_velocity,
     windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
@@ -1052,7 +1052,8 @@ enum Commands {
         #[arg(short = 'a', long, default_value = "0.0")]
         angle: f64,
 
-        /// Ballistic coefficient
+        /// Ballistic coefficient, referenced to --drag-model. Omitted: the CSV profile's or
+        /// saved profile's, else 0.5
         #[arg(short = 'b', long, value_parser = f64_range(0.001, 2.0))]
         bc: Option<f64>,
 
@@ -1320,7 +1321,8 @@ enum Commands {
         #[arg(long)]
         enable_magnus: bool,
 
-        /// Enable Coriolis effect (requires latitude)
+        /// Enable the Coriolis effect. Requires --latitude (refused without one: the latitude
+        /// has no default); --shot-direction defaults to 0, a shot due north
         #[arg(long)]
         enable_coriolis: bool,
 
@@ -1704,9 +1706,17 @@ enum Commands {
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
         velocity: f64,
 
-        /// Launch angle (degrees)
+        /// Launch angle (degrees): the bore held level by default, 1.5 m above the ground, so
+        /// a far --target-distance falls short. --auto-zero overrides it
         #[arg(short = 'a', long, default_value = "0.0")]
         angle: f64,
+
+        /// Zero the rifle at this range first (yards for imperial, meters for metric), as
+        /// trajectory --auto-zero does: every shot (and the --wez sweep) disperses about the
+        /// bore angle that puts the unperturbed shot on the line of sight there, through the
+        /// command's wind. Overrides --angle
+        #[arg(long, value_parser = f64_range(0.001, 100000.0))]
+        auto_zero: Option<f64>,
 
         /// Ballistic coefficient
         #[arg(short = 'b', long, value_parser = f64_range(0.001, 2.0))]
@@ -1939,13 +1949,17 @@ enum Commands {
         #[arg(long)]
         seed: Option<u64>,
 
-        /// Output format: summary (default), full/json, or statistics (not available with
-        /// --adaptive).
+        /// Output format: summary (default, in --units), full/json, or statistics (not
+        /// available with --adaptive). full/json and statistics are SI whatever --units: metres,
+        /// m/s
         #[arg(short = 'o', long, default_value = "summary")]
         output: MonteCarloOutput,
     },
 
     /// Calculate zero angle for a target
+    ///
+    /// Max Ordinate is the path's highest point above the line of sight, as mpbr reports it
+    /// (before 0.53.0, above the bore: a sight height more).
     Zero {
         /// Initial velocity (fps for imperial, m/s for metric)
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
@@ -3492,12 +3506,15 @@ enum Commands {
         velocity: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
-        /// stored temperature, else 59 F / 15 C
+        /// stored temperature, else ICAO standard at --altitude (59 F / 15 C at sea level), as
+        /// trajectory flies it; a typed value always flies as typed
         #[arg(long)]
         temperature: Option<f64>,
 
         /// Pressure (inHg or hPa based on --units). Omitted: the --profile's stored pressure
-        /// (with its stored --pressure-type), else 29.92 inHg / 1013.25 hPa
+        /// (with its stored --pressure-type), else ICAO standard at --altitude (29.92 inHg /
+        /// 1013.25 hPa at sea level), as trajectory flies it; a typed value always flies as
+        /// typed
         #[arg(long)]
         pressure: Option<f64>,
         /// How to interpret `--pressure` (MBA-1416): `absolute` is station pressure at your
@@ -8740,6 +8757,22 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     wind_segments: !wind_segment.is_empty(),
                 },
             )?;
+            // Coriolis needs a latitude, which has no default: refused before anything is
+            // read or sent, in the browser terminal's words.
+            ballistics_engine::terminal_commands::check_trajectory_coriolis(
+                enable_coriolis,
+                latitude,
+            )?;
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =
                 if let (Some(path), Some(row)) = (&profile, &profile_row) {
@@ -10886,6 +10919,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
         Commands::MonteCarlo {
             velocity,
             angle,
+            auto_zero,
             bc,
             drag_model,
             bc_reference,
@@ -10940,7 +10974,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             if !sight_height_m.is_finite() {
                 return Err("--sight-height must be a finite number".into());
             }
-            if sight_height.is_some() && cant == 0.0 && !wez {
+            if sight_height.is_some() && cant == 0.0 && !wez && auto_zero.is_none() {
                 eprintln!("{MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE}");
             }
             // Convert inputs to metric (MBA-716)
@@ -10990,6 +11024,47 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     ballistics_engine::cli_api::BC_REFERENCE_STANDARD_INERT_WARNING
                 );
             }
+
+            // --auto-zero: the bore angle every path below disperses about, zeroed on the
+            // command's own unperturbed shot (its 1.5 m bore, sight height, load, wind and
+            // sea-level air), as trajectory --auto-zero zeroes.
+            let angle = match auto_zero {
+                Some(range) => {
+                    let unperturbed = BallisticInputs {
+                        muzzle_velocity: velocity_metric,
+                        bc_value: bc,
+                        bc_type: drag_model,
+                        bc_reference_standard: bc_reference,
+                        bullet_mass: mass_metric,
+                        bullet_diameter: diameter_metric,
+                        muzzle_height: MONTE_CARLO_BORE_HEIGHT_M,
+                        ground_threshold: 0.0,
+                        custom_drag_table: custom_drag_table.clone(),
+                        cd_scale,
+                        sight_offset_lateral_m,
+                        sight_height: sight_height_m,
+                        humidity_percent: humidity,
+                        ..Default::default()
+                    };
+                    let wind = WindConditions {
+                        speed: wind_speed_metric,
+                        direction: wind_direction_relative_deg.to_radians(),
+                        vertical_speed: wind_vertical_metric,
+                    };
+                    ballistics_engine::terminal_commands::monte_carlo_zero_angle_deg(
+                        &unperturbed,
+                        &wind,
+                        UnitConverter::distance_to_metric(range, cli.units),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "--auto-zero {range}: {}",
+                            e.in_terminal_words(cli.units, "--temperature")
+                        )
+                    })?
+                }
+                None => angle,
+            };
 
             if wez {
                 // MBA-1317: WEZ (Weapon Employment Zone) sweep mode.
@@ -11096,6 +11171,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         seed,
                     },
                     output,
+                    MonteCarloReporting {
+                        units: cli.units,
+                        zeroed: auto_zero.is_some(),
+                    },
                 )?;
             } else {
                 run_monte_carlo(
@@ -11126,6 +11205,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     seed,
                     confidence.unwrap_or(ConfidenceLevel::P95),
                     output,
+                    MonteCarloReporting {
+                        units: cli.units,
+                        zeroed: auto_zero.is_some(),
+                    },
                 )?;
             }
         }
@@ -12727,6 +12810,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             wind_direction,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13113,6 +13206,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             windage_cf,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[windage_click_value.as_deref()]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // A typed sight height would be silently ignored: lead solves no zero, so none can
             // move its answer (a saved profile's own sight height is just the rifle, not an ask).
             if sight_height.is_some() {
@@ -13346,6 +13446,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[windage_click_value.as_deref()]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13578,14 +13685,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             });
 
             handle_stability(
-                final_mass,
-                final_diameter,
-                length,
-                twist_rate,
-                final_velocity,
-                temperature,
-                pressure,
-                altitude,
+                StabilityRequest {
+                    mass: final_mass,
+                    diameter: final_diameter,
+                    length,
+                    twist_rate,
+                    velocity: final_velocity,
+                    temperature,
+                    pressure,
+                    altitude,
+                    presence: station.presence,
+                },
                 cli.units,
                 output,
             )?;
@@ -13622,6 +13732,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13785,6 +13905,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed. A `--load` spec flies them, else
             // the defaults; a `--profile` load flies its own stored weather where they are not
@@ -15379,6 +15509,20 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         windage_click,
         pdf_metadata,
     );
+    // What a PDF card needs is refused before anything is solved, so the refusal comes alone
+    // (0.52.0 solved first, and a short flight's warning came out ahead of it).
+    #[cfg(feature = "pdf")]
+    if matches!(output, OutputFormat::Pdf) {
+        let pdf_meta = pdf_metadata.as_ref().ok_or(
+            "PDF output requires metadata (use --target-speed, --powder, --bullet-name, etc.)",
+        )?;
+        if pdf_meta.output_file.is_none() {
+            return Err("PDF output requires --output-file".into());
+        }
+        if !sample_trajectory {
+            return Err("PDF output requires --sample-trajectory flag for trajectory data".into());
+        }
+    }
 
     // Mover ring (MBA-1325): a per-point Ring column/field, additive across table/JSON/CSV,
     // enabled only when --target-speed > 0 (same units convention as `lead --target-speed`:
@@ -16259,7 +16403,8 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 println!("{}", grid_rule('└', '┴', '┘', &widths));
             }
 
-            // Display sampled trajectory points if available
+            // Display sampled trajectory points if available. The Flags column prints the
+            // sampler's flags: each line-of-sight crossing on the sample nearest it.
             if let Some(ref samples) = result.sampled_points {
                 if !samples.is_empty() {
                     println!();
@@ -17019,6 +17164,41 @@ mod wez_tests {
     }
 }
 
+/// The bore's height above the ground in every `monte-carlo` shot, metres (MBA-967).
+const MONTE_CARLO_BORE_HEIGHT_M: f64 = 1.5;
+
+/// How `monte-carlo` reports: the summary's `--units`, and whether `--auto-zero` set the angle.
+#[derive(Debug, Clone, Copy)]
+struct MonteCarloReporting {
+    units: UnitSystem,
+    zeroed: bool,
+}
+
+/// What `monte-carlo` says on stderr when shots fall short of `--target-distance` and no zero
+/// was solved: `shortfall` is the fraction that fell short, `angle_deg` the bore angle held.
+fn monte_carlo_shortfall_note(
+    shortfall: f64,
+    angle_deg: f64,
+    target_distance_m: f64,
+    units: UnitSystem,
+) -> Option<String> {
+    let target = UnitConverter::distance_from_metric(target_distance_m, units);
+    let target = if (target - target.round()).abs() < 1e-6 {
+        format!("{target:.0}")
+    } else {
+        format!("{target:.1}")
+    };
+    (shortfall > 0.0).then(|| {
+        format!(
+            "note: {:.1} % of the shots fell short of --target-distance: the bore is held at \
+             --angle {angle_deg} degrees from {MONTE_CARLO_BORE_HEIGHT_M} m above the ground, \
+             with no zero solved; --auto-zero {target} zeroes the rifle at the target first, as \
+             trajectory --auto-zero does",
+            shortfall * 100.0
+        )
+    })
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable Monte Carlo CLI command shape"
@@ -17061,12 +17241,13 @@ fn run_monte_carlo(
     // ConfidenceLevel::P95, matching `run_monte_carlo_adaptive_seeded`'s own default level.
     confidence: ConfidenceLevel,
     output: MonteCarloOutput,
+    reporting: MonteCarloReporting,
 ) -> Result<(), Box<dyn Error>> {
     // Create base inputs. MBA-967: use the same bore-height/ground convention as the
     // `trajectory` subcommand (standard 1.5 m bore height; this helper works in metric) so each
     // simulation stops at a realistic ground impact instead of flying to the integrator's range
     // cap. Without this, "Mean Range" reports the ~1000 m cap rather than the ground-impact range.
-    let bore_height_metric = 1.5_f64;
+    let bore_height_metric = MONTE_CARLO_BORE_HEIGHT_M;
     // The base inputs are what each Monte Carlo sample perturbs, so the drag table must be set
     // here for the deck to apply to every simulated shot (MBA-1285). MBA-1365:
     // `bc_reference_standard` rides the same base_inputs into every per-sample
@@ -17172,18 +17353,51 @@ fn run_monte_carlo(
     let hit_probability_ci =
         target_distance.map(|_target| results.hit_probability_wilson(target_radius, confidence));
 
+    // Shots that fell short with no zero solved: say why, and what zeroes the rifle.
+    if let Some(target_m) = target_distance.filter(|_| !reporting.zeroed) {
+        if let Some(note) =
+            monte_carlo_shortfall_note(target_shortfall_fraction, angle, target_m, reporting.units)
+        {
+            eprintln!("{note}");
+        }
+    }
+
     match output {
         MonteCarloOutput::Summary => {
+            // In --units: ranges (and the CEP, a radius like --target-radius) in yd / m,
+            // velocities in fps / m/s.
+            let units = reporting.units;
+            let (range_unit, velocity_unit) = match units {
+                UnitSystem::Imperial => ("yd", "fps"),
+                UnitSystem::Metric => ("m", "m/s"),
+            };
+            let range = |m: f64| UnitConverter::distance_from_metric(m, units);
+            let speed = |mps: f64| UnitConverter::velocity_from_metric(mps, units);
             let mut summary_box = SummaryBox::new(40);
             summary_box.line("      MONTE CARLO RESULTS");
             summary_box.line(format!("      {} simulations", num_sims));
             summary_box.rule();
-            summary_box.line(format!(" Mean Range:        {:>8.2} m", mean_range));
-            summary_box.line(format!(" Std Dev Range:     {:>8.2} m", std_range));
-            summary_box.line(format!(" Mean Impact Vel:   {:>8.2} m/s", mean_velocity));
-            summary_box.line(format!(" Std Dev Velocity:  {:>8.2} m/s", std_velocity));
+            summary_box.line(format!(
+                " Mean Range:        {:>8.2} {range_unit}",
+                range(mean_range)
+            ));
+            summary_box.line(format!(
+                " Std Dev Range:     {:>8.2} {range_unit}",
+                range(std_range)
+            ));
+            summary_box.line(format!(
+                " Mean Impact Vel:   {:>8.2} {velocity_unit}",
+                speed(mean_velocity)
+            ));
+            summary_box.line(format!(
+                " Std Dev Velocity:  {:>8.2} {velocity_unit}",
+                speed(std_velocity)
+            ));
             if let Some(cep) = cep {
-                summary_box.line(format!(" CEP (arrivals):    {:>8.2} m", cep));
+                summary_box.line(format!(
+                    " CEP (arrivals):    {:>8.2} {range_unit}",
+                    range(cep)
+                ));
             } else {
                 summary_box.line(" CEP (arrivals):         N/A");
             }
@@ -17326,10 +17540,11 @@ fn run_monte_carlo_adaptive(
     humidity: f64,
     controls: AdaptiveMcCliControls,
     output: MonteCarloOutput,
+    reporting: MonteCarloReporting,
 ) -> Result<(), Box<dyn Error>> {
     // Same bore-height/ground convention as run_monte_carlo (MBA-967): a realistic ground
     // impact instead of the integrator's range cap.
-    let bore_height_metric = 1.5_f64;
+    let bore_height_metric = MONTE_CARLO_BORE_HEIGHT_M;
     let base_inputs = BallisticInputs {
         muzzle_velocity: velocity,
         muzzle_angle: angle.to_radians(),
@@ -17436,8 +17651,17 @@ fn run_monte_carlo_adaptive(
     )
     .map_err(|e| format!("--adaptive: {e}"))?;
 
+    // Shots that fell short with no zero solved: say why, and what zeroes the rifle.
+    if let Some(target_m) = target_distance.filter(|_| !reporting.zeroed && report.samples > 0) {
+        let shortfall = 1.0 - report.arrivals as f64 / report.samples as f64;
+        if let Some(note) = monte_carlo_shortfall_note(shortfall, angle, target_m, reporting.units)
+        {
+            eprintln!("{note}");
+        }
+    }
+
     match output {
-        MonteCarloOutput::Summary => print_adaptive_mc_summary(&report),
+        MonteCarloOutput::Summary => print_adaptive_mc_summary(&report, reporting.units),
         MonteCarloOutput::Full => println!("{}", serde_json::to_string_pretty(&report)?),
         MonteCarloOutput::Statistics => {
             // The adaptive driver retains no per-trial ranges/velocities (that O(1)-memory
@@ -17464,11 +17688,21 @@ fn run_monte_carlo_adaptive(
 /// spelled out with the identical snake_case token the JSON wire form serializes
 /// ([`McStopReason`]'s `#[serde(rename_all = "snake_case")]`), so the two output formats read
 /// as one report told twice, not two reports that happen to agree.
-fn print_adaptive_mc_summary(report: &AdaptiveMcReportV1) {
+///
+/// Lengths and speeds follow `--units` (0.53.0; metric always, up to 0.52.0): the hit radius
+/// and target distance in yd / m, like `--target-radius` and `--target-distance`, the impact
+/// velocity in fps / m/s, the drop and drift in inches / metres.
+fn print_adaptive_mc_summary(report: &AdaptiveMcReportV1, units: UnitSystem) {
     let stop_reason = match report.stop_reason {
         McStopReason::TargetHalfWidthMet => "target_half_width_met",
         McStopReason::MaxSamplesReached => "max_samples_reached",
     };
+    let (range_unit, velocity_unit, offset_unit, offset_per_m) = match units {
+        UnitSystem::Imperial => ("yd", "fps", "in", 1.0 / 0.0254),
+        UnitSystem::Metric => ("m", "m/s", "m", 1.0),
+    };
+    let range = |m: f64| UnitConverter::distance_from_metric(m, units);
+    let speed = |mps: f64| UnitConverter::velocity_from_metric(mps, units);
     println!("Adaptive Monte Carlo (confidence-controlled sampling, MBA-1352)");
     println!("  method:            {}", report.method);
     println!("  confidence level:  {}%", report.confidence_percent);
@@ -17481,19 +17715,28 @@ fn print_adaptive_mc_summary(report: &AdaptiveMcReportV1) {
         report.samples, report.attempts, report.arrivals
     );
     println!("  stop reason:       {stop_reason}");
-    println!("  hit radius:        {:.4} m", report.hit_radius_m);
-    println!("  target distance:   {:.4} m", report.target_distance_m);
     println!(
-        "  impact velocity:   mean {:.3} m/s, std {:.3} m/s",
-        report.mean_impact_velocity_mps, report.std_impact_velocity_mps
+        "  hit radius:        {:.4} {range_unit}",
+        range(report.hit_radius_m)
     );
     println!(
-        "  drop at target:    mean {:.4} m, std {:.4} m",
-        report.mean_drop_at_target_m, report.std_drop_at_target_m
+        "  target distance:   {:.4} {range_unit}",
+        range(report.target_distance_m)
     );
     println!(
-        "  drift at target:   mean {:.4} m, std {:.4} m",
-        report.mean_wind_drift_at_target_m, report.std_wind_drift_at_target_m
+        "  impact velocity:   mean {:.3} {velocity_unit}, std {:.3} {velocity_unit}",
+        speed(report.mean_impact_velocity_mps),
+        speed(report.std_impact_velocity_mps)
+    );
+    println!(
+        "  drop at target:    mean {:.4} {offset_unit}, std {:.4} {offset_unit}",
+        report.mean_drop_at_target_m * offset_per_m,
+        report.std_drop_at_target_m * offset_per_m
+    );
+    println!(
+        "  drift at target:   mean {:.4} {offset_unit}, std {:.4} {offset_unit}",
+        report.mean_wind_drift_at_target_m * offset_per_m,
+        report.std_wind_drift_at_target_m * offset_per_m
     );
 }
 
@@ -17505,6 +17748,31 @@ fn zero_ground_threshold(los_target_height_m: f64) -> f64 {
     BallisticInputs::default()
         .ground_threshold
         .min(los_target_height_m - 1.0)
+}
+
+/// The highest point of a zeroed path above its line of sight, the max ordinate as `mpbr`
+/// reports it: the sight line runs from `sight_height` at the muzzle to
+/// `sight_height + target_height` at `zero_range_m`. Returns the height (metres) and whether
+/// the path turned over inside the solve: its peak above that line strictly before the last
+/// point and strictly above it. Up to 0.52.0 `zero` reported the path's highest point above
+/// the bore instead, a sight height more than this (0.53.0).
+fn max_ordinate_above_sight_line(
+    points: &[ballistics_engine::TrajectoryPoint],
+    sight_height: f64,
+    target_height: f64,
+    zero_range_m: f64,
+) -> Option<(f64, bool)> {
+    let heights: Vec<f64> = points
+        .iter()
+        .map(|p| p.position.y - (sight_height + target_height * (p.position.x / zero_range_m)))
+        .collect();
+    let (peak_index, peak) = heights
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    let last = *heights.last()?;
+    Some((peak, peak_index + 1 < heights.len() && peak > last + 1e-9))
 }
 
 #[allow(
@@ -17643,6 +17911,15 @@ fn run_zero_calculation(
             }
         })
         .unwrap_or(trajectory.max_range);
+    // The max ordinate above the line of sight, as `mpbr` reports it. The solve runs to three
+    // times the zero, past the descending crossing, so the path has turned over.
+    let max_ordinate = max_ordinate_above_sight_line(
+        &trajectory.points,
+        sight_height,
+        target_height,
+        target_distance,
+    )
+    .map_or(trajectory.max_height - sight_height, |(height, _)| height);
 
     match output {
         OutputFormat::Json => {
@@ -17656,7 +17933,8 @@ fn run_zero_calculation(
                 "zero_angle_moa": zero_angle.to_degrees() * 60.0 / elevation_cf,
                 "zero_angle_mrad": zero_angle * 1000.0 / elevation_cf,
                 "sight_adjustment_moa": sight_adjustment_moa,
-                "max_ordinate": UnitConverter::distance_from_metric(trajectory.max_height, units),
+                "max_ordinate": UnitConverter::distance_from_metric(max_ordinate, units),
+                "max_ordinate_reference": "line_of_sight",
                 "point_blank_range": UnitConverter::distance_from_metric(point_blank_range, units),
             });
             println!("{}", serde_json::to_string_pretty(&result)?);
@@ -17673,7 +17951,7 @@ fn run_zero_calculation(
                 "zero_angle_mrad,{:.2},mrad",
                 zero_angle * 1000.0 / elevation_cf
             );
-            println!("max_ordinate,{:.3},meters", trajectory.max_height);
+            println!("max_ordinate,{:.3},meters", max_ordinate);
         }
 
         OutputFormat::Table => {
@@ -17681,8 +17959,7 @@ fn run_zero_calculation(
             let target_dist_display = UnitConverter::distance_from_metric(target_distance, units);
             let target_height_display = UnitConverter::distance_from_metric(target_height, units);
             let sight_height_display = UnitConverter::distance_from_metric(sight_height, units);
-            let max_ordinate_display =
-                UnitConverter::distance_from_metric(trajectory.max_height, units);
+            let max_ordinate_display = UnitConverter::distance_from_metric(max_ordinate, units);
 
             let dist_unit = match units {
                 UnitSystem::Metric => "m",
@@ -17718,7 +17995,7 @@ fn run_zero_calculation(
                 zero_angle * 1000.0 / elevation_cf
             ));
             summary_box.line(format!(
-                " Max Ordinate:      {:>8.3} {:3}",
+                " Max Ord. above LOS:{:>8.3} {:3}",
                 max_ordinate_display, dist_unit
             ));
             print!("{}", summary_box.render());
@@ -17910,21 +18187,16 @@ fn run_zero_range_calculation(
     // showed the tests were right and the claim was wrong — the "obviously bogus" 45-degree
     // apex was a genuine G1 apex all along. The far-crossing case is a subset: an apex between
     // two crossings has, by construction, turned over.)
-    let apex_is_contained = {
-        let ys: Vec<f64> = trajectory.points.iter().map(|p| p.position.y).collect();
-        match (
-            ys.iter()
-                .cloned()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)),
-            ys.last(),
-        ) {
-            (Some((peak_index, peak_y)), Some(&last_y)) => {
-                peak_index + 1 < ys.len() && peak_y > last_y + 1e-9
-            }
-            _ => false,
-        }
-    };
+    //
+    // 0.53.0: the apex is the path's highest point above the line of sight (the max ordinate
+    // `mpbr` and the forward `zero` report), not above the bore.
+    let (max_ordinate, apex_is_contained) = max_ordinate_above_sight_line(
+        &trajectory.points,
+        sight_height,
+        target_height,
+        primary_range,
+    )
+    .unwrap_or((trajectory.max_height - sight_height, false));
 
     let dist_unit = match units {
         UnitSystem::Metric => "m",
@@ -17964,10 +18236,9 @@ fn run_zero_range_calculation(
             // solve was still climbing at its envelope. Previously this key carried the height
             // at the truncation point in that case, which is not a max ordinate.
             if apex_is_contained {
-                result["max_ordinate"] = serde_json::json!(UnitConverter::distance_from_metric(
-                    trajectory.max_height,
-                    units
-                ));
+                result["max_ordinate"] =
+                    serde_json::json!(UnitConverter::distance_from_metric(max_ordinate, units));
+                result["max_ordinate_reference"] = serde_json::json!("line_of_sight");
             }
             // Tier 2 review C2: additive, skip-when-absent keys for both crossings (mirrors
             // MBA-1402's skip_serializing_if pattern) -- a bore angle generally implies two
@@ -18003,15 +18274,14 @@ fn run_zero_range_calculation(
             }
             // MBA-1419 item 3: row omitted when the solve was still climbing at its envelope.
             if apex_is_contained {
-                println!("max_ordinate,{:.3},meters", trajectory.max_height);
+                println!("max_ordinate,{:.3},meters", max_ordinate);
             }
         }
 
         OutputFormat::Table => {
             let target_height_display = UnitConverter::distance_from_metric(target_height, units);
             let sight_height_display = UnitConverter::distance_from_metric(sight_height, units);
-            let max_ordinate_display =
-                UnitConverter::distance_from_metric(trajectory.max_height, units);
+            let max_ordinate_display = UnitConverter::distance_from_metric(max_ordinate, units);
 
             let mut summary_box = SummaryBox::new(40);
             summary_box.line("     ZERO RANGE FROM STORED ANGLE");
@@ -18075,7 +18345,7 @@ fn run_zero_range_calculation(
             // apexes in every near-only case that turned over.
             if apex_is_contained {
                 summary_box.line(format!(
-                    " Max Ordinate:      {:>8.3} {:3}",
+                    " Max Ord. above LOS:{:>8.3} {:3}",
                     max_ordinate_display, dist_unit
                 ));
             } else {
@@ -21683,34 +21953,11 @@ fn handle_wind_card(
     reason = "flat arguments mirror the stable stability CLI command shape"
 )]
 fn handle_stability(
-    mass: f64,
-    diameter: f64,
-    length: f64,
-    twist_rate: f64,
-    velocity: f64,
-    temperature: f64,
-    pressure: f64,
-    altitude: f64,
+    request: StabilityRequest,
     units: UnitSystem,
     output: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    print!(
-        "{}",
-        stability(
-            StabilityRequest {
-                mass,
-                diameter,
-                length,
-                twist_rate,
-                velocity,
-                temperature,
-                pressure,
-                altitude,
-            },
-            units,
-            command_format(output),
-        )?
-    );
+    print!("{}", stability(request, units, command_format(output))?);
     Ok(())
 }
 
