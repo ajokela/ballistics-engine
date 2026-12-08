@@ -17404,6 +17404,31 @@ fn zero_ground_threshold(los_target_height_m: f64) -> f64 {
         .min(los_target_height_m - 1.0)
 }
 
+/// The highest point of a zeroed path above its line of sight, the max ordinate as `mpbr`
+/// reports it: the sight line runs from `sight_height` at the muzzle to
+/// `sight_height + target_height` at `zero_range_m`. Returns the height (metres) and whether
+/// the path turned over inside the solve: its peak above that line strictly before the last
+/// point and strictly above it. Up to 0.52.0 `zero` reported the path's highest point above
+/// the bore instead, a sight height more than this (0.53.0).
+fn max_ordinate_above_sight_line(
+    points: &[ballistics_engine::TrajectoryPoint],
+    sight_height: f64,
+    target_height: f64,
+    zero_range_m: f64,
+) -> Option<(f64, bool)> {
+    let heights: Vec<f64> = points
+        .iter()
+        .map(|p| p.position.y - (sight_height + target_height * (p.position.x / zero_range_m)))
+        .collect();
+    let (peak_index, peak) = heights
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    let last = *heights.last()?;
+    Some((peak, peak_index + 1 < heights.len() && peak > last + 1e-9))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable zero-calculation CLI command shape"
@@ -17540,6 +17565,15 @@ fn run_zero_calculation(
             }
         })
         .unwrap_or(trajectory.max_range);
+    // The max ordinate above the line of sight, as `mpbr` reports it. The solve runs to three
+    // times the zero, past the descending crossing, so the path has turned over.
+    let max_ordinate = max_ordinate_above_sight_line(
+        &trajectory.points,
+        sight_height,
+        target_height,
+        target_distance,
+    )
+    .map_or(trajectory.max_height - sight_height, |(height, _)| height);
 
     match output {
         OutputFormat::Json => {
@@ -17553,7 +17587,8 @@ fn run_zero_calculation(
                 "zero_angle_moa": zero_angle.to_degrees() * 60.0 / elevation_cf,
                 "zero_angle_mrad": zero_angle * 1000.0 / elevation_cf,
                 "sight_adjustment_moa": sight_adjustment_moa,
-                "max_ordinate": UnitConverter::distance_from_metric(trajectory.max_height, units),
+                "max_ordinate": UnitConverter::distance_from_metric(max_ordinate, units),
+                "max_ordinate_reference": "line_of_sight",
                 "point_blank_range": UnitConverter::distance_from_metric(point_blank_range, units),
             });
             println!("{}", serde_json::to_string_pretty(&result)?);
@@ -17570,7 +17605,7 @@ fn run_zero_calculation(
                 "zero_angle_mrad,{:.2},mrad",
                 zero_angle * 1000.0 / elevation_cf
             );
-            println!("max_ordinate,{:.3},meters", trajectory.max_height);
+            println!("max_ordinate,{:.3},meters", max_ordinate);
         }
 
         OutputFormat::Table => {
@@ -17578,8 +17613,7 @@ fn run_zero_calculation(
             let target_dist_display = UnitConverter::distance_from_metric(target_distance, units);
             let target_height_display = UnitConverter::distance_from_metric(target_height, units);
             let sight_height_display = UnitConverter::distance_from_metric(sight_height, units);
-            let max_ordinate_display =
-                UnitConverter::distance_from_metric(trajectory.max_height, units);
+            let max_ordinate_display = UnitConverter::distance_from_metric(max_ordinate, units);
 
             let dist_unit = match units {
                 UnitSystem::Metric => "m",
@@ -17615,7 +17649,7 @@ fn run_zero_calculation(
                 zero_angle * 1000.0 / elevation_cf
             ));
             summary_box.line(format!(
-                " Max Ordinate:      {:>8.3} {:3}",
+                " Max Ord. above LOS:{:>8.3} {:3}",
                 max_ordinate_display, dist_unit
             ));
             print!("{}", summary_box.render());
@@ -17807,21 +17841,16 @@ fn run_zero_range_calculation(
     // showed the tests were right and the claim was wrong — the "obviously bogus" 45-degree
     // apex was a genuine G1 apex all along. The far-crossing case is a subset: an apex between
     // two crossings has, by construction, turned over.)
-    let apex_is_contained = {
-        let ys: Vec<f64> = trajectory.points.iter().map(|p| p.position.y).collect();
-        match (
-            ys.iter()
-                .cloned()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)),
-            ys.last(),
-        ) {
-            (Some((peak_index, peak_y)), Some(&last_y)) => {
-                peak_index + 1 < ys.len() && peak_y > last_y + 1e-9
-            }
-            _ => false,
-        }
-    };
+    //
+    // 0.53.0: the apex is the path's highest point above the line of sight (the max ordinate
+    // `mpbr` and the forward `zero` report), not above the bore.
+    let (max_ordinate, apex_is_contained) = max_ordinate_above_sight_line(
+        &trajectory.points,
+        sight_height,
+        target_height,
+        primary_range,
+    )
+    .unwrap_or((trajectory.max_height - sight_height, false));
 
     let dist_unit = match units {
         UnitSystem::Metric => "m",
@@ -17861,10 +17890,9 @@ fn run_zero_range_calculation(
             // solve was still climbing at its envelope. Previously this key carried the height
             // at the truncation point in that case, which is not a max ordinate.
             if apex_is_contained {
-                result["max_ordinate"] = serde_json::json!(UnitConverter::distance_from_metric(
-                    trajectory.max_height,
-                    units
-                ));
+                result["max_ordinate"] =
+                    serde_json::json!(UnitConverter::distance_from_metric(max_ordinate, units));
+                result["max_ordinate_reference"] = serde_json::json!("line_of_sight");
             }
             // Tier 2 review C2: additive, skip-when-absent keys for both crossings (mirrors
             // MBA-1402's skip_serializing_if pattern) -- a bore angle generally implies two
@@ -17900,15 +17928,14 @@ fn run_zero_range_calculation(
             }
             // MBA-1419 item 3: row omitted when the solve was still climbing at its envelope.
             if apex_is_contained {
-                println!("max_ordinate,{:.3},meters", trajectory.max_height);
+                println!("max_ordinate,{:.3},meters", max_ordinate);
             }
         }
 
         OutputFormat::Table => {
             let target_height_display = UnitConverter::distance_from_metric(target_height, units);
             let sight_height_display = UnitConverter::distance_from_metric(sight_height, units);
-            let max_ordinate_display =
-                UnitConverter::distance_from_metric(trajectory.max_height, units);
+            let max_ordinate_display = UnitConverter::distance_from_metric(max_ordinate, units);
 
             let mut summary_box = SummaryBox::new(40);
             summary_box.line("     ZERO RANGE FROM STORED ANGLE");
@@ -17972,7 +17999,7 @@ fn run_zero_range_calculation(
             // apexes in every near-only case that turned over.
             if apex_is_contained {
                 summary_box.line(format!(
-                    " Max Ordinate:      {:>8.3} {:3}",
+                    " Max Ord. above LOS:{:>8.3} {:3}",
                     max_ordinate_display, dist_unit
                 ));
             } else {

@@ -2393,6 +2393,14 @@ number you originally zeroed at. That is the point of the feature, but it surpri
 expect a round trip to be exact. Re-supply the same `--wind-*`, `--sight-height`, and zero-day
 atmosphere flags if you want the original range back.
 
+**`max_ordinate` is the path's highest point above the line of sight** (0.53.0), the max
+ordinate `mpbr` reports, in both modes: the table labels it `Max Ord. above LOS` and the JSON
+carries `"max_ordinate_reference": "line_of_sight"`. Before 0.53.0 it was the highest point
+above the bore, a sight height more: with `--velocity 2700 --bc 0.462 --mass 168 --diameter
+0.308 --sight-height 1.5`, a 200 yd zero read 0.100 yd and now reads 0.058 yd, and at the 254 yd
+zero `mpbr --vital-zone 8` picks for that load it read 0.152 yd (5.47 in) where `mpbr` says
+4.0 in; it now reads 0.110 yd (3.97 in).
+
 **`max_ordinate` is conditional** (MBA-1419): present in JSON/CSV — and printed in the
 table — only when the diagnostics trajectory actually turned over inside its solve envelope.
 When the solve is still climbing at its limit (a steep launch under a slick drag model), the
