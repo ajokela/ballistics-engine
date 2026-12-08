@@ -5136,6 +5136,8 @@ impl WasmBallistics {
 
         let mut velocity = default_velocity;
         let mut angle = 0.0;
+        // --auto-zero RANGE (yd/m): the native flag; overrides --angle.
+        let mut auto_zero: Option<f64> = None;
         let mut bc = 0.475;
         let mut bc_reference_standard = BcReferenceStandard::Icao;
         let mut mass = default_mass;
@@ -5190,6 +5192,18 @@ impl WasmBallistics {
                     angle = require_value("monte-carlo", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid angle"))?;
+                    i += 1;
+                }
+                "--auto-zero" => {
+                    let range: f64 = require_value("monte-carlo", args, i)?
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid auto-zero range"))?;
+                    if !(range.is_finite() && range > 0.0) {
+                        return Err(JsValue::from_str(
+                            "--auto-zero must be a positive, finite range",
+                        ));
+                    }
+                    auto_zero = Some(range);
                     i += 1;
                 }
                 "-b" | "--bc" => {
@@ -5356,6 +5370,47 @@ impl WasmBallistics {
         if !sight_height_m.is_finite() {
             return Err(JsValue::from_str("--sight-height must be a finite number"));
         }
+        // --auto-zero: the bore angle both paths below disperse about, zeroed on this
+        // command's own unperturbed shot (its 1.5 m bore, sight height, load and sea-level air,
+        // no wind: this terminal's monte-carlo flies none), as native zeroes it.
+        if let Some(range) = auto_zero {
+            let (velocity_mps, mass_kg, diameter_m, range_m) = match units {
+                UnitSystem::Imperial => (
+                    velocity * 0.3048,
+                    mass * crate::constants::GRAINS_TO_KG,
+                    diameter * 0.0254,
+                    range * 0.9144,
+                ),
+                UnitSystem::Metric => (velocity, mass * 0.001, diameter * 0.001, range),
+            };
+            let unperturbed = InternalBallisticInputs {
+                muzzle_velocity: velocity_mps,
+                bc_value: bc,
+                bc_type: DragModel::from_str(drag_model)
+                    .ok_or_else(|| JsValue::from_str("Invalid drag model"))?,
+                bc_reference_standard,
+                bullet_mass: mass_kg,
+                bullet_diameter: diameter_m,
+                muzzle_height: 1.5,
+                ground_threshold: 0.0,
+                custom_drag_table: self.drag_table.borrow().clone(),
+                cd_scale: cd_scale.unwrap_or(1.0),
+                sight_height: sight_height_m,
+                humidity_percent: humidity,
+                ..Default::default()
+            };
+            angle = crate::terminal_commands::monte_carlo_zero_angle_deg(
+                &unperturbed,
+                &crate::WindConditions::default(),
+                range_m,
+            )
+            .map_err(|e| {
+                JsValue::from_str(&format!(
+                    "--auto-zero {range}: {}",
+                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
+                ))
+            })?;
+        }
         // MBA-1343 Phase C: WEZ sweep mode. Mirrors the native dispatch
         // (Commands::MonteCarlo with `wez: true` in main.rs): convert to metric, run
         // the shared seeded compute (ballistics_engine::wez::compute_wez_with_sight_height), and
@@ -5452,9 +5507,9 @@ impl WasmBallistics {
         }
 
         inputs.sight_height = sight_height_m;
-        // This terminal has no --cant, so outside --wez a typed sight height never moves the
-        // answer: disclosed in the native note's words, never silently taken.
-        let sight_height_note = sight_height.map(|_| {
+        // This terminal has no --cant, so outside --wez and --auto-zero a typed sight height
+        // never moves the answer: disclosed in the native note's words, never silently taken.
+        let sight_height_note = sight_height.filter(|_| auto_zero.is_none()).map(|_| {
             format!(
                 "{}\n\n",
                 crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE
@@ -10570,16 +10625,20 @@ Monte Carlo Command:
                                  simulation and the WEZ sweep [default: 50]; a
                                  sensor reading up to 5 outside is read as 0 or 100
     --sight-height <H>           Sight height above bore (in/mm) [default: 2/50].
-                                 No zero is solved, so it moves only the --wez
-                                 target box, centered on the line of sight (this
-                                 terminal has no --cant)
+                                 Without --auto-zero no zero is solved, so it
+                                 moves only the --wez target box, centered on the
+                                 line of sight (this terminal has no --cant)
+    --auto-zero <RANGE>          Zero the rifle at this range first (yd/m), as
+                                 trajectory --auto-zero does: every shot and the
+                                 --wez sweep disperse about that bore angle.
+                                 Overrides --angle
 
   WEZ (Weapon Employment Zone) sweep:
     --wez                        WEZ sweep mode: hit probability vs range for a
                                  target size instead of a single summary
     -a, --angle <ANGLE>          Launch (elevation) angle in degrees, held for
                                  every sweep step (from `ballistics zero`,
-                                 typically) [default: 0]
+                                 typically; --auto-zero solves it) [default: 0]
     --target-size <WxH|circle:D> WEZ target size (inches imperial, cm metric),
                                  centered on the point of aim: WIDTHxHEIGHT or
                                  rect:WIDTHxHEIGHT (e.g. 18x30), or

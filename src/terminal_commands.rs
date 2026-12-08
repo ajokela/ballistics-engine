@@ -815,7 +815,43 @@ pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 /// unperturbed one, so the sight height cancels unless `--cant` turns the bore about the line of
 /// sight or a `--wez` sweep centers its target box on that line. Disclosed, not refused: the flag
 /// is a real input whenever either is in play.
-pub const MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE: &str = "note: --sight-height changes nothing on a level shot outside --wez: monte-carlo solves no zero, so it moves only a canted shot or the --wez target box";
+pub const MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE: &str = "note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box";
+
+/// `monte-carlo --auto-zero`: the bore angle, degrees, that zeroes the command's rifle at
+/// `zero_range_m`, the angle every shot then disperses about, as `trajectory --auto-zero`
+/// zeroes: `inputs` is the command's unperturbed shot (its bore height above the ground, its
+/// sight height, its load and its air, the 15 °C / 1013.25 hPa sea-level air every Monte Carlo
+/// shot flies), zeroed level (no cant) through `wind`, the line of sight
+/// `inputs.sight_height` above the bore. Shared by the CLI and the browser terminal.
+///
+/// Up to 0.52.0 the command had no zero: its default `--angle 0` holds the bore level from
+/// 1.5 m above the ground, so every shot at a target past about 400 m fell short.
+pub fn monte_carlo_zero_angle_deg(
+    inputs: &crate::BallisticInputs,
+    wind: &crate::WindConditions,
+    zero_range_m: f64,
+) -> Result<f64, BallisticsError> {
+    let zero_inputs = crate::BallisticInputs {
+        muzzle_angle: 0.0,
+        cant_angle: 0.0,
+        ..inputs.clone()
+    };
+    let atmosphere = AtmosphericConditions {
+        temperature: zero_inputs.temperature,
+        pressure: zero_inputs.pressure,
+        humidity: zero_inputs.humidity_percent,
+        altitude: zero_inputs.altitude,
+    };
+    let line_of_sight_m = zero_inputs.muzzle_height + zero_inputs.sight_height;
+    crate::calculate_zero_angle_with_resolved_conditions(
+        zero_inputs,
+        zero_range_m,
+        line_of_sight_m,
+        wind.clone(),
+        atmosphere,
+    )
+    .map(f64::to_degrees)
+}
 
 /// Why `lead` refuses `--sight-height` on both terminals. Lead flies the bore level and solves
 /// no zero, and its answer is a time of flight and the lateral lead it gives, so no sight height

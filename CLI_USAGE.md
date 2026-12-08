@@ -1240,8 +1240,8 @@ next depends on whether a zero is solved:
   `offset / zero distance` — so drift reads `-offset` at the muzzle, `0` at the zero
   range, and continues right past it. This matches what AB Mobile, JBM, and Shooter
   compute; it is **not** a constant parallel offset.
-* **Without a zero** (an explicit `--angle` flight, or `monte-carlo`, which solves no
-  zero): only the constant physical displacement applies — drift starts at `-offset` and
+* **Without a zero** (an explicit `--angle` flight, or `monte-carlo` without
+  `--auto-zero`, which then solves no zero): only the constant physical displacement applies — drift starts at `-offset` and
   stays uncorrected. The flag's help text states this explicitly.
 
 ```bash
@@ -2768,8 +2768,8 @@ range is 363.96 m as G1 and 408.61 m with `--drag-model g7`, and the hit probabi
 `--sight-height` (0.52.0) is the sight's height above the bore, in inches (imperial) or mm
 (metric), default 2 in / 50 mm as on every other command. Up to 0.51.0 `monte-carlo` had no
 such flag and always flew 0.05 m, so a metric run is byte-identical and an imperial one now flies
-0.0508 m (`--sight-height 1.968503937007874` flies the old 0.05 m exactly). It reaches the fixed-count run, `--adaptive` and `--wez`, but monte-carlo solves no
-zero and reports each shot's departure from the unperturbed one, so the sight height cancels on a
+0.0508 m (`--sight-height 1.968503937007874` flies the old 0.05 m exactly). It reaches the fixed-count run, `--adaptive` and `--wez`, but without `--auto-zero`
+monte-carlo solves no zero and reports each shot's departure from the unperturbed one, so the sight height cancels on a
 level shot. It acts in two places:
 
 - **Under `--cant`**, the rifle turns about the line of sight and carries the bore around it.
@@ -2786,8 +2786,29 @@ On a level shot outside `--wez` the results are the same bytes whatever the sigh
 typed one prints this to stderr (stdout, JSON included, stays the results alone):
 
 ```
-note: --sight-height changes nothing on a level shot outside --wez: monte-carlo solves no zero, so it moves only a canted shot or the --wez target box
+note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box
 ```
+
+`--auto-zero <RANGE>` (0.53.0) zeroes the rifle first, in yards (imperial) or metres (metric), as
+`trajectory --auto-zero` does: the bore angle that puts the unperturbed shot (its load, sight
+height, 1.5 m bore height and wind) on the line of sight at that range, which every shot then
+disperses about. It overrides `--angle`, and reaches the fixed-count run, `--adaptive` and `--wez`,
+on the CLI and in the browser terminal. Without it the command holds the bore at `--angle`, level
+by default, 1.5 m above the ground, so a far `--target-distance` is mostly short. Up to 0.52.0
+there was no zero and nothing said so: `-v 2700 -b 0.462 -m 168 -d 0.308 --target-distance 600
+-n 300 --seed 7` reports a 96.7 % shortfall and a 0.0 % hit probability. Such a run now prints
+this to stderr (stdout, JSON included, stays the results alone), and with `--auto-zero 600` the
+shortfall is 6.0 % (the default 0.1 degree angle spread's low shots) and the hit probability 9.0 %:
+
+```
+note: 96.7 % of the shots fell short of --target-distance: the bore is held at --angle 0 degrees from 1.5 m above the ground, with no zero solved; --auto-zero 600 zeroes the rifle at the target first, as trajectory --auto-zero does
+```
+
+**The summary is in `--units`** (0.53.0): yards and fps under imperial, metres and m/s under
+metric, as `--target-distance` and `--target-radius` are read; the CEP is in yards or metres. Up
+to 0.52.0 it was metres and m/s whatever the units. `-o json`/`-o full` and `-o statistics` stay
+SI (metres, m/s) under either. `--adaptive`'s summary follows the same rule: hit radius and target
+distance in yd or m, velocity in fps or m/s, drop and drift in inches or metres; its JSON stays SI.
 
 ### Confidence-Controlled Sampling (`--adaptive`) — MBA-1352
 
@@ -2843,11 +2864,11 @@ has a companion:
 ║      MONTE CARLO RESULTS               ║
 ║      1000 simulations                  ║
 ╠════════════════════════════════════════╣
-║ Mean Range:          480.36 m          ║
-║ Std Dev Range:       311.66 m          ║
-║ Mean Impact Vel:     564.32 m/s        ║
-║ Std Dev Velocity:    141.30 m/s        ║
-║ CEP (arrivals):        3.73 m          ║
+║ Mean Range:          525.33 yd         ║
+║ Std Dev Range:       340.83 yd         ║
+║ Mean Impact Vel:    1851.45 fps        ║
+║ Std Dev Velocity:    463.57 fps        ║
+║ CEP (arrivals):        4.08 yd         ║
 ║ Target Shortfall:      61.9 %          ║
 ║ Hit Probability:        0.2 %          ║
 ╚════════════════════════════════════════╝
@@ -2862,11 +2883,11 @@ about 0.05% to 0.73% at only 1000 trials -- a better-than-13x range the bare per
 
 ```json
 {
-  "mean_range": 480.35763209156374,
-  "std_range": 311.65807211958315,
-  "mean_impact_velocity": 564.3227501383241,
-  "std_impact_velocity": 141.29683010644374,
-  "cep": 3.7330017194509684,
+  "mean_range": 480.3574271968461,
+  "std_range": 311.65775534042155,
+  "mean_impact_velocity": 564.3226474524072,
+  "std_impact_velocity": 141.2968711934205,
+  "cep": 3.7330001067218195,
   "target_shortfall_fraction": 0.619,
   "hit_probability": 0.002,
   "hit_probability_ci": {
@@ -2900,11 +2921,11 @@ Adaptive Monte Carlo (confidence-controlled sampling, MBA-1352)
   hit probability:   0.1912  (90% CI: [0.1645, 0.2200])
   samples:           2500  (attempts: 2500, arrivals: 1725)
   stop reason:       target_half_width_met
-  hit radius:        0.3000 m
-  target distance:   365.7600 m
-  impact velocity:   mean 560.851 m/s, std 31.466 m/s
-  drop at target:    mean 0.3291 m, std 0.4407 m
-  drift at target:   mean -0.0043 m, std 0.3236 m
+  hit radius:        0.3281 yd
+  target distance:   400.0000 yd
+  impact velocity:   mean 1840.063 fps, std 103.234 fps
+  drop at target:    mean 12.9558 in, std 17.3503 in
+  drift at target:   mean -0.1689 in, std 12.7390 in
 ```
 
 It ran 2500 of the 20,000 permitted trials -- exactly what the requested 90% / ±0.03 precision
@@ -2938,12 +2959,12 @@ value, so `-o full` works too -- prints the identical report as its versioned wi
   "stop_reason": "target_half_width_met",
   "hit_radius_m": 0.3,
   "target_distance_m": 365.76,
-  "mean_impact_velocity_mps": 560.8513010242867,
-  "std_impact_velocity_mps": 31.46555841729584,
-  "mean_drop_at_target_m": 0.3290765670086509,
-  "std_drop_at_target_m": 0.44069648856048765,
-  "mean_wind_drift_at_target_m": -0.004288891866863569,
-  "std_wind_drift_at_target_m": 0.32356953067182526
+  "mean_impact_velocity_mps": 560.8511835576863,
+  "std_impact_velocity_mps": 31.46557633126076,
+  "mean_drop_at_target_m": 0.329076553800564,
+  "std_drop_at_target_m": 0.4406964708827922,
+  "mean_wind_drift_at_target_m": -0.004288891866940902,
+  "std_wind_drift_at_target_m": 0.32356953067159455
 }
 ```
 
@@ -2988,7 +3009,7 @@ prints `hit_probability` itself as a percentage for the existing `Hit Probabilit
 > and output matching the native CLI. The terminal's `monte-carlo` does not expose
 > the base-wind or hold flags (`--wind-speed`, `--wind-direction`, `--wind-vertical`,
 > `--cant`, `--target-distance`, `--target-radius`), which stay at their defaults;
-> it does accept `--drag-model`, which the native command lacks. A sweep runs
+> it does accept `--drag-model` and `--auto-zero`, as the native command does. A sweep runs
 > num-sims full solves per range step in the browser — prefer `-n 300` for
 > interactive use.
 

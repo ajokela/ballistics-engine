@@ -3183,6 +3183,38 @@ Impact Velocity: 2510 fps\n";
         );
     }
 
+    /// `monte-carlo --auto-zero` zeroes the rifle before the shots fly, as the CLI does: a WEZ
+    /// sweep at 600 yd from the level bore and from a 600 yd zero are different answers, the
+    /// zeroed one byte for byte the native one, and a range that is no range is refused.
+    #[wasm_bindgen_test]
+    fn monte_carlo_auto_zero_zeroes_the_rifle() {
+        let wasm = WasmBallistics::new();
+        let sweep = "monte-carlo -v 2700 -b 0.462 -m 168 -d 0.308 --wez --target-size 18x30 \
+                     -n 100 --wez-start 600 --wez-end 600 -o statistics";
+        let level = wasm.run_command(sweep).unwrap();
+        let zeroed = wasm
+            .run_command(&format!("{sweep} --auto-zero 600"))
+            .unwrap();
+        assert_ne!(level, zeroed);
+        // --auto-zero overrides --angle.
+        assert_eq!(
+            zeroed,
+            wasm.run_command(&format!("{sweep} --auto-zero 600 --angle 3"))
+                .unwrap()
+        );
+        for bad in ["0", "-100", "inf"] {
+            let line = format!("{sweep} --auto-zero {bad}");
+            assert_eq!(
+                wasm.run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap(),
+                "--auto-zero must be a positive, finite range",
+                "{line}"
+            );
+        }
+    }
+
     #[wasm_bindgen_test]
     fn test_auto_zero_ignores_shot_coriolis() {
         // Fix-half of MBA-1384: the zero is torn on a known range without Coriolis
@@ -5580,11 +5612,12 @@ Impact Velocity: 2510 fps\n";
     }
 
     /// `monte-carlo --wez`: the native bytes at a typed sight height (imperial table, metric
-    /// full) and a typed `--drag-model g7`, each moving the sweep from its default.
+    /// full), a typed `--drag-model g7` and an `--auto-zero`, each moving the sweep from its
+    /// default.
     #[wasm_bindgen_test]
     fn monte_carlo_wez_prints_the_native_bytes() {
         let (table, _, _) = check_parity_cases("monte-carlo");
-        assert!(table >= 3, "{table}");
+        assert!(table >= 4, "{table}");
     }
 
     /// This terminal has no `--cant`, so outside `--wez` a typed sight height cannot move the
