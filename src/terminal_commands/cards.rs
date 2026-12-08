@@ -14,15 +14,14 @@ use crate::adjustment::{
 };
 use crate::card::CardRow;
 use crate::cli_api::UnitSystem;
-use crate::drag::DragTable;
 use crate::hold_curve::{
-    card_sample_max_range_m, range_not_sampled_message, run_sampled_flight_with_station_presence,
-    sample_at_range, CardTruncation, CARD_SAMPLE_INTERVAL_M,
+    card_sample_max_range_m, range_not_sampled_message, run_sampled_flight_with_drag,
+    sample_at_range, CardTruncation, LoadDrag, CARD_SAMPLE_INTERVAL_M,
 };
 use crate::trajectory_sampling::TrajectorySample;
 use crate::truing::fallback_bullet_length_m;
 use crate::truing_dsf::DsfTable;
-use crate::{BCSegmentData, BallisticInputs, DragModel, WindConditions};
+use crate::{BallisticInputs, DragModel, WindConditions};
 use std::error::Error;
 use std::fmt::Write as _;
 
@@ -205,10 +204,9 @@ pub struct ComeUpsRequest {
     pub wind_speed: f64,
     /// Wind direction, degrees (wind-FROM: 0 = headwind, 90 = from the right).
     pub wind_direction: f64,
-    /// A saved profile's velocity-BC segments (MBA-1323 Phase 2), already in engine shape.
-    pub bc_segments_data: Option<Vec<BCSegmentData>>,
-    /// A saved profile's Mach-Cd drag curve.
-    pub custom_drag_table: Option<DragTable>,
+    /// What the load flies beyond its scalar BC: a saved profile's velocity-BC segments
+    /// (MBA-1323 Phase 2), drag curve and BC reference (0.53.0).
+    pub drag: LoadDrag,
     /// A saved profile's DSF table (MBA-1357), already validated.
     pub dsf_table: Option<DsfTable>,
 }
@@ -251,8 +249,7 @@ pub fn come_ups(
         sight_offset_lateral_m,
         wind_speed,
         wind_direction,
-        bc_segments_data,
-        custom_drag_table,
+        drag,
         dsf_table,
     } = request;
     let wind_column = come_ups_wind_column(
@@ -283,7 +280,7 @@ pub fn come_ups(
     // The zero-angle solve must use the SAME velocity-keyed BC / drag curve as the flight
     // below it (otherwise a segment or curve that changes early-flight drag would mis-zero
     // the shot) — same reasoning as the `trajectory` command's shared resolution.
-    let zero_inputs = BallisticInputs {
+    let mut zero_inputs = BallisticInputs {
         bc_value: bc,
         bc_type: drag_model,
         bullet_mass: mass_kg,
@@ -292,14 +289,12 @@ pub fn come_ups(
         bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
         sight_height: sight_height_m,
         use_rk4: true,
-        use_bc_segments: bc_segments_data.is_some(),
-        bc_segments_data: bc_segments_data.clone(),
-        custom_drag_table: custom_drag_table.clone(),
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
         ..Default::default()
     };
+    drag.apply_to(&mut zero_inputs);
 
     let atmosphere = crate::AtmosphericConditions {
         temperature: temperature_c,
@@ -321,7 +316,7 @@ pub fn come_ups(
     .map_err(|e| station.flight_error(e, units))?;
 
     // Run trajectory with sampling
-    let flight = run_sampled_flight_with_station_presence(
+    let flight = run_sampled_flight_with_drag(
         velocity_m,
         bc,
         mass_kg,
@@ -340,8 +335,7 @@ pub fn come_ups(
         // MBA-1476: the engine's own card grid, never the requested row spacing.
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
-        bc_segments_data,
-        custom_drag_table,
+        &drag,
         dsf_table.as_ref(),
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
@@ -708,6 +702,9 @@ pub struct RangeTableRequest {
     pub zero_poi_horizontal_m: f64,
     /// Lateral sight-mount offset, metres (positive = sight right of bore).
     pub sight_offset_lateral_m: f64,
+    /// What the load flies beyond its scalar BC: a saved profile's BC segments, drag curve and
+    /// BC reference (0.53.0; through 0.52.0 range-table flew a profile's scalar BC alone).
+    pub drag: LoadDrag,
 }
 
 /// `range-table`: solve the zero, a flight with the wind (for drift) and one without (for
@@ -745,6 +742,7 @@ pub fn range_table(
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
+        drag,
     } = request;
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
@@ -766,7 +764,7 @@ pub fn range_table(
     let end_m = UnitConverter::distance_to_metric(end, units);
 
     // Calculate zero angle (no wind for clean zero)
-    let zero_inputs = BallisticInputs {
+    let mut zero_inputs = BallisticInputs {
         bc_value: bc,
         bc_type: drag_model,
         bullet_mass: mass_kg,
@@ -780,6 +778,7 @@ pub fn range_table(
         sight_offset_lateral_m,
         ..Default::default()
     };
+    drag.apply_to(&mut zero_inputs);
 
     let atmosphere = crate::AtmosphericConditions {
         temperature: temperature_c,
@@ -800,10 +799,9 @@ pub fn range_table(
     )
     .map_err(|e| station.flight_error(e, units))?;
 
-    // Run trajectory WITH wind (for wind drift values)
-    // range-table does not yet consume saved-profile bc_segments/drag_curve (MBA-1323
-    // Phase 2 follow-up) — see CLI_USAGE.md's a7p import section.
-    let wind_flight = run_sampled_flight_with_station_presence(
+    // Run trajectory WITH wind (for wind drift values). Both flights and the zero fly a
+    // saved profile's BC segments or drag curve (0.53.0), as come-ups does.
+    let wind_flight = run_sampled_flight_with_drag(
         velocity_m,
         bc,
         mass_kg,
@@ -822,8 +820,7 @@ pub fn range_table(
         // MBA-1476: the engine's own card grid, never the requested row spacing.
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
-        None,
-        None,
+        &drag,
         None,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
@@ -834,7 +831,7 @@ pub fn range_table(
     .map_err(|e| station.flight_error(e, units))?;
 
     // Run trajectory WITHOUT wind (for pure drop)
-    let no_wind_flight = run_sampled_flight_with_station_presence(
+    let no_wind_flight = run_sampled_flight_with_drag(
         velocity_m,
         bc,
         mass_kg,
@@ -853,8 +850,7 @@ pub fn range_table(
         // MBA-1476: the engine's own card grid, never the requested row spacing.
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
-        None,
-        None,
+        &drag,
         None,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
@@ -1119,9 +1115,9 @@ pub fn range_table_row_line(r: &CardRow) -> String {
 }
 
 /// One load in a `compare` run, in DISPLAY units per the run's `--units`.
-/// `bc_segments_data`/`custom_drag_table` come only from saved profiles (inline `--load` specs
-/// are scalar-BC by design) and are threaded into BOTH the zero solve and the sampled runs so
-/// the zero uses the same drag physics (MBA-735).
+/// `drag` comes only from saved profiles (inline `--load` specs are scalar-BC by design) and is
+/// threaded into BOTH the zero solve and the sampled runs so the zero uses the same drag
+/// physics (MBA-735).
 #[derive(Debug, Clone)]
 pub struct CompareLoad {
     /// The load's name as printed.
@@ -1136,10 +1132,9 @@ pub struct CompareLoad {
     pub velocity: f64,
     /// Bullet diameter, inches / mm.
     pub diameter: f64,
-    /// A saved profile's velocity-BC segments.
-    pub bc_segments_data: Option<Vec<BCSegmentData>>,
-    /// A saved profile's Mach-Cd drag curve.
-    pub custom_drag_table: Option<DragTable>,
+    /// What the load flies beyond its scalar BC: a saved profile's velocity-BC segments,
+    /// Mach-Cd drag curve and BC reference (0.53.0).
+    pub drag: LoadDrag,
     /// The air a load from a saved profile flies (its stored weather, each typed flag winning);
     /// `None` for a `--load` spec, which flies the shared typed-or-default air.
     pub air: Option<FlownStation>,
@@ -1200,8 +1195,7 @@ pub fn parse_compare_load_spec(
         mass,
         velocity,
         diameter,
-        bc_segments_data: None,
-        custom_drag_table: None,
+        drag: LoadDrag::default(),
         air: None,
     })
 }
@@ -1380,7 +1374,7 @@ pub fn compare(
         let mass_kg = UnitConverter::mass_to_metric(load.mass, units);
         let diameter_m = UnitConverter::diameter_to_metric(load.diameter, units);
 
-        let zero_inputs = BallisticInputs {
+        let mut zero_inputs = BallisticInputs {
             bc_value: load.bc,
             bc_type: load.drag_model,
             bullet_mass: mass_kg,
@@ -1389,15 +1383,13 @@ pub fn compare(
             bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
             sight_height: sight_height_m,
             use_rk4: true,
-            // The zero must use the same drag physics as the trajectory runs below.
-            use_bc_segments: load.bc_segments_data.is_some(),
-            bc_segments_data: load.bc_segments_data.clone(),
-            custom_drag_table: load.custom_drag_table.clone(),
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
             ..Default::default()
         };
+        // The zero must use the same drag physics as the trajectory runs below.
+        load.drag.apply_to(&mut zero_inputs);
         let zero_angle = crate::calculate_zero_angle_with_station_presence(
             zero_inputs,
             zero_distance_m,
@@ -1409,7 +1401,7 @@ pub fn compare(
         .map_err(|e| air.flight_error(e, units))
         .map_err(|e| format!("load '{}': zeroing failed: {e}", load.name))?;
 
-        let wind_flight = run_sampled_flight_with_station_presence(
+        let wind_flight = run_sampled_flight_with_drag(
             velocity_m,
             load.bc,
             mass_kg,
@@ -1428,8 +1420,7 @@ pub fn compare(
             // MBA-1476: the engine's own card grid, never the requested row spacing.
             CARD_SAMPLE_INTERVAL_M,
             zero_angle,
-            load.bc_segments_data.clone(),
-            load.custom_drag_table.clone(),
+            &load.drag,
             None,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
@@ -1439,7 +1430,7 @@ pub fn compare(
         )
         .map_err(|e| air.flight_error(e, units))
         .map_err(|e| format!("load '{}': {e}", load.name))?;
-        let no_wind_flight = run_sampled_flight_with_station_presence(
+        let no_wind_flight = run_sampled_flight_with_drag(
             velocity_m,
             load.bc,
             mass_kg,
@@ -1458,8 +1449,7 @@ pub fn compare(
             // MBA-1476: the engine's own card grid, never the requested row spacing.
             CARD_SAMPLE_INTERVAL_M,
             zero_angle,
-            load.bc_segments_data.clone(),
-            load.custom_drag_table.clone(),
+            &load.drag,
             None,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
@@ -1587,8 +1577,8 @@ pub fn compare(
                             "velocity": l.velocity,
                             "diameter": l.diameter,
                             "zero_angle_deg": zero_angle_deg,
-                            "bc_segments": l.bc_segments_data.is_some(),
-                            "custom_drag_curve": l.custom_drag_table.is_some(),
+                            "bc_segments": l.drag.bc_segments.is_some(),
+                            "custom_drag_curve": l.drag.drag_table.is_some(),
                         });
                         // Only a load that flies other air than `conditions` (the first
                         // load's) carries its own, so a run whose loads share one air is
@@ -1722,7 +1712,7 @@ pub fn compare(
             )?;
             writeln!(out)?;
             for (i, l) in loads.iter().enumerate() {
-                let physics_tag = match (&l.bc_segments_data, &l.custom_drag_table) {
+                let physics_tag = match (&l.drag.bc_segments, &l.drag.drag_table) {
                     (_, Some(_)) => " [custom drag curve]",
                     (Some(_), None) => " [BC segments]",
                     (None, None) => "",

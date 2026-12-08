@@ -1016,8 +1016,14 @@ give `-m`/`-d` as below.
 with the BC it qualifies: the CSV row's `DRAG_MODEL`/`BC_TYPE` when the CSV's `BC` flies, a
 `--saved-profile`'s model when the saved profile's BC flies, and G1 for a BC typed with `--bc`
 (the CLI's model for a bare `--bc`, with a note on stderr when a profile's own BC was on another
-model). The saved-profile commands (`mpbr`, `come-ups`, `lead`, `wind-card`, `range-table`) follow
-the same rule with their `--profile`. Through 0.52.0 a saved profile's model applied only while
+model). Every other command that reads a saved profile (`mpbr`, `come-ups`, `lead`, `wind-card`,
+`range-table`, `plan-truing`, `hold-corridor`, `reticle hold`, `mark-to-range`, `bdc-match`,
+`optimal-zero`, `adaptive-card`) follows the same rule with its `--profile`, and so do the
+profile's BC segments, drag curve and BC reference (see
+[Importing profiles (.a7p)](#importing-profiles-a7p)): a typed `--bc` flies alone. Through
+0.52.0 `hold-corridor`, `reticle hold` and the four inverse solvers flew a profile's BC on G1
+whatever its model, and `plan-truing` flew a typed `--bc` on the profile's model. Through 0.52.0
+a saved profile's model applied only while
 `--velocity` was left untyped, so typing the day's velocity flew a G7 profile's BC on G1, and a
 typed `--drag-model` lost to the profile's: a 6.5 mm 140 gr G7 0.326 profile at 2710 fps,
 `trajectory --saved-profile p65 -v 2710 --max-range 500`, arrived at 1657.81 fps (the G1 flight)
@@ -1114,17 +1120,28 @@ sentinel, physically inert once the curve is in use, that makes any
 consumer which still expects a scalar BC fail loudly instead of silently
 solving under an assumed G1 model.
 
-These two fields are consumed automatically by `trajectory --saved-profile`,
-`come-ups --profile`, `lead --profile` and `compare --profile` (which tags such a load
-`[BC segments]` or `[custom drag curve]`): a saved profile's `bc_segments`
-feeds the same velocity-keyed BC schedule as `--bc-segment`/`--bc-table-dir`
-(only when the run did not already supply one of those), and `drag_curve`
-feeds the same custom drag table as `--drag-table` (only when the run did
-not already supply `--drag-table`). `mpbr`, `wind-card`, `stability`, and
-`range-table` do not yet consume these two fields from a saved profile —
-a profile with multi-BC/CUSTOM data still works there, but only via its
-scalar `bc`/`drag_model` fallback. `profile show` prints a summary line
-(row/point count and range) for whichever of the two is present.
+These two fields fly on every command that reads a saved profile, in its zero
+as in its flight, exactly as `trajectory --saved-profile` flies them (0.53.0):
+`trajectory`, `come-ups`, `lead`, `compare` (which tags such a load
+`[BC segments]` or `[custom drag curve]`), `range-table`, `wind-card`, `mpbr`,
+`hold-corridor`, `reticle hold --range`, `mark-to-range`, `bdc-match`,
+`optimal-zero`, `adaptive-card` (whose PDF footer then prints the ladder's BC
+range, or `drag curve`) and `dsf`. A saved profile's `bc_segments` feeds the
+same velocity-keyed BC schedule as `--bc-segment`/`--bc-table-dir` (on
+`trajectory`, only when the run did not already supply one of those), and
+`drag_curve` the same custom drag table as `--drag-table` (only when the run
+did not already supply `--drag-table`). They travel with the profile's BC, as
+its `drag_model`, `bc_reference` and `use_bc_segments` do: a typed `--bc`
+flies alone, on the typed `--drag-model` or G1. `plan-truing` plans for a
+scalar BC, so it refuses a profile whose segments (stored or estimated) or
+curve would fly; type `--bc` to plan for a scalar. `stability` and `dial-plan`
+fly no drag. Through 0.52.0 `range-table`, `wind-card`, `mpbr`,
+`hold-corridor`, `reticle hold` and the four inverse solvers flew the scalar
+`bc` alone; `come-ups`, `lead` and `compare` ignored `bc_reference` and
+`use_bc_segments`, and `dsf` ignored `use_bc_segments`; and `trajectory`,
+`come-ups` and `lead` flew the profile's segments or curve under a typed
+`--bc`. `profile show` prints a summary line (row/point count and range) for
+whichever of the two is present.
 
 **DSF (drop-scale-factor) table (MBA-1357).** A profile can also carry `dsf_points`, a
 Mach-keyed table of drop corrections accumulated by the `dsf` command (see

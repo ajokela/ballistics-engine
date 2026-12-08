@@ -9535,8 +9535,7 @@ impl WasmBallistics {
                 sight_offset_lateral_m,
                 wind_speed,
                 wind_direction,
-                bc_segments_data: None,
-                custom_drag_table: None,
+                drag: crate::hold_curve::LoadDrag::default(),
                 dsf_table: None,
             },
             &station,
@@ -9781,6 +9780,8 @@ impl WasmBallistics {
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
+                // The browser terminal has no saved profiles.
+                drag: crate::hold_curve::LoadDrag::default(),
             },
             &station,
             engine_units,

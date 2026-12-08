@@ -642,6 +642,15 @@ impl RobustHoldRequest {
 pub fn solve_robust_hold(
     request: &RobustHoldRequest,
 ) -> Result<RobustHoldReportV1, WindScenarioError> {
+    solve_robust_hold_with_drag(request, &crate::hold_curve::LoadDrag::default())
+}
+
+/// [`solve_robust_hold`], flying `drag` (a saved profile's BC schedule, drag curve and BC
+/// reference) in the zero and in every scenario's flight (0.53.0).
+pub fn solve_robust_hold_with_drag(
+    request: &RobustHoldRequest,
+    drag: &crate::hold_curve::LoadDrag,
+) -> Result<RobustHoldReportV1, WindScenarioError> {
     request.validate()?;
 
     // Determinism: sort by name once, up front. Everything downstream — row order, the
@@ -661,7 +670,7 @@ pub fn solve_robust_hold(
         humidity: load.humidity_pct,
         altitude: load.altitude_m,
     };
-    let base_inputs = BallisticInputs {
+    let mut base_inputs = BallisticInputs {
         bc_value: load.bc,
         bc_type: load.drag_model,
         bullet_mass: load.mass_kg,
@@ -672,6 +681,7 @@ pub fn solve_robust_hold(
         use_rk4: true,
         ..Default::default()
     };
+    drag.apply_to(&mut base_inputs);
     let zero_angle = crate::cli_api::calculate_zero_angle_with_station_presence(
         base_inputs.clone(),
         load.zero_distance_m,

@@ -247,9 +247,11 @@ fn budget_below_click_floor_reports_not_met_with_the_measured_floor() {
     );
     assert!(ok, "stderr: {stderr}");
     assert!(table.contains("budget met: no"), "{table}");
+    // The footer prints the floor the JSON run measured (0.0479 mil on the fixture's G7 load;
+    // through 0.52.0 the profile's G7 BC flew on G1, whose floor printed as 0.05xx).
     assert!(
-        table.contains("worst error: elevation 0.05"),
-        "footer must show the measured floor: {table}"
+        table.contains(&format!("worst error: elevation {worst:.4}")),
+        "footer must show the measured floor {worst}: {table}"
     );
 
     let _ = std::fs::remove_dir_all(&home);
