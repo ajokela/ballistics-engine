@@ -206,6 +206,12 @@ impl WindShearProfile {
     /// Logarithmic wind profile (boundary layer)
     /// U(z) = U_ref * ln(z/z0) / ln(z_ref/z0)
     fn logarithmic_profile(&self, altitude_m: f64) -> Vector3<f64> {
+        self.surface_wind.to_vector() * self.logarithmic_ratio(altitude_m)
+    }
+
+    /// The logarithmic profile's speed ratio U(z) / U_ref at `altitude_m` above the ground:
+    /// a property of the profile's shape alone, whatever `surface_wind` is.
+    fn logarithmic_ratio(&self, altitude_m: f64) -> f64 {
         // Handle negative altitudes (bullet below sight line)
         // Use absolute altitude, but add small offset only if very close to ground
         let effective_altitude = if altitude_m < 0.0 {
@@ -220,7 +226,7 @@ impl WindShearProfile {
 
         // If very close to roughness length, return near-zero wind
         if effective_altitude <= self.roughness_length {
-            return Vector3::zeros();
+            return 0.0;
         }
 
         // Calculate speed ratio
@@ -232,22 +238,21 @@ impl WindShearProfile {
         } else {
             1.0
         };
-
-        // Apply to surface wind
-        self.surface_wind.to_vector() * speed_ratio.max(0.0)
+        speed_ratio.max(0.0)
     }
 
     /// Power law wind profile
     fn power_law_profile(&self, altitude_m: f64) -> Vector3<f64> {
+        self.surface_wind.to_vector() * self.power_law_ratio(altitude_m)
+    }
+
+    /// The power-law profile's speed ratio (z / z_ref)^p at `altitude_m` above the ground,
+    /// whatever `surface_wind` is.
+    fn power_law_ratio(&self, altitude_m: f64) -> f64 {
         if altitude_m <= 0.0 {
-            return Vector3::zeros();
+            return 0.0;
         }
-
-        // Calculate speed ratio
-        let speed_ratio = (altitude_m / self.reference_height).powf(self.power_exponent);
-
-        // Apply to surface wind
-        self.surface_wind.to_vector() * speed_ratio
+        (altitude_m / self.reference_height).powf(self.power_exponent)
     }
 
     /// Interpolate wind from custom altitude layers: [`wind_from_layers`] on the layers in
@@ -305,8 +310,9 @@ impl WindShearWindSock {
     ///
     /// `position.y` is the height relative to the muzzle; every profile adds the assumed 1.5 m
     /// muzzle height to it. The range segment's wind is the operative wind (the profile's
-    /// `surface_wind` when the segment is calm). A logarithmic or power-law profile scales it,
-    /// floored at the operative wind. An Ekman profile turns and scales it as
+    /// `surface_wind` when the segment is calm). A logarithmic or power-law profile scales it
+    /// by the profile's speed ratio, which its shape sets (the surface wind's speed does not
+    /// enter), floored at 1. An Ekman profile turns and scales it as
     /// [`EkmanBoundaryLayer`] does for that wind and the profile's latitude (or geostrophic
     /// wind), its surface layer being the floored logarithmic profile; without a usable
     /// latitude it is that logarithmic profile alone, unturned. A custom-layer profile replaces
@@ -402,12 +408,18 @@ impl WindShearWindSock {
     }
 }
 
+/// A logarithmic or power-law profile's speed ratio at a height relative to the muzzle, floored
+/// at 1 (the operative wind). The ratio is the profile's shape, its `surface_wind` aside: the
+/// sock scales the range segment's wind by it, so a profile given no surface wind scales that
+/// wind as one given any.
 fn profile_boundary_layer_speed_ratio(profile: &WindShearProfile, height_rel_launch_m: f64) -> f64 {
     let height_agl_m = profile_height_agl_m(profile, height_rel_launch_m);
-    let sampled_speed_mps = profile.get_wind_at_altitude(height_agl_m).norm();
-    let reference_speed_mps = profile.surface_wind.speed_mps.abs().max(1e-9);
-
-    (sampled_speed_mps / reference_speed_mps).max(1.0)
+    let ratio = match profile.model {
+        WindShearModel::Logarithmic => profile.logarithmic_ratio(height_agl_m),
+        WindShearModel::PowerLaw => profile.power_law_ratio(height_agl_m),
+        _ => 1.0,
+    };
+    ratio.max(1.0)
 }
 
 /// The sock's height above the ground for a height relative to the muzzle: the assumed muzzle
@@ -1979,5 +1991,52 @@ mod fix_validation_tests {
             "lateral wind should be ~full {expected:.3} m/s, got {:.3}",
             w.z.abs()
         );
+    }
+
+    /// The sock scales the range segment's wind by a logarithmic or power-law profile's speed
+    /// ratio, which is the profile's shape. A profile with no surface wind gave the segment's
+    /// wind unscaled at every height (its sampled speed, 0, over a floor of 1e-9 m/s, floored
+    /// at 1), where one with any surface wind scaled it.
+    #[test]
+    fn sock_scales_the_segment_wind_whatever_the_profiles_surface_wind() {
+        for model in [WindShearModel::Logarithmic, WindShearModel::PowerLaw] {
+            let wind_at = |surface_speed_mps: f64, height: f64| {
+                let profile = WindShearProfile {
+                    model,
+                    surface_wind: WindLayer {
+                        altitude_m: 10.0,
+                        speed_mps: surface_speed_mps,
+                        direction_deg: 90.0,
+                    },
+                    ..WindShearProfile::default()
+                };
+                WindShearWindSock::new(vec![(10.0, 90.0, 1000.0)], Some(profile))
+                    .vector_for_position(Vector3::new(100.0, height, 0.0))
+            };
+            let segment_wind = crate::wind::wind_vector(10.0, 90.0_f64.to_radians(), 0.0);
+            for height in [0.0_f64, 20.0, 100.0, 500.0] {
+                let height_agl = height + 1.5;
+                let ratio = match model {
+                    WindShearModel::Logarithmic => {
+                        (height_agl / 0.03).ln() / (10.0_f64 / 0.03).ln()
+                    }
+                    _ => (height_agl / 10.0).powf(1.0 / 7.0),
+                }
+                .max(1.0);
+                let expected = segment_wind * ratio;
+                for surface in [0.0, 1.0, 10.0] {
+                    let got = wind_at(surface, height);
+                    assert!(
+                        (got - expected).norm() <= 1e-12 * expected.norm(),
+                        "{model:?}, surface wind {surface} m/s, y {height} m: {got:?}, \
+                         expected {expected:?}"
+                    );
+                }
+            }
+            assert!(
+                wind_at(0.0, 100.0).norm() > 13.0,
+                "{model:?}: the fixture must shear"
+            );
+        }
     }
 }
