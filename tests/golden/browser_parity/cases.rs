@@ -529,6 +529,16 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         message: "lead solves no zero, so a sight height cannot change its answer; leave --sight-height off",
         browser_message: None,
     },
+    RefusalCase {
+        command: "zero -v 900 -b 0.2 -m 168 -d 0.308 --target-distance 3000",
+        message: "Cannot find zero angle: trajectory cannot reach target distance at any angle",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 900 -b 0.2 -m 168 -d 0.308 --auto-zero 3000",
+        message: "Cannot find zero angle: trajectory cannot reach target distance at any angle",
+        browser_message: None,
+    },
 ];
 
 /// One command line the CLI's parser refuses before running anything (exit status 2), and the
@@ -865,6 +875,26 @@ pub const USAGE_CASES: &[UsageCase] = &[
     UsageCase {
         command: "-u metric --units imperial trajectory",
         message: "the argument '--units <UNITS>' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "trajectory --wind-direction bogus",
+        message: "invalid value 'bogus' for '--wind-direction <WIND_DIRECTION>': invalid wind direction 'bogus': expected degrees (e.g. 90) or a clock position like 3oc or 10h30 (12oc = headwind)",
+    },
+    UsageCase {
+        command: "lead --wind-direction bogus",
+        message: "invalid value 'bogus' for '--wind-direction <WIND_DIRECTION>': invalid wind direction 'bogus': expected degrees (e.g. 90) or a clock position like 3oc or 10h30 (12oc = headwind)",
+    },
+    UsageCase {
+        command: "trajectory --wind-ref bogus",
+        message: "invalid value 'bogus' for '--wind-ref <WIND_REF>'",
+    },
+    UsageCase {
+        command: "come-upz",
+        message: "unrecognized subcommand 'come-upz'",
+    },
+    UsageCase {
+        command: "--bogus",
+        message: "unexpected argument '--bogus' found",
     },
 ];
 
@@ -1331,3 +1361,24 @@ pub const CASE_CASES: &[CaseCase] = &[
         values: "mil moa smoa iphy clicks",
     },
 ];
+
+/// A trajectory both terminals sample with `--sample-trajectory --sample-interval`, and the drop
+/// column (inches, as printed) of the CLI's sampled CSV (`-o csv --full`), one row per interval.
+/// The browser's CSV holds the same samples under its own header, so its drop column is the same
+/// text; its table prints the same rows. The interval is meters on both, as on the CLI: 91.44 m
+/// is 100 yd.
+pub struct SampledCase {
+    /// The command line, without the program name or an output format.
+    pub command: &'static str,
+    /// Each row's distance as the browser's CSV prints it (yards, one decimal).
+    pub ranges: &'static [&'static str],
+    /// Each row's drop as both CSVs print it (inches, two decimals).
+    pub drops: &'static [&'static str],
+}
+
+/// Every sampled trajectory both terminals print.
+pub const SAMPLED_CASES: &[SampledCase] = &[SampledCase {
+    command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --auto-zero 100 --max-range 500 --sample-trajectory --sample-interval 91.44",
+    ranges: &["0.0", "100.0", "200.0", "300.0", "400.0", "500.0"],
+    drops: &["2.00", "0.00", "3.53", "13.47", "30.94", "57.22"],
+}];
