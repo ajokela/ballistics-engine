@@ -925,7 +925,7 @@ pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "come-ups",
-        "--adjustment-unit --altitude --bc --diameter --drag-model --elevation-cf --elevation-click-value --end --humidity --mass --output --pressure --pressure-type --sight-height --sight-offset --start --step --temperature --velocity --wind-direction --wind-speed --windage-click-value --zero-distance --zero-poi-right --zero-poi-up -b -d -m -o -v",
+        "--adjustment-unit --altitude --bc --diameter --drag-model --elevation-cf --elevation-click-value --end --humidity --mass --output --pressure --pressure-type --sight-height --sight-offset --start --step --temperature --velocity --wind-direction --wind-speed --windage-cf --windage-click-value --zero-distance --zero-poi-right --zero-poi-up -b -d -m -o -v",
     ),
     (
         "range-table",

@@ -6,6 +6,7 @@
 //! bytes. Each surface resolves the arguments its own way (the CLI may read a saved profile)
 //! and hands the resolved values in.
 
+use super::boxes::fixed;
 use super::{CommandFormat, CommandOutput, FlownStation, UnitConverter};
 use crate::adjustment::{
     adjustment_display, adjustment_unit_label, windage_adjustment_display, AdjustmentUnit,
@@ -104,18 +105,41 @@ fn card_truncated_warning(truncation: &CardTruncation, units: UnitSystem) -> Str
     format!("warning: {}", truncation.message(card_distance_unit(units)))
 }
 
-/// MBA-1410 fold-in of an MBA-1355 backlog minor: `come-ups` has no windage column (it is a
-/// pure elevation table), so `--windage-click-value` can never do anything there — unlike
-/// `trajectory`, which resolves it into the Wind/Lead PDF columns. Previously this was silently
-/// accepted and discarded; now it gets the same MBA-1414 "inert flag" stderr treatment as the
-/// `--adjustment-unit` no-op warning, so a shooter who typos `--elevation-click-value` as
-/// `--windage-click-value` finds out instead of silently getting no clicks output.
-pub fn windage_click_value_noop_warning(windage_click_value: Option<&str>) -> Option<String> {
-    windage_click_value.map(|_| {
-        "warning: --windage-click-value has no effect on come-ups (it has no windage \
-         column); did you mean --elevation-click-value?"
+/// MBA-1410 fold-in of an MBA-1355 backlog minor: `--windage-click-value` dials only the
+/// come-ups Wind column, so on a table without one ([`come_ups_wind_column`] false) it does
+/// nothing, and gets the same MBA-1414 "inert flag" stderr treatment as the `--adjustment-unit`
+/// no-op warning: a shooter who typos `--elevation-click-value` as `--windage-click-value`
+/// finds out instead of silently getting no clicks output.
+pub fn windage_click_value_noop_warning(
+    windage_click_value: Option<&str>,
+    wind_column: bool,
+) -> Option<String> {
+    windage_click_value.filter(|_| !wind_column).map(|_| {
+        "warning: --windage-click-value has no effect on these come-ups (they print no Wind \
+         column: nothing moves the bullet sideways); did you mean --elevation-click-value?"
             .to_string()
     })
+}
+
+/// Whether `come-ups` prints a Wind column: when anything moves the bullet sideways, a wind
+/// (`wind_speed`), a deliberate POI offset to the side at the zero (`zero_poi_horizontal_m`),
+/// a lateral sight offset (`sight_offset_lateral_m`) or a zero set's windage correction
+/// (`zero_set_windage_bias_mil`). Through 0.52.0 come-ups took those flags and printed no
+/// windage at all; a table with none of them prints as it always did.
+pub fn come_ups_wind_column(
+    wind_speed: f64,
+    zero_poi_horizontal_m: f64,
+    sight_offset_lateral_m: f64,
+    zero_set_windage_bias_mil: f64,
+) -> bool {
+    [
+        wind_speed,
+        zero_poi_horizontal_m,
+        sight_offset_lateral_m,
+        zero_set_windage_bias_mil,
+    ]
+    .iter()
+    .any(|v| *v != 0.0)
 }
 
 /// `"{n} points, Mach {lo:.2}-{hi:.2}"`: a DSF table's points, for the "DSF table active"
@@ -153,12 +177,21 @@ pub struct ComeUpsRequest {
     /// Turret elevation click graduation (MBA-1355): `Some` iff `adjustment_unit` is
     /// [`AdjustmentUnit::Clicks`].
     pub elevation_click: Option<ClickValue>,
+    /// Turret windage click graduation for the Wind column: `Some` iff `adjustment_unit` is
+    /// [`AdjustmentUnit::Clicks`].
+    pub windage_click: Option<ClickValue>,
     /// Elevation-axis tracking correction factor (MBA-1358); the dial values are divided by it
     /// once, at the shared adjustment boundary. 1.0 = none.
     pub elevation_cf: f64,
+    /// Windage-axis tracking correction factor; the Wind column's dial values are divided by
+    /// it. 1.0 = none.
+    pub windage_cf: f64,
     /// A selected zero set's elevation dial correction, mil (MBA-1360), added to the true
     /// angular need before the CF division. 0.0 = no set.
     pub zero_set_elevation_bias_mil: f64,
+    /// A selected zero set's windage dial correction, mil (positive = dial RIGHT more), as
+    /// [`windage_adjustment_display`] takes it. 0.0 = no set.
+    pub zero_set_windage_bias_mil: f64,
     /// Sight height above bore, inches / mm.
     pub sight_height: f64,
     /// Deliberate POI offset at the zero range, metres (MBA-1359), vertical (positive = high).
@@ -181,7 +214,10 @@ pub struct ComeUpsRequest {
 }
 
 /// `come-ups`: solve the zero and the flight on `station`'s air, and print the come-up table
-/// (each row's dial value and its change from the row before) in `format`.
+/// (each row's dial value and its change from the row before) in `format`. When anything moves
+/// the bullet sideways ([`come_ups_wind_column`]) each row also carries its windage, in the same
+/// unit, from the same flight: a Wind column (table), a `wind_<unit>` column (CSV), a `wind`
+/// member (JSON).
 ///
 /// The air is refused up front, in the terminal's words, before any solve. A flight that
 /// reaches none of the rows is an error; one that reaches some of them prints those and adds a
@@ -204,8 +240,11 @@ pub fn come_ups(
         step,
         adjustment_unit,
         elevation_click,
+        windage_click,
         elevation_cf,
+        windage_cf,
         zero_set_elevation_bias_mil,
+        zero_set_windage_bias_mil,
         sight_height,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
@@ -216,6 +255,12 @@ pub fn come_ups(
         custom_drag_table,
         dsf_table,
     } = request;
+    let wind_column = come_ups_wind_column(
+        wind_speed,
+        zero_poi_horizontal_m,
+        sight_offset_lateral_m,
+        zero_set_windage_bias_mil,
+    );
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
         station.pressure,
@@ -348,6 +393,19 @@ pub fn come_ups(
         )
         .value;
         let come_up = drop_adj - prev_drop_adj;
+        // The row's windage, from the same flight and at the row's own range, on the windage
+        // axis's graduation, correction factor and zero-set correction.
+        let wind_adj = wind_column.then(|| {
+            windage_adjustment_display(
+                UnitConverter::distance_from_metric(sample.wind_drift_m, units),
+                current_range,
+                adjustment_unit,
+                windage_click,
+                zero_set_windage_bias_mil,
+                windage_cf,
+            )
+            .value
+        });
 
         rows.push(CardRow {
             range: current_range,
@@ -355,7 +413,7 @@ pub fn come_ups(
             drop_adj: Some(drop_adj),
             come_up: Some(come_up),
             wind_linear: None,
-            wind_adj: None,
+            wind_adj,
             velocity: Some(UnitConverter::velocity_from_metric(
                 sample.velocity_mps,
                 units,
@@ -376,14 +434,18 @@ pub fn come_ups(
             let json_rows: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|r| {
-                    serde_json::json!({
+                    let mut row = serde_json::json!({
                         "range": r.range,
                         "drop": r.drop_adj,
                         "come_up": r.come_up,
                         "velocity": r.velocity,
                         "energy": r.energy,
                         "time": r.time,
-                    })
+                    });
+                    if let Some(wind) = r.wind_adj {
+                        row["wind"] = serde_json::json!(wind);
+                    }
+                    row
                 })
                 .collect();
             let mut json = serde_json::json!({
@@ -400,40 +462,53 @@ pub fn come_ups(
             writeln!(out, "{}", serde_json::to_string_pretty(&json)?)?;
         }
         CommandFormat::Csv => {
+            let wind_header = if wind_column {
+                format!(",wind_{}", adj_label.to_lowercase())
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "range_{},drop_{},come_up_{},velocity_{},energy_{},time_s",
+                "range_{},drop_{},come_up_{},velocity_{},energy_{},time_s{}",
                 dist_unit,
                 adj_label.to_lowercase(),
                 adj_label.to_lowercase(),
                 vel_unit,
-                energy_unit
+                energy_unit,
+                wind_header
             )?;
             // MBA-1355: clicks are whole numbers — drop the 3-decimal formatting used by
             // every angular unit so a clicks CSV doesn't print "10.000".
             let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
             for r in &rows {
+                let wind_cell = match r.wind_adj {
+                    Some(wind) if is_clicks => format!(",{wind:.0}"),
+                    Some(wind) => format!(",{wind:.3}"),
+                    None => String::new(),
+                };
                 if is_clicks {
                     writeln!(
                         out,
-                        "{:.0},{:.0},{:.0},{:.0},{:.0},{:.3}",
+                        "{:.0},{:.0},{:.0},{:.0},{:.0},{:.3}{}",
                         r.range,
                         r.drop_adj.unwrap(),
                         r.come_up.unwrap(),
                         r.velocity.unwrap(),
                         r.energy.unwrap(),
-                        r.time.unwrap()
+                        r.time.unwrap(),
+                        wind_cell
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "{:.0},{:.3},{:.3},{:.0},{:.0},{:.3}",
+                        "{:.0},{:.3},{:.3},{:.0},{:.0},{:.3}{}",
                         r.range,
                         r.drop_adj.unwrap(),
                         r.come_up.unwrap(),
                         r.velocity.unwrap(),
                         r.energy.unwrap(),
-                        r.time.unwrap()
+                        r.time.unwrap(),
+                        wind_cell
                     )?;
                 }
             }
@@ -454,22 +529,53 @@ pub fn come_ups(
             let drop_label_w = come_up_drop_label_width(adj_label);
             let drop_dashes = "─".repeat(drop_label_w + 7);
             let ten = "─".repeat(10);
-            writeln!(out, "┌{ten}┬{drop_dashes}┬{ten}┬{ten}┬{ten}┬{ten}┐")?;
+            // The Wind column, when there is one, is as wide as the Drop column, in the same
+            // unit, after the others so every other column keeps its place.
+            let (wind_top, wind_mid, wind_bottom) = if wind_column {
+                (
+                    format!("┬{drop_dashes}"),
+                    format!("┼{drop_dashes}"),
+                    format!("┴{drop_dashes}"),
+                )
+            } else {
+                (String::new(), String::new(), String::new())
+            };
             writeln!(
                 out,
-                "{}",
-                come_up_header_line(dist_unit, adj_label, vel_unit)
+                "┌{ten}┬{drop_dashes}┬{ten}┬{ten}┬{ten}┬{ten}{wind_top}┐"
             )?;
-            writeln!(out, "├{ten}┼{drop_dashes}┼{ten}┼{ten}┼{ten}┼{ten}┤")?;
+            let mut header = come_up_header_line(dist_unit, adj_label, vel_unit);
+            if wind_column {
+                header.push_str(&format!("Wind ({adj_label:>drop_label_w$})│"));
+            }
+            writeln!(out, "{header}")?;
+            writeln!(
+                out,
+                "├{ten}┼{drop_dashes}┼{ten}┼{ten}┼{ten}┼{ten}{wind_mid}┤"
+            )?;
             // MBA-1355: clicks are whole numbers — the Drop/Come-Up columns drop the
             // 3-decimal formatting used by every angular unit so the table shows clean
             // integer click counts instead of e.g. "10.000".
             let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
             let drop_field_w = drop_label_w + 6;
             for (i, r) in rows.iter().enumerate() {
-                writeln!(out, "{}", come_up_row_line(r, i, is_clicks, drop_field_w))?;
+                let mut line = come_up_row_line(r, i, is_clicks, drop_field_w);
+                if let Some(wind) = r.wind_adj {
+                    let cell = fixed(wind, if is_clicks { 0 } else { 3 });
+                    line.push_str(&format!("{cell:>drop_field_w$} │"));
+                }
+                writeln!(out, "{line}")?;
             }
-            writeln!(out, "└{ten}┴{drop_dashes}┴{ten}┴{ten}┴{ten}┴{ten}┘")?;
+            writeln!(
+                out,
+                "└{ten}┴{drop_dashes}┴{ten}┴{ten}┴{ten}┴{ten}{wind_bottom}┘"
+            )?;
+            if wind_column {
+                writeln!(
+                    out,
+                    "Wind ({adj_label}): + = the bullet drifts RIGHT (hold or dial LEFT)."
+                )?;
+            }
 
             // MBA-1357: table-output-only note that a saved profile's DSF table was
             // applied — the Drop/Come-Up columns above already reflect it (scaled inside
@@ -524,10 +630,11 @@ pub fn come_up_header_line(dist_unit: &str, adj_label: &str, vel_unit: &str) -> 
 /// column (there is no prior row to compute a come-up from).
 pub fn come_up_row_line(r: &CardRow, i: usize, is_clicks: bool, drop_field_w: usize) -> String {
     let drop_adj = r.drop_adj.unwrap();
+    // `fixed`: the zero row reads 0.000, never -0.000.
     let drop_str = if is_clicks {
-        format!("{:>drop_field_w$.0}", drop_adj)
+        format!("{:>drop_field_w$}", fixed(drop_adj, 0))
     } else {
-        format!("{:>drop_field_w$.3}", drop_adj)
+        format!("{:>drop_field_w$}", fixed(drop_adj, 3))
     };
     // `come_up` is only unwrapped in the branches that actually read it: the i == 0 row has
     // no prior row to compute a come-up from and never touches the value, so a `None` there
@@ -536,9 +643,9 @@ pub fn come_up_row_line(r: &CardRow, i: usize, is_clicks: bool, drop_field_w: us
     let come_up_str = if i == 0 {
         "    —     ".to_string()
     } else if is_clicks {
-        format!("{:>9.0} ", r.come_up.unwrap())
+        format!("{:>9} ", fixed(r.come_up.unwrap(), 0))
     } else {
-        format!("{:>9.3} ", r.come_up.unwrap())
+        format!("{:>9} ", fixed(r.come_up.unwrap(), 3))
     };
     format!(
         "│{:>9.0} │{} │{}│{:>9.0} │{:>9.0} │{:>9.3} │",
@@ -997,13 +1104,14 @@ pub fn range_table_unit_line(
 /// must fail the CLI's `card_row_sentinel_tests`, since the two columns sit right next to
 /// each other).
 pub fn range_table_row_line(r: &CardRow) -> String {
+    // `fixed`: a drop or wind that rounds to zero reads unsigned, never -0.0.
     format!(
-        "│{:>6.0} │{:>8.1} │{:>8.3} │{:>8.1} │{:>8.2} │{:>8.0} │{:>8.0} │{:>6.2} │",
+        "│{:>6.0} │{:>8} │{:>8} │{:>8} │{:>8} │{:>8.0} │{:>8.0} │{:>6.2} │",
         r.range,
-        r.drop_linear.unwrap(),
-        r.drop_adj.unwrap(),
-        r.wind_linear.unwrap(),
-        r.wind_adj.unwrap(),
+        fixed(r.drop_linear.unwrap(), 1),
+        fixed(r.drop_adj.unwrap(), 3),
+        fixed(r.wind_linear.unwrap(), 1),
+        fixed(r.wind_adj.unwrap(), 2),
         r.velocity.unwrap(),
         r.energy.unwrap(),
         r.time.unwrap()
@@ -1657,10 +1765,11 @@ pub fn compare(
                 let mut line = format!("{range:>8.0} ");
                 for res in &results {
                     let row = &res.rows[ri];
+                    // `fixed`: the zero range's drop reads 0.00, never -0.00.
                     line.push_str(&format!(
-                        "| {:>8.2} {:>8.2} {:>8.0} ",
-                        row.drop_adj.unwrap(),
-                        row.wind_adj.unwrap(),
+                        "| {:>8} {:>8} {:>8.0} ",
+                        fixed(row.drop_adj.unwrap(), 2),
+                        fixed(row.wind_adj.unwrap(), 2),
                         row.velocity.unwrap()
                     ));
                 }

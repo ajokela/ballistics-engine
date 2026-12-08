@@ -31,6 +31,7 @@ use crate::moving_target::mover_ring;
 use crate::power_factor::{evaluate_all as pf_evaluate_all, scored_power_factor};
 #[cfg(feature = "wasm-recoil")]
 use crate::recoil::{free_recoil, FirearmType, FreeRecoilInputs, GasVelocityModel, POUNDS_TO_KG};
+use crate::terminal_commands::boxes::fixed;
 #[cfg(any(
     feature = "wasm-come-ups",
     feature = "wasm-range-table",
@@ -7252,16 +7253,18 @@ impl WasmBallistics {
                             * 0.737562149;
                         (
                             format!("{:.0} yd", range_display),
-                            format!("{:.1} in", drop * 39.3701),
-                            format!("{:.1} in", drift * 39.3701),
+                            // `fixed`: a drop or drift that rounds to zero (the zero range)
+                            // reads 0.0, never -0.0, as the CLI's tables do.
+                            format!("{} in", fixed(drop * 39.3701, 1)),
+                            format!("{} in", fixed(drift * 39.3701, 1)),
                             format!("{:.0} fps", velocity * 3.28084),
                             format!("{:.0} ft-lb", energy_ftlb),
                         )
                     }
                     UnitSystem::Metric => (
                         format!("{:.0} m", range_display),
-                        format!("{:.1} cm", drop * 100.0),
-                        format!("{:.1} cm", drift * 100.0),
+                        format!("{} cm", fixed(drop * 100.0, 1)),
+                        format!("{} cm", fixed(drift * 100.0, 1)),
                         format!("{:.0} m/s", velocity),
                         format!("{:.0} J", point.kinetic_energy),
                     ),
@@ -9308,8 +9311,9 @@ impl WasmBallistics {
     #[cfg(feature = "wasm-come-ups")]
     fn handle_come_ups_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
         use crate::terminal_commands::{
-            come_ups, resolve_click_flags, resolve_tracking_cf, sight_offset_display_to_metric,
-            windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest,
+            come_ups, come_ups_wind_column, resolve_click_flags, resolve_tracking_cf,
+            sight_offset_display_to_metric, windage_click_value_noop_warning,
+            zero_poi_display_to_metric, ComeUpsRequest,
         };
 
         if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
@@ -9328,6 +9332,7 @@ impl WasmBallistics {
         let mut elevation_click_value: Option<&str> = None;
         let mut windage_click_value: Option<&str> = None;
         let mut elevation_cf: Option<f64> = None;
+        let mut windage_cf: Option<f64> = None;
         let mut sight_height: Option<f64> = None;
         let mut zero_poi_up: Option<f64> = None;
         let mut zero_poi_right: Option<f64> = None;
@@ -9396,6 +9401,10 @@ impl WasmBallistics {
                     elevation_cf = Some(number("come-ups", args, i)?);
                     i += 1;
                 }
+                "--windage-cf" => {
+                    windage_cf = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
                 "--sight-height" => {
                     sight_height = Some(number("come-ups", args, i)?);
                     i += 1;
@@ -9458,28 +9467,45 @@ impl WasmBallistics {
             zero_distance.ok_or_else(|| missing_argument("come-ups", "--zero-distance"))?;
         let station = air.station(units)?;
 
-        let mut before = String::new();
-        if let Some(warning) = windage_click_value_noop_warning(windage_click_value) {
-            before.push_str(&warning);
-            before.push('\n');
-        }
         let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
             .map_err(|e| JsValue::from_str(&e))?;
-        // come-ups has no windage column, so the resolved windage graduation is discarded
-        // (a typo'd one is still refused, as native resolves it).
-        let elevation_click = if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
-            let (elevation, _windage) =
-                resolve_click_flags(elevation_click_value, windage_click_value)
-                    .map_err(|e| JsValue::from_str(&e))?;
-            Some(elevation)
-        } else {
-            None
-        };
+        let windage_cf = resolve_tracking_cf(windage_cf, None, "--windage-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        // The windage graduation (falling back to the elevation one) dials the Wind column.
+        let (elevation_click, windage_click) =
+            if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+                let (elevation, windage) =
+                    resolve_click_flags(elevation_click_value, windage_click_value)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                (Some(elevation), Some(windage))
+            } else {
+                (None, None)
+            };
         let velocity = velocity.ok_or_else(|| required("--velocity"))?;
         let bc = bc.ok_or_else(|| required("--bc"))?;
         let mass = mass.ok_or_else(|| required("--mass"))?;
         let diameter = diameter.ok_or_else(|| required("--diameter"))?;
         let engine_units = units.engine();
+        let zero_poi_horizontal_m = zero_poi_right
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let sight_offset_lateral_m = sight_offset
+            .map(|v| sight_offset_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+
+        let mut before = String::new();
+        if let Some(warning) = windage_click_value_noop_warning(
+            windage_click_value,
+            come_ups_wind_column(
+                wind_speed,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+                0.0,
+            ),
+        ) {
+            before.push_str(&warning);
+            before.push('\n');
+        }
 
         let output = come_ups(
             ComeUpsRequest {
@@ -9494,20 +9520,19 @@ impl WasmBallistics {
                 step,
                 adjustment_unit,
                 elevation_click,
+                windage_click,
                 elevation_cf,
+                windage_cf,
                 zero_set_elevation_bias_mil: 0.0,
+                zero_set_windage_bias_mil: 0.0,
                 sight_height: sight_height.unwrap_or(
                     crate::terminal_commands::default_sight_height(units.engine()),
                 ),
                 zero_poi_vertical_m: zero_poi_up
                     .map(|v| zero_poi_display_to_metric(v, engine_units))
                     .unwrap_or(0.0),
-                zero_poi_horizontal_m: zero_poi_right
-                    .map(|v| zero_poi_display_to_metric(v, engine_units))
-                    .unwrap_or(0.0),
-                sight_offset_lateral_m: sight_offset
-                    .map(|v| sight_offset_display_to_metric(v, engine_units))
-                    .unwrap_or(0.0),
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
                 wind_speed,
                 wind_direction,
                 bc_segments_data: None,
@@ -10858,9 +10883,10 @@ Power Factor Command:
 Come-Ups Command:
   ballistics come-ups --zero-distance <DIST> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
 
-  Each range's elevation dial value and its change from the row before. The
-  same command as the installed CLI: the same flags print the same table, CSV
-  and JSON.
+  Each range's elevation dial value and its change from the row before, and
+  its windage when a wind or an offset moves the bullet sideways. The same
+  command as the installed CLI: the same flags print the same table, CSV and
+  JSON.
 
   Options:
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
@@ -10876,21 +10902,23 @@ Come-Ups Command:
     --adjustment-unit <UNIT>     mil, moa, smoa, iphy or clicks [default: mil]
     --elevation-click-value <S>  Turret click, e.g. 0.25moa or 0.1mil; required
                                  with --adjustment-unit clicks
-    --windage-click-value <S>    Accepted as in the CLI; come-ups has no windage
-                                 column, so the table only warns about it
+    --windage-click-value <S>    Windage turret click for the Wind column with
+                                 --adjustment-unit clicks [default: the
+                                 elevation click]
     --elevation-cf <FACTOR>      Scope tracking correction factor from a
                                  tall-target test (actual/dialed, strictly
                                  between 0.5 and 1.5); dial values are divided
                                  by it
+    --windage-cf <FACTOR>        The same for the windage axis: the Wind
+                                 column's values are divided by it
     --sight-height <HEIGHT>      Sight height above bore (inches/mm)
                                  [default: 2 in / 50 mm]
     --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
                                  positive = high)
     --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
-                                 positive = right); this table has no windage
-                                 column for it to move
+                                 positive = right); moves the Wind column
     --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
-                                 sight right of bore)
+                                 sight right of bore); moves the Wind column
     --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
                                  --altitude]
     --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
@@ -10900,7 +10928,8 @@ Come-Ups Command:
     --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
                                  reading up to 5 outside is read as 0 or 100
     --altitude <ALT>             Altitude (feet/meters) [default: 0]
-    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 0]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 0]; its drift
+                                 prints in a Wind column (+ = drifts right)
     --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
                                  or a clock position (3oc, 10h30) [default: 0]
     -o, --output <FORMAT>        table (default), json or csv

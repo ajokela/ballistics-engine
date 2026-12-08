@@ -143,8 +143,8 @@ use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirecti
 // converter, the flown station and the card helpers live there with them.
 use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
-    card_truncation_json, check_compare_loads, check_twist_rate, come_ups, compare,
-    default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
+    card_truncation_json, check_compare_loads, check_twist_rate, come_ups, come_ups_wind_column,
+    compare, default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
     resolve_click_values, resolve_tracking_cf, resolve_windage_unit, short_flight,
     sight_offset_display_to_metric, stability, trajectory_default_velocity,
     windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
@@ -153,7 +153,9 @@ use ballistics_engine::terminal_commands::{
     MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE, TRAJECTORY_DEFAULT_BC,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
-use ballistics_engine::terminal_commands::boxes::{column_width, grid_row, grid_rule, SummaryBox};
+use ballistics_engine::terminal_commands::boxes::{
+    column_width, fixed, grid_row, grid_rule, SummaryBox,
+};
 // Only the online comparison box pads its lines by hand.
 #[cfg(feature = "online")]
 use ballistics_engine::terminal_commands::boxes::pad_right;
@@ -943,7 +945,7 @@ enum Commands {
         /// Which standard atmosphere --bc / a saved profile's BC is referenced to
         /// (MBA-1365). Most published BCs (and this engine's own retardation math)
         /// assume ICAO; some vendors (notably Sierra, Hornady, and Barnes for many
-        /// bullets) instead publish BCs referenced to the older, denser Army Standard
+        /// bullets) instead publish BCs referenced to the older, less dense Army Standard
         /// Metro atmosphere, which under-predicts drag by about 1.8% if fed in
         /// unconverted. Has no effect together with --drag-table: that path divides by
         /// sectional density, not a BC, so no reference conversion is meaningful there.
@@ -960,7 +962,9 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, the model travels with the BC: a --profile CSV row's DRAG_MODEL or BC_TYPE with
+        /// its BC, a --saved-profile's model with its BC, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -1091,11 +1095,16 @@ enum Commands {
         #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
-        /// Output format
+        /// Output format: table, json, csv or pdf. With --sample-trajectory every form carries
+        /// the sampled rows and their flags: the table's Sampled Trajectory block, json's
+        /// `sampled_trajectory`, csv's rows in place of its summary. pdf writes a dope card to
+        /// --output-file from those rows, so it requires --sample-trajectory
         #[arg(short = 'o', long, default_value = "table")]
         output: OutputFormat,
 
-        /// Show all trajectory points
+        /// Show the trajectory points: about 20 of them in the table's Trajectory Points block,
+        /// every integration step in json's `trajectory` array and in csv (in place of its
+        /// summary, unless --sample-trajectory gives the csv its sampled rows)
         #[arg(long)]
         full: bool,
 
@@ -1224,12 +1233,14 @@ enum Commands {
         #[arg(long)]
         enable_wind_shear: bool,
 
-        /// Enable trajectory sampling at regular intervals
+        /// Sample the trajectory every --sample-interval meters, flagging the zero crossings,
+        /// the Mach transitions and the apex: a Sampled Trajectory table (-o table), a
+        /// `sampled_trajectory` block (-o json) or the sampled rows (-o csv). Required by -o pdf
         #[arg(long)]
         sample_trajectory: bool,
 
-        /// Sampling interval in meters (default: 10)
-        /// Trajectory sampling interval in meters (used with --sample-trajectory; always metric, not unit-system dependent)
+        /// Trajectory sampling interval for --sample-trajectory, in meters whatever --units
+        /// says
         #[arg(long, default_value = "10.0")]
         sample_interval: f64,
 
@@ -1248,7 +1259,9 @@ enum Commands {
         #[arg(long)]
         enable_precession: bool,
 
-        /// Use cluster-based BC degradation for improved accuracy
+        /// Correct a single G7 BC for velocity with the built-in bullet-cluster ladder. Its
+        /// multipliers are referenced to the G7 curve, so it is refused with another drag
+        /// model, and with BC segments or a drag table, which already shape drag by velocity
         #[arg(long)]
         use_cluster_bc: bool,
 
@@ -1514,7 +1527,7 @@ enum Commands {
         #[arg(long)]
         location_name: Option<String>,
 
-        /// Output file path (required for PDF format)
+        /// Output file path, required for -o pdf (which also requires --sample-trajectory)
         #[arg(long, value_name = "FILE")]
         output_file: Option<PathBuf>,
 
@@ -1600,7 +1613,7 @@ enum Commands {
         /// Which standard atmosphere --bc is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
-        /// referenced to the older, denser Army Standard Metro atmosphere, which
+        /// referenced to the older, less dense Army Standard Metro atmosphere, which
         /// under-predicts drag by about 1.8% if fed in unconverted. Has no effect
         /// together with --drag-table.
         #[arg(long, value_enum, default_value = "icao")]
@@ -1838,7 +1851,7 @@ enum Commands {
         /// Which standard atmosphere --bc is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
-        /// referenced to the older, denser Army Standard Metro atmosphere, which
+        /// referenced to the older, less dense Army Standard Metro atmosphere, which
         /// under-predicts drag by about 1.8% if fed in unconverted. Has no effect
         /// together with --drag-table.
         #[arg(long, value_enum, default_value = "icao")]
@@ -2639,7 +2652,8 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -2734,7 +2748,8 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -2744,8 +2759,9 @@ enum Commands {
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
         /// Its poi_up_mil is added to the come-up dial values as a constant angular
-        /// correction; --zero-distance (required here) always wins over the set's own
-        /// zero_distance. Unknown names are a hard error listing the available sets.
+        /// correction, and its poi_right_mil joins the Wind column; --zero-distance
+        /// (required here) always wins over the set's own zero_distance. Unknown names are a
+        /// hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -2761,9 +2777,9 @@ enum Commands {
         #[arg(long, default_value = "50.0", value_parser = f64_range(0.001, 100000.0))]
         step: f64,
 
-        /// Adjustment unit (mil, moa, smoa, iphy, or clicks). `clicks` requires
-        /// --elevation-click-value (or a saved profile's elevation_click) and formats
-        /// whole turret clicks instead of an angle.
+        /// Adjustment unit (mil, moa, smoa, iphy, or clicks) of the Drop, Come-Up and Wind
+        /// columns. `clicks` requires --elevation-click-value (or a saved profile's
+        /// elevation_click) and formats whole turret clicks instead of an angle.
         #[arg(long, default_value = "mil")]
         adjustment_unit: AdjustmentUnit,
 
@@ -2772,8 +2788,11 @@ enum Commands {
         #[arg(long)]
         elevation_click_value: Option<String>,
 
-        /// Turret windage click graduation for `--adjustment-unit clicks` (accepted for parity
-        /// with `trajectory`; come-ups has no windage column to apply it to).
+        /// Turret windage click graduation for the Wind column under `--adjustment-unit
+        /// clicks`, e.g. 0.1mil (falls back to the saved profile's windage_click, then to the
+        /// elevation graduation). The Wind column is printed only when something moves the
+        /// bullet sideways: --wind-speed, --zero-poi-right, --sight-offset or a zero set's
+        /// poi_right_mil
         #[arg(long)]
         windage_click_value: Option<String>,
 
@@ -2785,6 +2804,12 @@ enum Commands {
         /// `ballistics tall-target`
         #[arg(long, value_name = "FACTOR")]
         elevation_cf: Option<f64>,
+
+        /// Windage-axis scope tracking correction factor (MBA-1358): the Wind column's
+        /// dial-unit values are divided by it. Same bounds; overrides the saved profile's
+        /// windage_cf
+        #[arg(long, value_name = "FACTOR")]
+        windage_cf: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
         #[arg(long)]
@@ -2798,15 +2823,14 @@ enum Commands {
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
-        /// --zero-poi-right` (MBA-1359). Accepted for a consistent flag set; come-ups has
-        /// no windage column, so it does not change this table.
+        /// --zero-poi-right` (MBA-1359). It moves the Wind column (and prints one)
         #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
-        /// (MBA-1396). Accepted for a consistent flag set; the offset is lateral-only, so
-        /// it does not change this elevation table.
+        /// (MBA-1396). The offset is lateral-only: it moves the Wind column (and prints one),
+        /// never the elevation columns
         #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
@@ -2845,7 +2869,8 @@ enum Commands {
         #[arg(long, default_value = "0.0")]
         altitude: f64,
 
-        /// Wind speed (mph or m/s based on --units)
+        /// Wind speed (mph or m/s based on --units). The come-ups fly in it (a head or tail
+        /// wind moves them), and its drift prints in a Wind column
         #[arg(long, default_value = "0.0")]
         wind_speed: f64,
 
@@ -2918,7 +2943,8 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -3202,7 +3228,8 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -3414,7 +3441,8 @@ enum Commands {
         #[arg(short = 'd', long)]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -3561,9 +3589,9 @@ enum Commands {
         #[arg(long = "load", value_name = "SPEC")]
         loads: Vec<String>,
 
-        /// A saved profile as a load (repeatable; mixable with --load). Like range-table, a
-        /// profile's bc_segments/drag_curve are not yet consumed here — the scalar BC is used.
-        /// A profile load flies its stored weather (temperature, pressure and its type,
+        /// A saved profile as a load (repeatable; mixable with --load). A profile's velocity-BC
+        /// segments and Mach-Cd drag curve, when it has them, fly in its zero and its flight,
+        /// as on trajectory (the table tags such a load). A profile load flies its stored weather (temperature, pressure and its type,
         /// humidity, altitude, density altitude) for each station flag not typed, so two
         /// profiles can fly different air (compare says so, and reports each load's in JSON);
         /// type the flags to fly one air for every load
@@ -4713,7 +4741,7 @@ enum ProfileAction {
         /// Which standard atmosphere `--bc` is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
-        /// referenced to the older, denser Army Standard Metro atmosphere, which reads
+        /// referenced to the older, less dense Army Standard Metro atmosphere, which reads
         /// about 1.8% too little drag if fed in unconverted. Has no effect together with
         /// a custom drag table (imported via `.a7p`) — that path divides by sectional
         /// density, not a BC, so no reference conversion is meaningful there.
@@ -5327,16 +5355,23 @@ struct TrajectoryResult {
     /// `zero_distance`) ran a zero solve; absent on a bare `--angle` run.
     #[serde(skip_serializing_if = "Option::is_none")]
     zero_angle_degrees: Option<f64>,
-    /// Minimum pitch-damping coefficient (only when --enable-pitch-damping).
+    /// Minimum (most damped) pitch-damping coefficient (only when --enable-pitch-damping).
     #[serde(skip_serializing_if = "Option::is_none")]
     min_pitch_damping: Option<f64>,
+    /// Maximum (least damped) pitch-damping coefficient (only when --enable-pitch-damping,
+    /// 0.53.0): positive means the flight crossed a destabilizing band. The table's
+    /// "Transonic Status" is judged from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_pitch_damping: Option<f64>,
     /// Mach number when entering the transonic regime (pitch-damping diagnostic).
     #[serde(skip_serializing_if = "Option::is_none")]
     transonic_mach: Option<f64>,
     /// Maximum yaw angle during flight, radians (only when --enable-precession).
     #[serde(skip_serializing_if = "Option::is_none")]
     max_yaw_angle: Option<f64>,
-    /// Maximum precession angle during flight, radians (only when --enable-precession).
+    /// The precession (slow-arm) phase accumulated over the flight, radians (only when
+    /// --enable-precession): how far the coning has turned, not an angle the nose reaches. The
+    /// key keeps its historical name.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_precession_angle: Option<f64>,
     /// Final pitch angle, radians (only when --enable-precession).
@@ -5358,6 +5393,86 @@ struct TrajectoryResult {
     /// of a flight that reached its range is byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     truncated: Option<serde_json::Value>,
+    /// `--sample-trajectory`'s rows (0.53.0): the rows the table's "Sampled Trajectory" block
+    /// and the CSV print, with their flags. Present only when the run sampled, and appended
+    /// last, so a document without the flag is byte-identical to 0.52.0's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampled_trajectory: Option<SampledTrajectoryJson>,
+}
+
+/// `-o json`'s `sampled_trajectory` block: one unit per quantity, stated once, then the rows.
+#[derive(Debug, Serialize, Deserialize)]
+struct SampledTrajectoryJson {
+    /// `"los"` (drop perpendicular to the line of sight, the default) or `"target"` (drop in
+    /// the target plane, `--drops-reference target`).
+    drop_reference: String,
+    units: SampledTrajectoryUnits,
+    rows: Vec<SampledTrajectoryRow>,
+}
+
+/// Units of a [`SampledTrajectoryRow`]: those of the CSV's sampled header.
+#[derive(Debug, Serialize, Deserialize)]
+struct SampledTrajectoryUnits {
+    distance: String,
+    drop: String,
+    drift: String,
+    velocity: String,
+    energy: String,
+    time: String,
+}
+
+/// One sampled row, in the run's units: drop positive below the line of sight, drift positive
+/// to the right, as the table prints them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SampledTrajectoryRow {
+    distance: f64,
+    drop: f64,
+    drift: f64,
+    velocity: f64,
+    energy: f64,
+    time: f64,
+    /// The mover ring in mil (divided by the windage CF), only with `--target-speed`; absent at
+    /// the muzzle, where it is undefined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ring_mil: Option<f64>,
+    /// The events at this row: `zero_crossing`, `mach_transition`, `apex`.
+    flags: Vec<String>,
+}
+
+/// The `--sample-trajectory` rows in `units`: distance in yd/m, drop and drift in in/m,
+/// velocity, energy and time as the CSV prints them. `ring` is `(target speed m/s, windage
+/// CF)` when `--target-speed` asks for the mover ring.
+fn sampled_trajectory_rows(
+    samples: &[trajectory_sampling::TrajectorySample],
+    units: UnitSystem,
+    ring: Option<(f64, f64)>,
+) -> Vec<SampledTrajectoryRow> {
+    samples
+        .iter()
+        .map(|s| {
+            // Imperial drop/drift in inches (meters * 39.3701); Metric in meters (MBA-950).
+            let (drop, drift) = match units {
+                UnitSystem::Imperial => (s.drop_m * 39.3701, s.wind_drift_m * 39.3701),
+                UnitSystem::Metric => (s.drop_m, s.wind_drift_m),
+            };
+            let ring_mil = ring.and_then(|(target_speed_mps, windage_cf)| {
+                ballistics_engine::mover_ring(target_speed_mps, s.time_s, s.distance_m)
+                    .1
+                    // MBA-1358: dialed quantity — divided by the windage CF (/1.0 is exact).
+                    .map(|mil| mil / windage_cf)
+            });
+            SampledTrajectoryRow {
+                distance: UnitConverter::distance_from_metric(s.distance_m, units),
+                drop,
+                drift,
+                velocity: UnitConverter::velocity_from_metric(s.velocity_mps, units),
+                energy: UnitConverter::energy_from_metric(s.energy_j, units),
+                time: s.time_s,
+                ring_mil,
+                flags: s.flags.iter().map(|f| f.to_string()).collect(),
+            }
+        })
+        .collect()
 }
 
 /// Concrete unit labels and `trajectory[]` axis semantics for one [`TrajectoryResult`]
@@ -5958,6 +6073,24 @@ fn load_csv_row(path: &PathBuf, row_name: &str) -> Result<HashMap<String, String
         .flexible(true)
         .from_path(path)?;
 
+    // A header names columns. A first row holding a number is a data row read as the header,
+    // which happens when the header line is commented out (`#RIFLE_NAME,...`, as CLI_USAGE.md
+    // showed through 0.52.0): every column was then misnamed after that row's values and the
+    // run flew defaults, with only "did you mean" warnings to say so.
+    if let Some(cell) = reader
+        .headers()?
+        .iter()
+        .map(str::trim)
+        .find(|cell| cell.parse::<f64>().is_ok())
+    {
+        return Err(format!(
+            "the first row is not a header: its cell '{cell}' is a number. The first line not \
+             starting with '#' must be the header naming the columns (a line starting with '#' \
+             is a comment, so a header must not start with one)"
+        )
+        .into());
+    }
+
     // Normalize headers and track fuzzy corrections
     let mut corrections: Vec<(String, String)> = Vec::new();
     let headers: Vec<String> = reader
@@ -6115,9 +6248,45 @@ struct ProfileCsvNumbers {
     poi_up_mil: Option<f64>,
     poi_right_mil: Option<f64>,
     bullet_length: Option<f64>,
+    /// The drag model the row's BC is referenced to: its `DRAG_MODEL` cell, else its `BC_TYPE`
+    /// cell, in any case (`G7`, `g7`). Through 0.52.0 both columns were recognized and never
+    /// read, so a G7 row flew its BC on G1.
+    drag_model: Option<DragModel>,
     /// The columns `zero_temperature` and `zero_altitude` were read from, to name them.
     zero_temperature_column: Option<CsvColumn>,
     zero_altitude_column: Option<CsvColumn>,
+}
+
+/// A `--profile` CSV row's drag model: its `DRAG_MODEL` cell, else its `BC_TYPE` cell, read in
+/// any case; `None` for neither. A cell naming no drag model, or the two cells naming different
+/// ones, stops the run naming the column, as an unreadable number does.
+fn csv_drag_model(
+    row: &HashMap<String, String>,
+    source: &str,
+) -> Result<Option<DragModel>, String> {
+    let mut found: Option<(&str, DragModel)> = None;
+    for column in ["DRAG_MODEL", "BC_TYPE"] {
+        let Some(cell) = row.get(column) else {
+            continue;
+        };
+        let model = DragModel::from_str(cell).ok_or_else(|| {
+            format!(
+                "{source} CSV column {column} = '{cell}': not a drag model (G1, G2, G5, G6, G7, \
+                 G8, GI, GS or RA4)"
+            )
+        })?;
+        match found {
+            Some((first, earlier)) if earlier != model => {
+                return Err(format!(
+                    "{source} CSV columns {first} = {earlier} and {column} = {model} disagree; \
+                     give one drag model for the row's BC"
+                ));
+            }
+            Some(_) => {}
+            None => found = Some((column, model)),
+        }
+    }
+    Ok(found.map(|(_, model)| model))
 }
 
 impl ProfileCsvNumbers {
@@ -6135,6 +6304,7 @@ impl ProfileCsvNumbers {
             poi_up_mil: number(&["V_OFFSET_MIL"])?,
             poi_right_mil: number(&["H_OFFSET_MIL"])?,
             bullet_length: number(&["BULLET_LENGTH", "LENGTH"])?,
+            drag_model: csv_drag_model(row, SOURCE)?,
             zero_temperature_column: csv_column(row, &["ZERO_TEMP"], SOURCE),
             zero_altitude_column: csv_column(row, &["ZERO_ALT"], SOURCE),
         })
@@ -7504,6 +7674,82 @@ fn trajectory_flag_typed(matches: &clap::ArgMatches, id: &str) -> bool {
         .subcommand_matches("trajectory")
         .and_then(|m| m.value_source(id))
         == Some(ValueSource::CommandLine)
+}
+
+/// Whether the flag `id` of the command `matches` ran (its deepest subcommand) was typed on the
+/// command line, rather than left at its clap default.
+fn command_flag_typed(matches: &clap::ArgMatches, id: &str) -> bool {
+    let mut leaf = matches;
+    while let Some((_, sub)) = leaf.subcommand() {
+        leaf = sub;
+    }
+    leaf.try_contains_id(id).unwrap_or(false)
+        && leaf.value_source(id) == Some(ValueSource::CommandLine)
+}
+
+/// Why `--use-cluster-bc` cannot fly with this load, or `None` when it can. The cluster ladder
+/// multiplies a single G7 BC by a velocity-dependent factor fitted against the G7 curve
+/// (`cluster_bc`), so with another drag model it has no honest result (the engine applied it
+/// to G7 only and silently skipped it otherwise, through 0.52.0); BC segments already make the
+/// BC velocity-dependent (the engine skipped the ladder for them, MBA-1175), and a drag table
+/// replaces the BC-based drag altogether.
+fn cluster_bc_refusal(
+    drag_model: DragModel,
+    bc_segments: bool,
+    drag_table: bool,
+) -> Option<String> {
+    if drag_table {
+        Some(
+            "--use-cluster-bc corrects a BC, and a drag table replaces BC-based drag, so there \
+             is nothing for it to correct; drop --use-cluster-bc or the drag table"
+                .to_string(),
+        )
+    } else if bc_segments {
+        Some(
+            "--use-cluster-bc corrects a single BC for velocity, and this load's BC segments \
+             already vary its BC with velocity; drop --use-cluster-bc or the BC segments"
+                .to_string(),
+        )
+    } else if drag_model != DragModel::G7 {
+        Some(format!(
+            "--use-cluster-bc corrects a G7 BC (its ladder is fitted against the G7 curve), and \
+             this load flies on {drag_model}; give the bullet's G7 BC with --drag-model g7, or \
+             drop --use-cluster-bc"
+        ))
+    } else {
+        None
+    }
+}
+
+/// The drag model a load flies. A drag model qualifies a BC, so it travels with the BC it
+/// qualifies: a typed `--drag-model` wins; otherwise the model of the source the flown BC came
+/// from (`bc_source_model`: a saved profile's `drag_model`, a `--profile` CSV row's
+/// `DRAG_MODEL`/`BC_TYPE`); otherwise G1, the CLI's model for a BC typed without
+/// `--drag-model`.
+///
+/// Through 0.52.0 a saved profile's model applied only while `--velocity` (and on `trajectory`
+/// `--bc`) was left untyped, so typing the day's velocity flew a G7 profile's BC on G1, and a
+/// typed `--drag-model` lost to the profile's.
+fn load_drag_model(typed: Option<DragModel>, bc_source_model: Option<DragModel>) -> DragModel {
+    typed.or(bc_source_model).unwrap_or(DragModel::G1)
+}
+
+/// The note for a typed `--bc` that replaces a profile's BC without a typed `--drag-model`,
+/// when the profile's BC was on another model: the typed BC flies on G1, which may not be what
+/// a shooter who typed only the number meant.
+fn typed_bc_drag_model_note(
+    typed_bc: bool,
+    typed_model: bool,
+    profile_model: Option<DragModel>,
+) -> Option<String> {
+    let profile_model = profile_model.filter(|m| *m != DragModel::G1)?;
+    (typed_bc && !typed_model).then(|| {
+        format!(
+            "note: the typed --bc flies on G1, the model of a BC typed without --drag-model; the \
+             profile's own BC is {profile_model}. Add --drag-model {} to fly it on {profile_model}.",
+            profile_model.to_string().to_ascii_lowercase()
+        )
+    })
 }
 
 /// Which day's atmosphere [`station_pressure_warning`] describes, and so which flags its text
@@ -9155,15 +9401,29 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             .map_err(|e| -> Box<dyn Error> { e.into() })?;
             let final_auto_zero: Option<f64> = zero_selection.zero_distance;
 
-            // Resolve additional params from saved profile (if not explicitly set via CLI)
-            let drag_model = if saved_profile_data.is_some() && velocity.is_none() && bc.is_none() {
-                saved_profile_data
-                    .as_ref()
-                    .map(|p| parse_drag_model_arg(&p.drag_model))
-                    .unwrap_or(drag_model)
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the model of the BC's source (the CSV row's DRAG_MODEL/BC_TYPE
+            // with its BC, the saved profile's model with its BC), else G1.
+            let drag_model_typed = trajectory_flag_typed(&matches, "drag_model");
+            let saved_profile_model = saved_profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            // The model of the BC the profiles supply: the CSV row's with the CSV's BC, else the
+            // saved profile's.
+            let profile_bc_model = if profile_csv.bc.is_some_and(|v| v > 0.0) {
+                profile_csv.drag_model
             } else {
-                drag_model
+                saved_profile_model
             };
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_bc_model)
+            {
+                eprintln!("{note}");
+            }
+            let drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_bc_model.filter(|_| bc.is_none()),
+            );
             let use_bc_segments = use_bc_segments
                 || saved_profile_data
                     .as_ref()
@@ -9827,6 +10087,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 });
+
+            if use_cluster_bc {
+                if let Some(refusal) = cluster_bc_refusal(
+                    drag_model,
+                    bc_segments_data.is_some(),
+                    custom_drag_table.is_some(),
+                ) {
+                    return Err(refusal.into());
+                }
+            }
 
             // MBA-1365: --bc-reference army-standard-metro has no effect once a custom
             // drag table replaces the BC-based retardation model entirely.
@@ -12558,10 +12828,21 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
                 .unwrap_or(default_sight_height(cli.units));
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the profile's model when the profile's BC flies, else G1.
+            let drag_model_typed = command_flag_typed(&matches, "drag_model");
+            let profile_model = profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_model)
+            {
+                eprintln!("{note}");
+            }
+            let final_drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_model.filter(|_| bc.is_none()),
+            );
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
             let zero_poi_vertical_m = zero_poi_up
@@ -12615,6 +12896,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             elevation_click_value,
             windage_click_value,
             elevation_cf,
+            windage_cf,
             sight_height,
             zero_poi_up,
             zero_poi_right,
@@ -12646,18 +12928,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 cli.units,
             )?;
 
-            // MBA-1410: come-ups has no windage column, so --windage-click-value can never
-            // do anything -- warn instead of silently accepting it (the MBA-1414 inert-flag
-            // treatment).
-            if let Some(w) = windage_click_value_noop_warning(windage_click_value.as_deref()) {
-                eprintln!("{w}");
-            }
-
-            // MBA-1358: elevation tracking CF — flag over profile field, validated here.
+            // MBA-1358: tracking CFs — flag over profile field, validated here.
             let elevation_cf = resolve_tracking_cf(
                 elevation_cf,
                 profile_data.as_ref().and_then(|p| p.elevation_cf),
                 "--elevation-cf",
+            )?;
+            let windage_cf = resolve_tracking_cf(
+                windage_cf,
+                profile_data.as_ref().and_then(|p| p.windage_cf),
+                "--windage-cf",
             )?;
 
             // MBA-1360: selected zero set. --zero-distance is required on this command,
@@ -12671,26 +12951,25 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 None,
             )?;
 
-            // MBA-1355: resolve the elevation click graduation FIRST — before any of the
-            // work below — so a missing graduation fails fast with a clear flag name.
-            // come-ups has no windage column, so the resolved windage value (which would
-            // otherwise just default to the elevation one) is intentionally discarded.
-            let elevation_click: Option<ClickValue> =
+            // MBA-1355: resolve the click graduations FIRST — before any of the work below —
+            // so a missing graduation fails fast with a clear flag name. The windage one
+            // (falling back to the elevation one) dials the Wind column.
+            let (elevation_click, windage_click): (Option<ClickValue>, Option<ClickValue>) =
                 if matches!(adjustment_unit, AdjustmentUnit::Clicks) {
                     match resolve_click_values(
                         elevation_click_value.as_deref(),
                         windage_click_value.as_deref(),
                         profile_data.as_ref(),
                     ) {
-                        Ok(Some((el, _wi))) => Some(el),
-                        Ok(None) => None,
+                        Ok(Some((el, wi))) => (Some(el), Some(wi)),
+                        Ok(None) => (None, None),
                         Err(e) => {
                             eprintln!("error: {e}");
                             std::process::exit(1);
                         }
                     }
                 } else {
-                    None
+                    (None, None)
                 };
 
             let final_velocity = resolve_param(velocity, &profile_data, |p| p.velocity)
@@ -12714,10 +12993,21 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
                 .unwrap_or(default_sight_height(cli.units));
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the profile's model when the profile's BC flies, else G1.
+            let drag_model_typed = command_flag_typed(&matches, "drag_model");
+            let profile_model = profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_model)
+            {
+                eprintln!("{note}");
+            }
+            let final_drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_model.filter(|_| bc.is_none()),
+            );
             // MBA-1323 Phase 2: a `.a7p`-imported profile's velocity-BC segments / Mach-Cd
             // drag curve, resolved to engine shapes. come-ups has no --bc-segment/--drag-table
             // CLI flags of its own, so a saved profile is the only source for these.
@@ -12762,6 +13052,20 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_offset_lateral_m))
                 .unwrap_or(0.0);
 
+            // MBA-1410: without a Wind column --windage-click-value does nothing; say so
+            // instead of silently accepting it (the MBA-1414 inert-flag treatment).
+            let wind_column = come_ups_wind_column(
+                wind_speed,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+                zero_selection.windage_bias_mil,
+            );
+            if let Some(w) =
+                windage_click_value_noop_warning(windage_click_value.as_deref(), wind_column)
+            {
+                eprintln!("{w}");
+            }
+
             handle_come_ups(
                 final_velocity,
                 final_bc,
@@ -12774,8 +13078,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 step,
                 adjustment_unit,
                 elevation_click,
+                windage_click,
                 elevation_cf,
+                windage_cf,
                 zero_selection.elevation_bias_mil,
+                zero_selection.windage_bias_mil,
                 final_sight_height,
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
@@ -13078,10 +13385,21 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 .as_ref()
                 .and_then(|p| p.sight_height)
                 .unwrap_or(default_sight_height(cli.units));
-            let final_drag_model = match (&profile_data, velocity) {
-                (Some(p), None) => parse_drag_model_arg(&p.drag_model),
-                _ => drag_model,
-            };
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the profile's model when the profile's BC flies, else G1.
+            let drag_model_typed = command_flag_typed(&matches, "drag_model");
+            let profile_model = profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_model)
+            {
+                eprintln!("{note}");
+            }
+            let final_drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_model.filter(|_| bc.is_none()),
+            );
 
             // Powder temperature plumbing (MBA-1325), identical resolution to the
             // `trajectory` command: --powder-temp serves as either the curve's lookup
@@ -13304,10 +13622,21 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
                 .unwrap_or(default_sight_height(cli.units));
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the profile's model when the profile's BC flies, else G1.
+            let drag_model_typed = command_flag_typed(&matches, "drag_model");
+            let profile_model = profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_model)
+            {
+                eprintln!("{note}");
+            }
+            let final_drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_model.filter(|_| bc.is_none()),
+            );
 
             // Parse wind speeds. An entry that is no finite number
             // stops the run naming it, as `--wind-angles` does, where it used to be dropped (a
@@ -13588,10 +13917,21 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
                 .unwrap_or(default_sight_height(cli.units));
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the profile's model when the profile's BC flies, else G1.
+            let drag_model_typed = command_flag_typed(&matches, "drag_model");
+            let profile_model = profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_model)
+            {
+                eprintln!("{note}");
+            }
+            let final_drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_model.filter(|_| bc.is_none()),
+            );
 
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
@@ -15193,6 +15533,19 @@ enum RingUnit {
     Clicks(ClickValue),
 }
 
+/// The trajectory table's "Transonic Status" for the least damped pitch-damping coefficient
+/// the flight met (`max_pitch_damping`): a positive coefficient destabilizes, one within 2 of
+/// zero damps weakly. Padded to 8 characters, as the summary line prints it.
+fn pitch_damping_status(least_damped: f64) -> &'static str {
+    if least_damped > 0.0 {
+        "UNSTABLE"
+    } else if least_damped > -2.0 {
+        "MARGINAL"
+    } else {
+        "STABLE  "
+    }
+}
+
 fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     // Destructure config for convenient access throughout the function
     let TrajectoryConfig {
@@ -15667,6 +16020,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 // Pitch-damping diagnostics (MBA-966), only present when
                 // --enable-pitch-damping populated them on the engine result.
                 min_pitch_damping: result.min_pitch_damping,
+                max_pitch_damping: result.max_pitch_damping,
                 transonic_mach: result.transonic_mach,
                 // Precession/nutation diagnostics (MBA-966), only present when
                 // --enable-precession populated them. Angles stay in radians,
@@ -15726,6 +16080,32 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 },
                 legend: TrajectoryLegend::for_units(units),
                 truncated: short.map(|short| short.json(units)),
+                sampled_trajectory: result.sampled_points.as_ref().map(|samples| {
+                    let (distance, defl, velocity, energy) = match units {
+                        UnitSystem::Metric => ("m", "m", "m/s", "J"),
+                        UnitSystem::Imperial => ("yd", "in", "fps", "ft-lb"),
+                    };
+                    SampledTrajectoryJson {
+                        drop_reference: match drops_reference {
+                            DropsReferenceArg::Los => "los",
+                            DropsReferenceArg::Target => "target",
+                        }
+                        .to_string(),
+                        units: SampledTrajectoryUnits {
+                            distance: distance.to_string(),
+                            drop: defl.to_string(),
+                            drift: defl.to_string(),
+                            velocity: velocity.to_string(),
+                            energy: energy.to_string(),
+                            time: "s".to_string(),
+                        },
+                        rows: sampled_trajectory_rows(
+                            samples,
+                            units,
+                            ring_enabled.then_some((target_speed_mps, windage_cf)),
+                        ),
+                    }
+                }),
             };
             println!("{}", serde_json::to_string_pretty(&trajectory_result)?);
         }
@@ -15737,103 +16117,91 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
             };
 
-            if full {
-                // Check if we have sampled points (from --sample-trajectory)
-                if let Some(ref sampled) = result.sampled_points {
-                    // Output sampled trajectory at regular distance intervals
-                    // Drop/drift use the same small-deflection units as the table/API
-                    // (inches for Imperial, meters for Metric), NOT the range unit (MBA-950).
-                    let defl_unit = match units {
-                        UnitSystem::Metric => "m",
-                        UnitSystem::Imperial => "in",
-                    };
-                    // MBA-1403: the drop column header carries the active drops
-                    // reference (drop_target_in vs drop_in); drift is untouched. The
-                    // Los arm formats byte-identically to the historical header.
-                    let drop_col = match drops_reference {
-                        DropsReferenceArg::Los => format!("drop_{}", defl_unit),
-                        DropsReferenceArg::Target => format!("drop_target_{}", defl_unit),
-                    };
-                    let header = format!(
-                        "distance_{},{},drift_{},velocity_{},energy_{},time_s",
-                        dist_unit, drop_col, defl_unit, vel_unit, energy_unit
-                    );
-                    // Mover ring (MBA-1325): extra column, header carries the unit; only
-                    // emitted when --target-speed enabled it (additive, matches JSON).
-                    if ring_enabled {
-                        println!("{},ring_mil", header);
-                    } else {
-                        println!("{}", header);
-                    }
-                    for s in sampled {
-                        let distance = UnitConverter::distance_from_metric(s.distance_m, units);
-                        // Imperial drop/drift in inches (meters * 39.3701); Metric in meters.
-                        let (drop, drift) = match units {
-                            UnitSystem::Imperial => (s.drop_m * 39.3701, s.wind_drift_m * 39.3701),
-                            UnitSystem::Metric => (s.drop_m, s.wind_drift_m),
-                        };
-                        let vel = UnitConverter::velocity_from_metric(s.velocity_mps, units);
-                        let energy = UnitConverter::energy_from_metric(s.energy_j, units);
-                        let row = format!(
-                            "{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
-                            distance, drop, drift, vel, energy, s.time_s
-                        );
-                        if ring_enabled {
-                            let (_, ring_mil) = ballistics_engine::mover_ring(
-                                target_speed_mps,
-                                s.time_s,
-                                s.distance_m,
-                            );
-                            match ring_mil {
-                                // MBA-1358: dialed quantity — divided by the windage
-                                // CF (scope units; /1.0 is exact).
-                                Some(mil) => println!("{},{:.3}", row, mil / windage_cf),
-                                None => println!("{},", row),
-                            }
-                        } else {
-                            println!("{}", row);
-                        }
-                    }
+            // `--sample-trajectory` asked for the sampled rows, so they are the CSV, with or
+            // without --full (0.53.0: they needed --full, and without it the summary below
+            // was printed and the sampling dropped). Each row ends with its flags.
+            if let Some(ref sampled) = result.sampled_points {
+                // Drop/drift use the same small-deflection units as the table/API
+                // (inches for Imperial, meters for Metric), NOT the range unit (MBA-950).
+                let defl_unit = match units {
+                    UnitSystem::Metric => "m",
+                    UnitSystem::Imperial => "in",
+                };
+                // MBA-1403: the drop column header carries the active drops
+                // reference (drop_target_in vs drop_in); drift is untouched. The
+                // Los arm formats byte-identically to the historical header.
+                let drop_col = match drops_reference {
+                    DropsReferenceArg::Los => format!("drop_{}", defl_unit),
+                    DropsReferenceArg::Target => format!("drop_target_{}", defl_unit),
+                };
+                let header = format!(
+                    "distance_{},{},drift_{},velocity_{},energy_{},time_s",
+                    dist_unit, drop_col, defl_unit, vel_unit, energy_unit
+                );
+                // Mover ring (MBA-1325): extra column, header carries the unit; only
+                // emitted when --target-speed enabled it (additive, matches JSON). The
+                // flags are the last column, so every other column keeps its place.
+                if ring_enabled {
+                    println!("{},ring_mil,flags", header);
                 } else {
-                    // Output raw trajectory points (all integration steps)
-                    let header = format!(
-                        "time_s,x_{},y_{},z_{},velocity_{},energy_{}",
-                        dist_unit, dist_unit, dist_unit, vel_unit, energy_unit
+                    println!("{},flags", header);
+                }
+                let rows = sampled_trajectory_rows(
+                    sampled,
+                    units,
+                    ring_enabled.then_some((target_speed_mps, windage_cf)),
+                );
+                for r in rows {
+                    let mut row = format!(
+                        "{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
+                        r.distance, r.drop, r.drift, r.velocity, r.energy, r.time
                     );
                     if ring_enabled {
-                        println!("{},ring_mil", header);
-                    } else {
-                        println!("{}", header);
-                    }
-                    for p in result.points {
-                        // Output contract unchanged: x column is lateral, z is downrange.
-                        // McCoy internals: lateral=position.z, downrange=position.x.
-                        let x = UnitConverter::distance_from_metric(p.position.z, units);
-                        let y = UnitConverter::distance_from_metric(p.position.y, units);
-                        let z = UnitConverter::distance_from_metric(p.position.x, units);
-                        let vel = UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
-                        let energy = UnitConverter::energy_from_metric(p.kinetic_energy, units);
-                        let row = format!(
-                            "{:.4},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                            p.time, x, y, z, vel, energy
-                        );
-                        if ring_enabled {
-                            // Downrange is position.x (McCoy frame) regardless of the CSV's
-                            // lateral/downrange column swap above.
-                            let (_, ring_mil) = ballistics_engine::mover_ring(
-                                target_speed_mps,
-                                p.time,
-                                p.position.x,
-                            );
-                            match ring_mil {
-                                // MBA-1358: dialed quantity — divided by the windage
-                                // CF (scope units; /1.0 is exact).
-                                Some(mil) => println!("{},{:.3}", row, mil / windage_cf),
-                                None => println!("{},", row),
-                            }
-                        } else {
-                            println!("{}", row);
+                        match r.ring_mil {
+                            Some(mil) => row.push_str(&format!(",{mil:.3}")),
+                            None => row.push(','),
                         }
+                    }
+                    // Several flags on one row are joined with ';', so the cell needs no
+                    // quoting.
+                    println!("{},{}", row, r.flags.join(";"));
+                }
+            } else if full {
+                // Output raw trajectory points (all integration steps)
+                let header = format!(
+                    "time_s,x_{},y_{},z_{},velocity_{},energy_{}",
+                    dist_unit, dist_unit, dist_unit, vel_unit, energy_unit
+                );
+                if ring_enabled {
+                    println!("{},ring_mil", header);
+                } else {
+                    println!("{}", header);
+                }
+                for p in result.points {
+                    // Output contract unchanged: x column is lateral, z is downrange.
+                    // McCoy internals: lateral=position.z, downrange=position.x.
+                    let x = UnitConverter::distance_from_metric(p.position.z, units);
+                    let y = UnitConverter::distance_from_metric(p.position.y, units);
+                    let z = UnitConverter::distance_from_metric(p.position.x, units);
+                    let vel = UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
+                    let energy = UnitConverter::energy_from_metric(p.kinetic_energy, units);
+                    let row = format!(
+                        "{:.4},{:.2},{:.2},{:.2},{:.2},{:.2}",
+                        p.time, x, y, z, vel, energy
+                    );
+                    if ring_enabled {
+                        // Downrange is position.x (McCoy frame) regardless of the CSV's
+                        // lateral/downrange column swap above.
+                        let (_, ring_mil) =
+                            ballistics_engine::mover_ring(target_speed_mps, p.time, p.position.x);
+                        match ring_mil {
+                            // MBA-1358: dialed quantity — divided by the windage
+                            // CF (scope units; /1.0 is exact).
+                            Some(mil) => println!("{},{:.3}", row, mil / windage_cf),
+                            None => println!("{},", row),
+                        }
+                    } else {
+                        println!("{}", row);
                     }
                 }
             } else {
@@ -15959,18 +16327,21 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 summary_box.line(format!(" Direction:         {:>8}", direction));
             }
 
-            // Display pitch damping analysis if available
-            if let Some(min_damping) = result.min_pitch_damping {
+            // Display pitch damping analysis if available. The verdict reads the LEAST damped
+            // point of the flight (the maximum coefficient): a positive coefficient anywhere
+            // means the flight crossed a destabilizing band, however well damped the rest of
+            // it was. Through 0.52.0 it read the minimum, so a flight through the positive
+            // band still said STABLE.
+            if let (Some(min_damping), Some(max_damping)) =
+                (result.min_pitch_damping, result.max_pitch_damping)
+            {
                 summary_box.rule();
                 summary_box.line(format!(" Min Pitch Damping: {:>8.3}", min_damping));
-                let stability_warning = if min_damping > 0.0 {
-                    "UNSTABLE" // Positive damping in transonic can cause instability
-                } else if min_damping > -2.0 {
-                    "MARGINAL"
-                } else {
-                    "STABLE  "
-                };
-                summary_box.line(format!(" Transonic Status:  {:>8}", stability_warning));
+                summary_box.line(format!(" Max Pitch Damping: {:>8.3}", max_damping));
+                summary_box.line(format!(
+                    " Transonic Status:  {:>8}",
+                    pitch_damping_status(max_damping)
+                ));
                 if let Some(mach) = result.transonic_mach {
                     summary_box.line(format!(" Entered at Mach:   {:>8.2}", mach));
                 }
@@ -15996,8 +16367,11 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                         max_yaw.to_degrees()
                     ));
                 }
-                if let Some(max_prec) = result.max_precession_angle {
-                    summary_box.line(format!(" Max Precession:    {:>8.4} rad", max_prec));
+                // The precession angle is the coning's accumulated phase (it grows all
+                // flight), so it is labelled as a phase, like the nutation line below; it is
+                // not an angle the nose reaches (that is Max Yaw Angle above).
+                if let Some(precession_phase) = result.max_precession_angle {
+                    summary_box.line(format!(" Precession Phase:  {:>8.2} rad", precession_phase));
                 }
                 summary_box.line(format!(
                     " Nutation Phase:    {:>8.2} rad",
@@ -16250,8 +16624,9 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                             grid_row(
                                 &[
                                     format!(" {:>8.1} ", dist_display),
-                                    format!(" {:>w$.2} ", drop_display, w = drop_w - 2),
-                                    format!(" {:>8.2} ", drift_display),
+                                    // `fixed`: the zero row reads 0.00, never -0.00.
+                                    format!(" {:>w$} ", fixed(drop_display, 2), w = drop_w - 2),
+                                    format!(" {:>8} ", fixed(drift_display, 2)),
                                     format!(" {:>8.1} ", vel_display),
                                     format!(" {}", flags_of(sample)),
                                 ],
@@ -20162,10 +20537,16 @@ fn handle_come_ups(
     // Some(...) iff adjustment_unit == Clicks (resolved once, eagerly, in the ComeUps
     // command's dispatch — see resolve_click_values); None otherwise.
     elevation_click: Option<ClickValue>,
+    // The windage graduation for the Wind column: Some(...) iff adjustment_unit == Clicks.
+    windage_click: Option<ClickValue>,
     // MBA-1358: elevation-axis tracking CF (resolved flag-over-profile by the dispatch).
     elevation_cf: f64,
+    // The windage-axis tracking CF, for the Wind column.
+    windage_cf: f64,
     // MBA-1360: the selected zero set's elevation dial correction (MILs; 0.0 = no set).
     zero_set_elevation_bias_mil: f64,
+    // The selected zero set's windage dial correction (MILs; 0.0 = no set).
+    zero_set_windage_bias_mil: f64,
     sight_height: f64,
     // MBA-1359: deliberate POI offset at the zero range, METERS (already resolved
     // CLI-over-profile and converted by the dispatch).
@@ -20200,8 +20581,11 @@ fn handle_come_ups(
             step,
             adjustment_unit,
             elevation_click,
+            windage_click,
             elevation_cf,
+            windage_cf,
             zero_set_elevation_bias_mil,
+            zero_set_windage_bias_mil,
             sight_height,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
@@ -21507,17 +21891,10 @@ fn handle_wind_card(
                     .iter()
                     .map(|ws| format!("{} {}", ws, wind_unit))
                     .collect();
+                // `fixed`: a drift that rounds to zero reads 0.0, never -0.0.
                 let drift_cells: Vec<Vec<String>> = wind_rows
                     .iter()
-                    .map(|r| {
-                        r.wind_columns
-                            .iter()
-                            .map(|d| {
-                                let d = if d.abs() < 1e-9 { 0.0 } else { *d };
-                                format!("{:.1}", d)
-                            })
-                            .collect()
-                    })
+                    .map(|r| r.wind_columns.iter().map(|d| fixed(*d, 1)).collect())
                     .collect();
                 // The range header fills its column; every other cell keeps one trailing space.
                 let mut widths = vec![range_cells
@@ -24246,24 +24623,117 @@ mod adjustment_unit_noop_tests {
     }
 }
 
+#[cfg(test)]
+mod load_inputs_053_tests {
+    use super::*;
+
+    fn row(cells: &[(&str, &str)]) -> HashMap<String, String> {
+        cells
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_csv_row_names_its_drag_model_in_either_column_and_any_case() {
+        assert_eq!(csv_drag_model(&row(&[]), "--profile"), Ok(None));
+        for (column, cell) in [("BC_TYPE", "G7"), ("DRAG_MODEL", "g7"), ("BC_TYPE", "g7")] {
+            assert_eq!(
+                csv_drag_model(&row(&[(column, cell)]), "--profile"),
+                Ok(Some(DragModel::G7))
+            );
+        }
+        assert_eq!(
+            csv_drag_model(
+                &row(&[("DRAG_MODEL", "ra4"), ("BC_TYPE", "RA4")]),
+                "--profile"
+            ),
+            Ok(Some(DragModel::RA4))
+        );
+        let bad = csv_drag_model(&row(&[("BC_TYPE", "G4")]), "--profile").unwrap_err();
+        assert!(bad.contains("BC_TYPE = 'G4': not a drag model"), "{bad}");
+        let split = csv_drag_model(
+            &row(&[("DRAG_MODEL", "G7"), ("BC_TYPE", "G1")]),
+            "--profile",
+        )
+        .unwrap_err();
+        assert!(split.contains("disagree"), "{split}");
+        assert_eq!(
+            ProfileCsvNumbers::read(&row(&[("BC_TYPE", "G7")]))
+                .unwrap()
+                .drag_model,
+            Some(DragModel::G7)
+        );
+    }
+
+    #[test]
+    fn the_drag_model_travels_with_the_bc() {
+        assert_eq!(load_drag_model(None, None), DragModel::G1);
+        assert_eq!(load_drag_model(None, Some(DragModel::G7)), DragModel::G7);
+        assert_eq!(
+            load_drag_model(Some(DragModel::G1), Some(DragModel::G7)),
+            DragModel::G1
+        );
+        assert!(typed_bc_drag_model_note(true, false, Some(DragModel::G7)).is_some());
+        assert!(typed_bc_drag_model_note(true, true, Some(DragModel::G7)).is_none());
+        assert!(typed_bc_drag_model_note(false, false, Some(DragModel::G7)).is_none());
+        assert!(typed_bc_drag_model_note(true, false, Some(DragModel::G1)).is_none());
+        assert!(typed_bc_drag_model_note(true, false, None).is_none());
+    }
+
+    #[test]
+    fn cluster_bc_flies_only_a_single_g7_bc() {
+        assert_eq!(cluster_bc_refusal(DragModel::G7, false, false), None);
+        for model in [
+            DragModel::G1,
+            DragModel::G2,
+            DragModel::G5,
+            DragModel::G6,
+            DragModel::G8,
+            DragModel::GI,
+            DragModel::GS,
+            DragModel::RA4,
+        ] {
+            let refusal = cluster_bc_refusal(model, false, false).expect("refused");
+            assert!(refusal.contains(&format!("flies on {model}")), "{refusal}");
+        }
+        assert!(cluster_bc_refusal(DragModel::G7, true, false)
+            .unwrap()
+            .contains("BC segments"));
+        assert!(cluster_bc_refusal(DragModel::G7, false, true)
+            .unwrap()
+            .contains("drag table"));
+    }
+
+    #[test]
+    fn the_transonic_status_reads_the_least_damped_coefficient() {
+        // Negative = damped. The default transonic-high coefficient is +2: undamped.
+        assert_eq!(pitch_damping_status(1.982), "UNSTABLE");
+        assert_eq!(pitch_damping_status(-1.0), "MARGINAL");
+        assert_eq!(pitch_damping_status(-5.0).trim(), "STABLE");
+    }
+}
+
 /// MBA-1410 fold-in of an MBA-1355 backlog minor: come-ups' `--windage-click-value` was a
-/// silent no-op (no windage column exists there); it must now warn.
+/// silent no-op; it warns when the table has no Wind column for it to dial (0.53.0: a table
+/// with one dials it).
 #[cfg(test)]
 mod windage_click_value_noop_tests {
     use super::*;
 
     #[test]
-    fn warns_when_supplied() {
-        let w = windage_click_value_noop_warning(Some("0.1mil"))
-            .expect("a supplied --windage-click-value on come-ups must warn");
+    fn warns_when_supplied_without_a_wind_column() {
+        let w = windage_click_value_noop_warning(Some("0.1mil"), false)
+            .expect("a supplied --windage-click-value on come-ups without wind must warn");
         assert!(w.contains("--windage-click-value"), "{w}");
         assert!(w.contains("come-ups"), "{w}");
         assert!(w.contains("--elevation-click-value"), "{w}");
     }
 
     #[test]
-    fn silent_when_omitted() {
-        assert!(windage_click_value_noop_warning(None).is_none());
+    fn silent_when_omitted_or_dialing_the_wind_column() {
+        assert!(windage_click_value_noop_warning(None, false).is_none());
+        assert!(windage_click_value_noop_warning(Some("0.1mil"), true).is_none());
     }
 }
 
@@ -24738,6 +25208,7 @@ mod dsf_cli_tests {
             points,
             sampled_points: None,
             min_pitch_damping: None,
+            max_pitch_damping: None,
             transonic_mach: None,
             angular_state: None,
             max_yaw_angle: None,

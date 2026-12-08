@@ -1081,6 +1081,7 @@ mod tests {
             points,
             sampled_points: None,
             min_pitch_damping: None,
+            max_pitch_damping: None,
             transonic_mach: None,
             angular_state: None,
             max_yaw_angle: None,

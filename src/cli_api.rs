@@ -55,7 +55,7 @@ pub enum OutputFormat {
 /// calibrated against the ICAO Standard Atmosphere's sea-level density
 /// ([`crate::constants::ICAO_DENSITY_LB_FT3`]), which most modern published BCs already
 /// assume. Some vendors (notably Sierra, Hornady, and Barnes for many bullets) instead
-/// publish BCs referenced to the older, denser Army Standard Metro atmosphere
+/// publish BCs referenced to the older, less dense Army Standard Metro atmosphere
 /// ([`crate::constants::ASM_DENSITY_LB_FT3`]). Feeding an ASM-referenced BC into this
 /// engine as if it were ICAO-referenced under-predicts drag by about 1.8% — declaring
 /// `ArmyStandardMetro` here corrects for that exactly once, at input normalization (see
@@ -368,7 +368,11 @@ pub struct BallisticInputs {
     // MBA-959: apply aerodynamic jump as a muzzle launch-angle perturbation.
     // EXPERIMENTAL — the underlying model is heuristic and not yet validated; default OFF.
     pub enable_aerodynamic_jump: bool,
-    pub use_cluster_bc: bool, // Use cluster-based BC degradation
+    /// Correct the scalar BC for velocity with the bullet-cluster ladder
+    /// ([`crate::cluster_bc`]). The ladder is fitted against G7, so it applies only to a G7
+    /// `bc_value` with no BC segments and no custom drag table; otherwise the solver ignores
+    /// it (the CLI's `--use-cluster-bc` refuses those loads instead).
+    pub use_cluster_bc: bool,
 
     // Custom drag model support
     /// A caller-supplied Cd-vs-Mach curve that replaces the `bc_type` G-model curve at every
@@ -1233,10 +1237,18 @@ pub struct TrajectoryResult {
     pub termination: TrajectoryTermination,
     pub points: Vec<TrajectoryPoint>,
     pub sampled_points: Option<Vec<TrajectorySample>>, // Trajectory samples at regular intervals
-    pub min_pitch_damping: Option<f64>, // Minimum pitch damping coefficient (for stability warning)
-    pub transonic_mach: Option<f64>,    // Mach number when entering transonic regime
+    /// The most negative (most damped) pitch-damping coefficient met in flight, with
+    /// `enable_pitch_damping`. It says how strongly the flight was damped at best, not whether
+    /// it stayed damped: see `max_pitch_damping` for that.
+    pub min_pitch_damping: Option<f64>,
+    /// The least negative (least damped) pitch-damping coefficient met in flight, with
+    /// `enable_pitch_damping` (0.53.0). Positive means the flight crossed a band where pitch
+    /// damping destabilizes the bullet, so this, not `min_pitch_damping`, is the one a
+    /// stability verdict reads.
+    pub max_pitch_damping: Option<f64>,
+    pub transonic_mach: Option<f64>, // Mach number when entering transonic regime
     pub angular_state: Option<AngularState>, // Final angular state if precession/nutation enabled
-    pub max_yaw_angle: Option<f64>,     // Maximum yaw angle during flight (radians)
+    pub max_yaw_angle: Option<f64>,  // Maximum yaw angle during flight (radians)
     pub max_precession_angle: Option<f64>, // Maximum precession angle (radians)
     // MBA-959: aerodynamic-jump components applied at the muzzle (None unless
     // enable_aerodynamic_jump). EXPERIMENTAL.
@@ -2345,6 +2357,7 @@ impl TrajectorySolver {
 
         for (name, value) in [
             ("min_pitch_damping", result.min_pitch_damping),
+            ("max_pitch_damping", result.max_pitch_damping),
             ("transonic_mach", result.transonic_mach),
             ("max_yaw_angle", result.max_yaw_angle),
             ("max_precession_angle", result.max_precession_angle),
@@ -3128,6 +3141,7 @@ impl TrajectorySolver {
         let mut collapsed_steps = 0;
         let mut max_height = position.y;
         let mut min_pitch_damping = f64::INFINITY; // Track minimum pitch damping coefficient
+        let mut max_pitch_damping = f64::NEG_INFINITY; // ...and the least damped point
         let mut transonic_mach = None; // Track when we enter transonic
                                        // Downrange distances where the projectile crosses Mach 1.2 (transonic) then Mach 1.0
                                        // (subsonic), so the sampled trajectory output can flag those transitions
@@ -3231,10 +3245,10 @@ impl TrajectorySolver {
                 // Calculate pitch damping coefficient
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
 
-                // Track minimum (most critical for stability)
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                // Track the most and the least damped points: the least damped one (the
+                // maximum) is what a stability verdict reads.
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Calculate precession/nutation if enabled
@@ -3332,6 +3346,11 @@ impl TrajectorySolver {
             } else {
                 None
             },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
+            } else {
+                None
+            },
             transonic_mach,
             angular_state,
             max_yaw_angle: if self.inputs.enable_precession_nutation {
@@ -3380,6 +3399,7 @@ impl TrajectorySolver {
         let mut collapsed_steps = 0;
         let mut max_height = position.y;
         let mut min_pitch_damping = f64::INFINITY; // Track minimum pitch damping coefficient
+        let mut max_pitch_damping = f64::NEG_INFINITY; // ...and the least damped point
         let mut transonic_mach = None; // Track when we enter transonic
                                        // Downrange distances where the projectile crosses Mach 1.2 (transonic) then Mach 1.0
                                        // (subsonic), so the sampled trajectory output can flag those transitions
@@ -3482,10 +3502,10 @@ impl TrajectorySolver {
                 // Calculate pitch damping coefficient
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
 
-                // Track minimum (most critical for stability)
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                // Track the most and the least damped points: the least damped one (the
+                // maximum) is what a stability verdict reads.
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Calculate precession/nutation if enabled (RK4 solver)
@@ -3595,6 +3615,11 @@ impl TrajectorySolver {
             } else {
                 None
             },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
+            } else {
+                None
+            },
             transonic_mach,
             angular_state,
             max_yaw_angle: if self.inputs.enable_precession_nutation {
@@ -3671,6 +3696,7 @@ impl TrajectorySolver {
         // RK45 path always reported null even with --enable-pitch-damping /
         // --enable-precession set. Mirror the RK4 tracking here.
         let mut min_pitch_damping = f64::INFINITY;
+        let mut max_pitch_damping = f64::NEG_INFINITY;
         let mut transonic_mach: Option<f64> = None;
         let pitch_coeffs = PitchDampingCoefficients::from_bullet_type(
             self.inputs.bullet_model.as_deref().unwrap_or("default"),
@@ -3737,9 +3763,8 @@ impl TrajectorySolver {
                     transonic_mach = Some(mach);
                 }
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Retry the same state until the embedded error estimate accepts the
@@ -3837,6 +3862,11 @@ impl TrajectorySolver {
             sampled_points,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
+            } else {
+                None
+            },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
             } else {
                 None
             },
@@ -6633,6 +6663,7 @@ mod result_sanity_tests {
             points: vec![],
             sampled_points: None,
             min_pitch_damping: None,
+            max_pitch_damping: None,
             transonic_mach: None,
             angular_state: None,
             max_yaw_angle: None,

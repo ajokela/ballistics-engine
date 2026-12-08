@@ -87,11 +87,18 @@ The binary will be at: `target/release/ballistics`
 
 | Feature | Default | Description |
 |---------|---------|-------------|
+| `cli` | ✅ Yes | The `ballistics` binary; a build without it builds the library only |
 | `online` | ✅ Yes | HTTP client for API integration (`--online` flag) |
+| `pdf` | ✅ Yes | PDF dope cards (`-o pdf`) |
+| `profile-import` | ✅ Yes | `.a7p` profile import (`profile import`) |
+| `profile-export` | ✅ Yes | `.a7p` profile export (the JSON bridge's `profile.export_a7p`) |
+| `ffi` | ✅ Yes | The C ABI (`ballistics_*` symbols) |
+| `bridge` | ✅ Yes | The versioned JSON command bridge |
 
-To build without network capabilities:
+To build the binary without network capabilities, turn the defaults off and the binary back on
+(`--no-default-features` alone builds no binary, since the binary needs `cli`):
 ```bash
-cargo build --release --no-default-features
+cargo build --release --no-default-features --features cli,pdf,profile-import
 ```
 
 ## Quick Start
@@ -612,18 +619,26 @@ Analyze projectile stability through the transonic regime:
   --max-range 2000
 ```
 
-Provides warnings about transonic instability and minimum pitch damping coefficients.
+Reports the most and the least damped pitch-damping coefficients the flight met (negative =
+damped) and a transonic status read from the least damped one: `UNSTABLE` when the flight
+crosses a band where the coefficient is positive (0.52.0 read the most damped one, and called
+such a flight `STABLE`).
 
 ### Trajectory Sampling
 
 Collect trajectory data at regular intervals for detailed analysis:
 
 ```bash
+# Sample every 25 meters (the interval is meters whatever --units says)
 ./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 \
   --sample-trajectory \
-  --sample-interval 25  # Sample every 25 meters
+  --sample-interval 25 \
   --max-range 1000 -o json
 ```
+
+The samples, with their flags (zero crossings, Mach transitions, the apex), print in every
+output form: the table's Sampled Trajectory block, JSON's `sampled_trajectory` block and CSV's
+rows.
 
 ### Angular Motion Physics
 
@@ -1221,11 +1236,20 @@ humidity)`. See [CHANGELOG.md](CHANGELOG.md) for the 0.50.0 migration.
 
 ## Performance
 
-Optimized Rust implementation provides:
-- Single trajectory (1000m): ~5ms
-- Monte Carlo (1000 runs): ~500ms  
-- BC estimation: ~50ms
-- Zero calculation: ~10ms
+One run of the release binary, measured as the process's CPU time (user + system), median of 50
+runs (20 for Monte Carlo), on an Apple M3 Max. Each figure includes about 7 ms of process start-up
+(`ballistics --version` alone):
+
+| Command | CPU time |
+|---------|----------|
+| `trajectory`, 1000 m, auto-zeroed at 100 m | 9 ms |
+| `monte-carlo -n 1000` at 600 yd | 97 ms |
+| `estimate-bc` from two drops | 207 ms |
+| `zero` at 300 yd | 10 ms |
+
+The machine was heavily loaded by other work while measuring, so wall-clock times varied from
+these to several times them; CPU time, which a busy machine does not inflate as much, is the figure
+given. Every command runs on one thread.
 
 A humid flight costs what a dry one does. The air's water-vapour mole fraction, and a downrange
 zone's density ratio, are computed once when the `StationAir` or `AtmoSock` is built, never per

@@ -35,9 +35,9 @@ pub mod usage;
 pub use cards::{
     card_distance_unit, card_no_rows_error, card_row_sample, card_truncation, card_truncation_json,
     check_compare_loads, come_up_drop_label_width, come_up_header_line, come_up_row_line, come_ups,
-    compare, dsf_table_summary, parse_compare_load_spec, range_table, range_table_row_line,
-    range_table_unit_line, windage_click_value_noop_warning, ComeUpsRequest, CompareLoad,
-    CompareRequest, RangeTableRequest,
+    come_ups_wind_column, compare, dsf_table_summary, parse_compare_load_spec, range_table,
+    range_table_row_line, range_table_unit_line, windage_click_value_noop_warning, ComeUpsRequest,
+    CompareLoad, CompareRequest, RangeTableRequest,
 };
 pub use short_flight::{short_flight, ShortFlight, ShortFlightCause};
 pub use stability::{stability, StabilityRequest};
