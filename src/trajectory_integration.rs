@@ -56,7 +56,9 @@ struct Rk45AcceptedStep {
     trials: usize,
 }
 
-fn wind_vector_for_range(range_m: f64, wind_segments: &[WindSegment]) -> Vector3<f64> {
+/// The level-frame wind of the first segment in `wind_segments` (sorted by distance) whose
+/// `until_m` lies beyond `range_m`, or calm past them all.
+pub(crate) fn wind_vector_for_range(range_m: f64, wind_segments: &[WindSegment]) -> Vector3<f64> {
     if range_m.is_nan() {
         return Vector3::zeros();
     }

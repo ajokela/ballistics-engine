@@ -19,8 +19,10 @@
 //! solver does.
 //!
 //! The public helpers take a height relative to the muzzle. [`boundary_layer_speed_ratio`],
-//! [`get_wind_at_position`] and [`WindShearWindSock::vector_for_position`] add an assumed 1.5 m
-//! muzzle height to it.
+//! [`try_get_wind_at_position`], [`get_wind_at_position`] and
+//! [`WindShearWindSock::vector_for_position`] add an assumed 1.5 m muzzle height to it.
+//! [`try_get_wind_at_position`] is the wind the kernels fly at that height, every model
+//! included.
 //!
 //! The trajectory kernels measure the height from their own frame instead. They integrate in
 //! the shot frame, whose y is measured perpendicular to the line of sight from the level
@@ -1204,6 +1206,58 @@ pub(crate) fn apply_boundary_layer_shear_agl(
     sheared
 }
 
+/// The wind a trajectory solver flies at `position`, or why it cannot fly the shear asked for:
+/// the checked form of [`get_wind_at_position`], given the latitude `ekman_spiral` needs and the
+/// layers `custom_layers` needs.
+///
+/// The wind is the range segment's (the first, in distance order, whose `until_m` lies beyond
+/// `position[0]`; calm past them all) with the shear applied exactly as the trajectory kernels
+/// apply it (`KernelShear`): `logarithmic` and `power_law` scale it, floored at the entered
+/// wind; `ekman_spiral` turns and scales it as [`EkmanBoundaryLayer`] does for that wind's speed
+/// at `latitude_deg`, its surface layer being `logarithmic`; `custom_layers` replaces its
+/// horizontal part with [`wind_from_layers`]. The vertical wind passes through. The shear
+/// height above the ground is `position[1]`, the height relative to the muzzle, plus the
+/// assumed 1.5 m muzzle height, as for [`get_wind_at_position`].
+///
+/// # Errors
+/// What [`validate_wind_shear_inputs`] refuses: an unknown model name, `ekman_spiral` without a
+/// latitude at least 5 degrees from the equator, `custom_layers` without valid layers or beside
+/// a segment with a nonzero speed ([`WindShearError::LayersWithEnteredWind`]), and layers with
+/// another model. With `enable_wind_shear` off the model name is not read.
+pub fn try_get_wind_at_position(
+    position: &Vector3<f64>,
+    wind_segments: &[crate::wind::WindSegment],
+    enable_wind_shear: bool,
+    wind_shear_model: &str,
+    latitude_deg: Option<f64>,
+    wind_layers: &[WindLayer],
+) -> Result<Vector3<f64>, WindShearError> {
+    let shear = KernelShear::resolve(
+        enable_wind_shear,
+        wind_shear_model,
+        latitude_deg,
+        wind_layers,
+    )?;
+    if matches!(shear, Some(KernelShear::Layers(_)))
+        && wind_segments.iter().any(|segment| segment.speed_kmh != 0.0)
+    {
+        return Err(WindShearError::LayersWithEnteredWind);
+    }
+    let base_wind = segment_wind_at(position[0], wind_segments);
+    Ok(match shear {
+        Some(shear) => shear.apply(base_wind, position[1] + APPROX_MUZZLE_HEIGHT_AGL_M),
+        None => base_wind,
+    })
+}
+
+/// The range segment's wind at `range_m` as the trajectory kernels look it up: the segments in
+/// distance order, the first whose `until_m` lies beyond `range_m`, calm past them all.
+fn segment_wind_at(range_m: f64, wind_segments: &[crate::wind::WindSegment]) -> Vector3<f64> {
+    let mut sorted = wind_segments.to_vec();
+    crate::wind::sort_wind_segments_by_distance(&mut sorted);
+    crate::trajectory_integration::wind_vector_for_range(range_m, &sorted)
+}
+
 /// High-level API function to get wind at arbitrary position
 ///
 /// This is a convenience wrapper that handles wind segments, shear models,
@@ -1213,6 +1267,10 @@ pub(crate) fn apply_boundary_layer_shear_agl(
 /// shot, plus an assumed 1.5 m muzzle height. The trajectory kernels no longer call this: they
 /// measure the height above the ground from their own frame (see the module docs).
 ///
+/// This is the unchecked form of [`try_get_wind_at_position`], which takes the latitude and
+/// layers and gives the wind the trajectory solvers fly for every model; prefer it. The segment
+/// lookup and the `logarithmic` and `power_law` winds are the same.
+///
 /// # Arguments
 /// * `position` - 3D position vector [x_downrange, y_vertical, z_lateral]
 /// * `wind_segments` - Wind segments as [`crate::wind::WindSegment`] (speed_kmh, angle_deg, until_distance_m)
@@ -1220,9 +1278,10 @@ pub(crate) fn apply_boundary_layer_shear_agl(
 /// * `wind_shear_model` - Model name ([`WindShearModel::from_name`]). This function takes no
 ///   latitude and no layers: `ekman_spiral` gives its surface layer, the `logarithmic` profile,
 ///   at every height (the turn above 0.1 of the boundary-layer depth needs the latitude; use
-///   [`WindShearProfile::try_wind_at_altitude`] or a trajectory solver), and `custom_layers` and
-///   an unknown name give the unsheared wind.
-/// * `shooter_altitude_m` - Shooter's altitude above sea level
+///   [`try_get_wind_at_position`]), and `custom_layers` and an unknown name give the unsheared
+///   wind.
+/// * `shooter_altitude_m` - Shooter's altitude above sea level. Not read: boundary-layer shear
+///   is keyed off the height above the local ground (kept for API stability).
 ///
 /// # Returns
 /// Wind vector in m/s [x_downrange, y_vertical, z_lateral]
@@ -1233,56 +1292,19 @@ pub fn get_wind_at_position(
     wind_shear_model: &str,
     shooter_altitude_m: f64,
 ) -> Vector3<f64> {
-    // X IS DOWNRANGE (McCoy)
-    let range_m = position[0];
-    let altitude_m = position[1]; // Y is vertical, relative to shooter
-
-    // Find appropriate wind segment based on range. MBA-728: carry the segment's vertical_mps
-    // through alongside speed/angle so it survives into the wind vector below.
-    let base_wind = if wind_segments.is_empty() {
-        (0.0, 0.0, 0.0)
-    } else {
-        wind_segments
-            .iter()
-            .find(|seg| range_m < seg.until_m)
-            .map(|seg| (seg.speed_kmh, seg.angle_deg, seg.vertical_mps))
-            .unwrap_or((0.0, 0.0, 0.0))
-    };
-
-    // Convert base wind from km/h to m/s
-    let base_speed_mps = base_wind.0 * 0.2777778; // km/h to m/s
-    let base_direction_deg = base_wind.1;
-    let base_vertical_mps = base_wind.2;
-
-    if !enable_wind_shear
-        || boundary_layer_model_from_name(wind_shear_model) == WindShearModel::None
-    {
-        // No shear - return constant wind
-        let ang = base_direction_deg.to_radians();
-        return crate::wind::wind_vector(base_speed_mps, ang, base_vertical_mps);
-    }
-
-    // Wind shear enabled: scale the operative (input) wind by a boundary-layer profile keyed off
-    // HEIGHT ABOVE GROUND. This public helper reads `altitude_m` (position[1], McCoy Y) as the
-    // bullet's height relative to the muzzle and adds the assumed muzzle height; for flat fire
-    // it stays within a few metres of the ground, so the bullet must experience ~full surface
-    // wind. The previous implementation treated this height-relative-to-line-of-sight as a true
-    // above-ground altitude and clamped it to zero below the roughness length, zeroing the
-    // crosswind for almost the whole flight.
-    // shooter_altitude_m is height above SEA LEVEL and is intentionally not used for the
-    // boundary-layer height (see boundary_layer_speed_ratio); kept in the signature for API
-    // stability and for callers that may pass it.
     let _ = shooter_altitude_m;
-
-    let ang = base_direction_deg.to_radians();
-    let base_vector = crate::wind::wind_vector(base_speed_mps, ang, base_vertical_mps);
+    let base_wind = segment_wind_at(position[0], wind_segments);
+    if !enable_wind_shear {
+        return base_wind;
+    }
     let model = match boundary_layer_model_from_name(wind_shear_model) {
-        // The Ekman model's surface layer; see the docs.
+        // Without a latitude, the Ekman model's surface layer; see the docs.
         WindShearModel::EkmanSpiral => WindShearModel::Logarithmic,
         model => model,
     };
-    // apply_boundary_layer_shear preserves base_vector.y (vertical) unscaled (MBA-728).
-    apply_boundary_layer_shear(base_vector, altitude_m, model)
+    // Custom layers (none given here), none, or an unknown name scale by 1 (unsheared);
+    // apply_boundary_layer_shear preserves the vertical wind unscaled (MBA-728).
+    apply_boundary_layer_shear(base_wind, position[1], model)
 }
 
 #[cfg(test)]
@@ -2036,6 +2058,153 @@ mod fix_validation_tests {
             assert!(
                 wind_at(0.0, 100.0).norm() > 13.0,
                 "{model:?}: the fixture must shear"
+            );
+        }
+    }
+
+    /// `try_get_wind_at_position` gives the wind the kernels fly: their segment lookup and
+    /// their `KernelShear` at y + 1.5 m (a kernel's muzzle_height left at 0). With
+    /// `ekman_spiral`, `get_wind_at_position` (no latitude) gives the logarithmic profile at
+    /// every height; this one turns the wind above the surface layer, veering north of the
+    /// equator and backing south of it.
+    #[test]
+    fn try_get_wind_at_position_flies_the_kernels_shear() {
+        let segs = [crate::wind::WindSegment::new(36.0, 90.0, 5_000.0)];
+        let wind_at = |y: f64, model: &str, latitude: Option<f64>| {
+            try_get_wind_at_position(
+                &Vector3::new(100.0, y, 0.0),
+                &segs,
+                true,
+                model,
+                latitude,
+                &[],
+            )
+        };
+        for (model, latitude) in [
+            ("logarithmic", None),
+            ("power_law", None),
+            ("ekman_spiral", Some(45.0)),
+            ("ekman_spiral", Some(-30.0)),
+        ] {
+            let kernel = KernelShear::resolve(true, model, latitude, &[])
+                .unwrap()
+                .unwrap();
+            for y in [-1.0, 0.0, 50.0, 200.0, 800.0] {
+                let flown = kernel.apply(
+                    crate::trajectory_integration::wind_vector_for_range(100.0, &segs),
+                    shear_height_agl_m(y, 0.0),
+                );
+                let got = wind_at(y, model, latitude).unwrap();
+                for i in 0..3 {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        flown[i].to_bits(),
+                        "{model} {latitude:?} y {y}"
+                    );
+                }
+            }
+        }
+
+        let north = wind_at(800.0, "ekman_spiral", Some(45.0)).unwrap();
+        let south = wind_at(800.0, "ekman_spiral", Some(-45.0)).unwrap();
+        let log = get_wind_at_position(
+            &Vector3::new(100.0, 800.0, 0.0),
+            &segs,
+            true,
+            "ekman_spiral",
+            0.0,
+        );
+        assert!(
+            north.x.abs() > 0.5 && north.x * south.x < 0.0,
+            "a crosswind turns above the surface layer, opposite ways across the equator: \
+             {north:?} {south:?}"
+        );
+        assert!(
+            (north - log).norm() > 0.5,
+            "{north:?} vs the log profile {log:?}"
+        );
+        // Within the surface layer the spiral is the logarithmic profile.
+        assert_eq!(
+            wind_at(5.0, "ekman_spiral", Some(45.0)).unwrap(),
+            wind_at(5.0, "logarithmic", None).unwrap()
+        );
+
+        // What the solvers refuse, this refuses.
+        assert_eq!(
+            wind_at(800.0, "ekman_spiral", None),
+            Err(WindShearError::MissingLatitude)
+        );
+        assert!(wind_at(800.0, "ekman_spiral", Some(2.0)).is_err());
+        assert!(matches!(
+            wind_at(800.0, "bogus", None),
+            Err(WindShearError::UnknownModel(_))
+        ));
+        // Shear off reads no model name.
+        assert_eq!(
+            try_get_wind_at_position(
+                &Vector3::new(100.0, 800.0, 0.0),
+                &segs,
+                false,
+                "bogus",
+                None,
+                &[]
+            ),
+            Ok(crate::trajectory_integration::wind_vector_for_range(
+                100.0, &segs
+            ))
+        );
+
+        // Custom layers replace the wind, and are refused beside a segment with wind.
+        let layers = [
+            WindLayer {
+                altitude_m: 0.0,
+                speed_mps: 5.0,
+                direction_deg: 90.0,
+            },
+            WindLayer {
+                altitude_m: 100.0,
+                speed_mps: 15.0,
+                direction_deg: 90.0,
+            },
+        ];
+        let layered = try_get_wind_at_position(
+            &Vector3::new(100.0, 48.5, 0.0),
+            &[],
+            true,
+            "custom_layers",
+            None,
+            &layers,
+        )
+        .unwrap();
+        assert!((layered.z + 10.0).abs() < 1e-12, "{layered:?}");
+        assert_eq!(
+            try_get_wind_at_position(
+                &Vector3::new(100.0, 48.5, 0.0),
+                &segs,
+                true,
+                "custom_layers",
+                None,
+                &layers
+            ),
+            Err(WindShearError::LayersWithEnteredWind)
+        );
+    }
+
+    /// Both position helpers look the segments up in distance order, as the kernels do: given
+    /// out of order, the nearer segment still governs the near range.
+    #[test]
+    fn position_helpers_read_segments_in_distance_order() {
+        let near = crate::wind::WindSegment::new(36.0, 90.0, 200.0);
+        let far = crate::wind::WindSegment::new(72.0, 270.0, 1_000.0);
+        let position = Vector3::new(100.0, 0.0, 0.0);
+        for segs in [[near, far], [far, near]] {
+            let legacy = get_wind_at_position(&position, &segs, false, "none", 0.0);
+            let checked =
+                try_get_wind_at_position(&position, &segs, false, "none", None, &[]).unwrap();
+            assert_eq!(legacy, checked);
+            assert!(
+                legacy.z < -9.9,
+                "the near segment's 36 km/h from the right: {legacy:?}"
             );
         }
     }
