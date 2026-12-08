@@ -3655,6 +3655,12 @@ impl WasmBallistics {
         // graduation (--elevation-click-value or nothing else — WASM has no --profile),
         // mirroring native's resolve_click_values/reject_clicks_out_of_scope split
         // (trajectory is one of the two commands where clicks actually resolves).
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let adjustment_unit_lower = adjustment_unit.to_lowercase();
         let ring_unit = match adjustment_unit_lower.as_str() {
             "mil" => RingDisplayUnit::Factor(1.0, "mil"),
@@ -4831,6 +4837,9 @@ impl WasmBallistics {
         // --windage-click-value -- lead's single column is windage-like (a horizontal
         // hold), same axis native resolves it against. WASM has no --profile, so there is
         // no elevation_click/profile fallback here, only the explicit flag.
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[windage_click_value])
+            .map_err(|e| JsValue::from_str(&e))?;
         let adjustment_unit_lower = adjustment_unit.to_lowercase();
         let windage_click: Option<crate::adjustment::ClickValue> = match adjustment_unit_lower
             .as_str()
@@ -9475,6 +9484,12 @@ impl WasmBallistics {
         }
         let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
             .map_err(|e| JsValue::from_str(&e))?;
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         // come-ups has no windage column, so the resolved windage graduation is discarded
         // (a typo'd one is still refused, as native resolves it).
         let elevation_click = if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
@@ -9709,6 +9724,12 @@ impl WasmBallistics {
             zero_distance.ok_or_else(|| missing_argument("range-table", "--zero-distance"))?;
         let station = air.station(units)?;
 
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
             .map_err(|e| JsValue::from_str(&e))?;
         let (elevation_click, windage_click) =
@@ -9931,6 +9952,12 @@ impl WasmBallistics {
         let shared_air = air.station(units)?;
         let engine_units = units.engine();
 
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
             .map_err(|e| JsValue::from_str(&e))?;
         let (elevation_click, windage_click) =

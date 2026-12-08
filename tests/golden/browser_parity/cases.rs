@@ -470,6 +470,11 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         browser_message: None,
     },
     RefusalCase {
+        command: "range-table -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --adjustment-unit mil --windage-click-value 0.25",
+        message: "click value '0.25' needs a unit suffix: mil, moa, smoa, or iphy (e.g. 0.1mil, 0.25moa)",
+        browser_message: None,
+    },
+    RefusalCase {
         command: "trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --enable-coriolis --shot-direction 90",
         message: "--enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the shot is taken as due north)",
         browser_message: None,

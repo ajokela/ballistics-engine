@@ -272,6 +272,18 @@ pub fn resolve_tracking_cf(
     Ok(value)
 }
 
+/// Refuse a malformed turret click graduation the run was given (`--elevation-click-value`,
+/// `--windage-click-value`), whatever the adjustment unit, in the parser's words, as the clicks
+/// path refuses it and as the card service refuses one. A well-formed one beside another unit
+/// is read only by `--adjustment-unit clicks` and changes nothing. Up to 0.52.0 a malformed one
+/// beside another unit was silently ignored. Shared by the CLI and the browser terminal.
+pub fn check_click_value_flags(values: &[Option<&str>]) -> Result<(), String> {
+    for raw in values.iter().flatten() {
+        parse_click_value(raw)?;
+    }
+    Ok(())
+}
+
 /// Resolves the per-axis turret click graduations for `--adjustment-unit clicks` (MBA-1355).
 ///
 /// Precedence per axis: an explicit CLI flag beats the saved profile's field. Windage

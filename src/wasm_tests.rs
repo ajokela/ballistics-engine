@@ -3146,6 +3146,43 @@ Impact Velocity: 2510 fps\n";
             .is_ok());
     }
 
+    /// A malformed click graduation is refused whatever the adjustment unit, in the CLI's
+    /// words: 0.52.0 ignored one beside another unit.
+    #[wasm_bindgen_test]
+    fn a_malformed_click_value_is_refused_beside_any_unit() {
+        let wasm = WasmBallistics::new();
+        let load = "-v 2700 -b 0.462 -m 168 -d 0.308";
+        let refusal = "click value 'bogus' needs a unit suffix: mil, moa, smoa, or iphy \
+                       (e.g. 0.1mil, 0.25moa)";
+        for command in [
+            format!("trajectory {load} --max-range 300"),
+            format!("come-ups {load} --zero-distance 100 --end 300"),
+            format!("range-table {load} --zero-distance 100 --end 300 --step 100"),
+            "compare --load A:g1:0.462:168:2700:0.308 --load B:g1:0.5:175:2650:0.308 \
+             --zero-distance 100 --end 300"
+                .to_string(),
+        ] {
+            for flag in ["--elevation-click-value", "--windage-click-value"] {
+                let line = format!("{command} --adjustment-unit mil {flag} bogus");
+                let refused = wasm.run_command(&line).expect_err(&line);
+                assert_eq!(refused.as_string().unwrap(), refusal, "{line}");
+            }
+        }
+        let lead = format!(
+            "lead {load} --target-speed 5 --range 300 --adjustment-unit moa \
+             --windage-click-value bogus"
+        );
+        let refused = wasm.run_command(&lead).expect_err(&lead);
+        assert_eq!(refused.as_string().unwrap(), refusal);
+        // A well-formed one beside another unit changes nothing.
+        let table = format!("range-table {load} --zero-distance 100 --end 300 --step 100");
+        assert_eq!(
+            wasm.run_command(&table).unwrap(),
+            wasm.run_command(&format!("{table} --elevation-click-value 0.1mil"))
+                .unwrap()
+        );
+    }
+
     #[wasm_bindgen_test]
     fn test_auto_zero_ignores_shot_coriolis() {
         // Fix-half of MBA-1384: the zero is torn on a known range without Coriolis

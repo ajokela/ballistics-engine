@@ -143,8 +143,8 @@ use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirecti
 // converter, the flown station and the card helpers live there with them.
 use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
-    card_truncation_json, check_compare_loads, check_twist_rate, come_ups, compare,
-    default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
+    card_truncation_json, check_click_value_flags, check_compare_loads, check_twist_rate, come_ups,
+    compare, default_sight_height, dsf_table_summary, parse_compare_load_spec, range_table,
     resolve_click_values, resolve_tracking_cf, resolve_windage_unit, short_flight,
     sight_offset_display_to_metric, stability, trajectory_default_velocity,
     windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
@@ -8623,6 +8623,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 enable_coriolis,
                 latitude,
             )?;
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =
                 if let (Some(path), Some(row)) = (&profile, &profile_row) {
@@ -12609,6 +12619,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             wind_direction,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -12995,6 +13015,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             windage_cf,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[windage_click_value.as_deref()]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // A typed sight height would be silently ignored: lead solves no zero, so none can
             // move its answer (a saved profile's own sight height is just the rifle, not an ask).
             if sight_height.is_some() {
@@ -13228,6 +13255,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[windage_click_value.as_deref()]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13507,6 +13541,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13670,6 +13714,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed. A `--load` spec flies them, else
             // the defaults; a `--profile` load flies its own stored weather where they are not
