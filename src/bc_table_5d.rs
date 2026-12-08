@@ -910,10 +910,10 @@ const fn make_crc32_table() -> [u32; 256] {
 pub mod path_cache {
     use super::{Bc5dError, Bc5dTable};
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, OnceLock, RwLock};
+    use std::sync::{Arc, RwLock};
 
     /// Small on purpose: a mobile app realistically has one or two calibers live.
-    const CACHE_CAPACITY: usize = 4;
+    pub(crate) const CACHE_CAPACITY: usize = 4;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct CacheKey {
@@ -927,10 +927,59 @@ pub mod path_cache {
 
     type CacheEntries = Vec<(CacheKey, Arc<Bc5dTable>)>;
 
-    fn cache() -> &'static RwLock<CacheEntries> {
-        static CACHE: OnceLock<RwLock<CacheEntries>> = OnceLock::new();
-        CACHE.get_or_init(|| RwLock::new(Vec::new()))
+    /// One bounded, content-keyed cache of parsed tables.
+    ///
+    /// The process-wide cache behind [`load_verified`] is one instance. Tests build
+    /// their own so that other tests running in parallel (which fill and evict the
+    /// shared FIFO) cannot evict the entry a test is holding.
+    pub(crate) struct PathCache {
+        entries: RwLock<CacheEntries>,
     }
+
+    impl PathCache {
+        pub(crate) const fn new() -> Self {
+            Self {
+                entries: RwLock::new(Vec::new()),
+            }
+        }
+
+        /// See [`load_verified`]: the same load, against this cache.
+        pub(crate) fn load_verified(&self, path: &Path) -> Result<Arc<Bc5dTable>, Bc5dError> {
+            let canonical_path = std::fs::canonicalize(path)?;
+            // Read BEFORE consulting the cache: the bytes are the identity, so there is
+            // nothing trustworthy to look up until we have them.
+            let bytes = std::fs::read(&canonical_path)?;
+            let key = CacheKey {
+                canonical_path,
+                file_size: bytes.len() as u64,
+                content_crc: super::crc32_ieee(&bytes),
+            };
+
+            if let Ok(entries) = self.entries.read() {
+                if let Some((_, table)) = entries.iter().find(|(k, _)| *k == key) {
+                    return Ok(Arc::clone(table));
+                }
+            }
+
+            let table = Arc::new(Bc5dTable::from_bytes(&bytes)?);
+
+            if let Ok(mut entries) = self.entries.write() {
+                // Re-check under the write lock: another thread may have inserted the
+                // same key between our read miss and here.
+                if let Some((_, existing)) = entries.iter().find(|(k, _)| *k == key) {
+                    return Ok(Arc::clone(existing));
+                }
+                if entries.len() >= CACHE_CAPACITY {
+                    entries.remove(0);
+                }
+                entries.push((key, Arc::clone(&table)));
+            }
+            Ok(table)
+        }
+    }
+
+    /// The process-wide cache every production caller shares.
+    static GLOBAL_CACHE: PathCache = PathCache::new();
 
     /// Load a BC5D table from `path`, verifying the header (magic, version,
     /// dimensions) and the stored CRC32 exactly as [`Bc5dTable::load`] does, with
@@ -946,36 +995,7 @@ pub mod path_cache {
     /// once-per-request call sites (bridge cards, bridge `solve`, `solve-json`,
     /// `bc5d.info`) that trade is not measurable against the solve itself.
     pub fn load_verified(path: &Path) -> Result<Arc<Bc5dTable>, Bc5dError> {
-        let canonical_path = std::fs::canonicalize(path)?;
-        // Read BEFORE consulting the cache: the bytes are the identity, so there is
-        // nothing trustworthy to look up until we have them.
-        let bytes = std::fs::read(&canonical_path)?;
-        let key = CacheKey {
-            canonical_path,
-            file_size: bytes.len() as u64,
-            content_crc: super::crc32_ieee(&bytes),
-        };
-
-        if let Ok(entries) = cache().read() {
-            if let Some((_, table)) = entries.iter().find(|(k, _)| *k == key) {
-                return Ok(Arc::clone(table));
-            }
-        }
-
-        let table = Arc::new(Bc5dTable::from_bytes(&bytes)?);
-
-        if let Ok(mut entries) = cache().write() {
-            // Re-check under the write lock: another thread may have inserted the
-            // same key between our read miss and here.
-            if let Some((_, existing)) = entries.iter().find(|(k, _)| *k == key) {
-                return Ok(Arc::clone(existing));
-            }
-            if entries.len() >= CACHE_CAPACITY {
-                entries.remove(0);
-            }
-            entries.push((key, Arc::clone(&table)));
-        }
-        Ok(table)
+        GLOBAL_CACHE.load_verified(path)
     }
 
     /// [`load_verified`] plus the caliber-identity guard: the loaded table must be for
@@ -1047,8 +1067,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn path_cache_detects_same_size_replacement_under_an_identical_mtime() {
-        use super::path_cache;
         use std::time::{Duration, SystemTime};
+
+        // A private cache: parallel tests filling the shared FIFO must not evict
+        // `first` before step 3 checks it is still served.
+        let cache = path_cache::PathCache::new();
 
         let dir = std::env::temp_dir().join(format!(
             "bc5d_same_mtime_{}_{:?}",
@@ -1073,7 +1096,7 @@ mod tests {
         let good = serialize_test_table(&original);
         std::fs::write(&path, &good).unwrap();
         pin(&path);
-        let first = path_cache::load_verified(&path).expect("valid table loads");
+        let first = cache.load_verified(&path).expect("valid table loads");
 
         // 1. A same-size VALID replacement must be parsed, not served from cache.
         let mut replacement = create_test_table();
@@ -1092,7 +1115,7 @@ mod tests {
             pinned,
             "both writes must share one mtime for this test to mean anything"
         );
-        let second = path_cache::load_verified(&path).expect("replacement loads");
+        let second = cache.load_verified(&path).expect("replacement loads");
         assert!(
             !std::sync::Arc::ptr_eq(&first, &second),
             "a same-size replacement under an identical mtime must NOT be served from cache"
@@ -1107,7 +1130,7 @@ mod tests {
         pin(&path);
         assert!(
             matches!(
-                path_cache::load_verified(&path),
+                cache.load_verified(&path),
                 Err(Bc5dError::ChecksumMismatch { .. })
             ),
             "corruption under an identical mtime must be detected, not cached"
@@ -1116,7 +1139,7 @@ mod tests {
         // 3. Restoring the original bytes is a cache HIT again — content, not history.
         std::fs::write(&path, &good).unwrap();
         pin(&path);
-        let restored = path_cache::load_verified(&path).expect("original loads again");
+        let restored = cache.load_verified(&path).expect("original loads again");
         assert!(
             std::sync::Arc::ptr_eq(&first, &restored),
             "identical content must still be served from the cache"
@@ -1505,12 +1528,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("bc5d_308.bin");
 
+        // A private cache: parallel tests filling the shared FIFO must not evict
+        // `first` between the two loads.
+        let cache = path_cache::PathCache::new();
         let table = create_test_table();
         let bytes = serialize_test_table(&table);
         std::fs::write(&path, &bytes).unwrap();
 
-        let first = path_cache::load_verified(&path).expect("valid table loads");
-        let second = path_cache::load_verified(&path).expect("cached table loads");
+        let first = cache.load_verified(&path).expect("valid table loads");
+        let second = cache.load_verified(&path).expect("cached table loads");
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
             "an unchanged file must be served from the cache"
@@ -1528,7 +1554,7 @@ mod tests {
             .data
             .resize(replacement.data.len() + extra_cells, 0.9f32);
         std::fs::write(&path, serialize_test_table(&replacement)).unwrap();
-        let third = path_cache::load_verified(&path).expect("replacement loads");
+        let third = cache.load_verified(&path).expect("replacement loads");
         assert!(!std::sync::Arc::ptr_eq(&first, &third));
         assert_eq!(
             third.bin_counts().0,
@@ -1541,10 +1567,89 @@ mod tests {
         *corrupt.last_mut().unwrap() ^= 0xFF;
         std::fs::write(&path, corrupt).unwrap();
         assert!(matches!(
-            path_cache::load_verified(&path),
+            cache.load_verified(&path),
             Err(Bc5dError::ChecksumMismatch { .. })
         ));
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes `count` distinct valid tables (different last cell, so different bytes)
+    /// into a fresh directory and returns their paths.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn write_distinct_tables(
+        tag: &str,
+        count: usize,
+    ) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+        let dir = std::env::temp_dir().join(format!(
+            "bc5d-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = (0..count)
+            .map(|i| {
+                let mut table = create_test_table();
+                let last = table.data.len() - 1;
+                table.data[last] = 0.5 + i as f32 * 0.01;
+                let path = dir.join(format!("bc5d_308_{i}.bin"));
+                std::fs::write(&path, serialize_test_table(&table)).unwrap();
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    /// The flake seen in CI on 2026-12-08: the ptr_eq tests shared the process-wide
+    /// FIFO with every other test that loads a table, so a parallel test could evict
+    /// the entry a test was holding. A private cache must keep its entry however many
+    /// tables go through the shared one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn path_cache_private_instance_is_not_evicted_by_the_shared_cache() {
+        let (dir, paths) = write_distinct_tables("isolation", path_cache::CACHE_CAPACITY + 2);
+        let cache = path_cache::PathCache::new();
+        let held = cache.load_verified(&paths[0]).expect("valid table loads");
+
+        // Overflow the shared cache, as parallel tests do.
+        for path in &paths[1..] {
+            path_cache::load_verified(path).expect("valid table loads");
+        }
+
+        let again = cache.load_verified(&paths[0]).expect("valid table loads");
+        assert!(
+            std::sync::Arc::ptr_eq(&held, &again),
+            "loads through the shared cache must not evict a private cache's entry"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The cache holds at most `CACHE_CAPACITY` tables and evicts the oldest first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn path_cache_evicts_the_oldest_entry_at_capacity() {
+        let capacity = path_cache::CACHE_CAPACITY;
+        let (dir, paths) = write_distinct_tables("fifo", capacity + 1);
+        let cache = path_cache::PathCache::new();
+        let loaded: Vec<_> = paths
+            .iter()
+            .map(|p| cache.load_verified(p).expect("valid table loads"))
+            .collect();
+
+        // The newest `capacity` entries are still cached.
+        for (path, table) in paths.iter().zip(&loaded).skip(1) {
+            let again = cache.load_verified(path).expect("valid table loads");
+            assert!(std::sync::Arc::ptr_eq(table, &again), "{}", path.display());
+        }
+        // The first one was evicted when the (capacity + 1)-th arrived.
+        let reparsed = cache.load_verified(&paths[0]).expect("valid table loads");
+        assert!(
+            !std::sync::Arc::ptr_eq(&loaded[0], &reparsed),
+            "the oldest entry must have been evicted at capacity"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
