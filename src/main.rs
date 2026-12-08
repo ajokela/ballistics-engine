@@ -15257,6 +15257,20 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         windage_click,
         pdf_metadata,
     );
+    // What a PDF card needs is refused before anything is solved, so the refusal comes alone
+    // (0.52.0 solved first, and a short flight's warning came out ahead of it).
+    #[cfg(feature = "pdf")]
+    if matches!(output, OutputFormat::Pdf) {
+        let pdf_meta = pdf_metadata.as_ref().ok_or(
+            "PDF output requires metadata (use --target-speed, --powder, --bullet-name, etc.)",
+        )?;
+        if pdf_meta.output_file.is_none() {
+            return Err("PDF output requires --output-file".into());
+        }
+        if !sample_trajectory {
+            return Err("PDF output requires --sample-trajectory flag for trajectory data".into());
+        }
+    }
 
     // Mover ring (MBA-1325): a per-point Ring column/field, additive across table/JSON/CSV,
     // enabled only when --target-speed > 0 (same units convention as `lead --target-speed`:
