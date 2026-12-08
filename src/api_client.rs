@@ -406,7 +406,7 @@ impl ApiClient {
             req = req.query("zero_distance", format!("{:.1}", zero_yards));
         }
         if let Some(wind_speed) = request.wind_speed {
-            let wind_mph = wind_speed * 2.23694; // m/s to mph
+            let wind_mph = wind_speed * crate::constants::MPH_PER_MPS; // m/s to mph
             req = req.query("wind_speed", format!("{:.1}", wind_mph));
         }
         if let Some(wind_angle) = request.wind_angle {
@@ -417,7 +417,7 @@ impl ApiClient {
             req = req.query("temperature", format!("{:.1}", temp_f));
         }
         if let Some(pressure) = request.pressure {
-            let pressure_inhg = pressure / 33.8639; // hPa to inHg
+            let pressure_inhg = pressure / crate::constants::HPA_PER_INHG; // hPa to inHg
             req = req.query("pressure", format!("{:.2}", pressure_inhg));
         }
         // 0.49.0: opt-in presence markers, only for a value the caller typed. An omitted value
@@ -566,7 +566,7 @@ impl ApiClient {
                     drop: drop_inches * 0.0254,      // inches to meters
                     drift: drift_inches * 0.0254,    // inches to meters
                     velocity: velocity_fps * 0.3048, // fps to m/s
-                    energy: energy_ftlbs * 1.35582,  // ft-lbs to Joules
+                    energy: energy_ftlbs * crate::constants::JOULES_PER_FOOT_POUND, // ft-lbs to Joules
                     time,
                 })
             })
@@ -610,7 +610,7 @@ impl ApiClient {
         let impact_energy = results
             .and_then(|r| r.get("final_energy"))
             .and_then(Self::extract_value)
-            .map(|e| e * 1.35582); // ft-lbs to Joules
+            .map(|e| e * crate::constants::JOULES_PER_FOOT_POUND); // ft-lbs to Joules
 
         Ok(TrajectoryResponse {
             trajectory,
@@ -662,7 +662,9 @@ impl ApiClient {
                 request.humidity,
                 (
                     request.temperature_f.map(|f| (f - 32.0) * 5.0 / 9.0),
-                    request.pressure_inhg.map(|inhg| inhg * 33.8639),
+                    request
+                        .pressure_inhg
+                        .map(|inhg| inhg * crate::constants::HPA_PER_INHG),
                     request.altitude_ft.map(|ft| ft * 0.3048),
                 ),
                 (request.temperature_supplied, request.pressure_supplied),

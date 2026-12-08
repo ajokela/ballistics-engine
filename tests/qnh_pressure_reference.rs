@@ -725,12 +725,12 @@ mod pressure_mode_on_calculator_subcommands {
     /// library reduction yields. The two tests around this one cannot catch a unit slip,
     /// because a wrong reduction still changes the output. Since the reduction stopped being a
     /// plain ratio, this 24.90 inHg reading fed to it as if it were hPa comes out at 17.05 inHg
-    /// instead of 20.58. The station pressure is built with the CLI's own factors (33.8639
-    /// hPa/inHg, 0.3048 m/ft) and arithmetic (the reading scaled by the station/QNH ratio) and
+    /// instead of 20.58. The station pressure is built with the CLI's own factors (`HPA_PER_INHG`,
+    /// 0.3048 m/ft) and arithmetic (the reading scaled by the station/QNH ratio) and
     /// printed at full precision, so both runs reach the solver with the same air.
     #[test]
     fn qnh_matches_absolute_at_the_reduced_station_pressure_on_every_subcommand() {
-        let qnh_hpa = 24.90 * 33.8639;
+        let qnh_hpa = 24.90 * ballistics_engine::constants::HPA_PER_INHG;
         let station_hpa =
             ballistics_engine::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, 5000.0 * 0.3048);
         let station_inhg = 24.90 * (station_hpa / qnh_hpa);
@@ -767,9 +767,9 @@ mod pressure_mode_on_calculator_subcommands {
     /// station pressure now flies as typed, so both legs fly the reduced reading.
     #[test]
     fn an_in_band_qnh_matches_absolute_at_its_reduced_station_pressure_on_every_subcommand() {
-        let qnh_inhg = 1031.0 / 33.8639;
+        let qnh_inhg = 1031.0 / ballistics_engine::constants::HPA_PER_INHG;
         let altitude_ft = 150.0 / 0.3048;
-        let qnh_hpa = qnh_inhg * 33.8639;
+        let qnh_hpa = qnh_inhg * ballistics_engine::constants::HPA_PER_INHG;
         let station_hpa = ballistics_engine::atmosphere::reduce_qnh_to_station_pressure(
             qnh_hpa,
             altitude_ft * 0.3048,

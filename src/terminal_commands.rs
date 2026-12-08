@@ -133,7 +133,7 @@ impl UnitConverter {
     pub fn pressure_to_metric(val: f64, units: UnitSystem) -> f64 {
         match units {
             UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 33.8639, // inHg to hPa
+            UnitSystem::Imperial => val * crate::constants::HPA_PER_INHG, // inHg to hPa
         }
     }
 
@@ -237,7 +237,7 @@ impl UnitConverter {
     pub fn pressure_from_metric(val: f64, units: UnitSystem) -> f64 {
         match units {
             UnitSystem::Metric => val,
-            UnitSystem::Imperial => val / 33.8639, // hPa to inHg
+            UnitSystem::Imperial => val / crate::constants::HPA_PER_INHG, // hPa to inHg
         }
     }
 
@@ -253,7 +253,7 @@ impl UnitConverter {
     pub fn energy_from_metric(val: f64, units: UnitSystem) -> f64 {
         match units {
             UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 0.737562, // Joules to ft-lbs
+            UnitSystem::Imperial => val * crate::constants::FOOT_POUNDS_PER_JOULE, // Joules to ft-lbs
         }
     }
 }

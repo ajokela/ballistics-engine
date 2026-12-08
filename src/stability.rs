@@ -108,7 +108,6 @@ pub const DEFAULT_TWIST_SG_TARGET: f64 = 2.0;
 
 const GRAINS_PER_KG: f64 = 1.0 / crate::constants::GRAINS_TO_KG;
 const METERS_PER_INCH: f64 = 0.0254;
-const MPS_TO_FPS: f64 = 3.28084;
 const MILLER_VEL_REF_FPS: f64 = 2800.0;
 
 /// Miller's cube-root launch-velocity correction relative to 2800 ft/s.
@@ -116,7 +115,7 @@ const MILLER_VEL_REF_FPS: f64 = 2800.0;
 /// Gyroscopic stability is a launch property, so callers must pass muzzle velocity rather than
 /// re-evaluating this term from the decaying downrange airspeed.
 pub(crate) fn miller_velocity_correction(muzzle_velocity_mps: f64) -> f64 {
-    (muzzle_velocity_mps * MPS_TO_FPS / MILLER_VEL_REF_FPS).powf(1.0 / 3.0)
+    (muzzle_velocity_mps * crate::constants::MPS_TO_FPS / MILLER_VEL_REF_FPS).powf(1.0 / 3.0)
 }
 
 /// Estimate a bullet's length (meters) from its diameter and mass using a constant-effective-density

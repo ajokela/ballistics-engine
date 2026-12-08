@@ -1539,6 +1539,10 @@ mod pdf_present {
     /// (a typed value flies as typed there); "was" is what ab4eb0c returned, the ICAO air.
     #[test]
     fn a_card_zeroes_in_the_typed_air_too() {
+        // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch
+        // of mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded
+        // factors): 2 pins moved, by -4.6e-08 to -3.8e-08 relative; the largest 3.5749559090068366
+        // -> 3.5749557459134538.
         let come_up_600 = |air: Value| {
             let mut request = site_150m_request(air);
             request["zero_distance"] = json!(300.0);
@@ -1558,14 +1562,14 @@ mod pdf_present {
         // 3.5749559090068366 (+4.2e-8).
         assert_eq!(
             come_up_600(json!({"pressure": 1013.0})).to_bits(),
-            3.5749559090068366_f64.to_bits()
+            3.5749557459134538_f64.to_bits()
         );
         // 15 °C typed at 1500 m, 850 hPa. Was 3.326861364843243. The aloft change:
         // 3.280418798318465 -> 3.2804189002938626 (+3.1e-8).
         assert_eq!(
             come_up_600(json!({"altitude": 1500.0, "pressure": 850.0, "temperature": 15.0}))
                 .to_bits(),
-            3.2804189002938626_f64.to_bits()
+            3.280418775268965_f64.to_bits()
         );
     }
 

@@ -396,6 +396,58 @@ fn assert_table(section: &str, header: &str, expected: &[String]) {
     );
 }
 
+/// A cell of a 0.50.0 table that 0.53.0 moved: `(row, column, the cell as 0.50.0 measured it)`,
+/// column 0 being the row's label.
+#[cfg(not(target_arch = "wasm32"))]
+type MovedCell = (usize, usize, &'static str);
+
+/// The table headed `header` holds exactly `engine`, row for row, except each `moved` cell, which
+/// holds the figure the 0.50.0 build measured. The CHANGELOG's 0.50.0 section records 0.50.0
+/// against 0.49.0; this build's figures also carry 0.53.0's exact unit constants (m/s to ft/s is
+/// 1 / 0.3048, where it was the rounded 3.280 84), which tip a few cells that sat near a rounding
+/// boundary by one in their last printed digit. Each listed cell must differ from this build's in
+/// exactly that way, so the list can neither hide a real change nor outlive its cells.
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_table_with_0_53_0_moves(
+    section: &str,
+    header: &str,
+    engine: &[String],
+    moved: &[MovedCell],
+) {
+    let mut expected = engine.to_vec();
+    for &(row, column, measured) in moved {
+        let mut cells: Vec<String> = expected[row]
+            .trim_start_matches("| ")
+            .trim_end_matches(" |")
+            .split(" | ")
+            .map(str::to_string)
+            .collect();
+        let now = &cells[column];
+        let differing: Vec<usize> = now
+            .bytes()
+            .zip(measured.bytes())
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i)
+            .collect();
+        let last_digit = |cell: &[u8], i: usize| {
+            cell[i].is_ascii_digit() && cell.get(i + 1).is_none_or(|c| !c.is_ascii_digit())
+        };
+        assert!(
+            now.len() == measured.len()
+                && differing.len() == 1
+                && last_digit(now.as_bytes(), differing[0])
+                && last_digit(measured.as_bytes(), differing[0])
+                && now.as_bytes()[differing[0]].abs_diff(measured.as_bytes()[differing[0]]) == 1,
+            "`{header}` row {row} column {column}: this build's `{now}` is not 0.50.0's \
+             `{measured}` moved by one in its last digit"
+        );
+        cells[column] = measured.to_string();
+        expected[row] = format!("| {} |", cells.join(" | "));
+    }
+    assert_table(section, header, &expected);
+}
+
 /// `text` with every run of whitespace, line breaks included, as one space, and each line's
 /// leading `///`, `//!` or `//` dropped, so prose can be matched across a line wrap in a
 /// Markdown file or a doc comment.
@@ -608,37 +660,45 @@ fn fly_released(
 const FLAT: (f64, f64) = (0.002, 2.0);
 const LOB: (f64, f64) = (std::f64::consts::FRAC_PI_6, 30.0);
 
+/// How closely the legacy recipe rebuilds 0.49.0 since 0.53.0, relative to each figure. Up to
+/// 0.52.0 it rebuilt 0.49.0 bit for bit; 0.53.0 converts units with exact constants (m/s to ft/s
+/// is 1 / 0.3048, where it was the rounded 3.280 84), which moves every flight's drag. Measured
+/// on this file's shots: 1.7e-6 on the 30-degree lob's height at 30 s at 35 C / 90 % (6.5e-5 m
+/// of -37.7 m), 3.6e-8 on its downrange (0.17 mm of 4658 m) and 2.3e-8 on the 2 s flat shot.
+/// MCCOY_MIGRATION.md quotes this bound.
+const REBUILD_SINCE_0_53_0: f64 = 2e-6;
+
+/// Whether `got` is `want` within [`REBUILD_SINCE_0_53_0`], figure by figure.
 #[cfg(not(target_arch = "wasm32"))]
-fn bits((x, y, v): (f64, f64, f64)) -> [u64; 3] {
-    [x.to_bits(), y.to_bits(), v.to_bits()]
+fn rebuilds((x, y, v): (f64, f64, f64), (wx, wy, wv): (f64, f64, f64)) -> bool {
+    [(x, wx), (y, wy), (v, wv)]
+        .iter()
+        .all(|(got, want)| (got - want).abs() <= REBUILD_SINCE_0_53_0 * want.abs())
 }
 
-/// The rebuilt "before" is 0.49.0's kernel, bit for bit: the released 0.49.0 crate flies the
-/// same shots beside it, on whatever platform runs this. The constants are what the 0.49.0 build
-/// itself (main 261c1eb) flew at 15 C / 50 % on macOS, measured when these docs were written;
-/// 1e-12 relative leaves room for another libm.
+/// The rebuilt "before" is 0.49.0's kernel, to within [`REBUILD_SINCE_0_53_0`] (bit for bit up
+/// to 0.52.0): the released 0.49.0 crate flies the same shots beside it, on whatever platform
+/// runs this. The constants are what the 0.49.0 build itself (main 261c1eb) flew at 15 C / 50 %
+/// on macOS, measured when these docs were written.
 #[test]
 fn legacy_kernel_air_reproduces_0_49_0() {
     #[cfg(not(target_arch = "wasm32"))]
     for (temperature_c, humidity_percent) in QUOTED.into_iter().chain([(15.0, 0.0)]) {
         for (shot, (angle_rad, seconds)) in [("flat", FLAT), ("lob", LOB)] {
-            assert_eq!(
-                bits(fly(
-                    legacy_kernel_air(temperature_c, humidity_percent),
-                    angle_rad,
-                    seconds
-                )),
-                bits(fly_released(
-                    temperature_c,
-                    humidity_percent,
-                    angle_rad,
-                    seconds
-                )),
-                "{shot} at {temperature_c} C / {humidity_percent} %: the rebuild is not 0.49.0"
+            let rebuilt = fly(
+                legacy_kernel_air(temperature_c, humidity_percent),
+                angle_rad,
+                seconds,
+            );
+            let released = fly_released(temperature_c, humidity_percent, angle_rad, seconds);
+            assert!(
+                rebuilds(rebuilt, released),
+                "{shot} at {temperature_c} C / {humidity_percent} %: the rebuild is not 0.49.0: \
+                 {rebuilt:?} vs {released:?}"
             );
         }
     }
-    let close = |got: f64, want: f64| (got - want).abs() <= 1e-12 * want.abs();
+    let close = |got: f64, want: f64| (got - want).abs() <= REBUILD_SINCE_0_53_0 * want.abs();
     let (x, y, v) = fly(legacy_kernel_air(15.0, 50.0), FLAT.0, FLAT.1);
     assert!(close(x, 983.029_417_355_035_3), "flat x {x:?}");
     assert!(close(y, -12.733_321_151_623_656), "flat y {y:?}");
@@ -708,7 +768,13 @@ fn the_0_50_0_trajectory_shifts_are_engine_output() {
             .collect::<Vec<_>>()
             .join(" | ")
     );
-    assert_table(&release_section(), &header, &expected);
+    // This build's lob downrange at 15 °C / 50 % reads +0.968 m.
+    assert_table_with_0_53_0_moves(
+        &release_section(),
+        &header,
+        &expected,
+        &[(3, 1, "+0.967 m")],
+    );
 
     // "`fast_integrate` moves the same on the flat shot": its own 2 s flat shot, 0.50.0 minus
     // 0.49.0, at the two conditions the sentence names, equal to the table's at its precision.
@@ -1124,10 +1190,18 @@ fn the_aloft_shot_table_is_engine_output() {
         row("1500 m station, flat: speed at 1000 m", &high, &speed),
         row("1500 m station, 30° lob: range", &high, &range),
     ];
-    assert_table(
+    // This build reads -0.008 mm, -0.036 mm, 4964.69 m, +0.0008 m/s and -3.476 m there.
+    assert_table_with_0_53_0_moves(
         &release_section(),
         "| Shot | 15 °C / 50 % | 35 °C / 90 % |",
         &expected,
+        &[
+            (0, 1, "-0.007 mm"),
+            (0, 2, "-0.035 mm"),
+            (2, 2, "-2.656 m (4967.34 → 4964.68 m)"),
+            (6, 1, "+0.0007 m/s"),
+            (7, 2, "-3.477 m (5613.81 → 5610.33 m)"),
+        ],
     );
 }
 
@@ -1691,7 +1765,8 @@ macro_rules! fast_flat_downrange {
 }
 
 /// `KernelAtmosphere::from_legacy_params(.., RelativeHumidity::DRY)` rebuilds 0.49.0's kernel air
-/// bit for bit only for a flight with no `AtmoSock` zones or only dry ones. A zone with a
+/// (bit for bit up to 0.52.0, within [`REBUILD_SINCE_0_53_0`] since) only for a flight with no
+/// `AtmoSock` zones or only dry ones. A zone with a
 /// humidity above 0 flies its own moist sound speed and lapse, which 0.49.0's kernels never did,
 /// so no recipe rebuilds 0.49.0 there; both documents say so, with the engine's own number.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1718,39 +1793,43 @@ fn the_legacy_recipe_is_exact_only_without_humid_zones() {
         let humid_zone = vec![(temperature_c, SEA_LEVEL_HPA, 50.0, 1.0e6)];
         for (shot, (angle, secs)) in [("flat", FLAT), ("lob", LOB)] {
             for zones in [None, Some(dry_zone.clone())] {
-                assert_eq!(
-                    bits(fly_zoned(
-                        legacy_kernel_air(temperature_c, humidity_percent),
-                        zones.clone(),
-                        angle,
-                        secs
-                    )),
-                    bits(fly_released_zoned(
-                        temperature_c,
-                        humidity_percent,
-                        zones.clone(),
-                        angle,
-                        secs
-                    )),
+                assert!(
+                    rebuilds(
+                        fly_zoned(
+                            legacy_kernel_air(temperature_c, humidity_percent),
+                            zones.clone(),
+                            angle,
+                            secs
+                        ),
+                        fly_released_zoned(
+                            temperature_c,
+                            humidity_percent,
+                            zones.clone(),
+                            angle,
+                            secs
+                        )
+                    ),
                     "{shot} at {temperature_c} C / {humidity_percent} %, zones {zones:?}: the \
                      recipe is not 0.49.0"
                 );
             }
             // A humid zone, over a humid station or a dry one: not 0.49.0.
-            assert_ne!(
-                bits(fly_zoned(
-                    legacy_kernel_air(temperature_c, humidity_percent),
-                    Some(humid_zone.clone()),
-                    angle,
-                    secs
-                )),
-                bits(fly_released_zoned(
-                    temperature_c,
-                    humidity_percent,
-                    Some(humid_zone.clone()),
-                    angle,
-                    secs
-                )),
+            assert!(
+                !rebuilds(
+                    fly_zoned(
+                        legacy_kernel_air(temperature_c, humidity_percent),
+                        Some(humid_zone.clone()),
+                        angle,
+                        secs
+                    ),
+                    fly_released_zoned(
+                        temperature_c,
+                        humidity_percent,
+                        Some(humid_zone.clone()),
+                        angle,
+                        secs
+                    )
+                ),
                 "{shot} at {temperature_c} C / {humidity_percent} % with a 50 % zone"
             );
         }
@@ -1776,10 +1855,10 @@ fn the_legacy_recipe_is_exact_only_without_humid_zones() {
                     atmo_params: ratio_tuple,
                     zones.clone()
                 );
-                assert_eq!(
-                    recipe.to_bits(),
-                    released.to_bits(),
-                    "fast_integrate at {temperature_c} C / {humidity_percent} %, zones {zones:?}"
+                assert!(
+                    (recipe - released).abs() <= REBUILD_SINCE_0_53_0 * released.abs(),
+                    "fast_integrate at {temperature_c} C / {humidity_percent} %, zones {zones:?}: \
+                     {recipe:?} vs {released:?}"
                 );
             }
         }
@@ -1825,9 +1904,15 @@ fn the_legacy_recipe_is_exact_only_without_humid_zones() {
         );
     }
     let migration = migration_section();
+    let since_0_53_0 = format!(
+        "Since 0.53.0, whose exact unit constants (an m/s is 1 / 0.3048 ft/s, where it was the \
+         rounded 3.28084) move every flight's drag, it rebuilds 0.49.0 to within \
+         {REBUILD_SINCE_0_53_0:e} of each figure, no longer to the bit."
+    );
     for prose in [
         "It was checked bit for bit against the 0.49.0 build on `try_integrate_trajectory` and \
          `fast_integrate`, for a flight with no `AtmoSock` zones or only dry ones.",
+        since_0_53_0.as_str(),
         "A zone with a humidity above 0 now flies its own moist sound speed and lapse, at its own \
          height too, and no API reproduces 0.49.0 there; migrate a zoned caller with \
          `StationAir::new` at the station's humidity, so the station and its zones fly one model.",
@@ -1841,11 +1926,19 @@ fn the_legacy_recipe_is_exact_only_without_humid_zones() {
     );
 }
 
+/// How closely a shifted kernel acceleration is 0.49.0's since 0.53.0, relative to it: 0.53.0's
+/// exact unit constants (m/s to ft/s is 1 / 0.3048, where it was the rounded 3.280 84) move the
+/// drag. Measured here: 6.4e-8 (downrange and lateral, 0 % at 1600.1 m). MCCOY_MIGRATION.md
+/// quotes this bound.
+#[cfg(not(target_arch = "wasm32"))]
+const ACCELERATION_SINCE_0_53_0: f64 = 1e-7;
+
 /// `compute_derivatives` measures a point's height from its `KernelAtmosphere` station, where
 /// 0.49.0 measured it from `inputs.altitude`. A caller that passes an absolute altitude in
 /// `pos.y` with `inputs.altitude` at 0 (rockets-engine's shape) subtracts the station's altitude
-/// and gets 0.49.0's acceleration to the bit; without the shift it reads the air one station
-/// altitude too high. The rockets follow-up, the migration notes and the rustdoc say so.
+/// and gets 0.49.0's acceleration (to the bit up to 0.52.0, within [`ACCELERATION_SINCE_0_53_0`]
+/// since); without the shift it reads the air one station altitude too high. The rockets
+/// follow-up, the migration notes and the rustdoc say so.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn an_absolute_height_kernel_caller_subtracts_the_station_altitude() {
@@ -1898,10 +1991,17 @@ fn an_absolute_height_kernel_caller_subtracts_the_station_altitude() {
             };
             let shifted = at(absolute_m - pad_m);
             assert_eq!(
-                shifted.map(f64::to_bits),
-                then.map(f64::to_bits),
-                "{humidity_percent} % at {absolute_m} m: the shifted height is not 0.49.0"
+                shifted.map(f64::to_bits)[..3],
+                then.map(f64::to_bits)[..3],
+                "{humidity_percent} % at {absolute_m} m: the velocity is not 0.49.0's"
             );
+            for (axis, (now, was)) in shifted[3..].iter().zip(&then[3..]).enumerate() {
+                assert!(
+                    (now - was).abs() <= ACCELERATION_SINCE_0_53_0 * was.abs(),
+                    "{humidity_percent} % at {absolute_m} m, axis {axis}: the shifted height is \
+                     not 0.49.0: {now:?} vs {was:?}"
+                );
+            }
             let unshifted = at(absolute_m);
             assert_ne!(
                 unshifted[3], then[3],
@@ -1936,9 +2036,12 @@ fn an_absolute_height_kernel_caller_subtracts_the_station_altitude() {
     );
     assert_prose(
         &migration_section(),
-        "A caller that passes an absolute altitude in `pos.y` (with `inputs.altitude` at 0) \
-         subtracts the station's altitude, `StationAir::altitude_m()`, from it; then a dry \
-         flight's acceleration is 0.49.0's to the bit.",
+        &format!(
+            "A caller that passes an absolute altitude in `pos.y` (with `inputs.altitude` at 0) \
+             subtracts the station's altitude, `StationAir::altitude_m()`, from it; then a dry \
+             flight's acceleration is 0.49.0's, to the bit up to 0.52.0 and to within \
+             {ACCELERATION_SINCE_0_53_0:e} of itself since 0.53.0's exact unit constants."
+        ),
         "MCCOY_MIGRATION.md's height reference",
     );
     assert_prose(
@@ -2542,7 +2645,10 @@ fn the_saved_profile_weather_figures_are_engine_output() {
     .unwrap();
     let reticle = reticle.to_str().unwrap();
 
-    let converted_default = format!("{:?}", 29.92_f64 * 33.8639);
+    let converted_default = format!(
+        "{:?}",
+        29.92_f64 * ballistics_engine::constants::HPA_PER_INHG
+    );
     let trajectory = |extra: &[&str]| {
         let mut args = vec![
             "-u",

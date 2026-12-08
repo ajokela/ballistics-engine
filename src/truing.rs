@@ -214,7 +214,7 @@ fn solve_truing_trajectory(
     let sight_height_m = sight_height_in * 0.0254;
     let altitude_m = altitude_ft * 0.3048;
     let temperature_c = (temperature_f - 32.0) * 5.0 / 9.0;
-    let pressure_hpa = pressure_inhg * 33.8639; // Convert inHg to hPa
+    let pressure_hpa = pressure_inhg * crate::constants::HPA_PER_INHG; // Convert inHg to hPa
 
     let drag_model_enum = match drag_model {
         DragModelArg::G1 => DragModel::G1,
@@ -561,7 +561,7 @@ fn velocity_at_distance_fps(
     let diameter_m = diameter_in * 0.0254;
     let altitude_m = altitude_ft * 0.3048;
     let temperature_c = (temperature_f - 32.0) * 5.0 / 9.0;
-    let pressure_hpa = pressure_inhg * 33.8639; // inHg to hPa
+    let pressure_hpa = pressure_inhg * crate::constants::HPA_PER_INHG; // inHg to hPa
 
     let drag_model_enum = match drag_model {
         DragModelArg::G1 => DragModel::G1,
@@ -1142,7 +1142,7 @@ pub(crate) fn truing_air_refusal(
     // The forward model's own conversions (`solve_trajectory_sample`).
     AtmosphericConditions {
         temperature: (temperature_f.value - 32.0) * 5.0 / 9.0,
-        pressure: pressure_inhg.value * 33.8639,
+        pressure: pressure_inhg.value * crate::constants::HPA_PER_INHG,
         humidity: humidity_pct,
         altitude: altitude_ft * 0.3048,
     }
@@ -1407,7 +1407,7 @@ impl TruingForwardModel<'_> {
         let sight_height_m = self.sight_in * 0.0254;
         let altitude_m = self.alt_ft * 0.3048;
         let temperature_c = (self.temp_f - 32.0) * 5.0 / 9.0;
-        let pressure_hpa = self.press_inhg * 33.8639;
+        let pressure_hpa = self.press_inhg * crate::constants::HPA_PER_INHG;
         let drag_model = match self.drag_model {
             DragModelArg::G1 => DragModel::G1,
             DragModelArg::G7 => DragModel::G7,
@@ -2298,12 +2298,12 @@ mod chrono_correction_tests {
             15.0 * 0.3048, // 15 ft screen distance, in meters
             0.475,         // BC
             DragModelArg::G7,
-            168.0,             // mass, grains
-            0.308,             // diameter, inches
-            59.0,              // temperature, F (== 15 C exactly)
-            1013.25 / 33.8639, // pressure, inHg (== 1013.25 hPa exactly)
-            0.0,               // humidity, % (dry air keeps the arithmetic exact)
-            0.0,               // altitude, ft
+            168.0,                                    // mass, grains
+            0.308,                                    // diameter, inches
+            59.0,                                     // temperature, F (== 15 C exactly)
+            1013.25 / crate::constants::HPA_PER_INHG, // pressure, inHg (== 1013.25 hPa exactly)
+            0.0, // humidity, % (dry air keeps the arithmetic exact)
+            0.0, // altitude, ft
             &None,
         )
         .expect("hand-computed case must converge");
@@ -2531,9 +2531,9 @@ mod station_presence_tests {
         }
     }
 
-    /// The metric CLI's omitted 1013.25 hPa reaches the truing core as 1013.25 / 33.8639 inHg.
+    /// The metric CLI's omitted 1013.25 hPa reaches the truing core as 1013.25 hPa in inHg.
     /// At or below 1 m the legacy rule flies an omitted value as itself, so the omitted reading
-    /// must carry THAT value, not the 29.92 inHg wire default (1013.2079 hPa). This is what
+    /// must carry THAT value, not the 29.92 inHg wire default (1013.2075 hPa). This is what
     /// `StationReading::omitted(value)` exists for: an `Option` would have moved metric
     /// sea-level output.
     #[test]
@@ -2542,24 +2542,31 @@ mod station_presence_tests {
         // station's water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
         // 4.4299666258599775 -> 4.429966468756218 mil and 4.429966625855552 ->
         // 4.429966468751798 mil (both -3.5e-8).
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: 4.429966468756218 -> 4.4299663398102345 mil and
+        // 4.429966468751798 -> 4.429966339805827 mil (both -1.3e-7).
         for (altitude_ft, pinned) in [
             // captured at ab4eb0c
-            (0.0, 0x4011b8492146bcfe_u64),
+            (0.0, 0x4011b849189f768f_u64),
             // captured at ab4eb0c (0.5 m)
-            (0.5 / 0.3048, 0x4011b8492146a98d_u64),
+            (0.5 / 0.3048, 0x4011b849189f632d_u64),
         ] {
             let predict = |reading| {
                 model(reading, altitude_ft)
                     .with_forward_model(DropUnit::Mil, |m| m.predict(2700.0, 0.243, 600.0).unwrap())
             };
-            let omitted = predict(StationReading::omitted(1013.25 / 33.8639));
+            let omitted = predict(StationReading::omitted(
+                1013.25 / crate::constants::HPA_PER_INHG,
+            ));
             assert_eq!(
                 omitted.to_bits(),
                 pinned,
                 "alt {altitude_ft} ft: {omitted:?}"
             );
             // At these altitudes presence cannot change anything: the sentinel is inert.
-            let supplied = predict(StationReading::supplied(1013.25 / 33.8639));
+            let supplied = predict(StationReading::supplied(
+                1013.25 / crate::constants::HPA_PER_INHG,
+            ));
             assert_eq!(supplied.to_bits(), pinned);
             // ...but the value itself does: the wire default is a different pressure.
             assert_ne!(predict(StationReading::omitted(29.92)).to_bits(), pinned);
@@ -2582,8 +2589,11 @@ mod station_presence_tests {
         // default 50 % RH aloft now holds the station's water-vapour mole fraction, with a
         // virtual-temperature lapse), old -> new: the drop 4.419225638770966 -> 4.419225485334243
         // mil (-3.5e-8), the chrono velocity 2657.5285822920873 -> 2657.528582291956 fps (-4.9e-14).
-        const DROP_175_FT: u64 = 0x4011ad497214a426; // 4.419225485334243 mil at 600 yd
-        const CHRONO_7135_FT: u64 = 0x40a4c30ea2569264; // 2657.528582291956 fps
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: the drop 4.419225485334243 -> 4.419225357233721
+        // mil (-1.3e-7), the chrono velocity 2657.528582291956 -> 2657.5285818097855 fps (-4.8e-7).
+        const DROP_175_FT: u64 = 0x4011ad49697be418; // 4.419225357233721 mil at 600 yd
+        const CHRONO_7135_FT: u64 = 0x40a4c30ea2466494; // 2657.5285818097855 fps
         let (single, batched) =
             model(StationReading::omitted(29.92), 175.0).with_forward_model(DropUnit::Mil, |fm| {
                 (
@@ -2707,7 +2717,7 @@ mod zero_without_shot_coriolis_tests {
         .apply_to(&mut inputs);
         let atmosphere = AtmosphericConditions {
             temperature: (TEMP_F - 32.0) * 5.0 / 9.0,
-            pressure: PRESS_INHG * 33.8639,
+            pressure: PRESS_INHG * crate::constants::HPA_PER_INHG,
             humidity: 50.0,
             altitude: 0.0,
         };

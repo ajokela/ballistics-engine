@@ -76,14 +76,20 @@ fn write_temp_csv(content: &str, tag: &str) -> PathBuf {
 /// 2199.3005312520913 -> 2199.3002948186117 (-1.1e-7) and `impact_energy` 406301.51744832145 ->
 /// 406301.43009029556 (-2.1e-7). Nothing else in the output moved, and the table baseline below
 /// rounds the change away. Both still pin "absent --density-altitude is inert".
+/// Re-captured again in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048, an inch
+/// 0.0254 m exactly; the old baseline held with the rounded factors). Old -> new:
+/// `time_of_flight` 0.12333721176904215 -> 0.12333721092692401 (-6.8e-9), `impact_velocity`
+/// 2199.3002948186117 -> 2199.3003236734503 (+1.3e-8), `impact_energy` 406301.43009029556 ->
+/// 406301.44075165206 (+2.6e-8) and `stability_coefficient` 2.0961431820049854 ->
+/// 2.096143182004986 (one ulp).
 const PINNED_JSON_BASELINE: &str = r#"{
   "units": "metric",
   "max_range": 300.0,
   "max_height": 1.5,
-  "time_of_flight": 0.12333721176904215,
-  "impact_velocity": 2199.3002948186117,
-  "impact_energy": 406301.43009029556,
-  "stability_coefficient": 2.0961431820049854,
+  "time_of_flight": 0.12333721092692401,
+  "impact_velocity": 2199.3003236734503,
+  "impact_energy": 406301.44075165206,
+  "stability_coefficient": 2.096143182004986,
   "spin_drift": null,
   "trajectory": [],
   "legend": {

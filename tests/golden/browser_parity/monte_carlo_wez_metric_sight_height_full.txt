@@ -13,8 +13,8 @@
       "p_hit": 0.65,
       "dominant_error_source": "other",
       "wind_call_share": 0.0,
-      "mv_sd_share": 4.352086448817957e-6,
-      "other_share": 0.9999956479135512,
+      "mv_sd_share": 4.352086420187359e-6,
+      "other_share": 0.9999956479135799,
       "attribution_unavailable": false
     },
     {
@@ -22,8 +22,8 @@
       "p_hit": 0.4,
       "dominant_error_source": "other",
       "wind_call_share": 0.0,
-      "mv_sd_share": 0.000011266474286699345,
-      "other_share": 0.9999887335257133,
+      "mv_sd_share": 0.000011266474172537022,
+      "other_share": 0.9999887335258274,
       "attribution_unavailable": false
     },
     {
@@ -31,8 +31,8 @@
       "p_hit": 0.125,
       "dominant_error_source": "other",
       "wind_call_share": 0.0,
-      "mv_sd_share": 0.000022956750241396936,
-      "other_share": 0.9999770432497587,
+      "mv_sd_share": 0.00002295674993013957,
+      "other_share": 0.9999770432500699,
       "attribution_unavailable": false
     }
   ]

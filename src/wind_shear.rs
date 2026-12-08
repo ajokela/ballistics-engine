@@ -2006,7 +2006,7 @@ mod fix_validation_tests {
         let pos = Vector3::new(457.0, -1.0, 0.0); // [downrange, vertical(rel LOS), lateral]
         let segs = [crate::wind::WindSegment::new(16.09344, 90.0, 1000.0)];
         let w = get_wind_at_position(&pos, &segs, true, "logarithmic", 0.0);
-        let expected = 16.09344 * 0.2777778; // m/s
+        let expected = 16.09344 * crate::constants::MPS_PER_KMH; // m/s
         println!("flat-fire wind vec = {:?}, |Z| = {}", w, w.z.abs());
         assert!(
             (w.z.abs() - expected).abs() < 0.05,

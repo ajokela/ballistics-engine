@@ -80,8 +80,8 @@ fn run_wez(target_size: &str, output: &str) -> String {
 }
 
 /// `circle:10` is the 5 in radius the bare `--target-size 5` was: every row, P(hit) included,
-/// is the captured pre-0.52.0 output exactly, and the echo keeps `radius_m` and adds the
-/// diameter.
+/// is the captured pre-0.52.0 output (exactly, but for the error-budget shares 0.53.0 moved in
+/// the ninth digit), and the echo keeps `radius_m` and adds the diameter.
 #[test]
 fn circle_diameter_gives_exactly_the_old_bare_radius_result() {
     let before: serde_json::Value = serde_json::from_str(include_str!(
@@ -90,7 +90,33 @@ fn circle_diameter_gives_exactly_the_old_bare_radius_result() {
     .expect("golden json");
     let now: serde_json::Value = serde_json::from_str(&run_wez("circle:10", "full")).expect("json");
 
-    assert_eq!(now["rows"], before["rows"]);
+    // Every row field is the captured output exactly except the error-budget shares, which the
+    // 0.53.0 exact unit constants (m/s to fps is 1 / 0.3048; the capture held exactly with the
+    // rounded factors) moved by at most 9.2e-9 relative: row 2's mv_sd_share
+    // 0.00210029775927359 -> 0.0021002977401056422. P(hit), the target's reading, is exact.
+    let (now_rows, before_rows) = (
+        now["rows"].as_array().unwrap(),
+        before["rows"].as_array().unwrap(),
+    );
+    assert_eq!(now_rows.len(), before_rows.len());
+    for (now_row, before_row) in now_rows.iter().zip(before_rows) {
+        let (now_row, before_row) = (
+            now_row.as_object().unwrap(),
+            before_row.as_object().unwrap(),
+        );
+        assert_eq!(
+            now_row.keys().collect::<Vec<_>>(),
+            before_row.keys().collect::<Vec<_>>()
+        );
+        for (key, was) in before_row {
+            if key == "mv_sd_share" || key == "other_share" {
+                let (is, was) = (now_row[key].as_f64().unwrap(), was.as_f64().unwrap());
+                assert!((is - was).abs() <= 1e-8 * was.abs(), "{key}: {is} vs {was}");
+            } else {
+                assert_eq!(&now_row[key], was, "{key}");
+            }
+        }
+    }
     let p_hits: Vec<f64> = now["rows"]
         .as_array()
         .unwrap()

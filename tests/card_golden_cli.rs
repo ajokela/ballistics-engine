@@ -38,6 +38,18 @@
 //   rows[0].loads[1].drop -0.0003852813726742867 -> -0.0003852807537905148 (-1.6e-6 of a
 //   near-zero value).
 //
+// Regenerated in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+// mercury the conventional 33.863 886 403 41 hPa; every golden held with the rounded factors).
+// Again only the four `*_json.txt` files moved, every value by at most 5.4e-7 relative except
+// the near-zero drops (and compare's drop delta) at the 100 yd zero. Old -> new, the largest of
+// each file:
+// - come_ups_json: data[2].energy 1771.7588439079511 -> 1771.7595742209246 (+4.1e-7),
+//   data[0].drop 0.0004270414041071023 -> 0.00042702575561669745 (-3.7e-5 of a near-zero value);
+// - range_table_json: data[2].wind_drift -6.645680234229369 -> -6.645676804799652 (+5.2e-7);
+// - wind_card_json: data[2].wind_20 -1.2307161122692347 -> -1.2307154771710704 (+5.2e-7);
+// - compare_json: rows[0].loads[1].drop -0.0002630840888485449 -> -0.00026311069412000853
+//   (-1.0e-4 of a near-zero value).
+//
 // The three `compare_*` files were regenerated on purpose when compare's default sight height
 // became 2 in (imperial) / 50 mm (metric), the default every other command uses; it had been a
 // bare 1.5 in both systems. At 300 yd the 175 SMK's drop moved from 1.40 to 1.31 mil and the

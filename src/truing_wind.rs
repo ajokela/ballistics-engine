@@ -53,7 +53,7 @@ use crate::{BCSegmentData, WindConditions};
 /// Miles per hour to meters per second (exact, by definition of the international mile).
 /// `pub` so the front ends convert `--called-wind` with the same factor this module
 /// renders with, rather than each re-typing the literal.
-pub const MPH_TO_MPS: f64 = 0.44704;
+pub const MPH_TO_MPS: f64 = crate::constants::MPS_PER_MPH;
 
 /// Widest crosswind the solver will bracket, in mph (signed, so the bracket is
 /// `-100..=+100`). Comfortably past any wind a rifle shooter reports; a miss that needs

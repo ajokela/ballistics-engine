@@ -227,7 +227,6 @@ const COLOR_RED: (f32, f32, f32) = (0.78, 0.0, 0.0);
 const COLOR_GREEN: (f32, f32, f32) = (0.0, 0.5, 0.0);
 const COLOR_BLUE: (f32, f32, f32) = (0.0, 0.0, 0.78);
 const COLOR_STRIPE: (f32, f32, f32) = (0.94, 0.94, 0.94); // Light gray for alternating rows
-const INHG_TO_HPA: f64 = 33.863_886_666_667;
 
 /// The sign of each angular column, printed as one line under the table on every page, each
 /// statement in its column's colour.
@@ -475,13 +474,11 @@ pub fn calculate_density_altitude(_altitude_ft: f64, pressure_inhg: f64, temp_f:
     // lives in the unconditional `atmosphere` module so a build without the `pdf` feature
     // (wasm32, or any build that leaves it out) can still report density altitude; this is
     // bit-identical to the arithmetic that used to be written out here.
-    crate::atmosphere::faa_rule_density_altitude_ft(pressure_inhg * INHG_TO_HPA, temp_f)
+    crate::atmosphere::faa_rule_density_altitude_ft(
+        pressure_inhg * crate::constants::HPA_PER_INHG,
+        temp_f,
+    )
 }
-
-/// hPa per inHg as every header call site has always converted it (`main.rs` uses 33.8639 on
-/// both CLI PDF branches, and `card.pdf` copies it), NOT [`INHG_TO_HPA`], which
-/// only the density-altitude formula uses. Kept so a restated header matches the shipped one.
-const HEADER_HPA_PER_INHG: f64 = 33.8639;
 
 /// The atmosphere fields of a dope card's header line, `DA:… ft Pressure:…/… Temp:…`, for the
 /// station air the card's rows were solved in (MBA-1593).
@@ -533,7 +530,7 @@ impl HeaderAtmosphere {
         let (pressure_inhg, pressure_hpa) = if flown.1 == supplied.1 {
             (self.pressure_inhg, self.pressure_hpa)
         } else {
-            (flown.1 / HEADER_HPA_PER_INHG, flown.1)
+            (flown.1 / crate::constants::HPA_PER_INHG, flown.1)
         };
         Self::new(temperature_f, pressure_inhg, pressure_hpa)
     }
@@ -1518,14 +1515,15 @@ mod tests {
 
     #[test]
     fn density_altitude_uses_published_nws_pressure_altitude_equation() {
-        // 20.670988150011322 inHg is exactly 700 hPa under the standard conversion.
-        // Keep the public-unit fixture literal independent of the production conversion constant.
-        let pressure_inhg = 20.670_988_150_011_322;
+        // 20.670988310707063 inHg is exactly 700 hPa under the conventional inch of mercury
+        // (3386.388640341 Pa). Keep the public-unit fixture literal independent of the
+        // production conversion constant.
+        let pressure_inhg = 20.670_988_310_707_063;
         let density_altitude = calculate_density_altitude(0.0, pressure_inhg, 55.0);
 
         assert!((density_altitude - 11_962.774_017_764_264).abs() < 1e-6);
 
-        let standard_pressure_inhg = 29.921_255_347_141_39;
+        let standard_pressure_inhg = 29.921_255_579_748_475; // 1013.25 hPa
         let standard_density_altitude =
             calculate_density_altitude(0.0, standard_pressure_inhg, 59.0);
         assert!(standard_density_altitude.abs() < 1e-9);
@@ -1548,12 +1546,15 @@ mod tests {
             )
         };
 
-        let stated = HeaderAtmosphere::new(59.0, 1013.25 / 33.8639, 1013.25);
+        let stated = HeaderAtmosphere::new(59.0, 1013.25 / crate::constants::HPA_PER_INHG, 1013.25);
         let flown = flown_at(15.0, 1013.25, 1500.0);
         let header = stated.as_flown((15.0, 1013.25), flown);
         assert_eq!(header.temperature_f, flown.0 * 9.0 / 5.0 + 32.0);
         assert_eq!(header.pressure_hpa, flown.1);
-        assert_eq!(header.pressure_inhg, flown.1 / 33.8639);
+        assert_eq!(
+            header.pressure_inhg,
+            flown.1 / crate::constants::HPA_PER_INHG
+        );
         assert_eq!(
             header.density_altitude_ft,
             calculate_density_altitude(0.0, header.pressure_inhg, header.temperature_f)
@@ -1570,19 +1571,22 @@ mod tests {
         );
 
         // Explicit pressure, default temperature: only the temperature is substituted.
-        let stated = HeaderAtmosphere::new(59.0, 845.6 / 33.8639, 845.6);
+        let stated = HeaderAtmosphere::new(59.0, 845.6 / crate::constants::HPA_PER_INHG, 845.6);
         let header = stated.as_flown((15.0, 845.6), flown_at(15.0, 845.6, 1500.0));
         assert_eq!(header.pressure_inhg, stated.pressure_inhg);
         assert_eq!(header.pressure_hpa, stated.pressure_hpa);
         assert_ne!(header.temperature_f, stated.temperature_f);
 
         // Flown as supplied: unchanged, including a figure whose hPa round trip would not
-        // reproduce it ((30.245 * 33.8639) / 33.8639 is 30.244999...).
-        let supplied = ((59.5 - 32.0) * 5.0 / 9.0, 30.245 * 33.8639);
-        let stated = HeaderAtmosphere::new(59.5, 30.245, 30.245 * 33.8639);
+        // reproduce it ((30.245 * HPA_PER_INHG) / HPA_PER_INHG need not be 30.245).
+        let supplied = (
+            (59.5 - 32.0) * 5.0 / 9.0,
+            30.245 * crate::constants::HPA_PER_INHG,
+        );
+        let stated = HeaderAtmosphere::new(59.5, 30.245, 30.245 * crate::constants::HPA_PER_INHG);
         let header = stated.as_flown(supplied, flown_at(supplied.0, supplied.1, 0.0));
         assert_eq!(header, stated);
-        assert_ne!(supplied.1 / 33.8639, 30.245);
+        assert_ne!(supplied.1 / crate::constants::HPA_PER_INHG, 30.245);
     }
 
     // -----------------------------------------------------------------------------------

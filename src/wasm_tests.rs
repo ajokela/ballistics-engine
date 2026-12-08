@@ -99,8 +99,8 @@ mod tests {
             0.260,
             crate::DragModel::G7,
             crate::DragModel::G1,
-            800.0 * 3.280_839_895,
-            343.0 * 3.280_839_895,
+            800.0 * crate::constants::MPS_TO_FPS,
+            343.0 * crate::constants::MPS_TO_FPS,
         )
         .unwrap();
         let expected = crate::bc_conversion::format_bc_conversion_report(
@@ -599,7 +599,7 @@ mod tests {
     /// plain ratio, a 24.90 inHg reading fed to it as if it were hPa flies 17.05 inHg instead of
     /// 20.58; `test_calculators_honor_pressure_type` above only checks that the output moved, so
     /// it cannot see that. The station pressure is built with native `apply_pressure_mode`'s
-    /// factors and arithmetic (33.8639 hPa/inHg, 0.3048 m/ft, the reading scaled by the
+    /// factors and arithmetic (`HPA_PER_INHG`, 0.3048 m/ft, the reading scaled by the
     /// station/QNH ratio), so at sea level the reading comes back bit-exact. Mirrors native
     /// `qnh_matches_absolute_at_the_reduced_station_pressure_on_every_subcommand`.
     #[wasm_bindgen_test]
@@ -612,7 +612,7 @@ mod tests {
              -d 0.308 -o json",
         ];
         for (reading, altitude_ft) in [(24.90_f64, 5000.0_f64), (30.31, 0.0)] {
-            let qnh_hpa = reading * 33.8639;
+            let qnh_hpa = reading * crate::constants::HPA_PER_INHG;
             let station_hpa =
                 crate::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, altitude_ft * 0.3048);
             let station_inhg = reading * (station_hpa / qnh_hpa);
@@ -1484,12 +1484,11 @@ mod tests {
 
         let with_curve: serde_json::Value = serde_json::from_str(&with_curve).unwrap();
         let manual: serde_json::Value = serde_json::from_str(&manual).unwrap();
-        // `resolved_velocity` was already round-tripped once through WASM's imprecise
-        // fps<->m/s constants (m/s -> fps via *3.28084, not the exact reciprocal of
-        // the *0.3048 used on the way in — see lead_without_powder_flags_uses_
-        // velocity_verbatim above); feeding it back in via `-v` round-trips it AGAIN,
-        // so the two lead solutions agree to within float noise (~1e-7), not bit-for-
-        // bit. Compare numerically with a tolerance instead of assert_eq! on the raw
+        // `resolved_velocity` was already round-tripped once through fps<->m/s
+        // (m/s -> fps via *MPS_TO_FPS, the rounded reciprocal of the *0.3048 used on the
+        // way in — see lead_without_powder_flags_uses_velocity_verbatim above); feeding
+        // it back in via `-v` round-trips it AGAIN, so the two lead solutions agree to
+        // within float noise, not bit-for-bit. Compare numerically with a tolerance instead of assert_eq! on the raw
         // JSON values (iterations is an integer count, compared exactly).
         for field in ["lead_mil", "lead_moa", "lead", "tof_s", "intercept_range"] {
             let a = with_curve[field]
@@ -1668,12 +1667,10 @@ Iterations: 0\n";
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         let velocity = json["trajectory"][0]["velocity_fps"].as_f64().unwrap();
         // Tolerance, not exact equality: the WASM imperial round-trip (m/s -> fps via
-        // a fixed *3.28084, not the exact reciprocal of the fps -> m/s *0.3048 used on
-        // the way in) carries an inherent ~3e-8 relative bias (~0.0001 fps at 2700),
-        // pre-existing and unrelated to MBA-1325. 1e-3 is >100x looser than that noise
-        // floor while still being >1000x tighter than any real powder correction
-        // (which is many fps), so this still catches a genuine verbatim-velocity
-        // regression.
+        // *MPS_TO_FPS, the f64 reciprocal of the fps -> m/s *0.3048 used on the way in)
+        // can be off in the last bits. 1e-3 is far looser than that while still being
+        // >1000x tighter than any real powder correction (which is many fps), so this
+        // still catches a genuine verbatim-velocity regression.
         assert!(
             (velocity - 2700.0).abs() < 1e-3,
             "no powder flags should keep -v 2700 verbatim regardless of --temperature, got {velocity}"
@@ -6782,14 +6779,15 @@ mod station_presence_tests {
         }
         // A typed 29.92 inHg declared as QNH is reduced, through the command's own factor.
         let typed = AtmosphericConditions {
-            pressure: 29.92 * 33.863886666667,
+            pressure: 29.92 * crate::constants::HPA_PER_INHG,
             altitude: 1524.0,
             ..AtmosphericConditions::default()
         };
         let (_, p) = zero_station_air(&typed, false, true, false, Some(PressureReferenceMode::Qnh));
         assert_eq!(
             p.to_bits(),
-            reduce_qnh_to_station_pressure(29.92 * 33.863886666667, 1524.0).to_bits()
+            reduce_qnh_to_station_pressure(29.92 * crate::constants::HPA_PER_INHG, 1524.0)
+                .to_bits()
         );
         // A typed absolute 1013.25 at altitude flies as typed; a density-altitude pressure is
         // derived, never "typed", while the explicit DA temperature is.
@@ -6851,7 +6849,8 @@ mod station_presence_tests {
         );
         assert_eq!(
             air.pressure.to_bits(),
-            reduce_qnh_to_station_pressure(29.92 * 33.863886666667, 1524.0).to_bits()
+            reduce_qnh_to_station_pressure(29.92 * crate::constants::HPA_PER_INHG, 1524.0)
+                .to_bits()
         );
         assert_eq!(presence, StationAtmospherePresence::new(false, true));
         let (air, presence) = lead_station_air(
@@ -6890,7 +6889,8 @@ mod station_presence_tests {
         );
         assert_eq!(
             air.pressure.to_bits(),
-            reduce_qnh_to_station_pressure(29.92 * 33.8639, 1524.0).to_bits()
+            reduce_qnh_to_station_pressure(29.92 * crate::constants::HPA_PER_INHG, 1524.0)
+                .to_bits()
         );
         assert_eq!(air.temperature.to_bits(), 15.0_f64.to_bits());
         assert_eq!(presence, StationAtmospherePresence::BOTH);

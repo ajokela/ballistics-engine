@@ -188,7 +188,7 @@ fn truing_model(station: &Station) -> Value {
         "humidity_pct": station.humidity, "altitude_ft": station.altitude_m / 0.3048
     });
     if let Some(hpa) = station.pressure_hpa {
-        model["pressure_inhg"] = json!(hpa / 33.8639);
+        model["pressure_inhg"] = json!(hpa / ballistics_engine::constants::HPA_PER_INHG);
     }
     model
 }

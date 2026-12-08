@@ -721,7 +721,7 @@ pub(crate) fn dsf_flight(inputs: &DsfSolveInputs, max_range_m: f64) -> DsfFlight
     let bore_height_m = inputs.bore_height_m;
 
     let temperature_c = (inputs.temperature_f.value - 32.0) * 5.0 / 9.0;
-    let pressure_hpa = inputs.pressure_inhg.value * 33.8639;
+    let pressure_hpa = inputs.pressure_inhg.value * crate::constants::HPA_PER_INHG;
     let altitude_m = inputs.altitude_ft * 0.3048;
     // Resolved from the converted metric pair inside the presence twins below, never
     // pre-resolved and converted back (that round trip is not bit-exact).

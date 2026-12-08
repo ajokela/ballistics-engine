@@ -191,7 +191,6 @@ const BOUND_NONE: (i32, i32) = (i32::MIN, i32::MAX);
 // file, not a licence to diverge.
 const MM_PER_INCH: f64 = 25.4;
 const METERS_PER_YARD: f64 = 0.9144;
-const HPA_PER_INHG: f64 = 33.8639;
 
 /// One `ProfileData` field the `.a7p` format has no place for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -510,7 +509,7 @@ pub fn export_a7p(profile: &ProfileData) -> Result<A7pExport, A7pExportError> {
     };
     let pressure_hpa = match units {
         UnitSystem::Metric => profile.pressure,
-        UnitSystem::Imperial => profile.pressure * HPA_PER_INHG,
+        UnitSystem::Imperial => profile.pressure * crate::constants::HPA_PER_INHG,
     };
 
     // --- drag: bc_type + coef rows ------------------------------------------
@@ -894,7 +893,7 @@ fn not_carried_for(p: &ProfileData) -> Vec<NotCarried> {
     let (temperature_c, pressure_hpa) = match p.unit_system() {
         Ok(UnitSystem::Imperial) => (
             (p.temperature - 32.0) * 5.0 / 9.0,
-            p.pressure * HPA_PER_INHG,
+            p.pressure * crate::constants::HPA_PER_INHG,
         ),
         _ => (p.temperature, p.pressure),
     };
@@ -1526,7 +1525,7 @@ mod tests {
         imperial.zero_distance = Some(100.0 / METERS_PER_YARD); // yards
         imperial.auto_zero = imperial.zero_distance;
         imperial.temperature = 15.0 * 9.0 / 5.0 + 32.0; // F
-        imperial.pressure = 1000.0 / HPA_PER_INHG; // inHg
+        imperial.pressure = 1000.0 / crate::constants::HPA_PER_INHG; // inHg
 
         let a = export_a7p(&metric).expect("metric export");
         let b = export_a7p(&imperial).expect("imperial export");

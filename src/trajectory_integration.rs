@@ -64,7 +64,7 @@ pub(crate) fn wind_vector_for_range(range_m: f64, wind_segments: &[WindSegment])
     }
     for seg in wind_segments {
         if range_m < seg.until_m {
-            let wind_speed_mps = seg.speed_kmh * 0.2777778; // km/h to m/s
+            let wind_speed_mps = seg.speed_kmh * crate::constants::MPS_PER_KMH; // km/h to m/s
             let wind_angle_rad = seg.angle_deg.to_radians();
             // MBA-728: per-segment vertical passes straight through (not derived from
             // speed/angle), matching wind::WindSock::calc_vec.
@@ -443,7 +443,7 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         target_distance: 1000.0, // default
         muzzle_angle: 0.0,
         wind_speed: if !params.wind_segments.is_empty() {
-            params.wind_segments[0].speed_kmh * 0.2777778 // km/h -> m/s
+            params.wind_segments[0].speed_kmh * crate::constants::MPS_PER_KMH // km/h -> m/s
         } else {
             0.0
         },

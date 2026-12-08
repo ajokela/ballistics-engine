@@ -2641,13 +2641,12 @@ impl TrajectorySolver {
         // fast-integrate path (fast_trajectory::aerodynamic_jump_launch_offset_rad) and
         // the lateral windage sign, so a from-the-right wind on a right-twist barrel
         // jumps the impact UP and drifts it left.
-        const MS_TO_MPH: f64 = 2.236_936_292_054_4;
         let crosswind_from_right_mps = if let Some(sock) = &self.wind_sock {
             -sock.vector_for_range_stateless(0.0)[2]
         } else {
             self.wind.speed * self.wind.direction.sin()
         };
-        let crosswind_from_right_mph = crosswind_from_right_mps * MS_TO_MPH;
+        let crosswind_from_right_mph = crosswind_from_right_mps * crate::constants::MPH_PER_MPS;
 
         let vertical_jump_moa = crate::aerodynamic_jump::litz_crosswind_jump_moa(
             sg,
@@ -2732,7 +2731,7 @@ impl TrajectorySolver {
     ) -> PrecessionNutationParams {
         let (spin_inertia, transverse_inertia) = self.precession_nutation_inertias;
         let spin_rate_rad_s = if self.inputs.twist_rate > 0.0 {
-            let velocity_fps = velocity_mps * 3.28084;
+            let velocity_fps = velocity_mps * crate::constants::MPS_TO_FPS;
             let twist_rate_ft = self.inputs.twist_rate / 12.0;
             (velocity_fps / twist_rate_ft) * 2.0 * std::f64::consts::PI
         } else {
@@ -4122,7 +4121,7 @@ impl TrajectorySolver {
         let (cd, retard_denom) = self.drag_terms(velocity_magnitude, speed_of_sound);
 
         // Convert velocity to fps (still used below outside the BC lookup).
-        let velocity_fps = velocity_magnitude * 3.28084;
+        let velocity_fps = velocity_magnitude * crate::constants::MPS_TO_FPS;
 
         // Use proper ballistics retardation formula
         // This matches the proven formula from fast_trajectory.rs
@@ -4284,7 +4283,7 @@ impl TrajectorySolver {
     fn drag_terms(&self, velocity_magnitude: f64, speed_of_sound: f64) -> (f64, f64) {
         let cd = self.calculate_drag_coefficient(velocity_magnitude, speed_of_sound);
 
-        let velocity_fps = velocity_magnitude * 3.28084;
+        let velocity_fps = velocity_magnitude * crate::constants::MPS_TO_FPS;
 
         // Match the other solver families' BC precedence: enabled velocity-keyed segments first,
         // then legacy Mach-keyed segments, then the scalar BC. `use_bc_segments` gates velocity
@@ -7141,22 +7140,27 @@ mod station_presence_twin_tests {
         // 20.667807586483896 -> 20.66780758664646 m (+7.9e-12) and far 224.33240698998765 ->
         // 224.33240545071135 m (-6.9e-9) at 150 m, and near 20.665489730827762 -> 20.66548973089652
         // m (+3.3e-12) and far 227.33514089305447 -> 227.33514021685897 m (-3.0e-9) at 1500 m.
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: the zero angles did not move; near
+        // 20.66780758664646 -> 20.667807585268996 m and far 224.33240545071135 ->
+        // 224.3324071964236 m at 150 m, near 20.66548973089652 -> 20.665489729668966 m and far
+        // 227.33514021685897 -> 227.33514182203456 m at 1500 m (-1.4e-9 to +1.8e-6 m).
         let cases = [
             (
                 20.0,
                 1013.0,
                 150.0,
                 f64::from_bits(0x3f65f73333333333),
-                f64::from_bits(0x4034aaf57020aad0),
-                f64::from_bits(0x406c0aa310c17a28),
+                f64::from_bits(0x4034aaf5701ac046),
+                f64::from_bits(0x406c0aa3146ab305),
             ),
             (
                 15.0,
                 850.0,
                 1500.0,
                 f64::from_bits(0x3f6594ccccccccce),
-                f64::from_bits(0x4034aa5d88f6063f),
-                f64::from_bits(0x406c6ab977f9df7a),
+                f64::from_bits(0x4034aa5d88f0c089),
+                f64::from_bits(0x406c6ab97b57a521),
             ),
         ];
         for (t, p, alt, zero, near, far) in cases {
@@ -7327,14 +7331,14 @@ mod station_presence_twin_tests {
             0.14_f64.to_bits()
         );
         // The legacy seeded pins of `monte_carlo_seeded_tests`, re-captured with them for the
-        // aloft change.
-        let expected_ranges: [f64; 3] = [1907.9716332174821, 1936.4071333440454, 1912.81384414182];
+        // aloft change and again for 0.53.0's exact m/s-to-fps factor.
+        let expected_ranges: [f64; 3] = [1907.971675254514, 1936.4071761355535, 1912.8138856641388];
         let expected_velocities: [f64; 3] =
-            [238.6179931921287, 239.9185187950357, 243.14025219104838];
+            [238.61799882917347, 239.91852440302557, 243.14025785167132];
         let expected_positions: [(f64, f64); 3] = [
-            (-0.06435559190712015, 0.7344970251956466),
-            (0.5769422272471794, 0.2722720177468328),
-            (-0.7440424901848259, 0.15418044529361857),
+            (-0.0643555891027261, 0.7344970251940016),
+            (0.5769422288757002, 0.272272017857722),
+            (-0.7440424902936682, 0.1541804454119371),
         ];
         for i in 0..3 {
             assert_eq!(results.ranges[i].to_bits(), expected_ranges[i].to_bits());
@@ -7377,18 +7381,24 @@ mod station_presence_twin_tests {
         // and 1938.055244658578 -> 1938.0537040308395 m (-8.0e-7 to -8.7e-7); velocities
         // 243.03343313165846 -> 243.0324000563029, 244.31973944033203 -> 244.3187166797008 and
         // 247.59724147726604 -> 247.596028157198 m/s (-4.2e-6 to -4.9e-6).
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: ranges 1933.7006673718802 -> 1933.7007095995816,
+        // 1962.5957266568341 -> 1962.5957696498547 and 1938.0537040308395 -> 1938.0537457187465 m
+        // (+4.2e-5 to +4.3e-5); velocities 243.0324000563029 -> 243.03240572734092,
+        // 244.3187166797008 -> 244.31872232338907 and 247.596028157198 -> 247.59603386549796 m/s
+        // (+5.6e-6 to +5.7e-6).
         let pinned = [
             (
-                f64::from_bits(0x409e36cd7bbf5e66),
-                f64::from_bits(0x406e61096bd7c6b4),
+                f64::from_bits(0x409e36cd86d138c9),
+                f64::from_bits(0x406e610977bc643c),
             ),
             (
-                f64::from_bits(0x409eaa62062b31d5),
-                f64::from_bits(0x406e8a32ed528026),
+                f64::from_bits(0x409eaa621170684d),
+                f64::from_bits(0x406e8a32f9286ec2),
             ),
             (
-                f64::from_bits(0x409e4836fe30807a),
-                f64::from_bits(0x406ef312a9a45523),
+                f64::from_bits(0x409e4837091e2144),
+                f64::from_bits(0x406ef312b59cf3e9),
             ),
         ];
         let seeded = run_monte_carlo_with_wind_and_direction_std_dev_seeded(
@@ -7480,15 +7490,20 @@ mod station_presence_twin_tests {
             // the hit probability did not move; the mean impact velocity 244.8044668331616 ->
             // 244.80335002519013 m/s (-4.6e-6) and the mean drop at the target 0.00242533056417438
             // -> 0.002425330711117544 m (+6.1e-8).
+            // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact
+            // 1 / 0.3048, not the rounded 3.280 84), old -> new: the hit probability did not
+            // move; the mean impact velocity 244.80335002519013 -> 244.80335570200975 m/s
+            // (+5.7e-6) and the mean drop 0.002425330711117544 -> 0.0024253308971163247 m
+            // (+1.9e-10).
             assert_eq!(
                 report.hit_probability.to_bits(),
                 f64::from_bits(0x3fef99999999999a).to_bits()
             );
             assert_eq!(
                 report.mean_impact_velocity_mps.to_bits(),
-                0x406e99b50b1cadd6
+                0x406e99b5170465fc
             );
-            assert_eq!(report.mean_drop_at_target_m.to_bits(), 0x3f63de4982c26e62);
+            assert_eq!(report.mean_drop_at_target_m.to_bits(), 0x3f63de499c52ae76);
         }
         let both = run_monte_carlo_adaptive_seeded_with_station_presence(
             &in_band_mc_inputs(),
@@ -7500,7 +7515,7 @@ mod station_presence_twin_tests {
             StationAtmospherePresence::BOTH,
         )
         .unwrap();
-        assert_ne!(both.mean_impact_velocity_mps.to_bits(), 0x406e99b50b1cadd6);
+        assert_ne!(both.mean_impact_velocity_mps.to_bits(), 0x406e99b5170465fc);
     }
 
     /// Every trial's impact position is its deviation from the baseline solve, so the baseline
@@ -7686,8 +7701,11 @@ mod station_presence_twin_tests {
             // water-vapour mole fraction, with a virtual-temperature lapse): drop 2.453183461133607
             // -> 2.4531833213074137 m (-0.14 um), velocity 543.6188052770763 -> 543.6189355048916
             // m/s (+0.13 mm/s).
-            assert_eq!(output.drop.to_bits(), 0x4003a01e93c0dd30);
-            assert_eq!(output.velocity.to_bits(), 0x4080fcf394753ebe);
+            // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact
+            // 1 / 0.3048, not the rounded 3.280 84): drop 2.4531833213074137 -> 2.453183272328355
+            // m (-0.05 um), velocity 543.6189355048916 -> 543.6189511573488 m/s (+0.016 mm/s).
+            assert_eq!(output.drop.to_bits(), 0x4003a01e8d2df4d5);
+            assert_eq!(output.velocity.to_bits(), 0x4080fcf39caa1513);
         }
         let low = solve(1012.0, StationAtmospherePresence::NEITHER).velocity;
         let high = solve(1014.0, StationAtmospherePresence::NEITHER).velocity;
@@ -7823,14 +7841,24 @@ mod monte_carlo_seeded_tests {
         // 0.7344970251956466, 0.5769422971539162 -> 0.5769422272471794, 0.27227201756386726 ->
         // 0.2722720177468328, -0.7440425792472842 -> -0.7440424901848259, 0.1541804446282822 ->
         // 0.15418044529361857). The hit count did not move.
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: ranges 1907.9716332174821 -> 1907.971675254514,
+        // 1936.4071333440454 -> 1936.4071761355535 and 1912.81384414182 -> 1912.8138856641388 m
+        // (+4.1e-5 to +4.3e-5); velocities 238.6179931921287 -> 238.61799882917347,
+        // 239.9185187950357 -> 239.91852440302557 and 243.14025219104838 -> 243.14025785167132
+        // m/s (+5.6e-6 to +5.7e-6); the impact positions by at most 0.003 um
+        // (-0.06435559190712015 -> -0.0643555891027261, 0.7344970251956466 ->
+        // 0.7344970251940016, 0.5769422272471794 -> 0.5769422288757002, 0.2722720177468328 ->
+        // 0.272272017857722, -0.7440424901848259 -> -0.7440424902936682, 0.15418044529361857 ->
+        // 0.1541804454119371). The hit count did not move.
 
-        let expected_ranges: [f64; 3] = [1907.9716332174821, 1936.4071333440454, 1912.81384414182];
+        let expected_ranges: [f64; 3] = [1907.971675254514, 1936.4071761355535, 1912.8138856641388];
         let expected_velocities: [f64; 3] =
-            [238.6179931921287, 239.9185187950357, 243.14025219104838];
+            [238.61799882917347, 239.91852440302557, 243.14025785167132];
         let expected_positions: [(f64, f64, f64); 3] = [
-            (0.0, -0.06435559190712015, 0.7344970251956466),
-            (0.0, 0.5769422272471794, 0.2722720177468328),
-            (0.0, -0.7440424901848259, 0.15418044529361857),
+            (0.0, -0.0643555891027261, 0.7344970251940016),
+            (0.0, 0.5769422288757002, 0.272272017857722),
+            (0.0, -0.7440424902936682, 0.1541804454119371),
         ];
 
         for (i, expected) in expected_ranges.iter().enumerate() {
@@ -8613,7 +8641,7 @@ mod cluster_bc_reference_space_tests {
             AtmosphericConditions::default(),
         );
         let position = Vector3::zeros();
-        let velocity = Vector3::new(1100.0 / 3.28084, 0.0, 0.0);
+        let velocity = Vector3::new(1100.0 / crate::constants::MPS_TO_FPS, 0.0, 0.0);
         let station = solver.station_air().unwrap();
         solver.calculate_acceleration(&position, &velocity, &Vector3::zeros(), &station)
     }
@@ -9404,7 +9432,7 @@ mod custom_drag_reference_tests {
         );
         let sos = 340.0;
         for (fps, band_bc) in [(2600.0, 0.260), (2200.0, 0.220)] {
-            let velocity = fps / 3.28084;
+            let velocity = fps / crate::constants::MPS_TO_FPS;
             let expected = g7_table().interpolate(velocity / sos) * sd / band_bc;
             let reported = solver
                 .effective_drag_coefficient(velocity, sos)
@@ -9869,7 +9897,7 @@ mod precession_inertia_wiring_tests {
 
         let (air_density, speed_of_sound, _, _) = solver.resolved_atmosphere();
         let velocity_mps = solver.inputs.muzzle_velocity;
-        let velocity_fps = velocity_mps * 3.28084;
+        let velocity_fps = velocity_mps * crate::constants::MPS_TO_FPS;
         let twist_rate_ft = solver.inputs.twist_rate / 12.0;
         let spin_rate_rad_s = (velocity_fps / twist_rate_ft) * 2.0 * std::f64::consts::PI;
         let initial_state = AngularState {
@@ -10221,7 +10249,7 @@ mod magnus_stability_tests {
 
     #[test]
     fn magnus_uses_velocity_corrected_muzzle_stability_gate() {
-        let muzzle_velocity = 1_400.0 / 3.28084;
+        let muzzle_velocity = 1_400.0 / crate::constants::MPS_TO_FPS;
         let inputs = BallisticInputs {
             muzzle_velocity,
             bullet_mass: 168.0 * crate::constants::GRAINS_TO_KG,
@@ -10602,27 +10630,33 @@ mod coriolis_direction_tests {
         // 805.5261199258687, 805.933409072171 -> 805.9321158082175 and 806.5709746782849 ->
         // 806.5696791258861 m (Euler, RK4, RK45; -0.77 to -1.30 mm): this shot climbs above the
         // station, where the held vapour gives a faster sound speed, so Mach falls sooner.
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84, so the drag is 3.2e-8 lower), old -> new: Mach 1.2 at
+        // 670.9870968186207 -> 670.9871099941238, 671.7249603175201 -> 671.7249734922065 and
+        // 672.4897951903022 -> 672.4898083952156 m; Mach 1.0 at 805.5261199258687 ->
+        // 805.5261388277769, 805.9321158082175 -> 805.932134692157 and 806.5696791258861 ->
+        // 806.5696980368841 m (Euler, RK4, RK45; +0.013 to +0.019 mm).
         let cases = [
             (
                 "Euler",
                 false,
                 false,
-                670.9870968186207_f64,
-                805.5261199258687_f64,
+                670.9871099941238_f64,
+                805.5261388277769_f64,
             ),
             (
                 "RK4",
                 true,
                 false,
-                671.7249603175201_f64,
-                805.9321158082175_f64,
+                671.7249734922065_f64,
+                805.932134692157_f64,
             ),
             (
                 "RK45",
                 true,
                 true,
-                672.4897951903022_f64,
-                806.5696791258861_f64,
+                672.4898083952156_f64,
+                806.5696980368841_f64,
             ),
         ];
 
@@ -11488,10 +11522,10 @@ mod effective_drag_coefficient_tests {
         let sos = 340.0;
         // Straddle the 2400 fps boundary (fps -> m/s).
         let above = solver
-            .effective_drag_coefficient(2500.0 / 3.28084, sos)
+            .effective_drag_coefficient(2500.0 / crate::constants::MPS_TO_FPS, sos)
             .expect("cd");
         let below = solver
-            .effective_drag_coefficient(2300.0 / 3.28084, sos)
+            .effective_drag_coefficient(2300.0 / crate::constants::MPS_TO_FPS, sos)
             .expect("cd");
 
         // Lower BC below the boundary means MORE drag for the same reference curve.

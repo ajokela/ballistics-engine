@@ -870,8 +870,6 @@ pub enum CardServiceError {
 // division. `Mph -> v` and `Mph -> (v * 0.44704) / 0.44704` are not the same f64, and the
 // pre-existing behaviour is the former.
 
-/// m/s per km/h.
-const KPH_TO_MPS: f64 = 1.0 / 3.6;
 /// m/s per knot: one nautical mile (1852 m) per hour, exactly.
 const KNOTS_TO_MPS: f64 = 1852.0 / 3600.0;
 
@@ -992,9 +990,9 @@ impl Units {
     }
     fn wind_to_metric(&self, v: f64) -> f64 {
         match self.wind_speed {
-            CardWindSpeedUnit::Mph => v * 0.44704,
+            CardWindSpeedUnit::Mph => v * crate::constants::MPS_PER_MPH,
             CardWindSpeedUnit::Mps => v,
-            CardWindSpeedUnit::Kph => v * KPH_TO_MPS,
+            CardWindSpeedUnit::Kph => v * crate::constants::MPS_PER_KMH,
             CardWindSpeedUnit::Knots => v * KNOTS_TO_MPS,
         }
     }
@@ -1006,7 +1004,7 @@ impl Units {
     }
     fn pressure_to_metric(&self, v: f64) -> f64 {
         match self.pressure {
-            CardPressureUnit::InHg => v * 33.8639,
+            CardPressureUnit::InHg => v * crate::constants::HPA_PER_INHG,
             CardPressureUnit::HPa => v,
         }
     }
@@ -1035,7 +1033,7 @@ impl Units {
     }
     fn energy_from_metric(&self, v: f64) -> f64 {
         match self.energy {
-            CardEnergyUnit::FtLb => v * 0.737562,
+            CardEnergyUnit::FtLb => v * crate::constants::FOOT_POUNDS_PER_JOULE,
             CardEnergyUnit::Joules => v,
         }
     }
@@ -1086,10 +1084,9 @@ impl Units {
 
     // --- the CLI's own axes, for the call sites that are pinned to CLI constants ---
     //
-    // These do NOT reuse the conversions above. The BC5D path and the PDF header each
-    // hardcode a factor that `main.rs` hardcodes at the same call site (3.280_839_895 vs
-    // 1/0.3048; 15.4324 vs the exact grains-per-gram), and the golden tests pin the CLI's
-    // digits. Sharing one factor between them would change numbers this work must not.
+    // These do NOT reuse the conversions above: each mirrors the arithmetic `main.rs` does at
+    // the same call site (a multiplication by the crate's exact constant where the conversions
+    // above divide by the definition, for example), and the golden tests pin the CLI's digits.
     //
     // Each of these helpers is compiled exactly where its call site is, rather than being
     // blanket-allowed as dead code, so that a helper which stops being called anywhere is
@@ -1101,7 +1098,7 @@ impl Units {
     fn velocity_to_fps_bc5d(&self, v: f64) -> f64 {
         match self.velocity {
             CardVelocityUnit::Fps => v,
-            CardVelocityUnit::Mps => v * 3.280_839_895,
+            CardVelocityUnit::Mps => v * crate::constants::MPS_TO_FPS,
         }
     }
     /// fps -> display velocity, the inverse of [`Self::velocity_to_fps_bc5d`], for the band
@@ -1110,7 +1107,7 @@ impl Units {
     fn velocity_from_fps_bc5d(&self, v: f64) -> f64 {
         match self.velocity {
             CardVelocityUnit::Fps => v,
-            CardVelocityUnit::Mps => v / 3.280_839_895,
+            CardVelocityUnit::Mps => v / crate::constants::MPS_TO_FPS,
         }
     }
     /// Bullet weight -> grains using the CLI's BC5D/PDF factor.
@@ -1118,7 +1115,7 @@ impl Units {
     fn mass_to_grains_cli(&self, v: f64) -> f64 {
         match self.mass {
             CardMassUnit::Grains => v,
-            CardMassUnit::Grams => v * 15.4324,
+            CardMassUnit::Grams => v * crate::constants::GRAINS_PER_GRAM,
         }
     }
     /// Bullet diameter -> inches, the BC5D table's caliber axis (which no wasm32 build has,
@@ -1138,20 +1135,20 @@ impl Units {
             CardVelocityUnit::Mps => v / 0.3048,
         }
     }
-    /// Pressure -> inHg for the PDF header (`main.rs` uses 33.8639 on both PDF call sites,
-    /// NOT `pdf_dope_card::INHG_TO_HPA`).
+    /// Pressure -> inHg for the PDF header ([`crate::constants::HPA_PER_INHG`], as `main.rs`
+    /// uses on both PDF call sites).
     #[cfg(feature = "pdf")]
     fn pressure_to_inhg(&self, v: f64) -> f64 {
         match self.pressure {
             CardPressureUnit::InHg => v,
-            CardPressureUnit::HPa => v / 33.8639,
+            CardPressureUnit::HPa => v / crate::constants::HPA_PER_INHG,
         }
     }
     /// Pressure -> hPa for the PDF header, same factor.
     #[cfg(feature = "pdf")]
     fn pressure_to_hpa(&self, v: f64) -> f64 {
         match self.pressure {
-            CardPressureUnit::InHg => v * 33.8639,
+            CardPressureUnit::InHg => v * crate::constants::HPA_PER_INHG,
             CardPressureUnit::HPa => v,
         }
     }
@@ -1169,7 +1166,7 @@ impl Units {
         match self.wind_speed {
             CardWindSpeedUnit::Mph => v,
             CardWindSpeedUnit::Mps => v / 0.44704,
-            CardWindSpeedUnit::Kph => v * KPH_TO_MPS / 0.44704,
+            CardWindSpeedUnit::Kph => v * crate::constants::MPS_PER_KMH / 0.44704,
             CardWindSpeedUnit::Knots => v * KNOTS_TO_MPS / 0.44704,
         }
     }
@@ -2896,8 +2893,8 @@ pub fn pdf_card_v1(
     // (°C, hPa) pair, which it resolves as an absolute station reading (a card request has no
     // QNH mode): a sea-level default at a real altitude becomes ICAO air there. The header
     // used to print the pair as handed, so a 1500 m card with no pressure read DA:0 ft. The
-    // stated figures use the CLI dope card's own 33.8639 inHg <-> hPa factor (main.rs uses it
-    // on both PDF call sites), NOT pdf_dope_card::INHG_TO_HPA, matching the shipped header.
+    // stated figures use the crate's one inHg <-> hPa factor, as main.rs does on both PDF call
+    // sites.
     //
     // 0.49.0: a field the request carried is a reading and the solve flies it as typed, so the
     // solve path's header resolves with the request's presence, exactly as the rows were

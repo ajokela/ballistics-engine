@@ -235,7 +235,7 @@ pub(crate) fn lead_station_air(
 #[cfg(feature = "wasm-lead")]
 fn lead_pressure_hpa(pressure: f64, imperial: bool) -> f64 {
     if imperial {
-        pressure * 33.863886666667 // inHg to hPa
+        pressure * crate::constants::HPA_PER_INHG // inHg to hPa
     } else {
         pressure
     }
@@ -282,7 +282,11 @@ pub(crate) fn estimate_bc_station_air(
             .unwrap_or(15.0),
         pressure: pressure
             .map(|p| {
-                let p_hpa = if imperial { p * 33.8639 } else { p };
+                let p_hpa = if imperial {
+                    p * crate::constants::HPA_PER_INHG
+                } else {
+                    p
+                };
                 match pressure_type.unwrap_or(PressureReferenceMode::Absolute) {
                     PressureReferenceMode::Absolute => p_hpa,
                     PressureReferenceMode::Qnh => {
@@ -303,7 +307,7 @@ pub(crate) fn estimate_bc_station_air(
 #[cfg(any(feature = "wasm-truing", feature = "wasm-estimate-bc"))]
 fn display_pressure_hpa(pressure: f64, units: UnitSystem) -> f64 {
     match units {
-        UnitSystem::Imperial => pressure * 33.8639,
+        UnitSystem::Imperial => pressure * crate::constants::HPA_PER_INHG,
         UnitSystem::Metric => pressure,
     }
 }
@@ -793,7 +797,7 @@ fn refuse_truing_terminal_air(
     refuse_terminal_air(
         &AtmosphericConditions {
             temperature: (temp_f - 32.0) * 5.0 / 9.0,
-            pressure: press_inhg * 33.8639,
+            pressure: press_inhg * crate::constants::HPA_PER_INHG,
             humidity,
             altitude: alt_ft * 0.3048,
         },
@@ -2975,7 +2979,7 @@ impl WasmBallistics {
         // the solver compares against fps, so convert.
         let vel_to_fps = match units {
             UnitSystem::Imperial => 1.0,
-            UnitSystem::Metric => 3.280_839_895,
+            UnitSystem::Metric => crate::constants::MPS_TO_FPS,
         };
         let mut manual_bc_segments: Vec<crate::BCSegmentData> = Vec::new();
         for s in &bc_segment_strs {
@@ -3034,7 +3038,10 @@ impl WasmBallistics {
                     .map_err(|e| JsValue::from_str(&e.to_string()))?;
                 let (weight_grains, muzzle_fps) = match units {
                     UnitSystem::Imperial => (mass, velocity),
-                    UnitSystem::Metric => (mass * GRAINS_PER_GRAM, velocity * 3.280839895),
+                    UnitSystem::Metric => (
+                        mass * GRAINS_PER_GRAM,
+                        velocity * crate::constants::MPS_TO_FPS,
+                    ),
                 };
                 // MBA-1386: generate_segment_schedule types anything non-G7 as G1
                 // (bc_table_5d.rs); surface the coercion like the native aux paths do.
@@ -3127,7 +3134,7 @@ impl WasmBallistics {
         match units {
             UnitSystem::Imperial => {
                 atmosphere.temperature = (temperature - 32.0) * 5.0 / 9.0; // F to C
-                atmosphere.pressure = pressure * 33.863886666667; // inHg to hPa
+                atmosphere.pressure = pressure * crate::constants::HPA_PER_INHG; // inHg to hPa
                 atmosphere.altitude = altitude * 0.3048; // feet to meters
             }
             UnitSystem::Metric => {
@@ -3300,7 +3307,7 @@ impl WasmBallistics {
             }
             if let Some(zp) = zero_pressure {
                 let p_hpa = match units {
-                    UnitSystem::Imperial => zp * 33.863886666667, // inHg to hPa
+                    UnitSystem::Imperial => zp * crate::constants::HPA_PER_INHG, // inHg to hPa
                     UnitSystem::Metric => zp,
                 };
                 zero_atmosphere.pressure = p_hpa;
@@ -3860,12 +3867,17 @@ impl WasmBallistics {
                         // reusing result.points' raw per-step velocity_magnitude/
                         // kinetic_energy (McCoy SI values). Conversion factors match
                         // this handler's own CSV/JSON velocity/energy columns
-                        // (3.28084 m/s->fps, 0.737562149 J->ft-lb; e.g. the
+                        // (MPS_TO_FPS m/s->fps, FOOT_POUNDS_PER_JOULE J->ft-lb; e.g. the
                         // "energy_ftlb" JSON field and the CSV "Energy(ft-lb)"
                         // column elsewhere in this file) so labels always follow
                         // --units the same way the rest of this command does.
                         let (vel_mul, vel_unit_label, energy_mul, energy_unit_label) = match units {
-                            UnitSystem::Imperial => (3.28084, "fps", 0.737562149, "ft-lb"),
+                            UnitSystem::Imperial => (
+                                crate::constants::MPS_TO_FPS,
+                                "fps",
+                                crate::constants::FOOT_POUNDS_PER_JOULE,
+                                "ft-lb",
+                            ),
                             UnitSystem::Metric => (1.0, "m/s", 1.0, "J"),
                         };
 
@@ -4210,7 +4222,7 @@ impl WasmBallistics {
         }
         if let Some(p) = pressure {
             let p_hpa = match units {
-                UnitSystem::Imperial => p * 33.863886666667, // inHg to hPa
+                UnitSystem::Imperial => p * crate::constants::HPA_PER_INHG, // inHg to hPa
                 UnitSystem::Metric => p,
             };
             // The RAW declared pressure is stored; a declared QNH is reduced when the station
@@ -4575,7 +4587,7 @@ impl WasmBallistics {
         // (WindConditions::default(), AtmosphericConditions::default(), BallisticInputs::
         // default()'s env fields) completely untouched, so a no-env-flag run stays
         // byte-identical to the pre-flag build by construction. (A display-unit default
-        // like trajectory's 29.92 inHg would NOT: 29.92 x 33.863886666667 = 1013.2075 hPa,
+        // like trajectory's 29.92 inHg would NOT: 29.92 inHg is 1013.21 hPa,
         // whereas this command has always solved at AtmosphericConditions::default()'s
         // 1013.25.) Explicit values convert exactly like handle_trajectory_command's.
         let mut temperature: Option<f64> = None;
@@ -5007,11 +5019,13 @@ impl WasmBallistics {
                     UnitSystem::Metric => ("m", "m/s"),
                 };
                 let lead_disp = match units {
-                    UnitSystem::Imperial => sol.lead_m * 1.09361, // m to yards
+                    UnitSystem::Imperial => sol.lead_m * crate::constants::YARDS_PER_METER, // m to yards
                     UnitSystem::Metric => sol.lead_m,
                 };
                 let intercept_disp = match units {
-                    UnitSystem::Imperial => sol.corrected_range_m * 1.09361,
+                    UnitSystem::Imperial => {
+                        sol.corrected_range_m * crate::constants::YARDS_PER_METER
+                    }
                     UnitSystem::Metric => sol.corrected_range_m,
                 };
                 // Requested --adjustment-unit is listed first; MIL is always shown second
@@ -5534,22 +5548,22 @@ impl WasmBallistics {
                 };
 
                 let display_mean_range = match units {
-                    UnitSystem::Imperial => mean_range * 1.09361,
+                    UnitSystem::Imperial => mean_range * crate::constants::YARDS_PER_METER,
                     UnitSystem::Metric => mean_range,
                 };
 
                 let display_range_std = match units {
-                    UnitSystem::Imperial => range_std * 1.09361,
+                    UnitSystem::Imperial => range_std * crate::constants::YARDS_PER_METER,
                     UnitSystem::Metric => range_std,
                 };
 
                 let display_mean_velocity = match units {
-                    UnitSystem::Imperial => mean_velocity * 3.28084,
+                    UnitSystem::Imperial => mean_velocity * crate::constants::MPS_TO_FPS,
                     UnitSystem::Metric => mean_velocity,
                 };
 
                 let display_velocity_std = match units {
-                    UnitSystem::Imperial => velocity_std * 3.28084,
+                    UnitSystem::Imperial => velocity_std * crate::constants::MPS_TO_FPS,
                     UnitSystem::Metric => velocity_std,
                 };
 
@@ -5578,7 +5592,7 @@ impl WasmBallistics {
                         .min_by(|a, b| a.partial_cmp(b).unwrap())
                         .unwrap()
                         * (if units == UnitSystem::Imperial {
-                            1.09361
+                            crate::constants::YARDS_PER_METER
                         } else {
                             1.0
                         }),
@@ -5589,7 +5603,7 @@ impl WasmBallistics {
                         .max_by(|a, b| a.partial_cmp(b).unwrap())
                         .unwrap()
                         * (if units == UnitSystem::Imperial {
-                            1.09361
+                            crate::constants::YARDS_PER_METER
                         } else {
                             1.0
                         }),
@@ -5604,7 +5618,7 @@ impl WasmBallistics {
                         .min_by(|a, b| a.partial_cmp(b).unwrap())
                         .unwrap()
                         * (if units == UnitSystem::Imperial {
-                            3.28084
+                            crate::constants::MPS_TO_FPS
                         } else {
                             1.0
                         }),
@@ -5615,7 +5629,7 @@ impl WasmBallistics {
                         .max_by(|a, b| a.partial_cmp(b).unwrap())
                         .unwrap()
                         * (if units == UnitSystem::Imperial {
-                            3.28084
+                            crate::constants::MPS_TO_FPS
                         } else {
                             1.0
                         }),
@@ -6149,7 +6163,7 @@ impl WasmBallistics {
         };
         let press_inhg = match units {
             UnitSystem::Imperial => pressure,
-            UnitSystem::Metric => pressure / 33.8639, // hPa to inHg
+            UnitSystem::Metric => pressure / crate::constants::HPA_PER_INHG, // hPa to inHg
         };
         let alt_ft = match units {
             UnitSystem::Imperial => altitude,
@@ -6639,7 +6653,7 @@ impl WasmBallistics {
         };
         let press_inhg = match units {
             UnitSystem::Imperial => pressure,
-            UnitSystem::Metric => pressure / 33.8639,
+            UnitSystem::Metric => pressure / crate::constants::HPA_PER_INHG,
         };
         let alt_ft = match units {
             UnitSystem::Imperial => altitude,
@@ -7194,7 +7208,7 @@ impl WasmBallistics {
 
         // Determine sampling interval based on max range and full flag
         let max_range_display = match units {
-            UnitSystem::Imperial => result.max_range * 1.09361, // m to yards
+            UnitSystem::Imperial => result.max_range * crate::constants::YARDS_PER_METER, // m to yards
             UnitSystem::Metric => result.max_range,
         };
 
@@ -7224,8 +7238,8 @@ impl WasmBallistics {
         for (idx, point) in result.points.iter().enumerate() {
             // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
             let range_display = match units {
-                UnitSystem::Imperial => point.position.x * 1.09361, // X is downrange (McCoy), m to yards
-                UnitSystem::Metric => point.position.x,             // X is downrange (McCoy)
+                UnitSystem::Imperial => point.position.x * crate::constants::YARDS_PER_METER, // X is downrange (McCoy), m to yards
+                UnitSystem::Metric => point.position.x, // X is downrange (McCoy)
             };
 
             let is_last_point = idx == result.points.len() - 1;
@@ -7249,12 +7263,12 @@ impl WasmBallistics {
                         let energy_ftlb = 0.5
                             * (result.points[0].kinetic_energy / 0.5)
                             * (velocity / result.points[0].velocity_magnitude).powi(2)
-                            * 0.737562149;
+                            * crate::constants::FOOT_POUNDS_PER_JOULE;
                         (
                             format!("{:.0} yd", range_display),
-                            format!("{:.1} in", drop * 39.3701),
-                            format!("{:.1} in", drift * 39.3701),
-                            format!("{:.0} fps", velocity * 3.28084),
+                            format!("{:.1} in", drop * crate::constants::INCHES_PER_METER),
+                            format!("{:.1} in", drift * crate::constants::INCHES_PER_METER),
+                            format!("{:.0} fps", velocity * crate::constants::MPS_TO_FPS),
                             format!("{:.0} ft-lb", energy_ftlb),
                         )
                     }
@@ -7314,7 +7328,7 @@ impl WasmBallistics {
         output.push_str(&format!(
             "\nMax Range: {:.0} {}\n",
             if units == UnitSystem::Imperial {
-                result.max_range * 1.09361
+                result.max_range * crate::constants::YARDS_PER_METER
             } else {
                 result.max_range
             },
@@ -7332,7 +7346,7 @@ impl WasmBallistics {
         if let (Some(short), Some(last_point)) = (short, result.points.last()) {
             let last_range = last_point.position.x; // X is downrange (McCoy)
             let (range, unit) = if units == UnitSystem::Imperial {
-                (last_range * 1.09361, "yards")
+                (last_range * crate::constants::YARDS_PER_METER, "yards")
             } else {
                 (last_range, "meters")
             };
@@ -7349,7 +7363,7 @@ impl WasmBallistics {
         output.push_str(&format!(
             "Max Height: {:.1} {}\n",
             if units == UnitSystem::Imperial {
-                result.max_height * 39.3701
+                result.max_height * crate::constants::INCHES_PER_METER
             } else {
                 result.max_height * 100.0
             },
@@ -7366,7 +7380,7 @@ impl WasmBallistics {
         output.push_str(&format!(
             "Impact Velocity: {:.0} {}\n",
             if units == UnitSystem::Imperial {
-                result.impact_velocity * 3.28084
+                result.impact_velocity * crate::constants::MPS_TO_FPS
             } else {
                 result.impact_velocity
             },
@@ -7525,7 +7539,7 @@ impl WasmBallistics {
             target_model.ok_or_else(|| missing_argument("bc-convert", "--target-model"))?;
         let velocity_to_fps = match units {
             UnitSystem::Imperial => 1.0,
-            UnitSystem::Metric => 3.280_839_895,
+            UnitSystem::Metric => crate::constants::MPS_TO_FPS,
         };
         let speed_of_sound_fps = speed_of_sound.map_or_else(
             || crate::constants::SPEED_OF_SOUND_MPS / crate::constants::FPS_TO_MPS,
@@ -8011,11 +8025,11 @@ impl WasmBallistics {
                 let mut point = match units {
                     UnitSystem::Imperial => {
                         serde_json::json!({
-                            "range_yards": p.position.x * 1.09361,  // X is downrange (McCoy)
-                            "drop_inches": (los_height - p.position.y) / drop_denominator * 39.3701,
-                            "drift_inches": p.position.z * 39.3701,  // Z is lateral (windage, McCoy)
-                            "velocity_fps": p.velocity_magnitude * 3.28084,
-                            "energy_ftlb": p.kinetic_energy * 0.737562149,
+                            "range_yards": p.position.x * crate::constants::YARDS_PER_METER,  // X is downrange (McCoy)
+                            "drop_inches": (los_height - p.position.y) / drop_denominator * crate::constants::INCHES_PER_METER,
+                            "drift_inches": p.position.z * crate::constants::INCHES_PER_METER,  // Z is lateral (windage, McCoy)
+                            "velocity_fps": p.velocity_magnitude * crate::constants::MPS_TO_FPS,
+                            "energy_ftlb": p.kinetic_energy * crate::constants::FOOT_POUNDS_PER_JOULE,
                             "time_seconds": p.time
                         })
                     }
@@ -8062,10 +8076,10 @@ impl WasmBallistics {
         let summary = match units {
             UnitSystem::Imperial => {
                 serde_json::json!({
-                    "max_range_yards": result.max_range * 1.09361,
-                    "max_height_inches": result.max_height * 39.3701,
+                    "max_range_yards": result.max_range * crate::constants::YARDS_PER_METER,
+                    "max_height_inches": result.max_height * crate::constants::INCHES_PER_METER,
                     "time_of_flight_seconds": result.time_of_flight,
-                    "impact_velocity_fps": result.impact_velocity * 3.28084
+                    "impact_velocity_fps": result.impact_velocity * crate::constants::MPS_TO_FPS
                 })
             }
             UnitSystem::Metric => {
@@ -8095,9 +8109,8 @@ impl WasmBallistics {
         // `impact_energy`) finds them here with native's meaning. The parity stops
         // there. Native's `stability_coefficient` and `spin_drift` are not emitted (this
         // surface computes neither; see `format_trajectory_csv_summary`), `trajectory[]`
-        // and `legend` keep this surface's own shape, and imperial values can differ
-        // from native's from about the seventh significant digit, because this surface
-        // converts inHg with 33.863886666667 where native uses 33.8639. Converters are
+        // and `legend` keep this surface's own shape. Both convert inHg with
+        // `constants::HPA_PER_INHG` (they differed in the seventh digit before 0.53.0). Converters are
         // the same inlined native ones the CSV branch below already uses -- native
         // converts the HEIGHT with its distance converter, so `max_height` is in the
         // range unit here too, however odd that looks beside `max_height_inches`.
@@ -8112,7 +8125,7 @@ impl WasmBallistics {
         };
         let flat_energy = |v: f64| match units {
             UnitSystem::Metric => v,
-            UnitSystem::Imperial => v * 0.737562,
+            UnitSystem::Imperial => v * crate::constants::FOOT_POUNDS_PER_JOULE,
         };
 
         let mut output = serde_json::json!({
@@ -8157,8 +8170,8 @@ impl WasmBallistics {
     /// separate document, not a header.
     ///
     /// The rows are native's, byte for byte: same names, same order, same precision, and
-    /// deliberately native's own conversion factors (`/0.3048` for velocity, `*0.737562` for
-    /// energy) rather than the slightly different ones the point-table rows above use —
+    /// deliberately native's own conversion arithmetic (`/0.3048` for velocity,
+    /// `*FOOT_POUNDS_PER_JOULE` for energy) rather than the point-table rows' (`*MPS_TO_FPS`) —
     /// `UnitConverter::*_from_metric` is what produces native's bytes, and a summary that
     /// disagreed with native in the last digit would be a worse answer than no summary.
     /// `max_height` is in yards/meters here and inches/centimeters in the point table for
@@ -8195,7 +8208,7 @@ impl WasmBallistics {
         };
         let energy = |v: f64| match units {
             UnitSystem::Metric => v,
-            UnitSystem::Imperial => v * 0.737562,
+            UnitSystem::Imperial => v * crate::constants::FOOT_POUNDS_PER_JOULE,
         };
 
         let mut output = String::new();
@@ -8282,7 +8295,7 @@ impl WasmBallistics {
 
         // Determine sampling interval
         let max_range_display = match units {
-            UnitSystem::Imperial => result.max_range * 1.09361,
+            UnitSystem::Imperial => result.max_range * crate::constants::YARDS_PER_METER,
             UnitSystem::Metric => result.max_range,
         };
 
@@ -8307,8 +8320,8 @@ impl WasmBallistics {
         for (idx, point) in result.points.iter().enumerate() {
             // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
             let range_display = match units {
-                UnitSystem::Imperial => point.position.x * 1.09361, // X is downrange (McCoy)
-                UnitSystem::Metric => point.position.x,             // X is downrange (McCoy)
+                UnitSystem::Imperial => point.position.x * crate::constants::YARDS_PER_METER, // X is downrange (McCoy)
+                UnitSystem::Metric => point.position.x, // X is downrange (McCoy)
             };
 
             let is_last_point = idx == result.points.len() - 1;
@@ -8319,13 +8332,14 @@ impl WasmBallistics {
 
                 let row = match units {
                     UnitSystem::Imperial => {
-                        let energy_ftlb = point.kinetic_energy * 0.737562149;
+                        let energy_ftlb =
+                            point.kinetic_energy * crate::constants::FOOT_POUNDS_PER_JOULE;
                         format!(
                             "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
                             range_display,
-                            drop * 39.3701,
-                            point.position.z * 39.3701, // Z is lateral (windage, McCoy)
-                            point.velocity_magnitude * 3.28084,
+                            drop * crate::constants::INCHES_PER_METER,
+                            point.position.z * crate::constants::INCHES_PER_METER, // Z is lateral (windage, McCoy)
+                            point.velocity_magnitude * crate::constants::MPS_TO_FPS,
                             energy_ftlb,
                             point.time
                         )
@@ -8553,7 +8567,7 @@ impl WasmBallistics {
             mass_kg.map(|m| {
                 let e_j = 0.5 * m * v_mps * v_mps;
                 match units {
-                    UnitSystem::Imperial => e_j * 0.737562, // Joules to ft-lbs
+                    UnitSystem::Imperial => e_j * crate::constants::FOOT_POUNDS_PER_JOULE, // Joules to ft-lbs
                     UnitSystem::Metric => e_j,
                 }
             })
@@ -8987,7 +9001,9 @@ impl WasmBallistics {
             UnitSystem::Metric => result.recoil_velocity_mps,
         };
         let recoil_energy_display = match units {
-            UnitSystem::Imperial => result.recoil_energy_j * 0.737562,
+            UnitSystem::Imperial => {
+                result.recoil_energy_j * crate::constants::FOOT_POUNDS_PER_JOULE
+            }
             UnitSystem::Metric => result.recoil_energy_j,
         };
         let impulse_display = match units {
@@ -11213,7 +11229,7 @@ impl Calculator {
         use crate::atmosphere::{AirField, AirUnits};
         let atmosphere = AtmosphericConditions {
             temperature: (self.temperature_f.unwrap_or(59.0) - 32.0) * 5.0 / 9.0,
-            pressure: self.pressure_inhg.unwrap_or(29.92) * 33.863886666667,
+            pressure: self.pressure_inhg.unwrap_or(29.92) * crate::constants::HPA_PER_INHG,
             humidity: self.humidity_percent,
             altitude: self.altitude_ft * 0.3048,
         };

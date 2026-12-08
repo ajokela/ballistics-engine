@@ -63,9 +63,6 @@ pub use field::{
     WindFieldError, WindFieldParam, WindFieldRule,
 };
 
-/// Conversion constant from KMH to MPS
-const KMH_TO_MPS: f64 = 1000.0 / 3600.0;
-
 /// THE wind-vector builder (McCoy frame: x downrange, y up, z right).
 /// Horizontal wind uses the wind-FROM convention (0 = headwind, PI/2 = from
 /// the right); `vertical_mps` is positive-updraft and lands on y UNSCALED —
@@ -302,7 +299,7 @@ impl WindSock {
     /// Calculate wind vector from wind segment
     fn calc_vec(seg: &WindSegment) -> Vector3<f64> {
         // Convert kmh to m/s
-        let speed_mps = seg.speed_kmh * KMH_TO_MPS;
+        let speed_mps = seg.speed_kmh * crate::constants::MPS_PER_KMH;
         // Preserve the historical multiply-then-divide result for ordinary angles, while
         // avoiding intermediate overflow for otherwise-valid finite values near f64::MAX.
         let angle_rad = if seg.angle_deg.abs() <= f64::MAX / PI {
@@ -327,7 +324,7 @@ impl WindSock {
     pub fn max_speed_mps(&self) -> f64 {
         self.winds
             .iter()
-            .map(|seg| seg.speed_kmh.abs() * KMH_TO_MPS + seg.vertical_mps.abs())
+            .map(|seg| seg.speed_kmh.abs() * crate::constants::MPS_PER_KMH + seg.vertical_mps.abs())
             .fold(0.0, f64::max)
     }
 
@@ -882,7 +879,7 @@ mod tests {
         let sock = WindSock::new(vec![WindSegment::new(16.0934, 0.0, 100.0)]);
         let vec = sock.vector_for_range_stateless(50.0);
 
-        let expected_speed = 16.0934 * KMH_TO_MPS;
+        let expected_speed = 16.0934 * crate::constants::MPS_PER_KMH;
         assert!((vec.norm() - expected_speed).abs() < 0.01);
     }
 

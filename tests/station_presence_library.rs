@@ -72,6 +72,10 @@ fn flight(
 
 #[test]
 fn sampled_flight_twin_reproduces_ab4eb0c_with_neither() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by -3.4e-08 to +2.9e-08 relative; the largest 1.4413806722282556 ->
+    // 1.4413806234261162.
     let legacy = run_sampled_flight(
         823.0,
         0.475,
@@ -104,8 +108,8 @@ fn sampled_flight_twin_reproduces_ab4eb0c_with_neither() {
         // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
         // velocity 543.6208143630137 -> 543.6208557335875 m/s (+7.6e-8), drop
         // 1.4413806540576637 -> 1.4413806722282556 m (+1.3e-8)
-        assert_eq!(f.samples[50].velocity_mps.to_bits(), 0x4080fcf78335fa57);
-        assert_eq!(f.samples[50].drop_m.to_bits(), 0x3ff70fe52e04e8df);
+        assert_eq!(f.samples[50].velocity_mps.to_bits(), 0x4080fcf78b6af2fd);
+        assert_eq!(f.samples[50].drop_m.to_bits(), 0x3ff70fe520eb408e);
         assert_eq!(f.reach_m.to_bits(), 0x4082c00000000000);
     }
 }
@@ -170,13 +174,16 @@ fn hold_drop_mil(t: f64, p: f64, alt: f64, presence: StationAtmospherePresence) 
 
 #[test]
 fn hold_curve_presence_field() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 3.7383588266070236 -> 3.738358729001459 (-2.6e-08 relative).
     // captured at ab4eb0c (the load had no presence then: the legacy rule)
     // re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // 3.7383589247775926 -> 3.7383588266070236 mil (-2.6e-8)
     assert_eq!(
         hold_drop_mil(20.0, 1013.0, 150.0, NEITHER).to_bits(),
-        0x400de828ac27ebba
+        0x400de8289f0e381a
     );
     let both = hold_drop_mil(20.0, 1013.0, 150.0, BOTH);
     assert_strictly_between(
@@ -235,6 +242,10 @@ fn lead_m(t: f64, p: f64, alt: f64, presence: StationAtmospherePresence) -> f64 
 
 #[test]
 fn lead_twin() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by -1.5e-08 to -1.5e-08 relative; the largest 2.993530121212426 ->
+    // 2.9935300773583324.
     let legacy = calculate_lead(
         rifle(),
         WindConditions::default(),
@@ -249,11 +260,11 @@ fn lead_twin() {
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // lead 2.993530315377015 -> 2.993530121212426 m and time of flight 0.7483825788442537 ->
     // 0.7483825303031065 s (both -6.5e-8)
-    assert_eq!(legacy.lead_m.to_bits(), 0x4007f2bfeb919617);
-    assert_eq!(legacy.time_of_flight_s.to_bits(), 0x3fe7f2bfeb919617);
+    assert_eq!(legacy.lead_m.to_bits(), 0x4007f2bfe5aec567);
+    assert_eq!(legacy.time_of_flight_s.to_bits(), 0x3fe7f2bfe5aec567);
     assert_eq!(
         lead_m(20.0, 1013.0, 150.0, NEITHER).to_bits(),
-        0x4007f2bfeb919617
+        0x4007f2bfe5aec567
     );
 
     let both = lead_m(20.0, 1013.0, 150.0, BOTH);
@@ -310,13 +321,16 @@ fn corridor_elevation_mil(t: f64, p: f64, alt: f64, presence: StationAtmosphereP
 
 #[test]
 fn corridor_presence_field() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 4.283328343262207 -> 4.283328219419981 (-2.9e-08 relative).
     // captured at ab4eb0c
     // re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // 4.283328501987208 -> 4.283328343262207 mil (-3.7e-8)
     assert_eq!(
         corridor_elevation_mil(20.0, 1013.0, 150.0, NEITHER).to_bits(),
-        0x40112220d3415d3a
+        0x40112220caf1c55b
     );
     let both = corridor_elevation_mil(20.0, 1013.0, 150.0, BOTH);
     assert_strictly_between(
@@ -354,7 +368,7 @@ use ballistics_engine::StationReading;
 /// 150 m and 1500 m in the truing core's feet.
 const ALT150_FT: f64 = 150.0 / 0.3048;
 const ALT1500_FT: f64 = 1500.0 / 0.3048;
-const HPA_PER_INHG: f64 = 33.8639;
+const HPA_PER_INHG: f64 = ballistics_engine::constants::HPA_PER_INHG;
 /// 15.0 °C and its out-of-band neighbours 14.8 / 15.2 °C, in °F.
 const F15: f64 = 59.0;
 const F14_8: f64 = 14.8 * 9.0 / 5.0 + 32.0;
@@ -385,6 +399,9 @@ fn chrono(t: f64, p_inhg: f64, alt_ft: f64, presence: StationAtmospherePresence)
 
 #[test]
 fn chrono_correction_twin() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2656.091456052354 -> 2656.091455662273 (-1.5e-10 relative).
     let legacy = correct_chrono_velocity_fps(
         2650.0,
         3.0,
@@ -403,10 +420,10 @@ fn chrono_correction_twin() {
     // re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // 2656.091456052507 -> 2656.091456052354 fps (-5.8e-14)
-    assert_eq!(legacy.muzzle_velocity_fps.to_bits(), 0x40a4c02ed353e3c3);
+    assert_eq!(legacy.muzzle_velocity_fps.to_bits(), 0x40a4c02ed346ccfe);
     assert_eq!(
         chrono(68.0, inhg(1013.0), ALT150_FT, NEITHER).to_bits(),
-        0x40a4c02ed353e3c3
+        0x40a4c02ed346ccfe
     );
     assert_strictly_between(
         chrono(68.0, inhg(1012.0), ALT150_FT, NEITHER),
@@ -449,6 +466,9 @@ fn true_velocity(
 
 #[test]
 fn true_velocity_twin() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 3.579461212563624 -> 3.5794611915986017 (-5.9e-09 relative).
     let legacy = calculate_true_velocity_local(
         3.6,
         500.0,
@@ -473,7 +493,7 @@ fn true_velocity_twin() {
         // the drop 3.5794611667070355 -> 3.579461212563624 mil (+1.3e-8); the quantized velocity
         // did not move
         assert_eq!(r.effective_velocity_fps.to_bits(), 0x40a43efbc0000000);
-        assert_eq!(r.calculated_drop_mil.to_bits(), 0x400ca2bc8f6a1714);
+        assert_eq!(r.calculated_drop_mil.to_bits(), 0x400ca2bc8c99bccb);
     }
     // The bisection stops at the first midpoint within 0.01 mil, so the fitted velocity is
     // quantized; the supplied air must still move it off the ICAO-air answer.
@@ -520,6 +540,10 @@ fn multi(t: f64, p_inhg: f64, alt_ft: f64, presence: StationAtmospherePresence) 
 
 #[test]
 fn multi_observation_truing_twin() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by -1.9e-12 to +3.7e-08 relative; the largest 0.00011259351836390552 ->
+    // 0.00011259352250914488.
     let observations = [
         TruingObservation {
             range_yd: 500.0,
@@ -552,11 +576,11 @@ fn multi_observation_truing_twin() {
     // fitted MV 2707.275133552508 -> 2707.2750095544293 fps (-4.6e-8 relative), RMS
     // 0.00011234263666888538 -> 0.00011259351836390552 (+2.23e-3 relative: a near-zero
     // residual, so +2.5e-7 absolute)
-    assert_eq!(legacy.fitted_mv_fps.to_bits(), 0x40a5268cce0d64b9);
-    assert_eq!(legacy.rms.to_bits(), 0x3f1d8405ea9d0127);
+    assert_eq!(legacy.fitted_mv_fps.to_bits(), 0x40a5268cce0d3919);
+    assert_eq!(legacy.rms.to_bits(), 0x3f1d8405fcd8210d);
     assert_eq!(
         multi(68.0, inhg(1013.0), ALT150_FT, NEITHER).to_bits(),
-        0x40a5268cce0d64b9
+        0x40a5268cce0d3919
     );
     assert_strictly_between(
         multi(68.0, inhg(1012.0), ALT150_FT, NEITHER),
@@ -600,6 +624,9 @@ fn dsf_impact(t: StationReading, p: StationReading, alt_ft: f64) -> f64 {
 
 #[test]
 fn dsf_solve_reads_presence_from_the_readings() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 408.38423975261065 -> 408.384261842327 (+5.4e-08 relative).
     use StationReading as R;
     // captured at ab4eb0c, when these were bare f64s (the legacy rule)
     // re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
@@ -612,7 +639,7 @@ fn dsf_solve_reads_presence_from_the_readings() {
     // bit (truing_dsf's `the_dsf_flight_is_unchanged_up_to_the_old_ground_stop`).
     assert_eq!(
         dsf_impact(R::omitted(68.0), R::omitted(inhg(1013.0)), ALT150_FT).to_bits(),
-        0x40798625d8953493
+        0x40798625efbede53
     );
     assert_strictly_between(
         dsf_impact(R::supplied(68.0), R::supplied(inhg(1012.0)), ALT150_FT),
@@ -657,6 +684,10 @@ fn wind_request(t: StationReading, p: StationReading, alt_ft: f64) -> WindTruing
 
 #[test]
 fn wind_truing_reads_presence_from_the_readings() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by -6.1e-08 to +7.8e-08 relative; the largest 4.421399255682334 ->
+    // 4.421399598973918.
     use StationReading as R;
     let mean = |t, p, alt| {
         solve_wind_truing(&wind_request(t, p, alt))
@@ -671,11 +702,11 @@ fn wind_truing_reads_presence_from_the_readings() {
     // 0.28206345995734605 -> 0.2820634425080147 m (-6.2e-8)
     assert_eq!(
         mean(R::omitted(68.0), R::omitted(inhg(1013.0)), ALT150_FT).to_bits(),
-        0x4011af834956db83
+        0x4011af8360608fdd
     );
     assert_eq!(
         miss(R::omitted(68.0), R::omitted(inhg(1013.0)), ALT150_FT).to_bits(),
-        0x3fd20d53d33e05b9
+        0x3fd20d53c09e6dab
     );
     assert_strictly_between(
         miss(R::supplied(68.0), R::supplied(inhg(1012.0)), ALT150_FT),
@@ -691,7 +722,7 @@ fn wind_truing_reads_presence_from_the_readings() {
     );
     assert_ne!(
         mean(R::supplied(68.0), R::supplied(inhg(1013.0)), ALT150_FT).to_bits(),
-        0x4011af834956db83
+        0x4011af8360608fdd
     );
 }
 

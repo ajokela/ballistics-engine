@@ -695,7 +695,7 @@ fn refuse_truing_cli_air<'a>(
         &AtmosphericConditions {
             // `truing::solve_trajectory_sample`'s own conversions.
             temperature: (temp_f - 32.0) * 5.0 / 9.0,
-            pressure: press_inhg * 33.8639,
+            pressure: press_inhg * ballistics_engine::constants::HPA_PER_INHG,
             humidity,
             altitude: alt_ft * 0.3048,
         },
@@ -7793,7 +7793,7 @@ fn parse_bc_segment(s: &str, units: UnitSystem) -> Result<BCSegmentData, String>
     let to_fps = if matches!(units, UnitSystem::Imperial) {
         1.0
     } else {
-        3.280_839_895
+        ballistics_engine::constants::MPS_TO_FPS
     };
     Ok(BCSegmentData {
         velocity_min: vmin * to_fps,
@@ -7873,12 +7873,16 @@ fn drag_table_from_profile(
 /// velocity), floored to strictly exceed the row's own velocity so an unrealistically fast
 /// import still gets a valid (non-empty) top band.
 fn bc_segments_from_profile(rows: &[ProfileBcSegment]) -> Vec<BCSegmentData> {
-    const MPS_TO_FPS: f64 = 3.280_839_895;
     const TOP_SENTINEL_FPS: f64 = 5000.0;
 
     let mut sorted: Vec<(f64, f64)> = rows
         .iter()
-        .map(|r| (r.bc, r.velocity_mps * MPS_TO_FPS))
+        .map(|r| {
+            (
+                r.bc,
+                r.velocity_mps * ballistics_engine::constants::MPS_TO_FPS,
+            )
+        })
         .collect();
     sorted.sort_by(|a, b| b.1.total_cmp(&a.1)); // descending by velocity
     let n = sorted.len();
@@ -7968,23 +7972,39 @@ fn parse_observed_drop(s: &str) -> Result<(f64, DropUnit), String> {
 /// A profile saved by 0.49.0 or later says so with `pressure_supplied`. An unmarked profile
 /// was saved without `--pressure`, or before 0.49.0. `profile save` stores exactly the CLI's
 /// omitted default for a missing `--pressure`, 29.92 inHg or 1013.25 hPa, so an unmarked value
-/// equal to either one may be that default and stays omitted. The comparison is in hPa, to well
-/// within a unit conversion's rounding, because a profile loaded (or rewritten by `dsf`) in the
-/// other unit system carries the converted default. Any other stored value was a reading.
+/// equal to one of [`omitted_pressure_defaults_hpa`] may be that default and stays omitted. The
+/// comparison is in hPa, to well within a unit conversion's rounding, because a profile loaded
+/// (or rewritten by `dsf`) in the other unit system carries the converted default. Any other
+/// stored value was a reading.
 fn saved_pressure_is_reading(profile: &ProfileData, units: UnitSystem) -> bool {
     const SAME_VALUE_HPA: f64 = 1e-6;
     if profile.pressure_supplied {
         return true;
     }
     let stored_hpa = UnitConverter::pressure_to_metric(profile.pressure, units);
-    [UnitSystem::Metric, UnitSystem::Imperial]
+    !omitted_pressure_defaults_hpa()
         .into_iter()
-        .all(|system| {
-            let omitted = UnitConverter::resolve_pressure(None, system)
-                .expect("the omitted pressure default is always in range");
-            (stored_hpa - UnitConverter::pressure_to_metric(omitted, system)).abs()
-                >= SAME_VALUE_HPA
-        })
+        .any(|default_hpa| (stored_hpa - default_hpa).abs() < SAME_VALUE_HPA)
+}
+
+/// The hPa an unmarked stored pressure stands at when it is an omitted default `profile save`
+/// stored: the default of each unit system, and each one as a version before 0.53.0 converted it
+/// into the other unit system, with the rounded 33.863 9 hPa per inHg it converted with then
+/// (29.92 inHg was stored as 1013.207888 hPa, 1013.25 hPa as 29.921244 inHg).
+fn omitted_pressure_defaults_hpa() -> [f64; 4] {
+    use ballistics_engine::constants::{HPA_PER_INHG, PRE_0_53_HPA_PER_INHG};
+    let omitted = |system| {
+        UnitConverter::resolve_pressure(None, system)
+            .expect("the omitted pressure default is always in range")
+    };
+    let metric_hpa = omitted(UnitSystem::Metric);
+    let imperial_inhg = omitted(UnitSystem::Imperial);
+    [
+        metric_hpa,
+        imperial_inhg * HPA_PER_INHG,
+        metric_hpa / PRE_0_53_HPA_PER_INHG * HPA_PER_INHG,
+        imperial_inhg * PRE_0_53_HPA_PER_INHG,
+    ]
 }
 
 /// Solve a saved profile's OWN trajectory for the `dsf` command's derivation step, using
@@ -8154,7 +8174,7 @@ fn solve_profile_for_dsf(
             supplied: temperature_supplied,
         },
         pressure_inhg: StationReading {
-            value: pressure_hpa / 33.8639,
+            value: pressure_hpa / ballistics_engine::constants::HPA_PER_INHG,
             supplied: pressure_supplied,
         },
         // The humidity the station flies, a percent whatever `units` says (humidity has no
@@ -9267,7 +9287,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 // correction table. Fall back to caliber*3.5 only if mass<=0.
                                 let mass_gr = match cli.units {
                                     UnitSystem::Imperial => final_mass,
-                                    UnitSystem::Metric => final_mass * 15.4324,
+                                    UnitSystem::Metric => {
+                                        final_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                                    }
                                 };
                                 let est_m = ballistics_engine::stability::estimate_bullet_length_m(
                                     caliber_in * 0.0254,
@@ -9282,8 +9304,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
                         // Get bullet mass in grains
                         let mass_grains = match cli.units {
-                            UnitSystem::Imperial => final_mass,         // already in grains
-                            UnitSystem::Metric => final_mass * 15.4324, // grams to grains
+                            UnitSystem::Imperial => final_mass, // already in grains
+                            UnitSystem::Metric => {
+                                final_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                            } // grams to grains
                         };
 
                         // BC type string
@@ -9452,7 +9476,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
                     let mass_grains = match cli.units {
                         UnitSystem::Imperial => final_mass,
-                        UnitSystem::Metric => final_mass * 15.4324,
+                        UnitSystem::Metric => {
+                            final_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                        }
                     };
 
                     let bc_type_str = warn_aux_g1_coercion("BC5D correction tables", drag_model);
@@ -9698,7 +9724,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     },
                     pressure_inhg: match cli.units {
                         UnitSystem::Imperial => final_pressure,
-                        UnitSystem::Metric => final_pressure / 33.8639,
+                        UnitSystem::Metric => {
+                            final_pressure / ballistics_engine::constants::HPA_PER_INHG
+                        }
                     },
                     altitude_ft: match cli.units {
                         UnitSystem::Imperial => final_altitude,
@@ -9710,7 +9738,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     },
                     weight_gr: match cli.units {
                         UnitSystem::Imperial => bullet_mass,
-                        UnitSystem::Metric => bullet_mass * 15.4324,
+                        UnitSystem::Metric => {
+                            bullet_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                        }
                     },
                     font_scale: effective_font_scale,
                     bold_data,
@@ -10668,7 +10698,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 let range_display =
                                     UnitConverter::distance_from_metric(point.range, cli.units);
                                 let api_drop_display = if cli.units == UnitSystem::Imperial {
-                                    point.drop * 39.3701
+                                    point.drop * ballistics_engine::constants::INCHES_PER_METER
                                 } else {
                                     point.drop
                                 };
@@ -10683,7 +10713,8 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                             pos.y - (bore_height_metric + sight_height_metric);
                                         let local_drop_display =
                                             if cli.units == UnitSystem::Imperial {
-                                                local_drop * 39.3701
+                                                local_drop
+                                                    * ballistics_engine::constants::INCHES_PER_METER
                                             } else {
                                                 local_drop
                                             };
@@ -11581,7 +11612,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             };
             let press_inhg = match units {
                 UnitSystem::Imperial => pressure,
-                UnitSystem::Metric => pressure / 33.8639, // hPa to inHg
+                UnitSystem::Metric => pressure / ballistics_engine::constants::HPA_PER_INHG, // hPa to inHg
             };
             let alt_ft = match units {
                 UnitSystem::Imperial => altitude,
@@ -12160,7 +12191,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             };
             let press_inhg = match units {
                 UnitSystem::Imperial => pressure,
-                UnitSystem::Metric => pressure / 33.8639,
+                UnitSystem::Metric => pressure / ballistics_engine::constants::HPA_PER_INHG,
             };
             let alt_ft = match units {
                 UnitSystem::Imperial => altitude,
@@ -12426,7 +12457,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 pressure_inhg: StationReading {
                     value: match cli.units {
                         UnitSystem::Imperial => pressure,
-                        UnitSystem::Metric => pressure / 33.8639,
+                        UnitSystem::Metric => pressure / ballistics_engine::constants::HPA_PER_INHG,
                     },
                     supplied: pressure_supplied,
                 },
@@ -15737,9 +15768,12 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     }
                     for s in sampled {
                         let distance = UnitConverter::distance_from_metric(s.distance_m, units);
-                        // Imperial drop/drift in inches (meters * 39.3701); Metric in meters.
+                        // Imperial drop/drift in inches (meters * INCHES_PER_METER); Metric in meters.
                         let (drop, drift) = match units {
-                            UnitSystem::Imperial => (s.drop_m * 39.3701, s.wind_drift_m * 39.3701),
+                            UnitSystem::Imperial => (
+                                s.drop_m * ballistics_engine::constants::INCHES_PER_METER,
+                                s.wind_drift_m * ballistics_engine::constants::INCHES_PER_METER,
+                            ),
                             UnitSystem::Metric => (s.drop_m, s.wind_drift_m),
                         };
                         let vel = UnitConverter::velocity_from_metric(s.velocity_mps, units);
@@ -16203,12 +16237,14 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                         let dist_display =
                             UnitConverter::distance_from_metric(sample.distance_m, units);
                         let drop_display = if units == UnitSystem::Imperial {
-                            sample.drop_m * 39.3701 // Convert to inches for imperial
+                            sample.drop_m * ballistics_engine::constants::INCHES_PER_METER
+                        // Convert to inches for imperial
                         } else {
                             sample.drop_m
                         };
                         let drift_display = if units == UnitSystem::Imperial {
-                            sample.wind_drift_m * 39.3701 // Convert to inches for imperial
+                            sample.wind_drift_m * ballistics_engine::constants::INCHES_PER_METER
+                        // Convert to inches for imperial
                         } else {
                             sample.wind_drift_m
                         };
@@ -16377,7 +16413,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
             let header_air = HeaderAtmosphere::new(
                 pdf_meta.temperature_f,
                 pdf_meta.pressure_inhg,
-                pdf_meta.pressure_inhg * 33.8639,
+                pdf_meta.pressure_inhg * ballistics_engine::constants::HPA_PER_INHG,
             )
             .as_flown(
                 (temperature, pressure),
@@ -16529,12 +16565,12 @@ fn display_api_trajectory_result(
                 for p in &response.trajectory {
                     let range = UnitConverter::distance_from_metric(p.range, units);
                     let drop = if units == UnitSystem::Imperial {
-                        p.drop * 39.3701 // meters to inches
+                        p.drop * ballistics_engine::constants::INCHES_PER_METER // meters to inches
                     } else {
                         p.drop
                     };
                     let drift = if units == UnitSystem::Imperial {
-                        p.drift * 39.3701
+                        p.drift * ballistics_engine::constants::INCHES_PER_METER
                     } else {
                         p.drift
                     };
@@ -16649,12 +16685,12 @@ fn display_api_trajectory_result(
                     if i % step == 0 || i == response.trajectory.len() - 1 {
                         let range_display = UnitConverter::distance_from_metric(p.range, units);
                         let drop_display = if units == UnitSystem::Imperial {
-                            p.drop * 39.3701
+                            p.drop * ballistics_engine::constants::INCHES_PER_METER
                         } else {
                             p.drop
                         };
                         let drift_display = if units == UnitSystem::Imperial {
-                            p.drift * 39.3701
+                            p.drift * ballistics_engine::constants::INCHES_PER_METER
                         } else {
                             p.drift
                         };
@@ -18055,8 +18091,8 @@ fn run_bc_segment_generation(
                 } else {
                     format!(
                         "{:.0}-{:.0} m/s",
-                        segment.velocity_min / 3.28084,
-                        segment.velocity_max / 3.28084
+                        segment.velocity_min / ballistics_engine::constants::MPS_TO_FPS,
+                        segment.velocity_max / ballistics_engine::constants::MPS_TO_FPS
                     )
                 };
                 summary_box.line(format!(" {:18} → BC: {:.4}", vel_display, segment.bc_value));
@@ -20589,7 +20625,9 @@ fn handle_recoil(
         UnitSystem::Metric => result.recoil_velocity_mps,
     };
     let recoil_energy_display = match units {
-        UnitSystem::Imperial => result.recoil_energy_j * 0.737562, // J -> ft-lb
+        UnitSystem::Imperial => {
+            result.recoil_energy_j * ballistics_engine::constants::FOOT_POUNDS_PER_JOULE
+        } // J -> ft-lb
         UnitSystem::Metric => result.recoil_energy_j,
     };
     let impulse_display = match units {
@@ -21968,10 +22006,10 @@ mod density_altitude_round_trip_tests {
                 resolve_atmosphere_for_density_altitude(da_m, None);
 
             let temp_f = temp_c * 9.0 / 5.0 + 32.0;
-            let pressure_inhg = pressure_hpa / 33.863_886_666_667; // matches pdf_dope_card::INHG_TO_HPA exactly
-                                                                   // calculate_density_altitude's own `_altitude_ft` parameter is unused (its DA model
-                                                                   // depends only on pressure and temperature) -- pass a deliberately wrong value (a
-                                                                   // large negative sentinel) to prove that at the same time.
+            let pressure_inhg = pressure_hpa / ballistics_engine::constants::HPA_PER_INHG;
+            // calculate_density_altitude's own `_altitude_ft` parameter is unused (its DA model
+            // depends only on pressure and temperature) -- pass a deliberately wrong value (a
+            // large negative sentinel) to prove that at the same time.
             let round_tripped_ft = calculate_density_altitude(-999_999.0, pressure_inhg, temp_f);
 
             assert!(
@@ -21995,7 +22033,7 @@ mod density_altitude_round_trip_tests {
                 );
 
                 let temp_f = temp_c * 9.0 / 5.0 + 32.0;
-                let pressure_inhg = pressure_hpa / 33.863_886_666_667; // matches pdf_dope_card::INHG_TO_HPA exactly
+                let pressure_inhg = pressure_hpa / ballistics_engine::constants::HPA_PER_INHG;
                 let round_tripped_ft = calculate_density_altitude(0.0, pressure_inhg, temp_f);
 
                 assert!(
@@ -22026,7 +22064,8 @@ mod profile_unit_tests {
             zero_distance: Some(91.44),
             units: "metric".to_string(),
             temperature: 15.0,
-            pressure: 1_013.207_888,
+            // 29.92 inHg, converted with the exact inch of mercury.
+            pressure: 1_013.207_481_190_027_2,
             temperature_supplied: false,
             pressure_supplied: false,
             humidity: 55.0,
@@ -23066,7 +23105,8 @@ mod profile_unit_tests {
     /// Under a stored qnh that default is still an omitted pressure on `dsf --saved-profile`:
     /// at 3 m it reduces into the legacy band and flies ICAO air, bit for bit what the same
     /// profile flew before the stored mode was honoured (absolute, the old rule). The default
-    /// is recognised after a unit conversion too (1013.207888 hPa is 29.92 inHg). Any other
+    /// is recognised after a unit conversion too, an earlier version's included (it stored
+    /// 29.92 inHg as 1013.207888 hPa, converted with the rounded factor). Any other
     /// stored value is a reading, marker or not, and flies as reduced.
     #[test]
     fn dsf_keeps_a_profiles_omitted_pressure_omitted_under_a_stored_qnh() {
@@ -23128,6 +23168,7 @@ mod profile_unit_tests {
     /// conversion between them; any other unmarked value, and any marked one, is a reading.
     #[test]
     fn saved_pressure_is_reading_recognises_only_the_omitted_default() {
+        use ballistics_engine::constants::{HPA_PER_INHG, PRE_0_53_HPA_PER_INHG};
         let with = |units: &str, pressure: f64, supplied: bool| ProfileData {
             units: units.to_string(),
             pressure,
@@ -23141,6 +23182,16 @@ mod profile_unit_tests {
             assert!(!reading(with("metric", 1013.25, false), target));
             assert!(!reading(with("imperial", 29.92, false), target));
             assert!(!reading(with("metric", 1_013.207_888, false), target));
+            // The defaults as this version and earlier ones converted them.
+            assert!(!reading(
+                with("metric", 29.92 * HPA_PER_INHG, false),
+                target
+            ));
+            let legacy_metric_default_inhg = 1013.25 / PRE_0_53_HPA_PER_INHG;
+            assert!(!reading(
+                with("imperial", legacy_metric_default_inhg, false),
+                target
+            ));
             assert!(reading(with("metric", 1013.25, true), target));
             assert!(reading(with("imperial", 29.92, true), target));
             assert!(reading(with("metric", 1013.5, false), target));
@@ -24297,8 +24348,8 @@ mod bc_segment_parse_tests {
     fn converts_metric_velocity_to_fps() {
         // 305 m/s -> 1000.66 fps, 427 m/s -> 1400.92 fps; BC unchanged.
         let seg = parse_bc_segment("305:427:0.15", UnitSystem::Metric).unwrap();
-        assert!((seg.velocity_min - 305.0 * 3.280_839_895).abs() < 1e-6);
-        assert!((seg.velocity_max - 427.0 * 3.280_839_895).abs() < 1e-6);
+        assert!((seg.velocity_min - 305.0 * ballistics_engine::constants::MPS_TO_FPS).abs() < 1e-6);
+        assert!((seg.velocity_max - 427.0 * ballistics_engine::constants::MPS_TO_FPS).abs() < 1e-6);
         assert!((seg.bc_value - 0.15).abs() < 1e-12);
     }
 
@@ -24357,7 +24408,7 @@ mod profile_bc_segments_and_drag_curve_consumption_tests {
         assert_eq!(slow.velocity_max, fast.velocity_min);
         // Fastest band's own velocity is its floor (extends up to/above muzzle), not a
         // midpoint or the other row's velocity.
-        let expected_floor_fps = 900.0 * 3.280_839_895;
+        let expected_floor_fps = 900.0 * ballistics_engine::constants::MPS_TO_FPS;
         assert!((fast.velocity_min - expected_floor_fps).abs() < 1e-6);
         assert!(fast.velocity_max > expected_floor_fps);
 
@@ -24383,7 +24434,7 @@ mod profile_bc_segments_and_drag_curve_consumption_tests {
         let segs = bc_segments_from_profile(&rows);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].velocity_min, 0.0);
-        assert!(segs[0].velocity_max > 800.0 * 3.280_839_895);
+        assert!(segs[0].velocity_max > 800.0 * ballistics_engine::constants::MPS_TO_FPS);
     }
 
     #[test]
@@ -26266,7 +26317,7 @@ fn run_bc_convert(
 fn bc_convert_velocity_to_fps(value: f64, units: UnitSystem) -> f64 {
     match units {
         UnitSystem::Imperial => value,
-        UnitSystem::Metric => value * 3.280_839_895,
+        UnitSystem::Metric => value * ballistics_engine::constants::MPS_TO_FPS,
     }
 }
 

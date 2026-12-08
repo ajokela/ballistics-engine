@@ -387,6 +387,10 @@ fn an_impossible_miss_is_rejected_with_a_diagnostic() {
 /// These are the exact values HEAD produced before the extension landed.
 #[test]
 fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 5 pins moved, by -1.3e-06 to +5.3e-11 relative; the largest 164.59999067092036 ->
+    // 164.59977115313072.
     let single: Value = serde_json::from_slice(
         &run_ok(&[
             "true-velocity",
@@ -421,7 +425,7 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
     // (+1.8e-8). The quantized effective velocity and the iteration count did not move.
     assert_eq!(
         single["calculated_drop_mil"].as_f64().expect("f64"),
-        1.7904747300277135
+        1.790474660820999
     );
 
     let multi: Value = serde_json::from_slice(
@@ -450,18 +454,18 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
     .expect("json");
     assert_eq!(
         multi["fitted_muzzle_velocity"].as_f64().expect("f64"),
-        2751.8600367732274
+        2751.860036918503
     );
     assert_eq!(
         multi["fitted_bc"].as_f64().expect("f64"),
-        0.31372115935846967
+        0.31372101286341175
     );
     assert_eq!(
         multi["condition_number"].as_f64().expect("f64"),
-        164.59999067092036
+        164.59977115313072
     );
     assert_eq!(
         multi["mv_window_start_m"].as_f64().expect("f64"),
-        485.1346911093253
+        485.1346911013489
     );
 }

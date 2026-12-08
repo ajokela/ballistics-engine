@@ -693,7 +693,7 @@ command now answers for every temperature a solve flies, wherever its density al
   ```
   $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --temperature 482 --humidity 0 | grep Impact
   ║ Impact Velocity:    2350.18 fps       ║
-  ║ Impact Energy:      2060.04 ft-lb     ║
+  ║ Impact Energy:      2060.05 ft-lb     ║
   $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --temperature=-500
   Error: --temperature -500 F is at or below absolute zero (-459.67 F)
   ```

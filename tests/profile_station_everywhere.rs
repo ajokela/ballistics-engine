@@ -744,7 +744,10 @@ fn density_altitude_station(da_ft: f64, temperature_f: f64) -> [(String, String)
         ),
         (
             "--pressure".to_string(),
-            format!("{:?}", pressure_hpa / 33.8639),
+            format!(
+                "{:?}",
+                pressure_hpa / ballistics_engine::constants::HPA_PER_INHG
+            ),
         ),
         (
             "--altitude".to_string(),
@@ -865,7 +868,13 @@ fn the_stored_weather_flies_in_the_runs_units() {
             "--temperature",
             format!("{:?}", (95.0_f64 - 32.0) * 5.0 / 9.0),
         ),
-        ("--pressure", format!("{:?}", 25.5_f64 * 33.8639)),
+        (
+            "--pressure",
+            format!(
+                "{:?}",
+                25.5_f64 * ballistics_engine::constants::HPA_PER_INHG
+            ),
+        ),
         ("--humidity", "90".to_string()),
         ("--altitude", format!("{:?}", 5000.0_f64 * 0.3048)),
     ];

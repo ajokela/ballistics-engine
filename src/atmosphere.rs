@@ -2542,7 +2542,7 @@ pub enum PressureUnit {
     /// Hectopascals: `1013.25 hPa`.
     #[default]
     Hectopascals,
-    /// Inches of mercury, `inHg × 33.8639 = hPa`: `29.92 inHg`.
+    /// Inches of mercury, `inHg × HPA_PER_INHG = hPa`: `29.92 inHg`.
     InchesOfMercury,
 }
 
@@ -2555,7 +2555,7 @@ impl PressureUnit {
     pub fn text(self, pressure_hpa: f64) -> String {
         let (value, unit) = match self {
             Self::Hectopascals => (pressure_hpa, "hPa"),
-            Self::InchesOfMercury => (pressure_hpa / 33.8639, "inHg"),
+            Self::InchesOfMercury => (pressure_hpa / crate::constants::HPA_PER_INHG, "inHg"),
         };
         let text = reading_text(value, unit);
         if value != 0.0 && value.is_finite() && text == format!("0 {unit}") {
@@ -3271,7 +3271,7 @@ pub fn check_station_pressure_hpa(pressure_hpa: f64) -> Result<(), AtmosphereErr
 /// `--pressure`) in inHg (`inhg`) or hPa, refused in the flag's own words and unit:
 /// `"--pressure -1 inHg is at or below zero"`, `"--pressure NaN hPa is not a finite number"`.
 /// The reading is converted to hPa exactly as the CLI and the browser terminal fly it
-/// (`inHg × 33.8639`), so the flag refuses precisely the readings the solve would.
+/// (`inHg × HPA_PER_INHG`), so the flag refuses precisely the readings the solve would.
 ///
 /// ```
 /// use ballistics_engine::atmosphere::check_pressure_flag;
@@ -3288,7 +3288,7 @@ pub fn check_station_pressure_hpa(pressure_hpa: f64) -> Result<(), AtmosphereErr
 /// The refusal, in the flag's words, of a reading [`check_station_pressure_hpa`] refuses.
 pub fn check_pressure_flag(flag: &str, value: f64, inhg: bool) -> Result<(), String> {
     let (hpa, unit) = if inhg {
-        (value * 33.8639, "inHg")
+        (value * crate::constants::HPA_PER_INHG, "inHg")
     } else {
         (value, "hPa")
     };

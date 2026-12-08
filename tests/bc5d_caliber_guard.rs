@@ -180,7 +180,7 @@ fn solve_request(corrections: Option<Value>) -> Value {
         "atmosphere": {
             "altitude_m": 0.0,
             "temperature_k": 288.15,
-            "pressure_pa": 29.92 * 33.8639 * 100.0,
+            "pressure_pa": 29.92 * ballistics_engine::constants::HPA_PER_INHG * 100.0,
             "relative_humidity": 0.5
         },
         "wind": {},
@@ -195,6 +195,10 @@ fn solve_request(corrections: Option<Value>) -> Value {
 }
 
 fn drop_adjustments(result: &Value) -> Vec<f64> {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 7 pins moved, by -9.3e-04 to -1.9e-07 relative; the largest 2.593194334216907e-5 ->
+    // 2.5907849276306244e-5.
     result["rows"]
         .as_array()
         .expect("rows")
@@ -258,18 +262,18 @@ const GOLDEN_SEGMENT_BC: f64 = 0.320_000_004_768_371_6;
 /// 2.4071502156769298`, `3.6454048443069325 -> 3.6454047560526184` and `5.1437992792782845 ->
 /// 5.143798981853663` (-3.0e-7 mil, -5.8e-8 relative, at 600 yd).
 const GOLDEN_CARD_DROP_ADJ: [f64; 6] = [
-    2.593_194_334_216_907e-5,
-    0.558_401_071_269_969_1,
-    1.384_719_273_765_447_2,
-    2.407_150_215_676_929_8,
-    3.645_404_756_052_618_4,
-    5.143_798_981_853_663,
+    2.5907849276306244e-5,
+    0.5584009677537691,
+    1.3847190042658932,
+    2.4071496530651135,
+    3.6454036991917156,
+    5.143797217344004,
 ];
 
 /// Terminal sampled drop (m) for the solve path with the matching table, same provenance.
 /// Re-captured with the aloft change like the card above: `2.822094036583238 -> 2.822093873404193`
 /// (-0.16 um, -5.8e-8 relative).
-const GOLDEN_SOLVE_TERMINAL_DROP_M: f64 = 2.822_093_873_404_193;
+const GOLDEN_SOLVE_TERMINAL_DROP_M: f64 = 2.822092905323615;
 
 #[test]
 fn matching_table_ladder_is_bit_identical() {

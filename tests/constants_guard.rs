@@ -65,6 +65,65 @@ fn contains_kg_scale_grain_literal(text: &str) -> bool {
     text.contains("0.00006479891") || text.contains("6.479891e-5") || text.contains("6.479891E-5")
 }
 
+/// The rounded or re-derived unit factors that `src/constants.rs`' exact constants replaced in
+/// 0.53.0 (`INCHES_PER_METER`, `MPS_TO_FPS`, `YARDS_PER_METER`, `MPH_PER_MPS`, `MPS_PER_KMH`,
+/// `GRAINS_PER_GRAM`, `HPA_PER_INHG`, `FOOT_POUNDS_PER_JOULE`, `JOULES_PER_FOOT_POUND`). Each
+/// one moved results in the last digits and made two surfaces disagree (the browser terminal
+/// converted inHg with one factor and the CLI with another).
+const ROUNDED_UNIT_LITERALS: [&str; 13] = [
+    "39.3701",
+    "3.28084",
+    "3.280839895",
+    "3.280_839_895",
+    "1.09361",
+    "2.23694",
+    "0.2777778",
+    "15.4324",
+    "33.8639",
+    "33.863886666",
+    "33.863_886_666",
+    "0.737562",
+    "1.35582",
+];
+
+/// The first rounded unit literal in `text`, if any.
+fn rounded_unit_literal(text: &str) -> Option<&'static str> {
+    ROUNDED_UNIT_LITERALS
+        .into_iter()
+        .find(|literal| text.contains(literal))
+}
+
+#[test]
+fn no_rounded_unit_factors_outside_constants_rs() {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(
+        !files.is_empty(),
+        "found no .rs files under {}",
+        src_dir.display()
+    );
+
+    let mut offenders = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("constants.rs") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(literal) = rounded_unit_literal(&text) {
+            offenders.push(format!("{}: {literal}", path.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a rounded unit factor outside src/constants.rs -- use the exact constant from \
+         ballistics_engine::constants instead:\n{}",
+        offenders.join("\n")
+    );
+}
+
 #[test]
 fn no_duplicate_grain_gram_constants_outside_constants_rs() {
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -41,7 +41,6 @@ const KILOMETRES_PER_METRE: f64 = 0.001;
 const SECONDS_PER_HOUR: f64 = 3_600.0;
 pub(crate) const PASCALS_PER_HECTOPASCAL: f64 = 100.0;
 pub(crate) const KELVIN_OFFSET_C: f64 = 273.15;
-const KG_PER_GRAIN: f64 = 0.000_064_798_91;
 
 /// Stable assumption code emitted for a literal protocol default.
 pub const ASSUMPTION_DEFAULT_APPLIED: &str = "default_applied";
@@ -649,7 +648,7 @@ pub(crate) fn prepare_request(
         "diameter conversion to inches overflowed",
     )?;
     let weight_grains = checked_conversion(
-        resolved_request.projectile.mass_kg / KG_PER_GRAIN,
+        resolved_request.projectile.mass_kg / crate::constants::GRAINS_TO_KG,
         "$.projectile.mass_kg",
         "mass conversion to grains overflowed",
     )?;

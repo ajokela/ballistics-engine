@@ -136,20 +136,24 @@ fn lateral_yd(geometry: &[&str], extra: &[&str]) -> f64 {
 /// read -4.4077, unsheared.
 #[test]
 fn every_model_moves_the_crosswind_shot_as_documented() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 3 pins moved, by +6.0e-07 to +6.1e-07 relative; the largest -4.407711517266123 ->
+    // -4.407708841649302.
     for (extra, expected) in [
-        (&[][..], -4.407711517266123),
+        (&[][..], -4.407708841649302),
         (
             &["--enable-wind-shear", "--wind-shear-model", "none"][..],
-            -4.407711517266123,
+            -4.407708841649302,
         ),
-        (&["--enable-wind-shear"][..], -4.646234874802387),
+        (&["--enable-wind-shear"][..], -4.646232079179611),
         (
             &["--enable-wind-shear", "--wind-shear-model", "power_law"][..],
-            -4.646234874802387,
+            -4.646232079179611,
         ),
         (
             &["--enable-wind-shear", "--wind-shear-model", "logarithmic"][..],
-            -4.682414983281403,
+            -4.6824121675113535,
         ),
         (
             &[
@@ -159,7 +163,7 @@ fn every_model_moves_the_crosswind_shot_as_documented() {
                 "--latitude",
                 "45",
             ][..],
-            -4.682414983281403,
+            -4.6824121675113535,
         ),
         (
             &[
@@ -169,12 +173,12 @@ fn every_model_moves_the_crosswind_shot_as_documented() {
                 "--latitude",
                 "-45",
             ][..],
-            -4.682414983281403,
+            -4.6824121675113535,
         ),
         // Without --enable-wind-shear no model is read.
         (
             &["--wind-shear-model", "logarithmic"][..],
-            -4.407711517266123,
+            -4.407708841649302,
         ),
     ] {
         let lateral = lateral_yd(&CROSSWIND, extra);
@@ -225,10 +229,13 @@ fn the_ekman_spiral_veers_north_and_backs_south_on_a_lofted_shot() {
         0.0
     );
     // Above the surface layer the wind comes from exp, sinh and atan2, whose last bits differ
-    // between platforms' libm (Linux gives -1.2950905523823875), so these are pinned to 1e-9 yd.
+    // between platforms' libm (Linux gave -1.2950905523823875 where macOS gave
+    // -1.2950905523823837 before 0.53.0), so these are pinned to 1e-9 yd. Re-captured on macOS in
+    // 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048; the old pin held with the
+    // rounded factors): -1.2950905523823837 -> -1.2950905162340922 (+2.8e-8 relative).
     let (north, south) = (ekman("45"), ekman("-45"));
-    assert!((north - -1.2950905523823837).abs() < 1e-9, "{north}");
-    assert!((south - 1.2950905523823837).abs() < 1e-9, "{south}");
+    assert!((north - -1.2950905162340922).abs() < 1e-9, "{north}");
+    assert!((south - 1.2950905162340922).abs() < 1e-9, "{south}");
     // The turn grows with latitude's effect on the layer, never flips sign within a hemisphere.
     assert!(ekman("20") < 0.0 && ekman("-70") > 0.0);
 }
@@ -238,6 +245,10 @@ fn the_ekman_spiral_veers_north_and_backs_south_on_a_lofted_shot() {
 /// mph at 100 ft, are interpolated between and held above: -6.4038 yd, in either order.
 #[test]
 fn custom_layers_are_the_wind() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by +5.9e-07 to +6.1e-07 relative; the largest -4.407711517266123 ->
+    // -4.407708841649302.
     let layered = |layers: &[&'static str]| {
         let mut extra = vec!["--enable-wind-shear", "--wind-shear-model", "custom_layers"];
         for layer in layers {
@@ -245,10 +256,10 @@ fn custom_layers_are_the_wind() {
         }
         lateral_yd(&["--angle", "2", "--max-range", "1200"], &extra)
     };
-    assert_eq!(layered(&["10:3oc:33"]), -4.407711517266123);
-    assert_eq!(layered(&["10:90:0"]), -4.407711517266123);
-    assert_eq!(layered(&["10:90:0", "20:90:100"]), -6.4037558475856295);
-    assert_eq!(layered(&["20:90:100", "10:90:0"]), -6.4037558475856295);
+    assert_eq!(layered(&["10:3oc:33"]), -4.407708841649302);
+    assert_eq!(layered(&["10:90:0"]), -4.407708841649302);
+    assert_eq!(layered(&["10:90:0", "20:90:100"]), -6.403752056179446);
+    assert_eq!(layered(&["20:90:100", "10:90:0"]), -6.403752056179446);
 }
 
 #[test]
@@ -632,9 +643,14 @@ fn monte_carlo_flies_and_refuses_them() {
         "{north} {south} {log}"
     );
 
+    // The Monte Carlo kernel takes its constant wind through km/h (m/s x 3.6, then x 1000/3600),
+    // which returns 4.4704 m/s one ulp high, so the layer carries the speed the constant wind
+    // flies; the two flights then hold the same wind vector to the bit. (They agreed with the
+    // layer at 4.4704 before 0.53.0 only by a coincidence of rounding in the drag.)
+    let flown_constant_speed = 4.4704 * 3.6 * (1000.0 / 3600.0);
     let headwind_layer = vec![WindLayer {
         altitude_m: 50.0,
-        speed_mps: 4.4704,
+        speed_mps: flown_constant_speed,
         direction_deg: 30.0,
     }];
     let layered = lofted("custom_layers", None, headwind_layer, 0.0).unwrap();

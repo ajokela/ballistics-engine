@@ -46,7 +46,7 @@ fn forward_drop_mil(load: &Load, range_yd: f64) -> f64 {
     let range_m = range_yd * 0.9144;
     let sight_height_m = load.sight_in * 0.0254;
     let temperature_c = (59.0 - 32.0) * 5.0 / 9.0;
-    let pressure_hpa = 29.92 * 33.8639;
+    let pressure_hpa = 29.92 * ballistics_engine::constants::HPA_PER_INHG;
 
     let mut inputs = BallisticInputs {
         muzzle_velocity: velocity_ms,

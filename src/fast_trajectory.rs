@@ -237,8 +237,7 @@ fn aerodynamic_jump_launch_offset_for_crosswind_rad(
         return 0.0;
     }
     let length_cal = inputs.bullet_length / diameter;
-    const MS_TO_MPH: f64 = 2.236_936_292_054_4;
-    let crosswind_from_right_mph = crosswind_from_right_mps * MS_TO_MPH;
+    let crosswind_from_right_mph = crosswind_from_right_mps * crate::constants::MPH_PER_MPS;
     let vertical_moa = crate::aerodynamic_jump::litz_crosswind_jump_moa(
         sg,
         length_cal,

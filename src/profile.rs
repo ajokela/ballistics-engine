@@ -677,7 +677,7 @@ impl ProfileData {
         };
         let to_hpa = |value: f64, system: UnitSystem| match system {
             UnitSystem::Metric => value,
-            UnitSystem::Imperial => value * 33.8639,
+            UnitSystem::Imperial => value * crate::constants::HPA_PER_INHG,
         };
         let to_meters = |value: f64| match units {
             UnitSystem::Metric => value,

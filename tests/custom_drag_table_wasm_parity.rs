@@ -83,7 +83,7 @@ fn wasm_style_inputs(table: DragTable) -> BallisticInputs {
     inputs.cant_angle = 0.0;
     inputs.ground_threshold = 0.0; // WASM: ignore_ground_impact=false -> 0.0 (not the struct default)
     inputs.temperature = (59.0 - 32.0) * 5.0 / 9.0; // WASM imperial default: 59 F
-    inputs.pressure = 29.92 * 33.863886666667; // WASM imperial default: 29.92 inHg
+    inputs.pressure = 29.92 * ballistics_engine::constants::HPA_PER_INHG; // WASM imperial default: 29.92 inHg
     inputs.humidity_percent = 50.0; // WASM default: 50%
     inputs.altitude = 0.0;
     inputs.custom_drag_table = Some(table);
@@ -93,7 +93,7 @@ fn wasm_style_inputs(table: DragTable) -> BallisticInputs {
 fn atmosphere_for_wasm_style() -> AtmosphericConditions {
     AtmosphericConditions {
         temperature: (59.0 - 32.0) * 5.0 / 9.0,
-        pressure: 29.92 * 33.863886666667,
+        pressure: 29.92 * ballistics_engine::constants::HPA_PER_INHG,
         humidity: 50.0, // percent, as is BallisticInputs::humidity_percent
         altitude: 0.0,
     }

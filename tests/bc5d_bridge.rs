@@ -163,11 +163,11 @@ fn solve_request(corrections: Option<Value>) -> Value {
             "target_height_m": 1.5 * 0.0254
         },
         // The CLI's imperial defaults, stated explicitly in SI: 59 F and 29.92 inHg
-        // (via the CLI's own 33.8639 hPa/inHg constant), 50 % RH, sea level.
+        // (via the CLI's own `HPA_PER_INHG`), 50 % RH, sea level.
         "atmosphere": {
             "altitude_m": 0.0,
             "temperature_k": 288.15,
-            "pressure_pa": 29.92 * 33.8639 * 100.0,
+            "pressure_pa": 29.92 * ballistics_engine::constants::HPA_PER_INHG * 100.0,
             "relative_humidity": 0.5
         },
         "wind": {},
@@ -750,7 +750,11 @@ fn golden_cli_trajectory_and_bridge_solve_agree_on_bc5d_drops() {
                 else {
                     continue;
                 };
-                pairs.push((distance_m, cli_drop_in, bridge_drop_m * 39.3701));
+                pairs.push((
+                    distance_m,
+                    cli_drop_in,
+                    bridge_drop_m * ballistics_engine::constants::INCHES_PER_METER,
+                ));
             }
             assert!(
                 pairs.len() >= 4,

@@ -1120,6 +1120,10 @@ fn true_dial_plan_matches_cli() {
 /// omitted one is what ab4eb0c returned.
 #[test]
 fn true_wind_flies_a_sent_pressure_and_omits_an_absent_one() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by +8.0e-08 to +5.4e-07 relative; the largest 5.053689066860352 ->
+    // 5.053691803684942.
     let request = |pressure: Option<f64>| {
         let mut r = json!({
             "observations": [{"range_m": 457.2, "miss_right_m": 0.315, "sigma_m": null}],
@@ -1146,11 +1150,11 @@ fn true_wind_flies_a_sent_pressure_and_omits_an_absent_one() {
     // 6.197366125416333 mph (+1.1e-7).
     assert_eq!(
         mean(request(Some(29.92))).to_bits(),
-        5.053689066860352_f64.to_bits()
+        5.053691803684942_f64.to_bits()
     );
     assert_eq!(
         mean(request(None)).to_bits(),
-        6.197366125416333_f64.to_bits()
+        6.197366621111351_f64.to_bits()
     );
 }
 
@@ -1193,6 +1197,10 @@ fn true_fit_omitted_readings_fly_icao_air_and_sent_ones_fly_as_sent() {
 /// ICAO air at 500 ft, which is what sending 29.92 gave before 0.49.0.
 #[test]
 fn true_dsf_flies_a_sent_pressure_at_its_zero_too() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 3 pins moved, by -3.8e-06 to +3.8e-06 relative; the largest 1.0756190648333037 ->
+    // 1.0756231135016239.
     let request = |pressure: Option<f64>| {
         let mut model = json!({
             "muzzle_velocity_fps": 2700.0, "ballistic_coefficient": 0.243, "drag_model": "g7",
@@ -1221,16 +1229,19 @@ fn true_dsf_flies_a_sent_pressure_at_its_zero_too() {
     // 0.9084290895996207 (+1.9e-5). The DSF fit reaches the transonic, where the drag curve is
     // steepest.
     let (predicted, dsf) = result(Some(29.92));
-    assert_eq!(predicted.to_bits(), 0.9296971694667545_f64.to_bits());
-    assert_eq!(dsf.to_bits(), 1.0756190648333037_f64.to_bits());
+    assert_eq!(predicted.to_bits(), 0.9296936700667973_f64.to_bits());
+    assert_eq!(dsf.to_bits(), 1.0756231135016239_f64.to_bits());
     let (predicted, _) = result(None);
-    assert_eq!(predicted.to_bits(), 0.9084290895996207_f64.to_bits());
+    assert_eq!(predicted.to_bits(), 0.9084286274152154_f64.to_bits());
 }
 
 /// A `null` reading on `true.*` is the same as leaving the field out, as on `card.*`, so an
 /// app with nullable fields (kotlinx `explicitNulls`, `NSNull`) can send "no reading".
 #[test]
 fn true_star_reads_a_null_reading_as_omitted() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 6.197366125416333 -> 6.197366621111351 (+8.0e-08 relative).
     let request = |pressure: Value, temperature: Value| {
         let mut r = json!({
             "observations": [{"range_m": 457.2, "miss_right_m": 0.315, "sigma_m": null}],
@@ -1264,6 +1275,6 @@ fn true_star_reads_a_null_reading_as_omitted() {
     // re-captured with it for the aloft change (6.197365422146237 -> 6.197366125416333).
     assert_eq!(
         mean(request(Value::Null, json!(68.0))).to_bits(),
-        6.197366125416333_f64.to_bits()
+        6.197366621111351_f64.to_bits()
     );
 }
