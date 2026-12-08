@@ -48,6 +48,20 @@ pub fn grid_row<S: AsRef<str>>(cells: &[S], widths: &[usize]) -> String {
     out
 }
 
+/// `value` to `decimals` places, as a table cell prints it, never as a negative zero: a value
+/// that rounds to zero prints unsigned (`0.00`, not `-0.00`), so the row at a zero range reads
+/// the same whichever side of the line of sight the bullet crossed it on. Every other value
+/// prints as `format!("{value:.decimals$}")` does.
+pub fn fixed(value: f64, decimals: usize) -> String {
+    let text = format!("{value:.decimals$}");
+    match text.strip_prefix('-') {
+        Some(magnitude) if magnitude.bytes().all(|b| b == b'0' || b == b'.') => {
+            magnitude.to_string()
+        }
+        _ => text,
+    }
+}
+
 /// The width a column needs: `minimum`, or its widest cell, whichever is larger.
 pub fn column_width<'a>(minimum: usize, cells: impl IntoIterator<Item = &'a str>) -> usize {
     cells
@@ -218,6 +232,21 @@ mod tests {
              ║ a line longer than ten║\n\
              ╚═══════════════════════╝\n"
         );
+    }
+
+    #[test]
+    fn fixed_never_prints_a_negative_zero() {
+        assert_eq!(fixed(-0.004, 2), "0.00");
+        assert_eq!(fixed(-0.0, 2), "0.00");
+        assert_eq!(fixed(-0.0004, 3), "0.000");
+        assert_eq!(fixed(-0.04, 1), "0.0");
+        assert_eq!(fixed(-0.4, 0), "0");
+        // Anything that does not round to zero keeps its sign and its digits.
+        assert_eq!(fixed(-0.005_001, 2), "-0.01");
+        assert_eq!(fixed(-1.234, 2), "-1.23");
+        assert_eq!(fixed(0.004, 2), "0.00");
+        assert_eq!(fixed(12.345_6, 3), "12.346");
+        assert_eq!(format!("{:>8}", fixed(-0.001, 2)), "    0.00");
     }
 
     #[test]

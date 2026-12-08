@@ -217,6 +217,33 @@ fn api_answer(points: usize) -> String {
     )
 }
 
+/// An API answer as the service flies a rifle past the ground: rows every 100 yd with these
+/// drops (inches, negative below the line of sight) and velocities 100 fps apart from 2700, and
+/// `results` at 1000 yd (a 400 in drop there, positive below, as the service sends it).
+fn api_flight(drops_in: &[f64]) -> String {
+    let trajectory: Vec<String> = drops_in
+        .iter()
+        .enumerate()
+        .map(|(i, drop)| {
+            let yards = 100.0 * i as f64;
+            let velocity = 2700.0 - 100.0 * i as f64;
+            let time = 0.1 * i as f64;
+            format!(
+                r#"{{"distance": {{"value": {yards}}}, "drop": {{"value": {drop}}}, "wind_drift": {{"value": 0.0}}, "velocity": {{"value": {velocity}}}, "energy": {{"value": 2000.0}}, "time": {{"value": {time}}}}}"#
+            )
+        })
+        .collect();
+    format!(
+        r#"{{"results": {{"barrel_angle": {{"value": 0.07}}, "max_range": 1000.0, "drop": {{"value": 400.0}}, "time_of_flight": {{"value": 1.7}}, "final_velocity": {{"value": 1170.0}}, "final_energy": {{"value": 510.0}}}}, "trajectory": [{}]}}"#,
+        trajectory.join(", ")
+    )
+}
+
+/// Crosses the ground 62 in below the line of sight (a 60 in bore, a 2 in sight) between the
+/// 300 yd and 400 yd rows: at 326.63 yd on the parabola through those rows and the 200 yd one,
+/// 2373.37 fps and 0.32663 s, the rest interpolated in range.
+const STRIKES_AT_327_YD: &[f64] = &[-2.0, 1.0, -10.0, -50.0, -98.0, -160.0, -240.0];
+
 fn trajectory_args<'a>(extra: &[&'a str], url: &'a str) -> Vec<&'a str> {
     let mut args = vec!["trajectory"];
     args.extend_from_slice(LOAD);
@@ -225,26 +252,46 @@ fn trajectory_args<'a>(extra: &[&'a str], url: &'a str) -> Vec<&'a str> {
     args
 }
 
-/// An ordinary `trajectory --online` describes the shot the local solve flies: the ground
-/// `--bore-height` below the muzzle (the API measures it from the muzzle, in the request's
-/// yards) and the CLI's sight height. It sent a ground of 0.0, at the muzzle, where no zero can
-/// be found, so every run without `--ignore-ground-impact` failed with HTTP 400; and it sent no
-/// sight height, so the API used a default of its own.
+/// An ordinary `trajectory --online` describes the shot the local solve flies: the CLI's sight
+/// height, a typed bullet length, and the zero range `--auto-zero` names (the service zeroes
+/// every shot, at 100 yd or 100 m when none is named, and the run says so). The flight is asked
+/// for past the ground, which the CLI applies to the answer: the API refuses a flight that
+/// strikes its ground short of the target (HTTP 400), and the default 1000 yd from a 60 in bore
+/// always does. It sent a ground of 0.0 up to 0.52.0, at the muzzle, so every run without
+/// `--ignore-ground-impact` failed; and it sent no sight height, so the API used its own.
 #[test]
 fn an_online_trajectory_describes_the_rifle_the_local_solve_flies() {
     let terms = "the terms in force";
     let stand_in = StandIn::new(200, &api_answer(3), Some(terms));
     let home = accepted_home("rifle", terms);
-    // (the flags typed, and the query parameters they must send: None = not sent)
-    type Case<'a> = (&'a [&'a str], [(&'a str, Option<&'a str>); 3]);
-    let cases: [Case; 4] = [
+    const PAST_THE_GROUND: Option<&str> = Some("-1000000000.0");
+    // (the flags typed, the query parameters they must send (None = not sent), and the zero
+    // the run's note names, if it prints one)
+    type Case<'a> = (
+        &'a [&'a str],
+        [(&'a str, Option<&'a str>); 4],
+        Option<&'a str>,
+    );
+    let cases: [Case; 5] = [
         (
-            &["--max-range", "1000", "--auto-zero", "100", "--online"],
+            &["--max-range", "1000", "--auto-zero", "300", "--online"],
             [
-                ("ground_threshold", Some("-1.6667")),
+                ("ground_threshold", PAST_THE_GROUND),
                 ("sight_height", Some("2.000")),
                 ("bullet_length", None),
+                ("zero_distance", Some("300.0")),
             ],
+            None,
+        ),
+        (
+            &["--max-range", "1000", "--online"],
+            [
+                ("ground_threshold", PAST_THE_GROUND),
+                ("sight_height", Some("2.000")),
+                ("bullet_length", None),
+                ("zero_distance", Some("100.0")),
+            ],
+            Some("100 yd"),
         ),
         (
             &[
@@ -259,10 +306,12 @@ fn an_online_trajectory_describes_the_rifle_the_local_solve_flies() {
                 "1.215",
             ],
             [
-                ("ground_threshold", Some("-1.3333")),
+                ("ground_threshold", PAST_THE_GROUND),
                 ("sight_height", Some("1.500")),
                 ("bullet_length", Some("1.215")),
+                ("zero_distance", Some("100.0")),
             ],
+            Some("100 yd"),
         ),
         (
             &[
@@ -277,21 +326,25 @@ fn an_online_trajectory_describes_the_rifle_the_local_solve_flies() {
                 "40",
             ],
             [
-                ("ground_threshold", Some("-1.0936")),
+                ("ground_threshold", PAST_THE_GROUND),
                 ("sight_height", Some("1.575")),
                 ("bullet_length", None),
+                ("zero_distance", Some("109.4")),
             ],
+            Some("100 m"),
         ),
         (
             &["--max-range", "1000", "--online", "--ignore-ground-impact"],
             [
-                ("ground_threshold", Some("-1000000000.0")),
+                ("ground_threshold", PAST_THE_GROUND),
                 ("sight_height", Some("2.000")),
                 ("bullet_length", None),
+                ("zero_distance", Some("100.0")),
             ],
+            Some("100 yd"),
         ),
     ];
-    for (extra, expected) in cases {
+    for (extra, expected, zero) in cases {
         let args = trajectory_args(extra, &stand_in.url);
         let output = run(&home, &stand_in.terms_url(), &args);
         assert!(output.status.success(), "{extra:?}: {}", stderr(&output));
@@ -299,6 +352,19 @@ fn an_online_trajectory_describes_the_rifle_the_local_solve_flies() {
             !stderr(&output).contains("Warning"),
             "{extra:?}: {}",
             stderr(&output)
+        );
+        let note = zero.map(|zero| {
+            format!(
+                "note: the online service zeroes every shot: it flew this one zeroed at {zero} \
+                 (choose the range with --auto-zero RANGE)"
+            )
+        });
+        assert_eq!(
+            stderr(&output)
+                .lines()
+                .find(|line| line.starts_with("note: the online")),
+            note.as_deref(),
+            "{extra:?}"
         );
         let sent = stand_in.api_requests().pop().expect("a request was sent");
         assert_eq!(sent.path(), "/v1/calculate");
@@ -312,6 +378,65 @@ fn an_online_trajectory_describes_the_rifle_the_local_solve_flies() {
             );
         }
     }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The flight ends at the ground as a local one does: at the crossing interpolated between the
+/// rows that bracket it, with the summary there and the local trajectory's closing line, or
+/// its stderr warning and JSON `truncated` block. Up to 0.52.0 a flight that struck the ground
+/// short of `--max-range` came back as HTTP 400 and nothing else.
+#[test]
+fn an_online_flight_ends_at_the_ground_as_a_local_one_does() {
+    let terms = "the terms in force";
+    let stand_in = StandIn::new(200, &api_flight(STRIKES_AT_327_YD), Some(terms));
+    let home = accepted_home("ground", terms);
+
+    let table = run(
+        &home,
+        &stand_in.terms_url(),
+        &trajectory_args(&["--online", "--full"], &stand_in.url),
+    );
+    assert!(table.status.success(), "{}", stderr(&table));
+    let text = stdout(&table);
+    assert!(text.contains(" Max Range:           326.63 yd"), "{text}");
+    assert!(text.contains(" Time of Flight:       0.327 s"), "{text}");
+    assert!(text.contains(" Impact Velocity:    2373.37 fps"), "{text}");
+    assert!(
+        text.contains("\nBullet struck ground at 327 yd\n"),
+        "{text}"
+    );
+    // The rows stop at the crossing, which is the last.
+    assert!(text.contains("│    326.6 │   -62.00 │"), "{text}");
+    assert!(!text.contains("│    400.0 │"), "{text}");
+
+    let json = run(
+        &home,
+        &stand_in.terms_url(),
+        &trajectory_args(&["--online", "-o", "json"], &stand_in.url),
+    );
+    assert!(json.status.success(), "{}", stderr(&json));
+    let doc: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert!((doc["max_range"].as_f64().unwrap() - 326.62813 * 0.9144).abs() < 1e-4);
+    assert_eq!(doc["truncated"]["cause"], "ground");
+    assert!((doc["truncated"]["reach"].as_f64().unwrap() - 326.62813).abs() < 1e-4);
+    assert!(
+        stderr(&json).contains(
+            "warning: trajectory ends at 327 yd: 1000 yd was requested, but the bullet strikes \
+             the ground there, 60 in below the bore"
+        ),
+        "{}",
+        stderr(&json)
+    );
+
+    // Through the ground, as asked: the whole flight, and no strike.
+    let through = run(
+        &home,
+        &stand_in.terms_url(),
+        &trajectory_args(&["--online", "--ignore-ground-impact"], &stand_in.url),
+    );
+    assert!(through.status.success(), "{}", stderr(&through));
+    assert!(stdout(&through).contains(" Max Range:          1000.00 yd"));
+    assert!(!stdout(&through).contains("struck ground"));
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -429,8 +554,51 @@ fn the_comparison_shows_every_point_and_the_bc_confidence() {
         .collect();
     assert_eq!(rows.len(), 15, "{table}");
     assert_eq!(rows[14][0], 700.0, "{table}");
-    // Both legs start 2 in below the line of sight: the same sight height.
+    // Both legs start 2 in below the line of sight: the same sight height, and a difference
+    // of zero printed as one ("+0.00"), never "-0.00".
     assert_eq!(rows[0], vec![0.0, -2.0, -2.0, 0.0], "{table}");
+    assert!(!table.contains("-0.00"), "{table}");
+}
+
+/// Both legs of `--compare` end at the ground, each where it strikes it, and the table says
+/// where. The API leg is asked for past the ground (the API refuses a flight that strikes its
+/// ground short of the target) and ended at it here.
+#[test]
+fn both_comparison_legs_end_at_the_ground() {
+    let terms = "the terms in force";
+    let stand_in = StandIn::new(200, &api_flight(STRIKES_AT_327_YD), Some(terms));
+    let home = accepted_home("compare-ground", terms);
+    let output = run(
+        &home,
+        &stand_in.terms_url(),
+        &trajectory_args(&["--compare"], &stand_in.url),
+    );
+    std::fs::remove_dir_all(home).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let sent = stand_in.api_requests().pop().expect("a request was sent");
+    assert_eq!(
+        sent.query().get("ground_threshold").map(String::as_str),
+        Some("-1000000000.0")
+    );
+    let table = stdout(&output);
+    assert!(table.contains("║    326.6 │   -62.00 │"), "{table}");
+    assert!(!table.contains("║    400.0 │"), "{table}");
+    assert!(
+        table.contains("Bullet struck ground at 327 yd (API)"),
+        "{table}"
+    );
+    // The local leg is the real solve, zeroed at 100 yd like the API's: it strikes the ground
+    // a little past 500 yd, beyond this stand-in's rows.
+    let local: f64 = table
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Bullet struck ground at ")?
+                .strip_suffix(" yd (local)")
+        })
+        .and_then(|yards| yards.parse().ok())
+        .unwrap_or_else(|| panic!("no local ground line:\n{table}"));
+    assert!((500.0..530.0).contains(&local), "{table}");
+    assert!(!table.contains("-0.00"), "{table}");
 }
 
 /// No acceptance on file and no terms to accept: the run is refused before any request, in
@@ -490,61 +658,72 @@ fn without_an_acceptance_and_without_the_terms_nothing_is_sent() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Terms changed since they were accepted are shown and asked again, though the record names
-/// this release's version (only the version was compared, so the record was enough). No answer
-/// is a refusal, recorded against the new terms; nothing is sent.
+/// A run with no terminal to ask at (standard input closed or not a terminal: a script, cron,
+/// CI) is refused, sends nothing and records nothing, so it never withdraws an acceptance on
+/// file; it says how to accept. Up to this release it recorded a refusal, so the first
+/// scripted run after the terms changed wiped the acceptance of the old ones. Changed terms
+/// are still caught by their hash though the record names this release's version.
 #[test]
-fn changed_terms_are_asked_again() {
+fn a_run_without_a_terminal_is_refused_and_records_nothing() {
     let stand_in = StandIn::new(200, &api_answer(3), Some("the new terms"));
-    for args in [
-        trajectory_args(&["--max-range", "500", "--online"], &stand_in.url),
-        vec![
-            "true-velocity",
-            "--measured-drop",
-            "4.66",
-            "--range",
-            "600",
-            "--bc",
-            "0.462",
-            "--mass",
-            "168",
-            "--diameter",
-            "0.308",
-            "--api-url",
-            &stand_in.url,
-        ],
+    let true_velocity = vec![
+        "true-velocity",
+        "--measured-drop",
+        "4.66",
+        "--range",
+        "600",
+        "--bc",
+        "0.462",
+        "--mass",
+        "168",
+        "--diameter",
+        "0.308",
+        "--api-url",
+        &stand_in.url,
+    ];
+    let online = trajectory_args(&["--max-range", "500", "--online"], &stand_in.url);
+    let compare = trajectory_args(&["--max-range", "500", "--compare"], &stand_in.url);
+    for (args, what) in [
+        (&online, "--online"),
+        (&compare, "--compare"),
+        (&true_velocity, "true-velocity"),
     ] {
-        let home = accepted_home("changed", "the old terms");
-        let output = run(&home, &stand_in.terms_url(), &args);
-        let stderr = stderr(&output);
-        assert_eq!(output.status.code(), Some(1), "{stderr}");
-        assert!(
-            stderr.contains("THE TERMS OF SERVICE HAVE CHANGED: ACCEPTANCE REQUIRED"),
-            "{stderr}"
-        );
-        assert!(stderr.contains("the new terms"), "{stderr}");
-        assert!(stderr.contains("No answer was read"), "{stderr}");
-        let what = if args[0] == "true-velocity" {
-            "true-velocity"
-        } else {
-            "--online"
-        };
-        assert!(
-            stderr.contains(&format!(
-                "Terms of Service not accepted: {what} cannot use the online service."
-            )),
-            "{stderr}"
-        );
-        if what == "true-velocity" {
-            assert!(!stderr.contains("--online"), "{stderr}");
+        for (record, state) in [
+            (
+                Some("the old terms"),
+                "have changed since you accepted them",
+            ),
+            (None, "have not been accepted"),
+        ] {
+            let home = match record {
+                Some(old) => accepted_home("no-terminal", old),
+                None => private_home("no-terminal", None),
+            };
+            let tos = home.join(".ballistics").join("tos.json");
+            let before = std::fs::read(&tos).ok();
+            let output = run(&home, &stand_in.terms_url(), args);
+            let stderr = stderr(&output);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "{what} uses the online service, whose Terms of Service {state}, and they \
+                     can only be accepted at a terminal: run the command once in a terminal to \
+                     read and accept them ({}). Nothing was sent or recorded.",
+                    stand_in.terms_url()
+                )),
+                "{stderr}"
+            );
+            assert!(!stderr.contains("Do you accept"), "{stderr}");
+            if what != "--online" {
+                assert!(!stderr.contains("--online"), "{stderr}");
+            }
+            assert_eq!(
+                std::fs::read(&tos).ok(),
+                before,
+                "{what}: the record changed"
+            );
+            std::fs::remove_dir_all(home).unwrap();
         }
-        let record: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(home.join(".ballistics").join("tos.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(record["accepted"], false);
-        assert_eq!(record["terms_hash"], terms_hash("the new terms"));
-        std::fs::remove_dir_all(home).unwrap();
     }
     assert!(stand_in.api_requests().is_empty());
 }

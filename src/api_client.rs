@@ -81,8 +81,11 @@ pub struct TrajectoryRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sight_height: Option<f64>,
     /// Where the ground is, in meters, measured from the muzzle: the ground under a bore 60 in
-    /// up is `-1.524`. `f64::NEG_INFINITY` ignores ground impact. A value at or above 0 puts
-    /// the ground at the muzzle, where no zero can be found.
+    /// up is `-1.524`. A value at or above 0 puts the ground at the muzzle, where no zero can be
+    /// found. A finite ground the flight strikes short of `target_distance` makes the API
+    /// refuse the request (HTTP 400), so a caller that wants the flight up to the ground sends
+    /// `f64::NEG_INFINITY` (no ground) and ends it itself with
+    /// [`TrajectoryResponse::end_at_ground`], as the CLI does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ground_threshold: Option<f64>,
     /// Enable weather zones (optional)
@@ -128,6 +131,102 @@ pub struct TrajectoryResponse {
     /// Impact energy in Joules
     #[serde(default)]
     pub impact_energy: Option<f64>,
+    /// Range the flight reached, in meters: the response's `results.max_range`, or the ground
+    /// crossing after [`Self::end_at_ground`].
+    #[serde(default)]
+    pub max_range: Option<f64>,
+    /// The state at `max_range`, from the response's `results` (drop, drift, final velocity
+    /// and energy, time of flight). The `trajectory` rows are sampled at the request's
+    /// interval and stop at the last whole step short of the target, so this is the only
+    /// state the response gives at the target itself.
+    #[serde(default)]
+    pub end_point: Option<ApiTrajectoryPoint>,
+}
+
+impl TrajectoryResponse {
+    /// Ends the flight where it reaches the ground, `ground_drop_m` from the line of sight
+    /// (negative: below it; for a rifle the bore height plus the sight height below), as a
+    /// local solve ends it: the crossing is interpolated between the two states that bracket
+    /// it (its range on the parabola through them and a neighbouring row, the rest linearly in
+    /// range), the rows past it are dropped and the crossing becomes the last row, and the time of
+    /// flight, impact velocity and energy, and max range become the crossing's. Returns the
+    /// crossing's range in meters, or `None` (nothing changed) when the flight never reaches
+    /// the ground.
+    pub fn end_at_ground(&mut self, ground_drop_m: f64) -> Option<f64> {
+        if !ground_drop_m.is_finite() {
+            return None;
+        }
+        let mut states: Vec<ApiTrajectoryPoint> = self.trajectory.clone();
+        if let Some(end) = &self.end_point {
+            if states.last().is_none_or(|last| end.range > last.range) {
+                states.push(end.clone());
+            }
+        }
+        let index = (1..states.len())
+            .find(|&i| states[i - 1].drop > ground_drop_m && states[i].drop <= ground_drop_m)?;
+        let (before, after) = (&states[index - 1], &states[index]);
+        // The range where the drop reaches the ground, on the parabola through the bracketing
+        // rows and the one before them (or after, at the start): the rows are as far apart as
+        // the request's sample interval, and over a 100 yd interval a straight line between two
+        // of them puts the crossing a yard or two short. With two rows only, the straight line.
+        let third = if index >= 2 {
+            states.get(index - 2)
+        } else {
+            states.get(index + 1)
+        };
+        let drop_at = |range: f64| match third {
+            Some(third) => {
+                let points = [
+                    (before.range, before.drop),
+                    (after.range, after.drop),
+                    (third.range, third.drop),
+                ];
+                (0..3)
+                    .map(|i| {
+                        let (xi, yi) = points[i];
+                        (0..3).filter(|&j| j != i).fold(yi, |term, j| {
+                            term * (range - points[j].0) / (xi - points[j].0)
+                        })
+                    })
+                    .sum::<f64>()
+            }
+            None => {
+                before.drop
+                    + (after.drop - before.drop) * (range - before.range)
+                        / (after.range - before.range)
+            }
+        };
+        // The bracketing rows straddle the ground, so the crossing is between them: bisect to a
+        // micrometre.
+        let (mut low, mut high) = (before.range, after.range);
+        while high - low > 1e-6 {
+            let middle = 0.5 * (low + high);
+            if drop_at(middle) > ground_drop_m {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        let range = 0.5 * (low + high);
+        let fraction = (range - before.range) / (after.range - before.range);
+        let at = |from: f64, to: f64| from + (to - from) * fraction;
+        let crossing = ApiTrajectoryPoint {
+            range,
+            drop: ground_drop_m,
+            drift: at(before.drift, after.drift),
+            velocity: at(before.velocity, after.velocity),
+            energy: at(before.energy, after.energy),
+            time: at(before.time, after.time),
+        };
+        self.trajectory.retain(|point| point.range < crossing.range);
+        self.trajectory.push(crossing.clone());
+        self.time_of_flight = crossing.time;
+        self.impact_velocity = Some(crossing.velocity);
+        self.impact_energy = Some(crossing.energy);
+        self.max_range = Some(crossing.range);
+        self.end_point = Some(crossing.clone());
+        Some(crossing.range)
+    }
 }
 
 /// A single point in the trajectory from API response
@@ -662,6 +761,30 @@ impl ApiClient {
             .and_then(Self::extract_value)
             .map(|e| e * 1.35582); // ft-lbs to Joules
 
+        let max_range = results
+            .and_then(|r| r.get("max_range"))
+            .and_then(Self::extract_value)
+            .map(|yards| yards * 0.9144);
+
+        // `results.drop` is the drop below the line of sight at the target, positive; the rows'
+        // `drop` is the height relative to it, negative below.
+        let end_point = max_range.and_then(|range| {
+            let results = results?;
+            let drop_inches = results.get("drop").and_then(Self::extract_value)?;
+            Some(ApiTrajectoryPoint {
+                range,
+                drop: -drop_inches * 0.0254,
+                drift: results
+                    .get("wind_drift")
+                    .and_then(Self::extract_value)
+                    .unwrap_or(0.0)
+                    * 0.0254,
+                velocity: impact_velocity?,
+                energy: impact_energy.unwrap_or(0.0),
+                time: time_of_flight,
+            })
+        });
+
         Ok(TrajectoryResponse {
             trajectory,
             zero_angle,
@@ -671,6 +794,8 @@ impl ApiClient {
             max_ordinate,
             impact_velocity,
             impact_energy,
+            max_range,
+            end_point,
         })
     }
 
@@ -1462,6 +1587,100 @@ mod tests {
         );
         assert_eq!(response(serde_json::json!(0.87)), Some(0.87));
         assert_eq!(response(serde_json::json!({"source": "x"})), None);
+    }
+
+    /// A response in the API's imperial form: rows every 100 yd with these drops (inches,
+    /// negative below the line of sight), and `results` at `max_range_yd` with the drop
+    /// there (positive below).
+    #[cfg(feature = "online")]
+    fn flown(row_drops_in: &[f64], max_range_yd: f64, end_drop_in: f64) -> TrajectoryResponse {
+        let rows: Vec<serde_json::Value> = row_drops_in
+            .iter()
+            .enumerate()
+            .map(|(i, drop)| {
+                serde_json::json!({
+                    "distance": {"value": 100.0 * i as f64},
+                    "drop": {"value": drop},
+                    "wind_drift": {"value": 0.5 * i as f64},
+                    "velocity": {"value": 2700.0 - 100.0 * i as f64},
+                    "energy": {"value": 2700.0 - 200.0 * i as f64},
+                    "time": {"value": 0.1 * i as f64},
+                })
+            })
+            .collect();
+        ApiClient::new("http://127.0.0.1:9", 1)
+            .convert_api_response(&serde_json::json!({
+                "trajectory": rows,
+                "results": {
+                    "max_range": max_range_yd,
+                    "drop": {"value": end_drop_in},
+                    "wind_drift": {"value": 9.0},
+                    "time_of_flight": {"value": 0.95},
+                    "final_velocity": {"value": 1800.0},
+                    "final_energy": {"value": 1200.0},
+                },
+            }))
+            .unwrap()
+    }
+
+    /// The flight ends where it reaches the ground, as a local solve ends it: interpolated
+    /// between the rows that bracket it, the rows past it dropped, and the summary the
+    /// crossing's. The ground here is 62 in below the line of sight (a 60 in bore, a 2 in
+    /// sight), between the 300 yd row (-50 in) and the 400 yd row (-98 in). On the parabola
+    /// through them and the 200 yd row (-10 in), -50 - 44x - 4x^2 for x hundred yards past
+    /// 300, it is at x = (sqrt(133) - 11) / 2 = 0.26628 (a straight line between the two rows
+    /// puts it at 0.25).
+    #[cfg(feature = "online")]
+    #[test]
+    fn the_flight_ends_where_it_reaches_the_ground() {
+        let mut response = flown(&[-2.0, 1.0, -10.0, -50.0, -98.0, -160.0], 550.0, 200.0);
+        assert_eq!(response.max_range, Some(550.0 * 0.9144));
+        let ground = -62.0 * 0.0254;
+        let reach = response
+            .end_at_ground(ground)
+            .expect("it reaches the ground");
+        let x = (133.0_f64.sqrt() - 11.0) / 2.0;
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-5;
+        assert!(close(reach, (300.0 + 100.0 * x) * 0.9144), "{reach}");
+        assert_eq!(response.trajectory.len(), 5);
+        let last = response.trajectory.last().unwrap();
+        assert!(close(last.range, reach) && last.drop == ground);
+        assert!(
+            close(last.velocity, (2400.0 - 100.0 * x) * 0.3048),
+            "{}",
+            last.velocity
+        );
+        assert!(
+            close(last.energy, (2100.0 - 200.0 * x) * 1.35582),
+            "{}",
+            last.energy
+        );
+        assert!(close(last.time, 0.3 + 0.1 * x) && close(last.drift, (1.5 + 0.5 * x) * 0.0254));
+        assert!(close(response.time_of_flight, 0.3 + 0.1 * x));
+        assert_eq!(response.impact_velocity, Some(last.velocity));
+        assert_eq!(response.impact_energy, Some(last.energy));
+        assert_eq!(response.max_range, Some(reach));
+    }
+
+    /// The rows stop short of the target, so a crossing after the last row is found against
+    /// the state at the target; a flight that never reaches the ground is left as it came.
+    #[cfg(feature = "online")]
+    #[test]
+    fn a_ground_past_the_last_row_or_never_reached() {
+        let mut late = flown(&[-2.0, 1.0, -10.0, -40.0], 350.0, 70.0);
+        let reach = late
+            .end_at_ground(-62.0 * 0.0254)
+            .expect("past the last row");
+        // Between (300 yd, -40 in) and the target (350 yd, -70 in), on the parabola through
+        // them and (200 yd, -10 in): 338.17169 yd.
+        assert!((reach - 338.1716887208072 * 0.9144).abs() < 1e-5, "{reach}");
+        assert_eq!(late.trajectory.len(), 5);
+
+        let mut level = flown(&[-2.0, 1.0, -10.0, -40.0], 350.0, 55.0);
+        let before = format!("{level:?}");
+        assert_eq!(level.end_at_ground(-62.0 * 0.0254), None);
+        assert_eq!(format!("{level:?}"), before);
+        assert_eq!(level.end_at_ground(f64::NEG_INFINITY), None);
     }
 
     #[test]
