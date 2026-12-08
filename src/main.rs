@@ -1556,6 +1556,11 @@ enum Commands {
         #[arg(short = 'b', long, value_parser = f64_range(0.001, 2.0))]
         bc: f64,
 
+        /// Drag model --bc is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4). Every
+        /// simulated shot and the --wez sweep fly it; ignored for drag when --drag-table is set
+        #[arg(long, default_value = "g1")]
+        drag_model: DragModel,
+
         /// Which standard atmosphere --bc is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
@@ -10579,6 +10584,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             velocity,
             angle,
             bc,
+            drag_model,
             bc_reference,
             mass,
             diameter,
@@ -10725,6 +10731,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     velocity_metric,
                     angle,
                     bc_wez,
+                    drag_model,
                     mass_metric,
                     diameter_metric,
                     num_sims,
@@ -10758,6 +10765,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     velocity_metric,
                     angle,
                     bc,
+                    drag_model,
                     bc_reference,
                     mass_metric,
                     diameter_metric,
@@ -10791,6 +10799,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     velocity_metric,
                     angle,
                     bc,
+                    drag_model,
                     bc_reference,
                     mass_metric,
                     diameter_metric,
@@ -16576,6 +16585,8 @@ fn run_monte_carlo_wez(
     velocity: f64,
     angle: f64,
     bc: f64,
+    // The G-model `bc` is referenced to (--drag-model, default G1).
+    drag_model: DragModel,
     mass: f64,
     diameter: f64,
     num_sims: usize,
@@ -16624,10 +16635,8 @@ fn run_monte_carlo_wez(
         wez_start,
         wez_end,
         wez_step,
-        // The native `monte-carlo` subcommand has no --drag-model flag, so the sweep
-        // always runs the G1 default `BallisticInputs` has always used (the WASM
-        // terminal's monte-carlo, which does expose --drag-model, passes it through).
-        DragModel::G1,
+        // --drag-model (default G1, the model every sweep flew before the flag existed).
+        drag_model,
         custom_drag_table,
         cd_scale,
         cant,
@@ -16667,6 +16676,7 @@ mod wez_tests {
             /* velocity */ 0.0,
             /* angle */ 0.0,
             /* bc */ 0.475,
+            /* drag_model */ DragModel::G1,
             /* mass */ 0.010_886,
             /* diameter */ 0.007_82,
             /* num_sims */ 10,
@@ -16711,6 +16721,8 @@ fn run_monte_carlo(
     velocity: f64,
     angle: f64,
     bc: f64,
+    // The G-model `bc` is referenced to (--drag-model, default G1).
+    drag_model: DragModel,
     bc_reference_standard: BcReferenceStandard,
     mass: f64,
     diameter: f64,
@@ -16758,6 +16770,7 @@ fn run_monte_carlo(
         muzzle_velocity: velocity,
         muzzle_angle: angle.to_radians(),
         bc_value: bc,
+        bc_type: drag_model,
         bc_reference_standard,
         bullet_mass: mass,
         bullet_diameter: diameter,
@@ -16982,6 +16995,8 @@ fn run_monte_carlo_adaptive(
     velocity: f64,
     angle: f64,
     bc: f64,
+    // The G-model `bc` is referenced to (--drag-model, default G1).
+    drag_model: DragModel,
     bc_reference_standard: BcReferenceStandard,
     mass: f64,
     diameter: f64,
@@ -17013,6 +17028,7 @@ fn run_monte_carlo_adaptive(
         muzzle_velocity: velocity,
         muzzle_angle: angle.to_radians(),
         bc_value: bc,
+        bc_type: drag_model,
         bc_reference_standard,
         bullet_mass: mass,
         bullet_diameter: diameter,

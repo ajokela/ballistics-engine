@@ -47,9 +47,9 @@ the refusal's first line; the CLI follows it with a usage hint. Where the two st
 
 - A few options are the browser's own, for what it does differently: `trajectory --dsf-point`
   (in place of a saved profile's DSF table), `trajectory --csv-summary` (the CLI's summary CSV,
-  since the browser's plain `-o csv` is the point table), `trajectory --target-height`,
-  `monte-carlo --drag-model`, and `lead --range` and `--cd-scale` (the browser's `lead` solves
-  one range, where the CLI's prints a table).
+  since the browser's plain `-o csv` is the point table), `trajectory --target-height`, and
+  `lead --range` and `--cd-scale` (the browser's `lead` solves one range, where the CLI's prints
+  a table).
 - A flag given twice is refused by the CLI (`the argument '--bc <BC>' cannot be used multiple
   times`) but, except on `bc-convert`, taken at its last value by the browser.
 - The browser reads most option values in any case (`--drag-model G7`, `--adjustment-unit MIL`,
@@ -2645,6 +2645,14 @@ run, `--adaptive` and `--wez` alike; the rest of the air is the 15 °C / 1013.25
 standard. Before 0.50.0 `monte-carlo` had no `--humidity` and always flew 50 %. As on every
 command, a sensor reading up to 5 points outside 0 to 100 (101.7 in fog, -2 in very dry air) is
 read as 100 or 0 and flies exactly as that end; a value farther out is refused, never clamped.
+
+`--drag-model` (0.52.0) is the G-model `--bc` is referenced to (`g1`, `g2`, `g5`, `g6`, `g7`,
+`g8`, `gi`, `gs`, `ra4`; default `g1`). Every simulated shot flies it, on the fixed-count run,
+`--adaptive` and `--wez`; a `--drag-table` replaces it for drag. Before 0.52.0 the CLI's
+`monte-carlo` had no such flag and flew every BC as G1, so a G7 BC flew as a much draggier G1
+bullet: with `-v 2700 -b 0.243 -m 168 -d 0.308 -n 300 --seed 7 --target-distance 500` the mean
+range is 363.96 m as G1 and 408.61 m with `--drag-model g7`, and the hit probability 0.3 and
+6.3 %. An omitted model prints the bytes it printed before.
 
 `--sight-height` (0.52.0) is the sight's height above the bore, in inches (imperial) or mm
 (metric), default 2 in / 50 mm as on every other command. Up to 0.51.0 `monte-carlo` had no

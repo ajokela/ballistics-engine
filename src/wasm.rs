@@ -5446,8 +5446,8 @@ impl WasmBallistics {
         // native --drag-table on `monte-carlo` (see handle_monte_carlo_command).
         let custom_drag_table = self.drag_table.borrow().as_ref().cloned();
 
-        // --drag-model (a WASM-surface extension; the native `monte-carlo` has no such
-        // flag and always sweeps G1). Same validation/message as the base path below.
+        // --drag-model, as native `monte-carlo --drag-model` (default G1). Same
+        // validation/message as the base path below.
         let drag_model = DragModel::from_str(drag_model)
             .ok_or_else(|| JsValue::from_str("Invalid drag model"))?;
 

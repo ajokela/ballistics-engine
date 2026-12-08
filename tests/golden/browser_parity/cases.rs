@@ -45,6 +45,13 @@ pub struct RefusalCase {
 /// Every command line both surfaces print.
 pub const PARITY_CASES: &[ParityCase] = &[
     ParityCase {
+        name: "monte_carlo_wez_g7_table",
+        command: "monte-carlo -v 2700 -b 0.243 -m 168 -d 0.308 --drag-model g7 -n 40 -a 0.1 --wez --target-size 18x30 --wez-start 200 --wez-end 400 --wez-step 100",
+        stdout: include_str!("monte_carlo_wez_g7_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
         name: "monte_carlo_wez_sight_height_table",
         command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 40 -a 0.1 --wez --target-size 18x30 --wez-start 200 --wez-end 400 --wez-step 100 --sight-height 6",
         stdout: include_str!("monte_carlo_wez_sight_height_table.txt"),
@@ -718,7 +725,7 @@ pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "monte-carlo",
-        "--angle --angle-std --bc --bc-reference --bc-std --cd-scale --diameter --humidity --mass --num-sims --output --sight-height --target-size --velocity --velocity-std --wez-end --wez-start --wez-step --wind-call-error --wind-dir-std --wind-direction-std --wind-std -a -b -d -m -n -o -v",
+        "--angle --angle-std --bc --bc-reference --bc-std --cd-scale --diameter --drag-model --humidity --mass --num-sims --output --sight-height --target-size --velocity --velocity-std --wez-end --wez-start --wez-step --wind-call-error --wind-dir-std --wind-direction-std --wind-std -a -b -d -m -n -o -v",
     ),
     (
         "true-velocity",

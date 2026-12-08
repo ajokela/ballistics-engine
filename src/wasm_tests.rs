@@ -5237,12 +5237,12 @@ Impact Velocity: 2510 fps\n";
         counts
     }
 
-    /// `monte-carlo --wez --sight-height`: the native bytes, imperial table and metric full, at
-    /// sight heights that move the sweep from the 2 in / 50 mm default.
+    /// `monte-carlo --wez`: the native bytes at a typed sight height (imperial table, metric
+    /// full) and a typed `--drag-model g7`, each moving the sweep from its default.
     #[wasm_bindgen_test]
     fn monte_carlo_wez_prints_the_native_bytes() {
         let (table, _, _) = check_parity_cases("monte-carlo");
-        assert!(table >= 2, "{table}");
+        assert!(table >= 3, "{table}");
     }
 
     /// This terminal has no `--cant`, so outside `--wez` a typed sight height cannot move the

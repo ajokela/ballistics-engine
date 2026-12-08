@@ -334,6 +334,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `--wind-ref` frame as the shooter-relative degrees the solvers take, with the refusals of
   a clock position and of a missing `--shot-direction` in compass mode. The CLI and the browser
   terminal both call it.
+- **`monte-carlo --drag-model`** on the CLI (default `g1`), as the browser terminal's
+  `monte-carlo` already had. The CLI flew every BC as G1 with no way to say otherwise, so a G7 BC
+  flew as a G1 bullet: `monte-carlo -v 2700 -b 0.243 -m 168 -d 0.308 -n 300 --seed 7
+  --target-distance 500` gives a mean range of 363.96 m and a hit probability of 0.3 %, and
+  6.3 % over 408.61 m with `--drag-model g7`. It reaches the fixed-count run, `--adaptive` and
+  `--wez`; an omitted model prints the bytes it did before. A shared parity case holds the
+  browser's `--wez --drag-model g7` output to the CLI's bytes.
 - **`monte-carlo --sight-height`** (inches imperial, mm metric), on the CLI and in the browser
   terminal. It defaults to 2 in / 50 mm, as on every other command; `monte-carlo` had no such
   flag and always flew 0.05 m, so a metric run is byte-identical and an imperial one flies
