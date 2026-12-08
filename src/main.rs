@@ -932,7 +932,8 @@ enum Commands {
         #[arg(short = 'a', long, default_value = "0.0")]
         angle: f64,
 
-        /// Ballistic coefficient
+        /// Ballistic coefficient, referenced to --drag-model. Omitted: the CSV profile's or
+        /// saved profile's, else 0.5
         #[arg(short = 'b', long, value_parser = f64_range(0.001, 2.0))]
         bc: Option<f64>,
 

@@ -5096,9 +5096,9 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 
 | Parameter | Description | Default | Imperial | Metric |
 |-----------|-------------|---------|----------|--------|
-| -v, --velocity | Muzzle velocity | Required | fps | m/s |
+| -v, --velocity | Muzzle velocity | the CSV or saved profile's, else 2800 fps (853.44 m/s) | fps | m/s |
 | -a, --angle | Launch angle | 0.0° | degrees | degrees |
-| -b, --bc | Ballistic coefficient | Required | - | - |
+| -b, --bc | Ballistic coefficient, referenced to --drag-model | the CSV or saved profile's, else 0.5 | - | - |
 | --bc-reference | BC reference standard (icao/army-standard-metro); see [BC Reference Standard](#bc-reference-standard---bc-reference). Also on `zero`, `monte-carlo`, `profile save` | icao | - | - |
 | -m, --mass | Projectile mass | Required | grains | grams |
 | -d, --diameter | Projectile diameter | Required | inches | mm |
