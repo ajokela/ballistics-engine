@@ -17,9 +17,12 @@ mod mcp_command;
 mod solve_json_command;
 // MBA-1355: parse_click_value/clicks_for/ClickValue power the CLI's click-graduation
 // flags (--elevation-click-value/--windage-click-value) and profile fields.
+// The PDF dope card alone (and its tests) formats a dial value with `adjustment_display`.
+#[cfg(any(feature = "pdf", test))]
+use ballistics_engine::adjustment::adjustment_display;
 use ballistics_engine::adjustment::{
-    adjustment_display, adjustment_factor, adjustment_unit_label, click_size_mil, clicks_for,
-    parse_click_value, windage_adjustment_display, AdjustmentUnit, ClickBase, ClickValue,
+    adjustment_factor, adjustment_unit_label, click_size_mil, clicks_for, parse_click_value,
+    windage_adjustment_display, AdjustmentUnit, ClickBase, ClickValue,
 };
 // Task 6 (truing JSON bridge): drop_to_adjustment's non-test caller (the tall-target arm)
 // moved into truing_service; the unit tests below still exercise it directly.
@@ -150,9 +153,10 @@ use ballistics_engine::terminal_commands::{
     MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE, TRAJECTORY_DEFAULT_BC,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
-use ballistics_engine::terminal_commands::boxes::{
-    column_width, grid_row, grid_rule, pad_right, SummaryBox,
-};
+use ballistics_engine::terminal_commands::boxes::{column_width, grid_row, grid_rule, SummaryBox};
+// Only the online comparison box pads its lines by hand.
+#[cfg(feature = "online")]
+use ballistics_engine::terminal_commands::boxes::pad_right;
 use ballistics_engine::terminal_commands::range_table_unit_line;
 // MBA-1349: robust hold corridors over named segmented-wind scenarios.
 use ballistics_engine::wind_scenarios::{
@@ -180,6 +184,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+// The online terms prompt reads stdin and flushes stderr.
+#[cfg(feature = "online")]
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use strsim::levenshtein;
@@ -8550,6 +8556,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             elevation_cf,
             windage_cf,
         } => {
+            // `--longitude` rides only the online request, `--font-preset` only the PDF card.
+            #[cfg(not(feature = "online"))]
+            let _ = longitude;
+            #[cfg(not(feature = "pdf"))]
+            let _ = &font_preset;
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =
                 if let (Some(path), Some(row)) = (&profile, &profile_row) {
@@ -11609,8 +11620,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // Use local if: --offline flag, OR no online feature, OR (no online flag and has bc_table_dir)
             #[cfg(feature = "online")]
             let use_local = offline;
+            // Always local when the online feature is not built, so --offline changes nothing.
             #[cfg(not(feature = "online"))]
-            let use_local = true; // Always use local when online feature not available
+            let use_local = {
+                let _ = offline;
+                true
+            };
 
             let uncertainty_requested = observation_sigma.is_some()
                 || mv_prior.is_some()
@@ -14753,8 +14768,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// PDF-specific metadata for dope card generation
+/// PDF-specific metadata for dope card generation. Every run builds it; only the PDF card,
+/// built with the `pdf` feature, reads most of it.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 struct PdfMetadata {
     rifle_name: String,
     location_name: String,
@@ -15147,6 +15164,15 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         ref dsf_table,
         solved_zero_angle_deg,
     } = *config;
+    // The dial corrections and the click graduation are the PDF card's alone.
+    #[cfg(not(feature = "pdf"))]
+    let _ = (
+        elevation_cf,
+        zero_set_elevation_bias_mil,
+        zero_set_windage_bias_mil,
+        windage_click,
+        pdf_metadata,
+    );
 
     // Mover ring (MBA-1325): a per-point Ring column/field, additive across table/JSON/CSV,
     // enabled only when --target-speed > 0 (same units convention as `lead --target-speed`:
