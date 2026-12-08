@@ -3283,21 +3283,29 @@ The command outputs:
 - **Effective Velocity**: The calculated muzzle velocity that produces the measured drop
 - **Velocity Adjustment**: Difference from chrono velocity (if provided)
 - **Adjustment Percent**: Percentage adjustment from chrono
-- **Confidence**: High/Medium/Low based on convergence quality
-- **Iterations**: Number of iterations to converge
-- **Final Error**: Remaining error in MILs
+- **Confidence**: how well the effective velocity reproduces the measured drop. The local
+  calculation (`--offline`) reads the drop exactly at `--range` and searches until it reproduces
+  the measurement: `high` below 0.005 MIL of remaining error, `medium` below 0.01 MIL, and `low`
+  only when no velocity from 1500 to 4500 fps reproduces it (the velocity is then the nearest
+  bound). The online service labels its own answers.
+- **Iterations**: Number of trajectory solves the search ran
+- **Final Error**: Remaining error in MILs, at the velocity reported
 
-Example output:
+Example output (the chronograph comparison above, `--chrono-velocity 2822 --offline`):
 ```
-True Velocity Results
-═════════════════════
-Effective Velocity:    2740 fps
-Chrono Velocity:       2822 fps
-Velocity Adjustment:   -82 fps (-2.91%)
-Confidence:            high
-Iterations:            12
-Final Error:           0.001 MIL
-Calculated Drop:       5.10 MIL
+╔════════════════════════════════════════════════════════════╗
+║           VELOCITY TRUING RESULTS                          ║
+╠════════════════════════════════════════════════════════════╣
+║  Effective Muzzle Velocity:   2469.4  fps                  ║
+║  Adjustment from Chrono:      -352.6  fps                  ║
+║  Adjustment Percentage:       -12.50%                      ║
+╠════════════════════════════════════════════════════════════╣
+║  Confidence:                    high                       ║
+║  Iterations:                      13                       ║
+║  Final Error:                 0.0000 MIL                   ║
+║  Calculated Drop:               5.10 MIL                   ║
+║  Measured Drop:                 5.10 MIL                   ║
+╚════════════════════════════════════════════════════════════╝
 ```
 
 ### Wind-Call Truing (`true-wind`) — MBA-1392
