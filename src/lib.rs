@@ -277,7 +277,7 @@ pub mod card;
 #[cfg(feature = "pdf")]
 pub mod pdf_dope_card;
 
-// Online mode: HTTP client for Flask API (feature-gated)
+// Online mode: HTTP client for online API (feature-gated)
 #[cfg(feature = "online")]
 pub mod api_client;
 

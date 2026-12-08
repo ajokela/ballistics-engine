@@ -1,7 +1,7 @@
-//! HTTP client for Flask API communication
+//! HTTP client for online API communication
 //!
 //! This module provides an HTTP client for routing trajectory calculations
-//! through the Flask API instead of local computation, giving CLI users
+//! through the online API instead of local computation, giving CLI users
 //! access to ML-enhanced predictions.
 
 #[cfg(feature = "online")]
@@ -9,7 +9,7 @@ use crate::constants::GRAMS_PER_GRAIN;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Request structure for trajectory calculation via Flask API
+/// Request structure for trajectory calculation via online API
 #[derive(Debug, Clone, Serialize)]
 pub struct TrajectoryRequest {
     /// Ballistic coefficient value
@@ -103,7 +103,7 @@ pub struct TrajectoryRequest {
     pub sample_interval: Option<f64>,
 }
 
-/// Response structure from Flask API trajectory calculation
+/// Response structure from online API trajectory calculation
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrajectoryResponse {
     /// Array of trajectory points
@@ -203,7 +203,7 @@ fn sendable_humidity(
     }
 }
 
-/// Request structure for velocity truing via Flask API
+/// Request structure for velocity truing via online API
 #[derive(Debug, Clone, Serialize)]
 pub struct TrueVelocityRequest {
     /// Measured drop in MILs at the target range
@@ -253,7 +253,7 @@ pub struct TrueVelocityRequest {
     pub use_bc_enhancement: Option<bool>,
 }
 
-/// Response structure from Flask API velocity truing
+/// Response structure from online API velocity truing
 #[derive(Debug, Clone, Deserialize)]
 pub struct TrueVelocityResponse {
     /// Effective muzzle velocity in fps
@@ -348,7 +348,7 @@ impl ApiError {
 
 impl std::error::Error for ApiError {}
 
-/// HTTP client for Flask API communication
+/// HTTP client for online API communication
 pub struct ApiClient {
     base_url: String,
     timeout: Duration,
@@ -360,7 +360,7 @@ impl ApiClient {
     /// Create a new API client
     ///
     /// # Arguments
-    /// * `base_url` - Base URL of the Flask API (e.g., <https://api.ballistics.7.62x51mm.sh>)
+    /// * `base_url` - Base URL of the online API (e.g., <https://api.ballistics.7.62x51mm.sh>)
     /// * `timeout_secs` - Request timeout in seconds
     pub fn new(base_url: &str, timeout_secs: u64) -> Self {
         // Normalize URL by removing trailing slash
@@ -387,7 +387,7 @@ impl ApiClient {
             .map(|t| ("Authorization", format!("Bearer {}", t)))
     }
 
-    /// Calculate trajectory via Flask API
+    /// Calculate trajectory via online API
     ///
     /// # Arguments
     /// * `request` - Trajectory calculation request parameters
@@ -409,7 +409,7 @@ impl ApiClient {
             ["humidity", "temperature", "pressure", "altitude"],
             crate::atmosphere::AirUnits::METRIC,
         )?;
-        // Flask API uses GET /v1/calculate with query parameters (imperial units)
+        // The online API uses GET /v1/calculate with query parameters (imperial units)
         let url = format!("{}/v1/calculate", self.base_url);
         crate::harness_guard::check_url(&url).map_err(ApiError::RequestError)?;
 
@@ -532,7 +532,7 @@ impl ApiClient {
             req = req.query("weather_zone_interpolation", method);
         }
         if let Some(sample_interval) = request.sample_interval {
-            // Convert from meters to yards for the Flask API (trajectory_step is in yards)
+            // Convert from meters to yards for the online API (trajectory_step is in yards)
             let step_yards = sample_interval / 0.9144;
             req = req.query("trajectory_step", format!("{:.4}", step_yards));
         }
@@ -552,11 +552,11 @@ impl ApiClient {
             .read_to_string()
             .map_err(|e| ApiError::InvalidResponse(e.to_string()))?;
 
-        // Parse the Flask API response and convert to our format
+        // Parse the online API response and convert to our format
         let api_response: serde_json::Value = serde_json::from_str(&body)
             .map_err(|e| ApiError::InvalidResponse(format!("JSON parse error: {}", e)))?;
 
-        // Convert Flask API response to our TrajectoryResponse format
+        // Convert online API response to our TrajectoryResponse format
         self.convert_api_response(&api_response)
     }
 
@@ -577,8 +577,8 @@ impl ApiClient {
         // Get results object
         let results = api_response.get("results");
 
-        // Extract trajectory points from Flask API response
-        // The Flask API returns trajectory in "trajectory" array with nested value objects
+        // Extract trajectory points from online API response
+        // The online API returns trajectory in "trajectory" array with nested value objects
         let trajectory_array = api_response
             .get("trajectory")
             .and_then(|t| t.as_array())
@@ -587,7 +587,7 @@ impl ApiClient {
         let trajectory: Vec<ApiTrajectoryPoint> = trajectory_array
             .iter()
             .filter_map(|point| {
-                // Flask API returns nested {value: x, unit: y} objects in imperial units
+                // The online API returns nested {value: x, unit: y} objects in imperial units
                 let range_yards = point.get("distance").and_then(Self::extract_value)?;
                 let drop_inches = point
                     .get("drop")
@@ -691,7 +691,7 @@ impl ApiClient {
         Ok(response.status().as_u16() == 200)
     }
 
-    /// Calculate true/effective muzzle velocity via Flask API
+    /// Calculate true/effective muzzle velocity via online API
     ///
     /// # Arguments
     /// * `request` - Velocity truing request parameters

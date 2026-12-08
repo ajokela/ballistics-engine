@@ -5216,11 +5216,11 @@ ballistics trajectory -v 2600 -b 0.243 -m 175 -d 0.308 --max-range 1000 \
 
 ### Online Mode Parameters (--online)
 
-When using `--online`, calculations are routed through the Flask API for ML-enhanced predictions:
+When using `--online`, calculations are routed through the online API for ML-enhanced predictions:
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| --online | Route through Flask API | false |
+| --online | Route through online API | false |
 | --api-url | API endpoint URL | https://api.ballistics.7.62x51mm.sh |
 | --api-timeout | Request timeout (seconds) | 10 |
 | --offline-fallback | Fall back to local if API fails | false |
@@ -5233,7 +5233,7 @@ When using `--online`, calculations are routed through the Flask API for ML-enha
 **Note:** Weather features require `--latitude`, `--longitude`, and `--shot-direction`. A negative value works either way, `--longitude -115.2` or `--longitude=-115.2`.
 
 `--online` (and `--compare`, which builds the same remote request) routes through the
-Flask API, a separate HTTP service that is **G1/G7 only** — a wider drag model warns and
+online API, a separate HTTP service that is **G1/G7 only** — a wider drag model warns and
 is treated as G1 for that remote request, same as `true-velocity`/`plan-truing`.
 
 The request describes the rifle the local solve flies: its `--sight-height` (omitted from the

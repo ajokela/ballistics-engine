@@ -1532,11 +1532,11 @@ enum Commands {
         zero_powder_temp: Option<f64>,
 
         // Online Mode Parameters (feature-gated)
-        /// Use Flask API for ML-enhanced trajectory calculation
+        /// Use the online API for ML-enhanced trajectory calculation
         #[cfg(feature = "online")]
         #[arg(
             long,
-            help = "Route calculations through Flask API for ML enhancements"
+            help = "Route calculations through the online API for ML enhancements"
         )]
         online: bool,
 
@@ -7597,7 +7597,7 @@ fn aux_g1_coercion_warning(feature: &str, model: DragModel) -> Option<String> {
 /// sites that were exhaustive 2-arm `G7 | _` matches before MBA-1386 widened `DragModel` to
 /// the full G1/G2/G5/G6/G7/G8/GI/GS/RA4 family: the BC-segment estimator
 /// (`resolve_velocity_bc_segments`), the `--bc-table` and BC5D correction-table lookups,
-/// and the `--online` Flask-bridge request. Each of those still only understands the
+/// and the `--online` online-API request. Each of those still only understands the
 /// scalar G1/G7 family and silently coerced anything else to G1 with no warning — unlike
 /// truing, which already had one. Called once per site per run (outside any per-row loop).
 fn warn_aux_g1_coercion(feature: &str, model: DragModel) -> &'static str {
@@ -10460,7 +10460,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
                     let api_request = TrajectoryRequestBuilder::new()
                         .bc_value(trued_bc)
-                        // The online Flask bridge is a separate HTTP service that only
+                        // The online API is a separate HTTP service that only
                         // understands G1/G7; MBA-1386 widens the native/local family only,
                         // so any other model still degrades to G1 for this remote request.
                         .bc_type(warn_aux_g1_coercion(&online_use.what, drag_model))
