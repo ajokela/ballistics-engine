@@ -29,7 +29,10 @@ pub enum TargetShape {
 pub const TARGET_SHAPE_GRAMMAR: &str = "WIDTHxHEIGHT, rect:WIDTHxHEIGHT or circle:DIAMETER";
 
 /// Parse a target size: `WIDTHxHEIGHT`, `rect:WIDTHxHEIGHT` or `circle:DIAMETER`. See the
-/// module docs; a bare number is refused with the conversion from its pre-0.52.0 meaning.
+/// module docs; a bare number is refused as ambiguous. `monte-carlo --target-size`, where a bare
+/// number had a meaning before 0.52.0, adds the conversion from it
+/// ([`crate::wez::parse_target_size`]); `--target` refused a bare number outright from 0.51.0,
+/// so its refusal names no history (0.53.0: up to 0.52.0 it cited `--target-size`'s).
 ///
 /// # Errors
 ///
@@ -78,9 +81,7 @@ pub fn parse_target_shape(spec: &str) -> Result<TargetShape, String> {
     match trimmed.parse::<f64>() {
         Ok(value) if value.is_finite() && value > 0.0 => Err(format!(
             "'{trimmed}' is a single number, which is ambiguous: give circle:DIAMETER or \
-             WIDTHxHEIGHT (before 0.52.0, --target-size {trimmed} meant a circle of radius \
-             {trimmed}, which is circle:{})",
-            value * 2.0
+             WIDTHxHEIGHT"
         )),
         Ok(_) => Err(format!(
             "'{trimmed}' is a single number, which is ambiguous, and not a size greater than \
@@ -123,16 +124,18 @@ mod tests {
         }
     }
 
+    /// The shared parser names no history: `--target` never took a bare number, so its refusal
+    /// must not cite `--target-size`'s (0.52.0 did). `--target-size` adds its own conversion
+    /// (`crate::wez::parse_target_size`).
     #[test]
-    fn a_bare_number_is_refused_with_its_old_meaning_converted() {
+    fn a_bare_number_is_refused_as_ambiguous() {
         assert_eq!(
             parse_target_shape("12").unwrap_err(),
-            "'12' is a single number, which is ambiguous: give circle:DIAMETER or WIDTHxHEIGHT \
-             (before 0.52.0, --target-size 12 meant a circle of radius 12, which is circle:24)"
+            "'12' is a single number, which is ambiguous: give circle:DIAMETER or WIDTHxHEIGHT"
         );
-        assert!(parse_target_shape(" 6.15 ")
+        assert!(!parse_target_shape(" 6.15 ")
             .unwrap_err()
-            .ends_with("meant a circle of radius 6.15, which is circle:12.3)"));
+            .contains("--target-size"));
         for spec in ["0", "-3"] {
             let message = parse_target_shape(spec).unwrap_err();
             assert!(

@@ -45,7 +45,19 @@ pub enum TargetSize {
 /// mean a RADIUS here while every other target input reads a circle by its diameter, and the
 /// refusal names the conversion (`12` was `circle:24`).
 pub fn parse_target_size(spec: &str) -> Result<TargetSize, String> {
-    Ok(match crate::target_shape::parse_target_shape(spec)? {
+    let shape = crate::target_shape::parse_target_shape(spec).map_err(|refusal| {
+        // A bare positive number had a meaning here before 0.52.0: name its conversion.
+        let trimmed = spec.trim();
+        match trimmed.parse::<f64>() {
+            Ok(radius) if radius.is_finite() && radius > 0.0 => format!(
+                "{refusal} (before 0.52.0, --target-size {trimmed} meant a circle of radius \
+                 {trimmed}, which is circle:{})",
+                radius * 2.0
+            ),
+            _ => refusal,
+        }
+    })?;
+    Ok(match shape {
         crate::target_shape::TargetShape::Rect { width, height } => {
             TargetSize::Rect { width, height }
         }
