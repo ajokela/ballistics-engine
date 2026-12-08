@@ -646,7 +646,8 @@ pub fn solve_robust_hold(
 }
 
 /// [`solve_robust_hold`], flying `drag` (a saved profile's BC schedule, drag curve and BC
-/// reference) in the zero and in every scenario's flight (0.53.0).
+/// reference) in the zero and in every scenario's flight, and scaling each flight's drop by
+/// its DSF table (0.53.0).
 pub fn solve_robust_hold_with_drag(
     request: &RobustHoldRequest,
     drag: &crate::hold_curve::LoadDrag,
@@ -720,13 +721,14 @@ pub fn solve_robust_hold_with_drag(
         solver.set_max_range(max_range_m);
         solver.set_time_step(0.001);
         solver.set_wind_segments(scenario.segments.clone());
-        let result = solver.solve().map_err(|e| match e.atmosphere_error() {
+        let mut result = solver.solve().map_err(|e| match e.atmosphere_error() {
             Some(air) => WindScenarioError::Atmosphere(air.clone()),
             None => WindScenarioError::SolveFailed {
                 scenario: scenario.name.clone(),
                 message: e.to_string(),
             },
         })?;
+        drag.apply_dsf(&mut result);
         let samples = result.sampled_points.unwrap_or_default();
         if samples.len() < 2 {
             return Err(WindScenarioError::SolveFailed {

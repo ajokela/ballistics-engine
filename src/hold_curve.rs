@@ -272,9 +272,7 @@ pub fn run_sampled_flight_with_station_presence(
     // MBA-1323 Phase 2: see build_trajectory_components's doc comment on these two.
     bc_segments_data: Option<Vec<BCSegmentData>>,
     custom_drag_table: Option<crate::drag::DragTable>,
-    // MBA-1357: saved profile's DSF table, already validated by the caller. `None` for
-    // every call site except come-ups (the only sampled-trajectory command with a DSF
-    // auto-apply story so far).
+    // MBA-1357: a DSF table, already validated by the caller (see `LoadDrag::dsf`).
     dsf_table: Option<&DsfTable>,
     // MBA-1359: deliberate POI offset at the zero range (meters) plus the distance the
     // caller's zero solve used (Some iff a zero was solved). The vertical offset already
@@ -309,9 +307,9 @@ pub fn run_sampled_flight_with_station_presence(
         &LoadDrag {
             bc_segments: bc_segments_data,
             drag_table: custom_drag_table,
-            bc_reference_standard: BcReferenceStandard::Icao,
+            dsf: dsf_table.cloned(),
+            ..LoadDrag::default()
         },
-        dsf_table,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -321,7 +319,7 @@ pub fn run_sampled_flight_with_station_presence(
 }
 
 /// [`run_sampled_flight_with_station_presence`], flying `drag` (0.53.0): its BC schedule, its
-/// drag table and the atmosphere its BC is referenced to.
+/// drag table, the atmosphere its BC is referenced to and its DSF table.
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror run_sampled_flight_with_station_presence"
@@ -343,7 +341,6 @@ pub fn run_sampled_flight_with_drag(
     sample_interval: f64,
     zero_angle_rad: f64,
     drag: &LoadDrag,
-    dsf_table: Option<&DsfTable>,
     zero_poi_vertical_m: f64,
     zero_poi_horizontal_m: f64,
     sight_offset_lateral_m: f64,
@@ -371,6 +368,7 @@ pub fn run_sampled_flight_with_drag(
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
     );
+    inputs.use_bc_segments |= drag.use_bc_segments;
     inputs.bc_reference_standard = drag.bc_reference_standard;
     inputs.muzzle_angle = zero_angle_rad;
     if let Some(zero_distance_m) = zero_solve_distance_m {
@@ -381,29 +379,14 @@ pub fn run_sampled_flight_with_drag(
         TrajectorySolver::new_with_station_presence(inputs, wind, atmosphere, station_presence);
     solver.set_max_range(max_range);
     solver.set_time_step(0.001);
-    let result = solver.solve()?;
-
-    let mut samples = result.sampled_points.unwrap_or_default();
-    // MBA-1357: drop-only correction, same convention as apply_dsf — TrajectorySample's
-    // `drop_m` uses the identical `LOS - actual` sign (see sample_trajectory's own doc
-    // comment in trajectory_sampling.rs), so scaling it directly by the DSF factor is
-    // the exact per-point transform apply_dsf performs on a full TrajectoryResult.
-    // Per-point Mach uses the SAME frozen station speed of sound divisor apply_dsf uses
-    // (velocity_mps / station_speed_of_sound_mps), not a per-altitude recompute.
-    if let Some(table) = dsf_table {
-        let station_sos = result.station_speed_of_sound_mps;
-        for s in samples.iter_mut() {
-            let mach = if station_sos > 0.0 {
-                s.velocity_mps / station_sos
-            } else {
-                0.0
-            };
-            s.drop_m *= table.factor_at(mach);
-        }
-    }
+    let mut result = solver.solve()?;
+    // MBA-1357: the drop-only correction, scaling each sample's `drop_m` (`LOS - actual`, see
+    // sample_trajectory's doc comment) by the factor at its Mach over the frozen station
+    // speed of sound.
+    drag.apply_dsf(&mut result);
 
     Ok(SampledFlight {
-        samples,
+        samples: result.sampled_points.unwrap_or_default(),
         // `TrajectoryResult::max_range` is the terminal point's downrange distance, not the
         // ceiling that was requested — the flight's own reach.
         reach_m: result.max_range,
@@ -557,30 +540,46 @@ impl CardTruncation {
 }
 
 /// What a load flies beyond its scalar BC and drag model (0.53.0): a velocity-BC schedule, a
-/// Mach-Cd drag table, and the atmosphere its BC is referenced to.
-/// [`LoadDrag::default`] is the scalar ICAO-referenced BC on its model's curve.
+/// Mach-Cd drag table, the atmosphere its BC is referenced to, and the DSF table that scales
+/// its drop. [`LoadDrag::default`] is the scalar ICAO-referenced BC on its model's curve.
 ///
-/// A saved profile's `bc_segments`, `drag_curve` and `bc_reference` reach every command that
-/// reads one through it, so every command flies a profile as `trajectory` does. A drag table
-/// replaces BC-based drag, so a schedule beside one does not fly.
+/// A saved profile's `bc_segments`, `use_bc_segments`, `drag_curve`, `bc_reference` and
+/// `dsf_points` reach every command that reads one through it, so every command flies a
+/// profile as `trajectory` does. A drag table replaces BC-based drag, so a schedule beside one
+/// does not fly.
 #[derive(Debug, Clone, Default)]
 pub struct LoadDrag {
     /// Velocity-banded BC breakpoints in engine shape.
     pub bc_segments: Option<Vec<BCSegmentData>>,
+    /// Fly a velocity-BC schedule even with no `bc_segments`: the one the solver estimates
+    /// from the bullet ([`BallisticInputs::velocity_bc_schedule`]).
+    pub use_bc_segments: bool,
     /// A Mach-Cd drag table flown in place of the reference curve.
     pub drag_table: Option<crate::drag::DragTable>,
     /// The atmosphere the BC is referenced to.
     pub bc_reference_standard: BcReferenceStandard,
+    /// A drop-scale-factor table (MBA-1357): each flight's drop scaled by the factor at its
+    /// Mach ([`crate::truing_dsf::apply_dsf`]). Drop only: time of flight, velocity and drift
+    /// do not move.
+    pub dsf: Option<DsfTable>,
 }
 
 impl LoadDrag {
     /// Sets `inputs` to fly this drag: its schedule (and `use_bc_segments`), its table and
     /// its BC reference.
     pub fn apply_to(&self, inputs: &mut BallisticInputs) {
-        inputs.use_bc_segments = self.bc_segments.is_some();
+        inputs.use_bc_segments = self.use_bc_segments || self.bc_segments.is_some();
         inputs.bc_segments_data = self.bc_segments.clone();
         inputs.custom_drag_table = self.drag_table.clone();
         inputs.bc_reference_standard = self.bc_reference_standard;
+    }
+
+    /// Scales `result`'s drop by the DSF table, if there is one
+    /// ([`crate::truing_dsf::apply_dsf`]); without one, leaves it as flown.
+    pub fn apply_dsf(&self, result: &mut crate::cli_api::TrajectoryResult) {
+        if let Some(table) = &self.dsf {
+            crate::truing_dsf::apply_dsf(result, table);
+        }
     }
 }
 
@@ -737,7 +736,6 @@ impl HoldCurve {
             Self::SAMPLE_INTERVAL_M,
             zero_angle,
             drag,
-            None,
             0.0,
             0.0,
             0.0,

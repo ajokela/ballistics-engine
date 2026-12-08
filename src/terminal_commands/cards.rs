@@ -20,7 +20,6 @@ use crate::hold_curve::{
 };
 use crate::trajectory_sampling::TrajectorySample;
 use crate::truing::fallback_bullet_length_m;
-use crate::truing_dsf::DsfTable;
 use crate::{BallisticInputs, DragModel, WindConditions};
 use std::error::Error;
 use std::fmt::Write as _;
@@ -205,10 +204,8 @@ pub struct ComeUpsRequest {
     /// Wind direction, degrees (wind-FROM: 0 = headwind, 90 = from the right).
     pub wind_direction: f64,
     /// What the load flies beyond its scalar BC: a saved profile's velocity-BC segments
-    /// (MBA-1323 Phase 2), drag curve and BC reference (0.53.0).
+    /// (MBA-1323 Phase 2), drag curve, BC reference (0.53.0) and DSF table (MBA-1357).
     pub drag: LoadDrag,
-    /// A saved profile's DSF table (MBA-1357), already validated.
-    pub dsf_table: Option<DsfTable>,
 }
 
 /// `come-ups`: solve the zero and the flight on `station`'s air, and print the come-up table
@@ -250,7 +247,6 @@ pub fn come_ups(
         wind_speed,
         wind_direction,
         drag,
-        dsf_table,
     } = request;
     let wind_column = come_ups_wind_column(
         wind_speed,
@@ -336,7 +332,6 @@ pub fn come_ups(
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
         &drag,
-        dsf_table.as_ref(),
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -575,7 +570,7 @@ pub fn come_ups(
             // applied — the Drop/Come-Up columns above already reflect it (scaled inside
             // run_sampled_trajectory, for every output format). JSON/CSV get no
             // equivalent text or top-level field (purity rule).
-            if let Some(table) = dsf_table.as_ref() {
+            if let Some(table) = drag.dsf.as_ref() {
                 writeln!(
                     out,
                     "DSF table active ({})",
@@ -821,7 +816,6 @@ pub fn range_table(
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
         &drag,
-        None,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -851,7 +845,6 @@ pub fn range_table(
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
         &drag,
-        None,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -1421,7 +1414,6 @@ pub fn compare(
             CARD_SAMPLE_INTERVAL_M,
             zero_angle,
             &load.drag,
-            None,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
@@ -1450,7 +1442,6 @@ pub fn compare(
             CARD_SAMPLE_INTERVAL_M,
             zero_angle,
             &load.drag,
-            None,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
@@ -1577,7 +1568,7 @@ pub fn compare(
                             "velocity": l.velocity,
                             "diameter": l.diameter,
                             "zero_angle_deg": zero_angle_deg,
-                            "bc_segments": l.drag.bc_segments.is_some(),
+                            "bc_segments": l.drag.bc_segments.is_some() || l.drag.use_bc_segments,
                             "custom_drag_curve": l.drag.drag_table.is_some(),
                         });
                         // Only a load that flies other air than `conditions` (the first
@@ -1712,11 +1703,15 @@ pub fn compare(
             )?;
             writeln!(out)?;
             for (i, l) in loads.iter().enumerate() {
-                let physics_tag = match (&l.drag.bc_segments, &l.drag.drag_table) {
-                    (_, Some(_)) => " [custom drag curve]",
-                    (Some(_), None) => " [BC segments]",
-                    (None, None) => "",
+                let drag_tag = if l.drag.drag_table.is_some() {
+                    " [custom drag curve]"
+                } else if l.drag.bc_segments.is_some() || l.drag.use_bc_segments {
+                    " [BC segments]"
+                } else {
+                    ""
                 };
+                let dsf_tag = if l.drag.dsf.is_some() { " [DSF]" } else { "" };
+                let physics_tag = format!("{drag_tag}{dsf_tag}");
                 writeln!(
                     out,
                     "  #{num} {name}: {dm} BC {bc}, {mass} @ {vel} {vel_unit} (dia {dia}){physics_tag}",

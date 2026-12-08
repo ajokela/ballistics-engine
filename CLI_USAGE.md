@@ -1155,9 +1155,9 @@ DSF table (2 points, Mach 0.65-0.95):
 `profile save NAME ... --clear-dsf` removes an existing table; without `--clear-dsf`,
 re-saving a profile (e.g. to tweak an unrelated field) carries its DSF table forward
 unchanged — `profile save` has no flags of its own to express DSF points, so silently
-dropping them on every unrelated edit would be hostile. `trajectory --saved-profile` and
-`come-ups --profile` automatically apply a profile's DSF table to the solved drop and
-print a table-output-only note; see [DSF Truing](#dsf-drop-scale-factor-truing).
+dropping them on every unrelated edit would be hostile. Every command that flies a saved
+profile applies its DSF table to the solved drop; see
+[DSF Truing](#dsf-drop-scale-factor-truing).
 
 **A re-save never silently loses stored data (0.50.0).** The carry-forward reads the stored
 file even when a load would refuse one of its values. For example, a stored humidity beyond
@@ -2008,7 +2008,11 @@ Besides the usual load/atmosphere arguments shared with `trajectory` (`-v -b -m 
 --drag-model --sight-height --temperature --pressure --humidity --altitude`, plus
 `--profile`), `wind-card` adds:
 
-- **`--zero-distance <DIST>`** (required) — zero distance, yards imperial / meters metric.
+- **`--zero-distance <DIST>`** — zero distance, yards imperial / meters metric. Required
+  without `--profile`; untyped beside one, it is the `--zero-set`'s, else the profile's stored
+  zero (`auto_zero`, then `zero_distance`), and a profile that stores none is an error (0.53.0;
+  through 0.52.0 it was required with a profile too). `range-table` and `come-ups` take it the
+  same way, and `compare` takes the stored zero of its `--profile` loads, which must agree.
 - **`--wind-speeds <CSV>`** — comma-separated wind speeds, one column per value (default
   `5,10,15,20`, mph imperial / m/s metric).
 - **`--wind-angle <DEG>`** — a single wind angle in degrees, wind-FROM convention (same as
@@ -2487,7 +2491,9 @@ for a high-BC load) at the loose end of that range.
 ### Load Comparison (`compare`)
 
 Run several loads side by side. Each load is zeroed independently at the shared
-`--zero-distance`, then solved twice (a no-wind pass for pure drop, a wind pass for drift),
+`--zero-distance` (required without `--profile`; untyped beside one, the stored zero of the
+`--profile` loads, `auto_zero` then `zero_distance`, which must agree; 0.53.0, through 0.52.0
+the flag was required with profiles too), then solved twice (a no-wind pass for pure drop, a wind pass for drift),
 exactly like `range-table`. A `--load` spec flies the typed `--temperature`, `--pressure`,
 `--humidity` and `--altitude`, or their defaults; a `--profile` load flies the profile's stored
 weather for each one not typed (0.50.0; see
@@ -3938,15 +3944,28 @@ as typed (see [Typed and omitted atmosphere](#typed-and-omitted-atmosphere)).
 
 #### Auto-apply
 
-`trajectory --saved-profile NAME` and `come-ups --profile NAME` automatically apply a
-profile's DSF table to every solved point's drop (byte-identical velocity/energy/time of
-flight/windage — this is a **drop-only** correction) and, for **table output only**,
-print:
+Every command that flies a saved profile (`trajectory --saved-profile NAME`, and `come-ups`,
+`range-table`, `compare`, `mpbr`, `hold-corridor`, `reticle hold`, `mark-to-range`,
+`bdc-match`, `optimal-zero` and `adaptive-card` with `--profile NAME`) automatically applies
+the profile's DSF table to every solved point's drop (byte-identical velocity/energy/time of
+flight/windage — this is a **drop-only** correction). Through 0.52.0 only `trajectory` and
+`come-ups` did. `trajectory` and `come-ups` print, for **table output only**:
 ```
 DSF table active (2 points, Mach 0.65-0.95)
 ```
-JSON and CSV output carry the corrected drop numbers too, but get no equivalent text or
-extra top-level field — the note above is purely a human-facing display detail.
+`compare` tags the load `[DSF]`, and every other command says so on stderr
+(`note: saved profile 'NAME' DSF table (2 points, Mach 0.65-0.95) scales the drop`). JSON and
+CSV output carry the corrected drop numbers too, but get no equivalent text or extra
+top-level field.
+
+`wind-card` and `lead` print no drop, so the table changes nothing there, and `plan-truing`
+plans the observations an MV/BC truing reduces against the unscaled flight, so it flies
+without the table.
+
+The table travels with the profile's BC (0.53.0): it is the ratio of the observed drop to the
+drop the profile's own BC predicted, so a typed `--bc` that replaces the profile's flies
+without it, on every command (`trajectory` and `come-ups` included, which applied it under a
+typed `--bc` through 0.52.0), and a note on stderr says so.
 
 > The WASM terminal (ballistics.sh) supports DSF truing on `trajectory` too, but has no
 > saved-profile storage to carry a table between calls — pass it per call instead with
@@ -5134,7 +5153,12 @@ Generate a printable dope card with two-column layout, color-coded values, and a
   and density altitude are the station air the rows were solved in: ICAO air at `--altitude`
   for an omitted pressure or temperature, a typed one as typed, and the station pressure for
   `--pressure-type qnh` (MBA-1593)
-- Footer with timestamp, load data, BC, and velocity
+- Footer with timestamp, load data, BC, and velocity. The BC is what the rows flew (0.53.0,
+  as `adaptive-card`'s footer): under a ladder (`--bc-segment`, `--bc-table-dir`,
+  `--use-bc-segments`, a saved profile's segments) the range of its band BCs, for example
+  `BC:0.450-0.470 (g1 ladder)`, widened to the scalar and marked `ladder+gap` when a speed
+  between its bands is uncovered and the scalar flies there; `BC:drag curve` under
+  `--drag-table`. Through 0.52.0 it printed the scalar BC whatever flew
 - A card that ends short of `--max-range` says where and why in a red footer line, for
   example `TRUNCATED at 514 yd: 1000 yd requested, the bullet strikes the ground at 515 yd
   from a 60 in bore (--bore-height, --ignore-ground-impact)`; the rows are the ones the flight

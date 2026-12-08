@@ -3053,6 +3053,16 @@ impl WasmBallistics {
                     inputs.bc_segments_data = Some(schedule.segments);
                     inputs.bc_value = schedule.fallback_bc;
                 }
+            } else if !drag_model.eq_ignore_ascii_case("g1")
+                && !drag_model.eq_ignore_ascii_case("g7")
+            {
+                // No table: the solver flies the ladder it estimates from the bullet (0.53.0),
+                // which types anything non-G7 as G1, as the CLI's `--use-bc-segments` says.
+                bc5d_coercion_warning = Some(format!(
+                    "warning: --use-bc-segments' estimator supports G1/G7 only; treating drag \
+                     model '{}' as G1\n\n",
+                    drag_model.to_uppercase()
+                ));
             }
         }
 
@@ -3942,14 +3952,16 @@ impl WasmBallistics {
         inputs: &InternalBallisticInputs,
         units: UnitSystem,
     ) -> String {
-        match inputs.bc_segments_data.as_ref().filter(|s| !s.is_empty()) {
+        // The schedule the solver flies: the typed or BC5D one, else under --use-bc-segments the
+        // one it estimates from the bullet (0.53.0).
+        match inputs.velocity_bc_schedule() {
             Some(segments) => {
                 let (fps_to_display, unit_label) = match units {
                     UnitSystem::Imperial => (1.0, "fps"),
                     UnitSystem::Metric => (0.3048, "m/s"),
                 };
                 let mut block = String::from("\nBC Segments (active)\n=====================\n");
-                for seg in segments {
+                for seg in &segments {
                     let mach_min = seg.velocity_min * 0.3048 / crate::constants::SPEED_OF_SOUND_MPS;
                     let mach_max = seg.velocity_max * 0.3048 / crate::constants::SPEED_OF_SOUND_MPS;
                     block.push_str(&format!(
@@ -9536,7 +9548,6 @@ impl WasmBallistics {
                 wind_speed,
                 wind_direction,
                 drag: crate::hold_curve::LoadDrag::default(),
-                dsf_table: None,
             },
             &station,
             engine_units,
@@ -10380,7 +10391,8 @@ Trajectory Command:
     --time-step <SECONDS>        Integration time step (seconds) [default: 0.001]
     --sample-trajectory          Enable trajectory sampling
     --sample-interval <DIST>     Trajectory sampling interval (yards/meters) [default: 10]
-    --use-bc-segments            Use velocity-based BC (from a loaded BC5D table)
+    --use-bc-segments            Use velocity-based BC: from a loaded BC5D table, else
+                                 estimated from the bullet
     --bc-segment <VMIN:VMAX:BC>  Manual velocity-keyed BC segment (repeatable; fps/m/s per --units)
     --print-bc-segments          Print the active BC segment ladder (velocity/Mach span + BC)
                                  applied to this run, or a note when none are active

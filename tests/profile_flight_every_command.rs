@@ -1,14 +1,15 @@
 //! Every subcommand that reads a saved profile (`--profile` / `--saved-profile`) flies the
 //! profile's drag description as `trajectory` does: its drag model, its BC segments (stored, or
-//! estimated from its BC under `use_bc_segments`), its drag curve and its BC reference. They
-//! travel with the profile's BC, so a typed `--bc` flies alone, on the typed `--drag-model` or
-//! G1.
+//! estimated from its BC under `use_bc_segments`), its drag curve, its BC reference and its DSF
+//! table. They travel with the profile's BC, so a typed `--bc` flies alone, on the typed
+//! `--drag-model` or G1.
 //!
 //! Through 0.52.0 range-table, mpbr, wind-card, hold-corridor, `reticle hold` and the four
 //! inverse solvers flew a profile's scalar BC alone (and the last six flew it on G1 whatever
 //! the profile's model); come-ups, lead and compare ignored the BC reference and
-//! `use_bc_segments`; and `trajectory`, come-ups and lead flew a profile's segments or curve
-//! under a typed `--bc`.
+//! `use_bc_segments`; `trajectory`, come-ups and lead flew a profile's segments or curve
+//! under a typed `--bc`; and only `trajectory` and come-ups scaled the drop by a profile's DSF
+//! table (under a typed `--bc` too).
 //!
 //! Hermetic: every run gets a private `HOME` holding the profiles.
 
@@ -21,10 +22,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_ballistics");
 
-/// The scalar load every profile shares: 140 gr .264 at 2710 fps, G7 0.326.
-const BASE: &str = r#""velocity": 2710.0, "bc": 0.326, "mass": 140.0, "diameter": 0.264,
+/// The scalar load every profile shares but its velocity: 140 gr .264, G7 0.326.
+const BASE: &str = r#""bc": 0.326, "mass": 140.0, "diameter": 0.264,
     "sight_height": 1.5, "zero_distance": 100.0, "units": "imperial", "temperature": 59.0,
     "pressure": 29.92, "humidity": 50.0, "altitude": 0.0, "elevation_click": "0.1mil""#;
+
+/// The walk's muzzle velocity, fps.
+const FAST: f64 = 2710.0;
 
 /// Each profile: the shared load on G7, plus one piece of drag description.
 const PROFILES: &[(&str, &str)] = &[
@@ -54,6 +58,24 @@ const PROFILES: &[(&str, &str)] = &[
 /// The profiles whose drag description differs from `pg7`'s scalar G7 BC.
 const DESCRIBED: &[&str] = &["pseg", "pcurve", "pasm", "puse"];
 
+/// A DSF table scales the drop below Mach 1.2 only, which the walk's load does not reach by
+/// 600 yd, so the DSF pair flies at 1250 fps: below Mach 1.2 from the muzzle. `pdsf` is
+/// `pslow` with a table.
+const SLOW: f64 = 1250.0;
+const DSF_PROFILES: &[(&str, &str)] = &[
+    ("pslow", r#""drag_model": "G7""#),
+    (
+        "pdsf",
+        r#""drag_model": "G7", "dsf_points": [{"mach": 0.85, "dsf": 1.08},
+            {"mach": 1.0, "dsf": 1.05}]"#,
+    ),
+];
+
+/// Flying subcommands a DSF table leaves alone. It scales the drop and nothing else: wind-card
+/// and lead print no drop (drift, and lead from the time of flight). plan-truing plans the
+/// observations an MV/BC truing reduces against the unscaled flight.
+const DSF_INERT: &[&str] = &["wind-card", "lead", "plan-truing"];
+
 fn scratch() -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -68,10 +90,14 @@ fn scratch() -> PathBuf {
 
 /// (Re)writes every profile: `dsf` saves the point it adds into the profile it reads.
 fn write_profiles(home: &Path) {
-    for (name, extra) in PROFILES {
+    let fast = PROFILES.iter().map(|(name, extra)| (name, extra, FAST));
+    let slow = DSF_PROFILES.iter().map(|(name, extra)| (name, extra, SLOW));
+    for (name, extra, velocity) in fast.chain(slow) {
         std::fs::write(
             home.join(format!(".ballistics/profiles/{name}.json")),
-            format!(r#"{{"name": "{name}", {BASE}, {extra}, "created": "0"}}"#),
+            format!(
+                r#"{{"name": "{name}", "velocity": {velocity:.1}, {BASE}, {extra}, "created": "0"}}"#
+            ),
         )
         .expect("write profile");
     }
@@ -130,7 +156,7 @@ const WALK: &[Walk] = &[
     Walk {
         command: &["trajectory"],
         profile_flag: "--saved-profile",
-        rest: &["--auto-zero", "100", "--max-range", "500", "-o", "json"],
+        rest: &["--auto-zero", "100", "--max-range", "500", "--full"],
         flies: true,
         typed_bc: true,
     },
@@ -455,6 +481,123 @@ fn every_subcommand_flies_a_profiles_drag_description_with_its_bc() {
             }
         }
     }
+}
+
+/// A profile's DSF table scales the drop on every subcommand that flies the profile and prints
+/// one (through 0.52.0 only `trajectory` and come-ups did), and travels with its BC.
+#[test]
+fn every_subcommand_that_prints_a_drop_scales_it_by_a_profiles_dsf_table() {
+    let home = home();
+    // dsf builds the table, fitting each point against the unscaled flight.
+    for walk in WALK.iter().filter(|walk| walk.name() != "dsf") {
+        let name = walk.name();
+        let out = |profile: &str, extra: &[&str]| {
+            walk.out(&home, profile, extra)
+                .unwrap_or_else(|e| panic!("{name} --profile {profile} {extra:?} failed: {e}"))
+        };
+        let plain = out("pslow", &[]);
+        if walk.flies && !DSF_INERT.contains(&name.as_str()) {
+            assert_ne!(
+                out("pdsf", &[]),
+                plain,
+                "{name}: the profile's DSF table did not fly"
+            );
+        } else {
+            assert_eq!(
+                out("pdsf", &[]),
+                plain,
+                "{name}: a DSF table moved what it cannot"
+            );
+        }
+        // It travels with the profile's BC.
+        if walk.typed_bc {
+            let typed = ["--bc", "0.326", "--drag-model", "g7"];
+            assert_eq!(
+                out("pdsf", &typed),
+                out("pslow", &typed),
+                "{name}: the profile's DSF table flew under a typed --bc"
+            );
+        }
+    }
+}
+
+/// stdout of a run that must succeed.
+fn stdout(home: &Path, args: &[&str]) -> String {
+    let output = run(home, args);
+    assert!(
+        output.status.success(),
+        "{args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// range-table, come-ups, wind-card and compare zero at the profile's stored zero when
+/// `--zero-distance` is untyped (through 0.52.0 each demanded the flag); a typed one wins.
+#[test]
+fn card_commands_zero_at_the_profiles_stored_zero() {
+    let home = home();
+    let stored_300 = BASE.replace(r#""zero_distance": 100.0"#, r#""zero_distance": 300.0"#);
+    assert_ne!(stored_300, BASE);
+    std::fs::write(
+        home.join(".ballistics/profiles/pz300.json"),
+        format!(
+            r#"{{"name": "pz300", "velocity": {FAST:.1}, {stored_300}, "drag_model": "G7", "created": "0"}}"#
+        ),
+    )
+    .expect("write profile");
+    let rows = [
+        "--start", "500", "--end", "600", "--step", "100", "-o", "json",
+    ];
+    for command in [
+        &["range-table", "--profile", "pz300"][..],
+        &["come-ups", "--profile", "pz300"],
+        &["wind-card", "--profile", "pz300"],
+        &["compare", "--profile", "pz300", "--profile", "pz300"],
+    ] {
+        let with = |zero: &[&str]| {
+            let args: Vec<&str> = [command, &rows[..], zero].concat();
+            stdout(&home, &args)
+        };
+        let untyped = with(&[]);
+        assert_eq!(
+            untyped,
+            with(&["--zero-distance", "300"]),
+            "{command:?}: the untyped zero is not the profile's 300 yd"
+        );
+        assert_ne!(
+            untyped,
+            with(&["--zero-distance", "100"]),
+            "{command:?}: a typed --zero-distance lost to the profile's"
+        );
+    }
+
+    // compare zeroes every load at one distance: profiles that store different zeros need it
+    // typed.
+    let refused = run(
+        &home,
+        &[
+            "compare",
+            "--profile",
+            "pz300",
+            "--profile",
+            "pg7",
+            "--start",
+            "500",
+            "--end",
+            "600",
+            "--step",
+            "100",
+        ],
+    );
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("--zero-distance is required")
+            && stderr.contains("'pz300' 300 yd")
+            && stderr.contains("'pg7' 100 yd"),
+        "{stderr}"
+    );
 }
 
 fn json(home: &Path, args: &[&str]) -> serde_json::Value {

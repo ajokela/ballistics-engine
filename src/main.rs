@@ -2753,15 +2753,17 @@ enum Commands {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric)
-        #[arg(long)]
-        zero_distance: f64,
+        /// Zero distance (yards for imperial, meters for metric); required without --profile.
+        /// Untyped, it is the --zero-set's, else the --profile's stored zero (auto_zero, then
+        /// zero_distance)
+        #[arg(long, required_unless_present = "profile")]
+        zero_distance: Option<f64>,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
         /// Its poi_up_mil is added to the come-up dial values as a constant angular
-        /// correction, and its poi_right_mil joins the Wind column; --zero-distance
-        /// (required here) always wins over the set's own zero_distance. Unknown names are a
-        /// hard error listing the available sets.
+        /// correction, and its poi_right_mil joins the Wind column; a typed --zero-distance
+        /// wins over the set's own zero_distance. Unknown names are a hard error listing the
+        /// available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -3233,15 +3235,17 @@ enum Commands {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric)
-        #[arg(long)]
-        zero_distance: f64,
+        /// Zero distance (yards for imperial, meters for metric); required without --profile.
+        /// Untyped, it is the --zero-set's, else the --profile's stored zero (auto_zero, then
+        /// zero_distance)
+        #[arg(long, required_unless_present = "profile")]
+        zero_distance: Option<f64>,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
         /// Its poi_right_mil (positive = dial RIGHT more) moves the drift values, which are
         /// positive for a bullet going right, by minus that much as a constant angular
-        /// correction; --zero-distance (required here) always wins over the set's own
-        /// zero_distance. Unknown names are a hard error listing the available sets.
+        /// correction; a typed --zero-distance wins over the set's own zero_distance.
+        /// Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -3446,16 +3450,17 @@ enum Commands {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric)
-        #[arg(long)]
-        zero_distance: f64,
+        /// Zero distance (yards for imperial, meters for metric); required without --profile.
+        /// Untyped, it is the --zero-set's, else the --profile's stored zero (auto_zero, then
+        /// zero_distance)
+        #[arg(long, required_unless_present = "profile")]
+        zero_distance: Option<f64>,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
         /// Its poi_up_mil/poi_right_mil (positive = dial UP/RIGHT more) are applied to the
         /// Drop/Wind dial columns (a Wind value is positive for a bullet going right) as a
-        /// constant angular correction; --zero-distance (required here) always wins over
-        /// the set's own zero_distance. Unknown names are a hard error listing the
-        /// available sets.
+        /// constant angular correction; a typed --zero-distance wins over the set's own
+        /// zero_distance. Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -3599,9 +3604,11 @@ enum Commands {
         profiles: Vec<String>,
 
         /// Shared zero distance (yards for imperial, meters for metric); every
-        /// load is zeroed independently at this distance
-        #[arg(long)]
-        zero_distance: f64,
+        /// load is zeroed independently at this distance. Required without --profile;
+        /// untyped, it is the stored zero (auto_zero, then zero_distance) of the --profile
+        /// loads, which must agree
+        #[arg(long, required_unless_present = "profiles")]
+        zero_distance: Option<f64>,
 
         /// Start range (yards or meters)
         #[arg(long, default_value = "100.0")]
@@ -4680,9 +4687,6 @@ impl InverseSolverLoadArgs {
             self.drag_model_typed.then_some(self.drag_model),
             self.bc.is_some(),
             profile.as_ref(),
-            bc,
-            UnitConverter::diameter_to_metric(diameter, units),
-            UnitConverter::mass_to_metric(mass, units),
         )?;
 
         let load = HoldCurveLoad {
@@ -7287,6 +7291,64 @@ struct ZeroSelection {
     windage_bias_mil: f64,
 }
 
+/// A saved profile's stored zero, `trajectory`'s chain: `auto_zero`, then `zero_distance`.
+fn profile_stored_zero(profile: &ProfileData) -> Option<f64> {
+    profile.auto_zero.or(profile.zero_distance)
+}
+
+/// compare's shared zero when `--zero-distance` is untyped (0.53.0; through 0.52.0 it was
+/// required): the stored zero ([`profile_stored_zero`]) of its `--profile` loads, which must
+/// agree, as `(name, zero)` pairs of the loads that store one. A `--load` spec stores none.
+fn compare_stored_zero(stored: &[(String, f64)], units: UnitSystem) -> Result<f64, String> {
+    let Some((_, first)) = stored.first() else {
+        return Err(
+            "--zero-distance is required: no --profile load stores a zero distance".to_string(),
+        );
+    };
+    if stored.iter().all(|(_, zero)| (zero - first).abs() < 1e-6) {
+        return Ok(*first);
+    }
+    let unit = match units {
+        UnitSystem::Imperial => "yd",
+        UnitSystem::Metric => "m",
+    };
+    let listed: Vec<String> = stored
+        .iter()
+        .map(|(name, zero)| format!("'{name}' {zero:.0} {unit}"))
+        .collect();
+    Err(format!(
+        "--zero-distance is required: the --profile loads store different zeros ({}), and \
+         compare zeroes every load at one",
+        listed.join(", ")
+    ))
+}
+
+/// The zero range-table, come-ups and wind-card fly (0.53.0; through 0.52.0 each demanded
+/// `--zero-distance`): a typed `--zero-distance`, else the selected zero set's, else the
+/// profile's stored zero ([`profile_stored_zero`]), through [`resolve_zero_selection`]. With
+/// none of them, an error naming the flag.
+fn card_zero_selection(
+    zero_set_name: Option<&str>,
+    profile: Option<&ProfileData>,
+    typed_zero: Option<f64>,
+) -> Result<(f64, ZeroSelection), String> {
+    let selection = resolve_zero_selection(
+        zero_set_name,
+        profile,
+        None,
+        typed_zero,
+        profile.and_then(profile_stored_zero),
+    )?;
+    let zero_distance = selection.zero_distance.ok_or_else(|| match profile {
+        Some(profile) => format!(
+            "--zero-distance is required: saved profile '{}' stores no zero distance",
+            profile.name
+        ),
+        None => "--zero-distance is required (or a --profile that stores one)".to_string(),
+    })?;
+    Ok((zero_distance, selection))
+}
+
 /// The ONE zero-selection resolution shared by every profile-consuming solve path
 /// (MBA-1360, design R9) — trajectory's `final_auto_zero`, the `dsf` verb's profile
 /// solve, and `plan-truing`'s zero all flow through here, as does any dial-bias-only
@@ -7655,8 +7717,9 @@ fn aux_g1_coercion_warning(feature: &str, model: DragModel) -> Option<String> {
 /// printing `aux_g1_coercion_warning`'s text (stderr) when the coercion actually changes
 /// anything. Mirrors `parse_drag_model_arg_for_truing`, but for the four auxiliary call
 /// sites that were exhaustive 2-arm `G7 | _` matches before MBA-1386 widened `DragModel` to
-/// the full G1/G2/G5/G6/G7/G8/GI/GS/RA4 family: the BC-segment estimator
-/// (`resolve_velocity_bc_segments`), the `--bc-table` and BC5D correction-table lookups,
+/// the full G1/G2/G5/G6/G7/G8/GI/GS/RA4 family: the BC-segment estimator (the solver's,
+/// which `--use-bc-segments` with no schedule flies), the `--bc-table` and BC5D
+/// correction-table lookups,
 /// and the `--online` Flask-bridge request. Each of those still only understands the
 /// scalar G1/G7 family and silently coerced anything else to G1 with no warning — unlike
 /// truing, which already had one. Called once per site per run (outside any per-row loop).
@@ -8167,69 +8230,73 @@ fn bc_segments_from_profile(rows: &[ProfileBcSegment]) -> Vec<BCSegmentData> {
         .collect()
 }
 
-/// Resolve the velocity-keyed BC schedule once so auto-zero, native flight, and compare flight
-/// cannot synthesize different drag inputs. Explicit manual/table segments take precedence over
-/// the characteristic-based estimator.
-fn resolve_velocity_bc_segments(
-    provided: Option<&[BCSegmentData]>,
-    use_estimator: bool,
-    bc: f64,
-    diameter_m: f64,
-    mass_kg: f64,
-    drag_model: DragModel,
-) -> Option<Vec<BCSegmentData>> {
-    if let Some(segments) = provided {
-        return Some(segments.to_vec());
-    }
-    if !use_estimator {
-        return None;
-    }
-
-    Some(
-        ballistics_engine::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
-            bc,
-            diameter_m / 0.0254,
-            mass_kg / GRAINS_TO_KG,
-            "",
-            warn_aux_g1_coercion("--use-bc-segments' estimator", drag_model),
-        ),
+/// The note for a BC that replaces a saved profile's when the profile stores a DSF table:
+/// the table travels with the profile's BC, so it does not fly.
+fn typed_bc_drops_dsf_note(profile: &ProfileData) -> String {
+    format!(
+        "note: saved profile '{}' DSF table does not scale the drop: it was trued against the \
+         profile's own BC, which the typed BC replaces",
+        profile.name
     )
+}
+
+/// A saved profile's DSF table (MBA-1357), validated; `None` when it stores no points.
+fn profile_dsf_table(profile: &ProfileData) -> Result<Option<DsfTable>, String> {
+    let Some(points) = profile.dsf_points.clone().filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    DsfTable::from_points(points).map(Some).map_err(|e| {
+        format!(
+            "saved profile '{}': DSF table is invalid: {e}",
+            profile.name
+        )
+    })
+}
+
+/// Says on stderr that `drag`'s DSF table, read from `profile`, scales this run's drop.
+fn note_profile_dsf(profile: &ProfileData, drag: &LoadDrag) {
+    if let Some(table) = &drag.dsf {
+        eprintln!(
+            "note: saved profile '{}' DSF table ({}) scales the drop",
+            profile.name,
+            dsf_table_summary(table.points())
+        );
+    }
 }
 
 /// A saved profile's drag description as every command that reads `--profile` /
 /// `--saved-profile` flies it, `trajectory`'s rule (0.53.0; through 0.52.0 range-table,
 /// mpbr, wind-card, hold-corridor, reticle hold and the inverse solvers flew a profile's
-/// scalar BC alone): its BC segments (or, with `use_bc_segments`, the schedule estimated from
-/// its BC), its drag curve and its BC reference.
+/// scalar BC alone): its BC segments (or, with `use_bc_segments`, the schedule the solver
+/// estimates from its BC), its drag curve, its BC reference and its DSF table (through 0.52.0
+/// only `trajectory` and `come-ups` scaled the drop by it).
 ///
 /// They qualify the profile's BC and travel with it: when a typed `--bc` flies instead
 /// (`profile_bc_flies` false) the load is that scalar BC alone, on the model
-/// [`load_drag_model`] gives it. `bc`, `diameter_m` and `mass_kg` are the values flown (the
-/// schedule estimator reads them).
+/// [`load_drag_model`] gives it. The DSF table goes with them: it is the ratio of observed
+/// drop to the drop this profile's own BC predicted, so it corrects no other BC.
 fn profile_load_drag(
     profile: Option<&ProfileData>,
     profile_bc_flies: bool,
-    bc: f64,
-    diameter_m: f64,
-    mass_kg: f64,
     drag_model: DragModel,
 ) -> Result<LoadDrag, String> {
     let Some(profile) = profile.filter(|_| profile_bc_flies) else {
+        if let Some(profile) =
+            profile.filter(|p| p.dsf_points.as_ref().is_some_and(|d| !d.is_empty()))
+        {
+            eprintln!("{}", typed_bc_drops_dsf_note(profile));
+        }
         return Ok(LoadDrag::default());
     };
-    let stored = profile
+    let bc_segments = profile
         .bc_segments
         .as_deref()
         .filter(|rows| !rows.is_empty())
         .map(bc_segments_from_profile);
-    let bc_segments = resolve_velocity_bc_segments(
-        stored.as_deref(),
-        profile.use_bc_segments.unwrap_or(false),
-        bc,
-        diameter_m,
-        mass_kg,
-        drag_model,
-    );
+    let use_bc_segments = profile.use_bc_segments.unwrap_or(false);
+    if use_bc_segments && bc_segments.is_none() {
+        warn_aux_g1_coercion("--use-bc-segments' estimator", drag_model);
+    }
     let drag_table = profile
         .drag_curve
         .as_deref()
@@ -8242,7 +8309,7 @@ fn profile_load_drag(
                 profile.name
             )
         })?;
-    if drag_table.is_some() && bc_segments.is_some() {
+    if drag_table.is_some() && (bc_segments.is_some() || use_bc_segments) {
         eprintln!(
             "Warning: saved profile '{}' has both a drag curve and BC segments; the drag curve \
              flies and the BC segments are ignored.",
@@ -8251,10 +8318,13 @@ fn profile_load_drag(
     }
     let bc_reference_standard = parse_bc_reference_profile_field(profile.bc_reference.as_deref())
         .map_err(|e| format!("saved profile '{}': {e}", profile.name))?;
+    let dsf = profile_dsf_table(profile)?;
     Ok(LoadDrag {
         bc_segments,
+        use_bc_segments,
         drag_table,
         bc_reference_standard,
+        dsf,
     })
 }
 
@@ -8265,16 +8335,16 @@ fn resolve_profile_flight_drag(
     typed_model: Option<DragModel>,
     bc_typed: bool,
     profile: Option<&ProfileData>,
-    bc: f64,
-    diameter_m: f64,
-    mass_kg: f64,
 ) -> Result<(DragModel, LoadDrag), String> {
     let profile_model = profile.map(|p| parse_drag_model_arg(&p.drag_model));
     if let Some(note) = typed_bc_drag_model_note(bc_typed, typed_model.is_some(), profile_model) {
         eprintln!("{note}");
     }
     let drag_model = load_drag_model(typed_model, profile_model.filter(|_| !bc_typed));
-    let drag = profile_load_drag(profile, !bc_typed, bc, diameter_m, mass_kg, drag_model)?;
+    let drag = profile_load_drag(profile, !bc_typed, drag_model)?;
+    if let Some(profile) = profile {
+        note_profile_dsf(profile, &drag);
+    }
     Ok((drag_model, drag))
 }
 
@@ -8477,21 +8547,15 @@ fn solve_profile_for_dsf(
     let shooting_angle_rad = profile.shooting_angle.map(|a| a.to_radians());
 
     // The profile's drag description as every command flies it (`profile_load_drag`): with
-    // `use_bc_segments` and no stored segments, the schedule estimated from its BC, which the
-    // solver this runs on does not estimate by itself (through 0.52.0 dsf flew such a profile
-    // on its scalar BC while trajectory flew the estimate).
+    // `use_bc_segments` and no stored segments, the schedule the solver estimates from its BC
+    // (through 0.52.0 the solver this runs on flew such a profile on its scalar BC while
+    // trajectory flew the estimate).
     let LoadDrag {
         bc_segments,
         drag_table: custom_drag_table,
         bc_reference_standard,
-    } = profile_load_drag(
-        Some(profile),
-        true,
-        profile.bc,
-        diameter_m,
-        mass_kg,
-        drag_model,
-    )?;
+        ..
+    } = profile_load_drag(Some(profile), true, drag_model)?;
     let bc_reference_standard = Some(bc_reference_standard);
 
     let inputs = ballistics_engine::truing_dsf::DsfSolveInputs {
@@ -9130,6 +9194,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let bc_came_from_saved_profile = bc.is_none()
                 && profile_csv.bc.unwrap_or(0.0) <= 0.0
                 && saved_profile_data.is_some();
+            if let Some(note) = saved_profile_data
+                .as_ref()
+                .filter(|_| dsf_table.is_some() && !bc_came_from_saved_profile)
+                .map(typed_bc_drops_dsf_note)
+            {
+                eprintln!("{note}");
+            }
             let final_bc = bc
                 .or_else(|| profile_csv.bc.filter(|v| *v > 0.0))
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.bc))
@@ -10156,14 +10227,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
             // Resolve the final velocity-keyed BC schedule before auto-zero. This is the single
             // schedule cloned into the zero solve, native flight, and compare-local flight.
-            let bc_segments_data = resolve_velocity_bc_segments(
-                bc_table_segments.as_deref(),
-                use_bc_segments,
-                trued_bc,
-                diameter_metric,
-                mass_metric,
-                drag_model,
-            );
+            // `--use-bc-segments` with no schedule flies the one the solver estimates from the
+            // bullet (0.53.0: the library's own estimate, on every solver path), so only an
+            // explicit schedule is resolved here.
+            let bc_segments_data = bc_table_segments.clone();
+            if use_bc_segments && bc_segments_data.is_none() {
+                warn_aux_g1_coercion("--use-bc-segments' estimator", drag_model);
+            }
             let effective_use_bc_segments = use_bc_segments || bc_segments_data.is_some();
 
             // Resolve --drag-table once, shared by the zero solve, native flight, and
@@ -10204,7 +10274,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             if use_cluster_bc {
                 if let Some(refusal) = cluster_bc_refusal(
                     drag_model,
-                    bc_segments_data.is_some(),
+                    effective_use_bc_segments,
                     custom_drag_table.is_some(),
                 ) {
                     return Err(refusal.into());
@@ -10698,7 +10768,8 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 elevation_click,
                 windage_click,
                 pdf_metadata: pdf_metadata.clone(),
-                dsf_table: dsf_table.clone(),
+                // The DSF table travels with the profile's BC (`profile_load_drag`).
+                dsf_table: dsf_table.clone().filter(|_| bc_came_from_saved_profile),
                 // MBA-1402: `muzzle_angle` above is already the solved zero angle (degrees)
                 // when auto-zero ran; echo it only in that case, so a bare `--angle` run keeps
                 // this `None` and every output format is unchanged. `--auto-zero` is a
@@ -12974,9 +13045,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 command_flag_typed(&matches, "drag_model").then_some(drag_model),
                 bc.is_some(),
                 profile_data.as_ref(),
-                final_bc,
-                UnitConverter::diameter_to_metric(final_diameter, cli.units),
-                UnitConverter::mass_to_metric(final_mass, cli.units),
             )?;
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
@@ -13076,16 +13144,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 "--windage-cf",
             )?;
 
-            // MBA-1360: selected zero set. --zero-distance is required on this command,
-            // so the set can never change the zero here — only its elevation dial
-            // correction applies (added to the come-up column before the CF division).
-            let zero_selection = resolve_zero_selection(
-                zero_set.as_deref(),
-                profile_data.as_ref(),
-                None,
-                Some(zero_distance),
-                None,
-            )?;
+            // MBA-1360: selected zero set. Its zero flies when --zero-distance is untyped, and
+            // its elevation dial correction is added to the come-up column before the CF
+            // division.
+            let (zero_distance, zero_selection) =
+                card_zero_selection(zero_set.as_deref(), profile_data.as_ref(), zero_distance)?;
 
             // MBA-1355: resolve the click graduations FIRST — before any of the work below —
             // so a missing graduation fails fast with a clear flag name. The windage one
@@ -13136,21 +13199,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 command_flag_typed(&matches, "drag_model").then_some(drag_model),
                 bc.is_some(),
                 profile_data.as_ref(),
-                final_bc,
-                UnitConverter::diameter_to_metric(final_diameter, cli.units),
-                UnitConverter::mass_to_metric(final_mass, cli.units),
             )?;
-            // MBA-1357: saved profile's DSF table, if any (come-ups has no --drag-table-style
-            // flag of its own for this either — a saved profile is the only source).
-            let dsf_table: Option<DsfTable> = profile_data
-                .as_ref()
-                .and_then(|p| p.dsf_points.clone())
-                .map(|points| {
-                    DsfTable::from_points(points).unwrap_or_else(|e| {
-                        eprintln!("error: saved profile's DSF table is invalid: {e}");
-                        std::process::exit(1);
-                    })
-                });
 
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
@@ -13209,7 +13258,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 cli.units,
                 output,
                 load_drag,
-                dsf_table,
             )?;
         }
 
@@ -13507,9 +13555,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 command_flag_typed(&matches, "drag_model").then_some(drag_model),
                 bc.is_some(),
                 profile_data.as_ref(),
-                final_bc,
-                UnitConverter::diameter_to_metric(final_diameter, cli.units),
-                UnitConverter::mass_to_metric(final_mass, cli.units),
             )?;
 
             // Powder temperature plumbing (MBA-1325), identical resolution to the
@@ -13722,9 +13767,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 command_flag_typed(&matches, "drag_model").then_some(drag_model),
                 bc.is_some(),
                 profile_data.as_ref(),
-                final_bc,
-                UnitConverter::diameter_to_metric(final_diameter, cli.units),
-                UnitConverter::mass_to_metric(final_mass, cli.units),
             )?;
 
             // Parse wind speeds. An entry that is no finite number
@@ -13797,16 +13839,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 "--windage-cf",
             )?;
 
-            // MBA-1360: selected zero set. --zero-distance is required on this command,
-            // so only the set's windage dial correction applies (the whole card is a
-            // windage quantity).
-            let zero_selection = resolve_zero_selection(
-                zero_set.as_deref(),
-                profile_data.as_ref(),
-                None,
-                Some(zero_distance),
-                None,
-            )?;
+            // MBA-1360: selected zero set. Its zero flies when --zero-distance is untyped, and
+            // its windage dial correction applies (the whole card is a windage quantity).
+            let (zero_distance, zero_selection) =
+                card_zero_selection(zero_set.as_deref(), profile_data.as_ref(), zero_distance)?;
 
             handle_wind_card(
                 final_velocity,
@@ -14014,9 +14050,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 command_flag_typed(&matches, "drag_model").then_some(drag_model),
                 bc.is_some(),
                 profile_data.as_ref(),
-                final_bc,
-                UnitConverter::diameter_to_metric(final_diameter, cli.units),
-                UnitConverter::mass_to_metric(final_mass, cli.units),
             )?;
 
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
@@ -14046,15 +14079,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 "--windage-cf",
             )?;
 
-            // MBA-1360: selected zero set. --zero-distance is required on this command,
-            // so only the set's dial corrections apply (Drop/Wind columns).
-            let zero_selection = resolve_zero_selection(
-                zero_set.as_deref(),
-                profile_data.as_ref(),
-                None,
-                Some(zero_distance),
-                None,
-            )?;
+            // MBA-1360: selected zero set. Its zero flies when --zero-distance is untyped, and
+            // its dial corrections apply (Drop/Wind columns).
+            let (zero_distance, zero_selection) =
+                card_zero_selection(zero_set.as_deref(), profile_data.as_ref(), zero_distance)?;
 
             handle_range_table(
                 final_velocity,
@@ -14153,20 +14181,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             for spec in &loads {
                 compare_loads.push(parse_compare_load_spec(spec, cli.units)?);
             }
+            let mut stored_zeros: Vec<(String, f64)> = Vec::new();
             for name in &profiles {
                 let p = load_profile_for_units(name, cli.units)?;
+                if let Some(zero) = profile_stored_zero(&p) {
+                    stored_zeros.push((name.clone(), zero));
+                }
                 let air = flown_profile_station(&typed_station, Some(name), Some(&p), cli.units)?;
                 // A profile is a whole load: its model, BC segments, drag curve and BC
                 // reference fly in the zero AND the sampled runs, as trajectory flies them.
                 let drag_model = parse_drag_model_arg(&p.drag_model);
-                let drag = profile_load_drag(
-                    Some(&p),
-                    true,
-                    p.bc,
-                    UnitConverter::diameter_to_metric(p.diameter, cli.units),
-                    UnitConverter::mass_to_metric(p.mass, cli.units),
-                    drag_model,
-                )?;
+                let drag = profile_load_drag(Some(&p), true, drag_model)?;
+                note_profile_dsf(&p, &drag);
                 compare_loads.push(CompareLoad {
                     name: name.clone(),
                     drag_model,
@@ -14179,6 +14205,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             }
             check_compare_loads(compare_loads.len(), start, end, true)?;
+            let zero_distance = match zero_distance {
+                Some(zero) => zero,
+                None => compare_stored_zero(&stored_zeros, cli.units)?,
+            };
 
             // MBA-1359: compare has no single profile, so the offsets come only from the
             // explicit CLI flags (inches imperial / cm metric), applied to every load.
@@ -16901,10 +16931,10 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 weight_gr: pdf_meta.weight_gr,
                 bc,
                 drag_model: drag_model.to_string(),
-                // The scalar, as before. Under a BC ladder (--bc-segment, --bc-table-dir,
-                // --use-bc-segments) it may not be the BC the rows flew; printing the ladder
-                // range here with pdf_dope_card::ladder_bc_label is a separate follow-up.
-                bc_label: String::new(),
+                // What the rows flew (0.53.0; through 0.52.0 the scalar BC, whatever flew): a
+                // drag curve, or the BC range of the ladder (--bc-segment, --bc-table-dir,
+                // --use-bc-segments, a saved profile's segments), else the scalar.
+                bc_label: ballistics_engine::pdf_dope_card::flown_bc_label(&inputs),
                 velocity_fps: pdf_meta.velocity_fps,
                 font_scale: pdf_meta.font_scale,
                 bold_data: pdf_meta.bold_data,
@@ -20292,7 +20322,6 @@ fn handle_mpbr(
             UnitConverter::distance_to_metric(1.0, UnitSystem::Imperial), // ~1 yd sample interval
             zero_angle,
             drag,
-            None,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
@@ -20417,7 +20446,6 @@ fn handle_mpbr(
         UnitConverter::distance_to_metric(1.0, UnitSystem::Imperial),
         final_zero_angle,
         drag,
-        None,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -20656,10 +20684,9 @@ fn handle_come_ups(
     wind_direction: f64,
     units: UnitSystem,
     output: OutputFormat,
-    // A saved profile's BC segments, drag curve and BC reference (`profile_load_drag`).
+    // A saved profile's BC segments, drag curve, BC reference and DSF table
+    // (`profile_load_drag`).
     drag: LoadDrag,
-    // MBA-1357: saved profile's DSF table, already validated by the caller.
-    dsf_table: Option<DsfTable>,
 ) -> Result<(), Box<dyn Error>> {
     let output = come_ups(
         ComeUpsRequest {
@@ -20686,7 +20713,6 @@ fn handle_come_ups(
             wind_speed,
             wind_direction,
             drag,
-            dsf_table,
         },
         station,
         units,
@@ -21411,7 +21437,7 @@ fn handle_lead(
         // MBA-1396: lead exposes no --sight-offset flag (not a zero-solving command).
         0.0,
     );
-    inputs.bc_reference_standard = drag.bc_reference_standard;
+    drag.apply_to(&mut inputs);
     // The air refused up front, so a lead table whose every row would fail on it exits 1
     // with the cause instead of printing a table of failed rows and exiting 0.
     refuse_cli_air(&atmosphere, station_presence, units, station.labels())?;
@@ -21827,7 +21853,6 @@ fn handle_wind_card(
                 CARD_SAMPLE_INTERVAL_M,
                 zero_angle,
                 &drag,
-                None,
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -24837,61 +24862,6 @@ mod bc_segment_parse_tests {
     use super::*;
 
     #[test]
-    fn resolved_bc_schedule_preserves_explicit_precedence_and_estimator_fallback() {
-        let explicit = vec![BCSegmentData {
-            velocity_min: 0.0,
-            velocity_max: 5_000.0,
-            bc_value: 0.42,
-        }];
-        let provided = resolve_velocity_bc_segments(
-            Some(&explicit),
-            true,
-            0.19,
-            0.224 * 0.0254,
-            77.0 * GRAINS_TO_KG,
-            DragModel::G7,
-        )
-        .unwrap();
-        assert_eq!(provided.len(), 1);
-        assert_eq!(provided[0].bc_value.to_bits(), 0.42_f64.to_bits());
-
-        let estimated = resolve_velocity_bc_segments(
-            None,
-            true,
-            0.19,
-            0.224 * 0.0254,
-            77.0 * GRAINS_TO_KG,
-            DragModel::G7,
-        )
-        .unwrap();
-        let expected = ballistics_engine::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
-            0.19, 0.224, 77.0, "", "G7",
-        );
-        assert_eq!(estimated.len(), expected.len());
-        for (actual, expected) in estimated.iter().zip(&expected) {
-            assert_eq!(
-                actual.velocity_min.to_bits(),
-                expected.velocity_min.to_bits()
-            );
-            assert_eq!(
-                actual.velocity_max.to_bits(),
-                expected.velocity_max.to_bits()
-            );
-            assert_eq!(actual.bc_value.to_bits(), expected.bc_value.to_bits());
-        }
-
-        assert!(resolve_velocity_bc_segments(
-            None,
-            false,
-            0.19,
-            0.224 * 0.0254,
-            77.0 * GRAINS_TO_KG,
-            DragModel::G7,
-        )
-        .is_none());
-    }
-
-    #[test]
     fn parses_valid_imperial_pair_as_fps() {
         let seg = parse_bc_segment("1500:1800:0.243", UnitSystem::Imperial).unwrap();
         assert_eq!(seg.velocity_min, 1500.0);
@@ -25578,14 +25548,8 @@ fn handle_hold_corridor(
     let mass_kg = UnitConverter::mass_to_metric(mass, units);
     let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
     // The drag model and drag travel with the BC they qualify, as in trajectory (0.53.0).
-    let (drag_model, load_drag) = resolve_profile_flight_drag(
-        drag_model,
-        bc_typed,
-        profile_data.as_ref(),
-        bc,
-        diameter_m,
-        mass_kg,
-    )?;
+    let (drag_model, load_drag) =
+        resolve_profile_flight_drag(drag_model, bc_typed, profile_data.as_ref())?;
     let request = RobustHoldRequest {
         scenarios: scenario_set,
         ranges_m,
@@ -26706,9 +26670,6 @@ fn handle_reticle(
                         drag_model_typed.then_some(drag_model),
                         bc_typed,
                         profile_data.as_ref(),
-                        bc,
-                        UnitConverter::diameter_to_metric(diameter, units),
-                        UnitConverter::mass_to_metric(mass, units),
                     )?;
                     let zero_distance = require(
                         zero_distance
@@ -28862,24 +28823,17 @@ fn handle_adaptive_card(
                 bc: load.bc,
                 drag_model: load.drag_model.to_string(),
                 // What the rows flew: the scalar, unless a saved profile's drag curve or BC
-                // ladder flew instead (0.53.0). A profile's ladder and an estimated one cover
-                // every velocity, so the scalar never flies in a gap of either.
-                bc_label: if load_drag.drag_table.is_some() {
-                    "drag curve".to_string()
-                } else {
-                    load_drag
-                        .bc_segments
-                        .as_ref()
-                        .map(|segments| {
-                            let bcs: Vec<f64> = segments.iter().map(|s| s.bc_value).collect();
-                            ballistics_engine::pdf_dope_card::ladder_bc_label(
-                                &load.drag_model.to_string(),
-                                &bcs,
-                                load.bc,
-                                false,
-                            )
-                        })
-                        .unwrap_or_default()
+                // ladder flew instead (0.53.0).
+                bc_label: {
+                    let mut flown = BallisticInputs {
+                        bc_value: load.bc,
+                        bc_type: load.drag_model,
+                        bullet_mass: load.mass_kg,
+                        bullet_diameter: load.diameter_m,
+                        ..BallisticInputs::default()
+                    };
+                    load_drag.apply_to(&mut flown);
+                    ballistics_engine::pdf_dope_card::flown_bc_label(&flown)
                 },
                 velocity_fps,
                 font_scale: 1.0,
