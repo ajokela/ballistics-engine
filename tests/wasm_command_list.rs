@@ -93,7 +93,7 @@ fn no_cli_only_command_is_dispatched() {
     let dispatch = dispatch();
     assert!(dispatch.contains("crate::terminal_commands::cli_command(other)"));
     assert!(dispatch.contains("not_in_browser_message(command)"));
-    assert!(dispatch.contains("Unknown command"));
+    assert!(dispatch.contains("usage::unrecognized_subcommand(other)"));
 }
 
 #[test]

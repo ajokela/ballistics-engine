@@ -44,6 +44,7 @@ use crate::terminal_commands::CommandOutput;
     feature = "wasm-stability"
 ))]
 use crate::terminal_commands::{CommandFormat, FlownStation};
+use crate::trajectory_sampling::{TrajectoryFlag, TrajectorySample};
 use crate::truing_dsf::{apply_dsf, DsfPoint, DsfTable};
 use std::cell::RefCell;
 
@@ -1060,6 +1061,25 @@ fn parse_powder_temp_curve_str(
     Ok(pts)
 }
 
+/// A sampled row's Flags cell, as the CLI's sampled table writes it: `Zero`, `Mach` and `Apex`
+/// joined by commas, or `-` for none.
+fn sample_flags(sample: &TrajectorySample) -> String {
+    let flags: Vec<&str> = sample
+        .flags
+        .iter()
+        .map(|flag| match flag {
+            TrajectoryFlag::ZeroCrossing => "Zero",
+            TrajectoryFlag::MachTransition => "Mach",
+            TrajectoryFlag::Apex => "Apex",
+        })
+        .collect();
+    if flags.is_empty() {
+        "-".to_string()
+    } else {
+        flags.join(",")
+    }
+}
+
 /// Self-describing units/axes metadata for [`format_trajectory_json`]'s `-o json` output
 /// (MBA-1315), additive: appended as a third top-level key alongside the pre-existing
 /// `trajectory`/`summary` keys, which are unchanged. The WASM `-o json` fields already carry
@@ -1288,7 +1308,7 @@ fn wind_from_metric(val: f64, units: UnitSystem) -> f64 {
 #[cfg(feature = "wasm-monte-carlo")]
 fn format_wez_full(result: &crate::wez::WezResult) -> Result<String, JsValue> {
     let json = serde_json::to_string_pretty(result)
-        .map_err(|e| JsValue::from_str(&format!("Error serializing JSON: {e}")))?;
+        .map_err(|e| JsValue::from_str(&format!("could not serialize the JSON: {e}")))?;
     Ok(format!("{json}\n"))
 }
 
@@ -1654,7 +1674,7 @@ fn format_true_velocity_result(
                 json_output["adjustment_percent"] = serde_json::json!(pct);
             }
             let s = serde_json::to_string_pretty(&json_output)
-                .map_err(|e| JsValue::from_str(&format!("Error serializing JSON: {e}")))?;
+                .map_err(|e| JsValue::from_str(&format!("could not serialize the JSON: {e}")))?;
             out.push_str(&s);
             out.push('\n');
         }
@@ -1905,7 +1925,7 @@ impl WasmBallistics {
             &args[..]
         };
 
-        if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        if args.is_empty() || args == ["help"] || args[0] == "--help" || args[0] == "-h" {
             return Ok(self.show_help());
         }
 
@@ -1946,8 +1966,23 @@ impl WasmBallistics {
             }
         }
         let args = stripped;
-        if args.is_empty() {
-            return Ok(self.show_help());
+        // A command's own help, as the CLI prints it: `<command> --help` (or `-h`) anywhere
+        // after the command word, and `help <command>`, print that command's section of the
+        // help rather than the whole of it or a refusal of `--help`. A word that names no
+        // command this build runs falls through to the dispatch, which answers it as it
+        // answers the word alone.
+        let args = match args.as_slice() {
+            ["help", command, ..] => vec![*command, "--help"],
+            _ => args,
+        };
+        match args.first() {
+            None | Some(&"help" | &"--help" | &"-h") => return Ok(self.show_help()),
+            Some(command) if args[1..].iter().any(|arg| matches!(*arg, "-h" | "--help")) => {
+                if let Some(help) = self.command_help(command) {
+                    return Ok(help);
+                }
+            }
+            Some(_) => {}
         }
 
         // Route to appropriate command handler
@@ -1956,6 +1991,8 @@ impl WasmBallistics {
                 "Ballistics Engine v{}\nWASM Build\n",
                 env!("CARGO_PKG_VERSION")
             )),
+            // The CLI's version flags, in its words: `ballistics 0.52.0`.
+            "--version" | "-V" => Ok(format!("ballistics {}\n", env!("CARGO_PKG_VERSION"))),
             "trajectory" => self.handle_trajectory_command(&args[1..], units),
             #[cfg(feature = "wasm-zero")]
             "zero" => self.handle_zero_command(&args[1..], units),
@@ -1993,12 +2030,17 @@ impl WasmBallistics {
             // without) says so and where to get the CLI; only a word the CLI does not know
             // either is unknown. `terminal_commands::CLI_COMMANDS` is held to the CLI's own
             // command enum by the CLI's tests, so a command added there is never "unknown" here.
+            //
+            // A word neither knows is refused, thrown as every refusal here is, in the CLI's
+            // words and without its `error: ` prefix (the page showing it adds its own): an
+            // unknown flag as an unexpected argument, any other word as an unrecognized
+            // subcommand. It was returned as "Error: Unknown command ..." text, which read as
+            // a success and carried a prefix of its own.
             other => match crate::terminal_commands::cli_command(other) {
                 Some(command) => Ok(crate::terminal_commands::not_in_browser_message(command)),
-                None => Ok(format!(
-                    "Error: Unknown command '{}'\n\n{}",
-                    other,
-                    self.show_help()
+                None if other.starts_with('-') => Err(unexpected_argument(other)),
+                None => Err(JsValue::from_str(
+                    &crate::terminal_commands::usage::unrecognized_subcommand(other),
                 )),
             },
         }
@@ -2292,7 +2334,16 @@ impl WasmBallistics {
                     // MBA-1367: the shared helper accepts degrees (unchanged) plus
                     // the marked clock forms (3oc, 10h30, 10:30).
                     let parsed = crate::wind::parse_wind_direction_standalone(args[i + 1])
-                        .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
+                        .map_err(|e| {
+                            JsValue::from_str(&format!(
+                                "{}: {e}",
+                                crate::terminal_commands::usage::invalid_value(
+                                    "trajectory",
+                                    args[i],
+                                    args[i + 1]
+                                )
+                            ))
+                        })?;
                     wind_direction = parsed.degrees;
                     wind_direction_was_clock = parsed.was_clock;
                     wind_direction_supplied = true;
@@ -2302,8 +2353,13 @@ impl WasmBallistics {
                     // MBA-1368 (require_value pattern for new arms per the MBA-1343
                     // hardening direction — the neighboring legacy arms are raw i+1).
                     let value = require_value("trajectory", args, i)?;
-                    wind_ref = crate::wind::WindReference::parse(value)
-                        .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
+                    wind_ref = crate::wind::WindReference::parse(value).map_err(|_| {
+                        JsValue::from_str(&crate::terminal_commands::usage::invalid_value(
+                            "trajectory",
+                            args[i],
+                            value,
+                        ))
+                    })?;
                     i += 1;
                 }
                 "--wind-vertical" => {
@@ -3547,14 +3603,9 @@ impl WasmBallistics {
                 }
                 // Thrown, not returned as text: a returned "Error ..." string is a
                 // success to a caller, and under -o json it is not JSON. The air was refused
-                // above, so what fails here is the zero itself, which a shorter zero distance
-                // can fix.
-                Err(e) => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error calculating zero: {}\n\nTry a shorter zero distance or check your ballistic parameters.",
-                        e
-                    )));
-                }
+                // above, so what fails here is the zero itself. In the CLI's words: the
+                // error alone, which names what failed ("Cannot find zero angle: ...").
+                Err(e) => return Err(JsValue::from_str(&e.to_string())),
             }
         }
 
@@ -3711,6 +3762,12 @@ impl WasmBallistics {
                     max_range_m,
                     inputs.muzzle_height,
                 );
+                // --sample-trajectory: the solver's samples at --sample-interval (meters, as on
+                // the CLI) are the table's and the CSV's rows. The JSON keeps every point.
+                let samples = result
+                    .sampled_points
+                    .as_deref()
+                    .filter(|_| sample_trajectory);
                 let output = match output_format {
                     OutputFormat::Table => self.format_trajectory_table(
                         &result,
@@ -3723,6 +3780,7 @@ impl WasmBallistics {
                         target_drops_cos,
                         windage_cf,
                         short,
+                        samples.map(|samples| (samples, sample_interval)),
                     ),
                     OutputFormat::Json => self.format_trajectory_json(
                         &result,
@@ -3748,6 +3806,7 @@ impl WasmBallistics {
                         target_speed_mps,
                         target_drops_cos,
                         windage_cf,
+                        samples,
                     ),
                 };
                 // JSON/CSV must stay pure machine output: the human-readable "Rifle zeroed
@@ -3913,7 +3972,7 @@ impl WasmBallistics {
             Err(e) => {
                 // Air that cannot exist aloft, found in flight, in the terminal's words.
                 let e = terminal_flight_error(&e, units, shot_labels, shot_origin);
-                let mut combined = format!("Error: {}", e);
+                let mut combined = e.to_string();
                 // MBA-1386 (0.28.1 sweep): the Ok arm above prepends bc5d_coercion_warning
                 // (table-only, like every other human-readable block here); the Err arm was
                 // dropping it entirely instead of carrying it the same way.
@@ -4441,12 +4500,7 @@ impl WasmBallistics {
                     )
                 }
                 // Thrown, not returned as text, like every other refusal here.
-                Err(e) => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error calculating zero range: {}",
-                        e
-                    )))
-                }
+                Err(e) => return Err(JsValue::from_str(&e.to_string())),
             }
         } else {
             let target_distance_m = match units {
@@ -4500,7 +4554,7 @@ impl WasmBallistics {
                     )
                 }
                 // Thrown, not returned as text, like every other refusal here.
-                Err(e) => return Err(JsValue::from_str(&format!("Error calculating zero: {}", e))),
+                Err(e) => return Err(JsValue::from_str(&e.to_string())),
             }
         };
         // MBA-1356: table-only prepend, same pattern as the trajectory/monte-carlo handlers —
@@ -4703,7 +4757,16 @@ impl WasmBallistics {
                     // MBA-1367: shared degrees+clock helper (same as trajectory's).
                     wind_direction = Some(
                         crate::wind::parse_wind_direction_standalone(args[i + 1])
-                            .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?
+                            .map_err(|e| {
+                                JsValue::from_str(&format!(
+                                    "{}: {e}",
+                                    crate::terminal_commands::usage::invalid_value(
+                                        "lead",
+                                        args[i],
+                                        args[i + 1]
+                                    )
+                                ))
+                            })?
                             .degrees,
                     );
                     i += 1;
@@ -5093,13 +5156,13 @@ impl WasmBallistics {
                 ))
             }
             // Air that cannot exist aloft, found in flight, in the terminal's words.
-            Err(crate::moving_target::LeadError::Solver(e)) => Err(JsValue::from_str(&format!(
-                "Error calculating lead: {}",
-                crate::moving_target::LeadError::Solver(
-                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
+            Err(crate::moving_target::LeadError::Solver(e)) => Err(JsValue::from_str(
+                &crate::moving_target::LeadError::Solver(
+                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1]),
                 )
-            ))),
-            Err(e) => Err(JsValue::from_str(&format!("Error calculating lead: {}", e))),
+                .to_string(),
+            )),
+            Err(e) => Err(JsValue::from_str(&e.to_string())),
         }
     }
 
@@ -5625,10 +5688,10 @@ impl WasmBallistics {
             // Thrown, not returned as text, like every other refusal here; air that cannot exist
             // aloft in the terminal's words.
             Err(e) => {
-                return Err(JsValue::from_str(&format!(
-                    "Error running Monte Carlo simulation: {}",
-                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
-                )))
+                return Err(JsValue::from_str(
+                    &e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
+                        .to_string(),
+                ))
             }
         };
         // MBA-1356: table-only prepend, same pattern as the trajectory handler — this
@@ -6069,17 +6132,17 @@ impl WasmBallistics {
         // finite (or NaN) value here.
         if !(0.001..=2.0).contains(&bc) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{bc}' for '--bc': must be in range 0.001..=2"
+                "invalid value '{bc}' for '--bc': must be in range 0.001..=2"
             )));
         }
         if !(0.1..=2000.0).contains(&mass) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
+                "invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
             )));
         }
         if !(0.01..=60.0).contains(&diameter) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
+                "invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
             )));
         }
 
@@ -6557,27 +6620,27 @@ impl WasmBallistics {
         // Native clap's f64_range validators (same bounds under either unit system).
         if !(0.0..=6000.0).contains(&velocity) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{velocity}' for '--velocity': must be in range 0..=6000"
+                "invalid value '{velocity}' for '--velocity': must be in range 0..=6000"
             )));
         }
         if !(0.001..=2.0).contains(&bc) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{bc}' for '--bc': must be in range 0.001..=2"
+                "invalid value '{bc}' for '--bc': must be in range 0.001..=2"
             )));
         }
         if !(0.1..=2000.0).contains(&mass) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
+                "invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
             )));
         }
         if !(0.01..=60.0).contains(&diameter) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
+                "invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
             )));
         }
         if latitude.is_some_and(|v| !(-90.0..=90.0).contains(&v)) {
             return Err(JsValue::from_str(
-                "Error: invalid value for '--latitude': must be in range -90..=90",
+                "invalid value for '--latitude': must be in range -90..=90",
             ));
         }
 
@@ -6919,10 +6982,13 @@ impl WasmBallistics {
             return Err(JsValue::from_str(&refusal));
         }
 
+        // Refused, as the CLI refuses it, and thrown without a prefix like every refusal here
+        // (it was returned as "Error: ..." text, which read as a success).
         if data_points.is_empty() && vel_points.is_empty() {
-            return Ok("Error: No data provided. Use --data \"dist,drop;...\" and/or \
-                 --velocity-data \"dist,vel;...\".\nExample: --data \"300,29.0;500,89.9;700,204.6\""
-                .to_string());
+            return Err(JsValue::from_str(
+                "No data provided. Use --data \"dist,drop;...\" and/or \
+                 --velocity-data \"dist,vel;...\".\nExample: --data \"300,29.0;500,89.9;700,204.6\"",
+            ));
         }
 
         // Select drag models to estimate. `both`/`all` fits G1 + G7; any other recognized
@@ -7156,6 +7222,9 @@ impl WasmBallistics {
         ring_windage_cf: f64,
         // Why the flight ended short of --max-range (the shared rule): the closing line.
         short: Option<crate::terminal_commands::ShortFlight>,
+        // `--sample-trajectory`: the solver's samples and `--sample-interval` (meters), which
+        // replace the table's own row spacing. None: the rows as they always were.
+        sampled: Option<(&[TrajectorySample], f64)>,
     ) -> String {
         // Mover ring (MBA-1325): additive "Ring" column, only when --target-speed > 0.
         let ring_enabled = target_speed_mps > 0.0;
@@ -7170,6 +7239,17 @@ impl WasmBallistics {
         let mut output = String::new();
         output.push_str("Trajectory Calculation Results\n");
         output.push_str("==============================\n\n");
+        // `--sample-trajectory` names its spacing as the CLI's sampled table does, in the
+        // run's distance unit: 10 m (the default) is "every 11 yd", 91.44 m "every 100 yd".
+        if let Some((_, interval_m)) = sampled {
+            let (interval, unit) = match units {
+                UnitSystem::Imperial => (interval_m / 0.9144, "yd"),
+                UnitSystem::Metric => (interval_m, "m"),
+            };
+            output.push_str(&format!(
+                "Sampled Trajectory (every {interval:.0} {unit})\n"
+            ));
+        }
         // MBA-1403: the Drop column header carries the active drops reference. The LOS
         // arm keeps the historical header bytes (which the ballistics.rs terminal's
         // chart parser arms on) untouched.
@@ -7178,134 +7258,178 @@ impl WasmBallistics {
         } else {
             "Drop"
         };
+        // Sampled rows carry the CLI's Flags column (Zero, Mach, Apex) last; the columns
+        // before it keep their places, so the chart parser reads them as before.
+        let (flags_hdr, flags_rule) = if sampled.is_some() {
+            (" | Flags", "|------")
+        } else {
+            ("", "")
+        };
         if ring_enabled {
             output.push_str(&format!(
-                "Range | {} | Drift | Velocity | Energy | Time | Ring({})\n",
-                drop_hdr, ring_hdr_unit
+                "Range | {} | Drift | Velocity | Energy | Time | Ring({}){}\n",
+                drop_hdr, ring_hdr_unit, flags_hdr
             ));
-            output.push_str("------|------|-------|----------|--------|------|------\n");
+            output.push_str(&format!(
+                "------|------|-------|----------|--------|------|------{}\n",
+                flags_rule
+            ));
         } else {
             output.push_str(&format!(
-                "Range | {} | Drift | Velocity | Energy | Time\n",
-                drop_hdr
+                "Range | {} | Drift | Velocity | Energy | Time{}\n",
+                drop_hdr, flags_hdr
             ));
-            output.push_str("------|------|-------|----------|--------|------\n");
+            output.push_str(&format!(
+                "------|------|-------|----------|--------|------{}\n",
+                flags_rule
+            ));
         }
 
-        // Determine sampling interval based on max range and full flag
-        let max_range_display = match units {
-            UnitSystem::Imperial => result.max_range * 1.09361, // m to yards
-            UnitSystem::Metric => result.max_range,
+        // One row from its range, drop, drift, velocity and energy cells; the Ring cell from
+        // the row's time and downrange distance, and the Flags cell for a sampled row.
+        let row = |cells: [String; 5], time: f64, downrange_m: f64, flags: Option<String>| {
+            let [range_str, drop_str, drift_str, velocity_str, energy_str] = cells;
+            let mut line = format!(
+                "{:6} | {:6} | {:7} | {:10} | {:8} | {:.3} s",
+                range_str, drop_str, drift_str, velocity_str, energy_str, time
+            );
+            if ring_enabled {
+                let (_, ring_mil) = mover_ring(target_speed_mps, time, downrange_m);
+                // MBA-1358: divide the mil angle by the windage CF BEFORE
+                // unit/click conversion, mirroring native run_trajectory's Ring cell.
+                let ring_str = match ring_mil.map(|mil| mil / ring_windage_cf) {
+                    Some(mil) => match ring_unit {
+                        RingDisplayUnit::Factor(f, label) => {
+                            format!("{:.2} {}", mil * f, label)
+                        }
+                        // clicks_for(drop_yd, range_yd, click) only needs the
+                        // drop_yd/range_yd RATIO — passing (mil, 1000.0) reuses it
+                        // directly on an already-computed mil angle (ring_mil is
+                        // `ring_m / downrange_m * 1000`), same trick native's
+                        // RingUnit::Clicks arm uses (main.rs run_trajectory).
+                        RingDisplayUnit::Clicks(click) => {
+                            format!("{}", crate::adjustment::clicks_for(mil, 1000.0, &click))
+                        }
+                    },
+                    None => "-".to_string(),
+                };
+                line.push_str(&format!(" | {}", ring_str));
+            }
+            if let Some(flags) = flags {
+                line.push_str(&format!(" | {}", flags));
+            }
+            line.push('\n');
+            line
         };
 
-        let sample_interval = if full {
-            if max_range_display < 100.0 {
-                10.0
-            } else {
-                25.0
+        if let Some((samples, _)) = sampled {
+            // The solver's samples, as the CLI prints them: already relative to the line of
+            // sight (and to the target plane under --drops-reference target), interpolated at
+            // each multiple of the interval, out to where the flight ended.
+            for sample in samples {
+                let cells = match units {
+                    UnitSystem::Imperial => [
+                        format!("{:.0} yd", sample.distance_m * 1.09361),
+                        format!("{:.1} in", sample.drop_m * 39.3701),
+                        format!("{:.1} in", sample.wind_drift_m * 39.3701),
+                        format!("{:.0} fps", sample.velocity_mps * 3.28084),
+                        format!("{:.0} ft-lb", sample.energy_j * 0.737562149),
+                    ],
+                    UnitSystem::Metric => [
+                        format!("{:.0} m", sample.distance_m),
+                        format!("{:.1} cm", sample.drop_m * 100.0),
+                        format!("{:.1} cm", sample.wind_drift_m * 100.0),
+                        format!("{:.0} m/s", sample.velocity_mps),
+                        format!("{:.0} J", sample.energy_j),
+                    ],
+                };
+                output.push_str(&row(
+                    cells,
+                    sample.time_s,
+                    sample.distance_m,
+                    Some(sample_flags(sample)),
+                ));
             }
         } else {
-            if max_range_display < 500.0 {
-                50.0
-            } else {
-                100.0
-            }
-        };
-
-        let mut current_range = 0.0;
-
-        // The line of sight sits muzzle_height + sight_height above ground at EVERY
-        // cant angle (the scope stays on the fixed LOS; the bore rotates around it).
-        // Deriving it from points[0].y + sight_height double-counted the canted
-        // bore's vertical rise sh*(1-cos c) — Bero's 90-degree report (MBA-1297):
-        // reported drop was true miss + one full sight height.
-        let los_height = los_height_m;
-
-        for (idx, point) in result.points.iter().enumerate() {
-            // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
-            let range_display = match units {
-                UnitSystem::Imperial => point.position.x * 1.09361, // X is downrange (McCoy), m to yards
-                UnitSystem::Metric => point.position.x,             // X is downrange (McCoy)
+            // Determine sampling interval based on max range and full flag
+            let max_range_display = match units {
+                UnitSystem::Imperial => result.max_range * 1.09361, // m to yards
+                UnitSystem::Metric => result.max_range,
             };
 
-            let is_last_point = idx == result.points.len() - 1;
+            let sample_interval = if full {
+                if max_range_display < 100.0 {
+                    10.0
+                } else {
+                    25.0
+                }
+            } else {
+                if max_range_display < 500.0 {
+                    50.0
+                } else {
+                    100.0
+                }
+            };
 
-            // Show point if it's at the sampling interval OR if it's the last point OR if it's the zero distance
-            let should_show = range_display >= current_range
-                || is_last_point
-                || (zero_distance.is_some()
-                    && (range_display - zero_distance.unwrap()).abs() < 1.0);
+            let mut current_range = 0.0;
 
-            if should_show {
-                // MBA-1403: /1.0 in LOS mode is bit-exact, so the default stays
-                // byte-identical; target mode divides by cos(shooting angle).
-                let drop = (los_height - point.position.y) / target_drops_cos.unwrap_or(1.0);
-                let drift = point.position.z; // Z is lateral (windage, McCoy)
-                let velocity = point.velocity_magnitude;
+            // The line of sight sits muzzle_height + sight_height above ground at EVERY
+            // cant angle (the scope stays on the fixed LOS; the bore rotates around it).
+            // Deriving it from points[0].y + sight_height double-counted the canted
+            // bore's vertical rise sh*(1-cos c) — Bero's 90-degree report (MBA-1297):
+            // reported drop was true miss + one full sight height.
+            let los_height = los_height_m;
 
-                // Format values based on unit system
-                let (range_str, drop_str, drift_str, velocity_str, energy_str) = match units {
-                    UnitSystem::Imperial => {
-                        let energy_ftlb = 0.5
-                            * (result.points[0].kinetic_energy / 0.5)
-                            * (velocity / result.points[0].velocity_magnitude).powi(2)
-                            * 0.737562149;
-                        (
-                            format!("{:.0} yd", range_display),
-                            format!("{:.1} in", drop * 39.3701),
-                            format!("{:.1} in", drift * 39.3701),
-                            format!("{:.0} fps", velocity * 3.28084),
-                            format!("{:.0} ft-lb", energy_ftlb),
-                        )
-                    }
-                    UnitSystem::Metric => (
-                        format!("{:.0} m", range_display),
-                        format!("{:.1} cm", drop * 100.0),
-                        format!("{:.1} cm", drift * 100.0),
-                        format!("{:.0} m/s", velocity),
-                        format!("{:.0} J", point.kinetic_energy),
-                    ),
+            for (idx, point) in result.points.iter().enumerate() {
+                // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
+                let range_display = match units {
+                    UnitSystem::Imperial => point.position.x * 1.09361, // X is downrange (McCoy), m to yards
+                    UnitSystem::Metric => point.position.x,             // X is downrange (McCoy)
                 };
 
-                if ring_enabled {
-                    let (_, ring_mil) = mover_ring(target_speed_mps, point.time, point.position.x);
-                    // MBA-1358: divide the mil angle by the windage CF BEFORE
-                    // unit/click conversion, mirroring native run_trajectory's Ring cell.
-                    let ring_str = match ring_mil.map(|mil| mil / ring_windage_cf) {
-                        Some(mil) => match ring_unit {
-                            RingDisplayUnit::Factor(f, label) => {
-                                format!("{:.2} {}", mil * f, label)
-                            }
-                            // clicks_for(drop_yd, range_yd, click) only needs the
-                            // drop_yd/range_yd RATIO — passing (mil, 1000.0) reuses it
-                            // directly on an already-computed mil angle (ring_mil is
-                            // `ring_m / downrange_m * 1000`), same trick native's
-                            // RingUnit::Clicks arm uses (main.rs run_trajectory).
-                            RingDisplayUnit::Clicks(click) => {
-                                format!("{}", crate::adjustment::clicks_for(mil, 1000.0, &click))
-                            }
-                        },
-                        None => "-".to_string(),
-                    };
-                    output.push_str(&format!(
-                        "{:6} | {:6} | {:7} | {:10} | {:8} | {:.3} s | {}\n",
-                        range_str,
-                        drop_str,
-                        drift_str,
-                        velocity_str,
-                        energy_str,
-                        point.time,
-                        ring_str
-                    ));
-                } else {
-                    output.push_str(&format!(
-                        "{:6} | {:6} | {:7} | {:10} | {:8} | {:.3} s\n",
-                        range_str, drop_str, drift_str, velocity_str, energy_str, point.time
-                    ));
-                }
+                let is_last_point = idx == result.points.len() - 1;
 
-                if range_display >= current_range {
-                    current_range += sample_interval;
+                // Show point if it's at the sampling interval OR if it's the last point OR if it's the zero distance
+                let should_show = range_display >= current_range
+                    || is_last_point
+                    || (zero_distance.is_some()
+                        && (range_display - zero_distance.unwrap()).abs() < 1.0);
+
+                if should_show {
+                    // MBA-1403: /1.0 in LOS mode is bit-exact, so the default stays
+                    // byte-identical; target mode divides by cos(shooting angle).
+                    let drop = (los_height - point.position.y) / target_drops_cos.unwrap_or(1.0);
+                    let drift = point.position.z; // Z is lateral (windage, McCoy)
+                    let velocity = point.velocity_magnitude;
+
+                    // Format values based on unit system
+                    let cells = match units {
+                        UnitSystem::Imperial => {
+                            let energy_ftlb = 0.5
+                                * (result.points[0].kinetic_energy / 0.5)
+                                * (velocity / result.points[0].velocity_magnitude).powi(2)
+                                * 0.737562149;
+                            [
+                                format!("{:.0} yd", range_display),
+                                format!("{:.1} in", drop * 39.3701),
+                                format!("{:.1} in", drift * 39.3701),
+                                format!("{:.0} fps", velocity * 3.28084),
+                                format!("{:.0} ft-lb", energy_ftlb),
+                            ]
+                        }
+                        UnitSystem::Metric => [
+                            format!("{:.0} m", range_display),
+                            format!("{:.1} cm", drop * 100.0),
+                            format!("{:.1} cm", drift * 100.0),
+                            format!("{:.0} m/s", velocity),
+                            format!("{:.0} J", point.kinetic_energy),
+                        ],
+                    };
+                    output.push_str(&row(cells, point.time, point.position.x, None));
+
+                    if range_display >= current_range {
+                        current_range += sample_interval;
+                    }
                 }
             }
         }
@@ -7395,10 +7519,6 @@ impl WasmBallistics {
             analyze_bc_segments, convert_bc_at_mach, convert_bc_at_velocity,
             format_bc_conversion_report, BcConversionFormat, BcConversionReportV1,
         };
-
-        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-            return Ok(self.show_help());
-        }
 
         let parse_bounded = |value: &str, flag: &str, min: f64, max: f64| -> Result<f64, JsValue> {
             let parsed = parse_f64_arg(value, flag)?;
@@ -8246,6 +8366,9 @@ impl WasmBallistics {
         // MBA-1358: windage tracking CF for the ring_mil column (divided by the CF);
         // /1.0 is bit-exact.
         ring_windage_cf: f64,
+        // `--sample-trajectory`: the solver's samples, which replace the CSV's own row
+        // spacing as they replace the table's. None: the rows as they always were.
+        samples: Option<&[TrajectorySample]>,
     ) -> String {
         let mut output = String::new();
         // Mover ring (MBA-1325): extra column, header carries the unit; only emitted
@@ -8278,6 +8401,52 @@ impl WasmBallistics {
             output.push_str(",Ring(mil)\n");
         } else {
             output.push('\n');
+        }
+
+        // One row, with its ring_mil cell from the row's time and downrange distance.
+        let mut push_row = |row: String, time: f64, downrange_m: f64| {
+            if ring_enabled {
+                let (_, ring_mil) = mover_ring(target_speed_mps, time, downrange_m);
+                match ring_mil {
+                    // MBA-1358: dialed quantity — divided by the windage CF
+                    // (/1.0 exact).
+                    Some(mil) => {
+                        output.push_str(&format!("{},{:.3}\n", row, mil / ring_windage_cf))
+                    }
+                    None => output.push_str(&format!("{},\n", row)),
+                }
+            } else {
+                output.push_str(&format!("{}\n", row));
+            }
+        };
+
+        if let Some(samples) = samples {
+            // The solver's samples at --sample-interval, already relative to the line of
+            // sight (and the target plane), as the CLI's sampled CSV holds them.
+            for sample in samples {
+                let row = match units {
+                    UnitSystem::Imperial => format!(
+                        "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
+                        sample.distance_m * 1.09361,
+                        sample.drop_m * 39.3701,
+                        sample.wind_drift_m * 39.3701,
+                        sample.velocity_mps * 3.28084,
+                        sample.energy_j * 0.737562149,
+                        sample.time_s
+                    ),
+                    UnitSystem::Metric => format!(
+                        "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
+                        sample.distance_m,
+                        sample.drop_m * 100.0,
+                        sample.wind_drift_m * 100.0,
+                        sample.velocity_mps,
+                        sample.energy_j,
+                        sample.time_s
+                    ),
+                };
+                push_row(row, sample.time_s, sample.distance_m);
+            }
+            return output;
         }
 
         // Determine sampling interval
@@ -8340,21 +8509,9 @@ impl WasmBallistics {
                         point.time
                     ),
                 };
-                if ring_enabled {
-                    // Downrange is position.x (McCoy frame) regardless of the CSV's
-                    // lateral/downrange column swap above.
-                    let (_, ring_mil) = mover_ring(target_speed_mps, point.time, point.position.x);
-                    match ring_mil {
-                        // MBA-1358: dialed quantity — divided by the windage CF
-                        // (/1.0 exact).
-                        Some(mil) => {
-                            output.push_str(&format!("{},{:.3}\n", row, mil / ring_windage_cf))
-                        }
-                        None => output.push_str(&format!("{},\n", row)),
-                    }
-                } else {
-                    output.push_str(&format!("{}\n", row));
-                }
+                // Downrange is position.x (McCoy frame) regardless of the CSV's
+                // lateral/downrange column swap above.
+                push_row(row, point.time, point.position.x);
 
                 if range_display >= current_range {
                     current_range += sample_interval;
@@ -9312,9 +9469,6 @@ impl WasmBallistics {
             windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest,
         };
 
-        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-            return Ok(self.show_help());
-        }
         let mut velocity: Option<f64> = None;
         let mut bc: Option<f64> = None;
         let mut mass: Option<f64> = None;
@@ -9541,9 +9695,6 @@ impl WasmBallistics {
             sight_offset_display_to_metric, zero_poi_display_to_metric, RangeTableRequest,
         };
 
-        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-            return Ok(self.show_help());
-        }
         let mut velocity: Option<f64> = None;
         let mut bc: Option<f64> = None;
         let mut mass: Option<f64> = None;
@@ -9781,9 +9932,6 @@ impl WasmBallistics {
             sight_offset_display_to_metric, zero_poi_display_to_metric, CompareRequest,
         };
 
-        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-            return Ok(self.show_help());
-        }
         let mut load_specs: Vec<&str> = Vec::new();
         let mut zero_distance: Option<f64> = None;
         let mut start = 100.0;
@@ -10000,9 +10148,6 @@ impl WasmBallistics {
     ) -> Result<String, JsValue> {
         use crate::terminal_commands::{stability, StabilityRequest};
 
-        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-            return Ok(self.show_help());
-        }
         let mut mass: Option<f64> = None;
         let mut diameter: Option<f64> = None;
         let mut length: Option<f64> = None;
@@ -10352,8 +10497,12 @@ Trajectory Command:
     --use-euler                  Use Euler integration (less accurate)
     --use-rk4-fixed              Use fixed-step RK4 (default: adaptive RK45)
     --time-step <SECONDS>        Integration time step (seconds) [default: 0.001]
-    --sample-trajectory          Enable trajectory sampling
-    --sample-interval <DIST>     Trajectory sampling interval (yards/meters) [default: 10]
+    --sample-trajectory          Print the rows at --sample-interval, with Zero/Mach/
+                                 Apex flags, instead of the table's own spacing
+                                 (table and csv)
+    --sample-interval <DIST>     Row spacing for --sample-trajectory, in METERS under
+                                 either unit system, as on the CLI (91.44 = 100 yd)
+                                 [default: 10]
     --use-bc-segments            Use velocity-based BC (from a loaded BC5D table)
     --bc-segment <VMIN:VMAX:BC>  Manual velocity-keyed BC segment (repeatable; fps/m/s per --units)
     --print-bc-segments          Print the active BC segment ladder (velocity/Mach span + BC)
@@ -11141,6 +11290,76 @@ Examples:
         );
         help
     }
+
+    /// One command's help, as `ballistics <command> --help` prints it on the CLI: the command's
+    /// `<Title> Command:` section of [`Self::show_help`], the global options, and the command's
+    /// examples. Cut from the full help rather than kept beside it, so the two cannot drift and
+    /// a command built out of this module has no section to print. `None` for a word that names
+    /// no command of this build.
+    fn command_help(&self, command: &str) -> Option<String> {
+        let (name, title) = match command {
+            "trajectory" => ("trajectory", "Trajectory"),
+            "zero" => ("zero", "Zero"),
+            "monte-carlo" | "montecarlo" => ("monte-carlo", "Monte Carlo"),
+            "true-velocity" => ("true-velocity", "True Velocity"),
+            "true-wind" => ("true-wind", "True Wind"),
+            "bc-convert" => ("bc-convert", "BC Convert"),
+            "estimate-bc" => ("estimate-bc", "Estimate BC"),
+            "lead" => ("lead", "Lead"),
+            "powder" => ("powder", "Powder"),
+            "recoil" => ("recoil", "Recoil"),
+            "drag-curve" => ("drag-curve", "Drag Curve"),
+            "reticle" => ("reticle", "Reticle"),
+            "power-factor" => ("power-factor", "Power Factor"),
+            "come-ups" => ("come-ups", "Come-Ups"),
+            "range-table" => ("range-table", "Range Table"),
+            "compare" => ("compare", "Compare"),
+            "stability" => ("stability", "Stability"),
+            _ => return None,
+        };
+        let help = self.show_help();
+        // A block of the help: from its first line to the blank line before the next line that
+        // starts in the first column (the next section's title, or `Examples:`).
+        let block = |first_line: &str| -> Option<&str> {
+            let start = help.find(&format!("\n\n{first_line}\n"))? + 2;
+            let rest = &help[start..];
+            let end = rest
+                .match_indices("\n\n")
+                .map(|(at, _)| at)
+                .find(|&at| rest[at + 2..].starts_with(|c: char| !c.is_whitespace()))
+                .unwrap_or(rest.len());
+            Some(&rest[..end])
+        };
+        let mut text = format!("{}\n\n", block(&format!("{title} Command:"))?);
+        if let Some(global) = block("Global Options:") {
+            text.push_str(global);
+            text.push_str("\n\n");
+        }
+        // The command's examples: each one whose command word (after any `--units`) is this
+        // command, with its indented continuation lines.
+        let mut examples = String::new();
+        let mut taking = false;
+        for line in block("Examples:").unwrap_or_default().lines().skip(1) {
+            if let Some(example) = line.strip_prefix("  ballistics ") {
+                let mut words = example.split_whitespace();
+                let mut word = words.next();
+                while matches!(word, Some("--units" | "-u")) {
+                    words.next();
+                    word = words.next();
+                }
+                taking = word == Some(name);
+            }
+            if taking {
+                examples.push_str(line);
+                examples.push('\n');
+            }
+        }
+        if !examples.is_empty() {
+            text.push_str("Examples:\n");
+            text.push_str(&examples);
+        }
+        Some(text.trim_end().to_string())
+    }
 }
 
 // ============================================================================
@@ -11791,10 +12010,12 @@ impl Calculator {
 /// is a single entry point onto every command the build actually contains, and it
 /// costs nothing but serde, which is already a core dependency.
 ///
-/// It is the ONLY route from JavaScript to `corrections.bc5d_table_path` and
-/// `atmosphere.pressure_reference`, and the only one that validates
-/// `effects.wind_shear_model` against a typed enum rather than silently resolving
-/// an unrecognised name to the power law.
+/// It validates what the terminal validates, in its own envelope: an unknown
+/// `effects.wind_shear_model` is an `invalid_value` here, as `--wind-shear-model bogus`
+/// is refused there, and `atmosphere.pressure_reference` is the terminal's
+/// `--pressure-type`. `corrections.bc5d_table_path` names a file, which this build
+/// cannot read, so it is refused as `invalid_value`; a BC5D table reaches a solve
+/// through the terminal's `loadBc5dTable` and `trajectory --use-bc-segments`.
 ///
 /// Failures arrive INSIDE the returned JSON — this never throws. Ask
 /// `meta.capabilities` for the command list, which depends on what this build

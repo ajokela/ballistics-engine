@@ -993,12 +993,16 @@ mod tests {
         assert!(g7_result.contains("Trajectory Calculation Results"));
     }
 
+    /// A word neither terminal knows is refused, thrown in the CLI's words with no prefix of its
+    /// own (it was returned as "Error: Unknown command ..." text, which read as a success).
     #[wasm_bindgen_test]
     fn test_invalid_command() {
         let wasm = WasmBallistics::new();
-        let result = wasm.run_command("invalid-command").unwrap();
-        assert!(result.contains("Error: Unknown command"));
-        assert!(result.contains("help"));
+        let thrown = wasm.run_command("invalid-command").unwrap_err();
+        assert_eq!(
+            thrown.as_string().unwrap(),
+            "unrecognized subcommand 'invalid-command'"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1067,14 +1071,21 @@ mod tests {
         assert!(euler_result.contains("Trajectory Calculation Results"));
     }
 
+    /// No data is refused, as the CLI refuses it, and thrown without a prefix (it was returned
+    /// as "Error: No data provided ..." text).
     #[wasm_bindgen_test]
     fn test_estimate_bc_no_data() {
         let wasm = WasmBallistics::new();
-        let result = wasm
+        let thrown = wasm
             .run_command("estimate-bc -v 2700 -m 168 -d 0.308")
+            .unwrap_err()
+            .as_string()
             .unwrap();
-        assert!(result.contains("Error: No data provided"));
-        assert!(result.contains("Example"));
+        assert_eq!(
+            thrown,
+            "No data provided. Use --data \"dist,drop;...\" and/or --velocity-data \
+             \"dist,vel;...\".\nExample: --data \"300,29.0;500,89.9;700,204.6\""
+        );
     }
 
     #[wasm_bindgen_test]
@@ -4032,7 +4043,8 @@ Impact Velocity: 2510 fps\n";
     ///
     /// The failed solve is THROWN (it was returned as `Ok` text, a success to a caller and
     /// no JSON under `-o json`), and the thrown message carries the warning exactly as the
-    /// returned text did.
+    /// returned text did, then the solver's message with no `Error: ` of its own (0.53.0:
+    /// every refusal is thrown as the message alone).
     #[wasm_bindgen_test]
     fn bc5d_coercion_warning_survives_a_failed_solve() {
         let wasm = WasmBallistics::new();
@@ -4046,10 +4058,16 @@ Impact Velocity: 2510 fps\n";
             .as_string()
             .unwrap_or_default();
         assert!(
-            table.contains("BC5D correction tables support G1/G7 only"),
+            table.starts_with("warning: BC5D correction tables support G1/G7 only"),
             "{table}"
         );
-        assert!(table.contains("Error:"), "{table}");
+        assert!(
+            table
+                .trim_end()
+                .ends_with("\n\nbc_value must be finite and greater than zero")
+                && !table.contains("Error"),
+            "{table}"
+        );
 
         let json = wasm
             .run_command(
@@ -4059,8 +4077,7 @@ Impact Velocity: 2510 fps\n";
             .unwrap_err()
             .as_string()
             .unwrap_or_default();
-        assert!(!json.contains("BC5D correction tables"), "{json}");
-        assert!(json.contains("Error:"), "{json}");
+        assert_eq!(json, "bc_value must be finite and greater than zero");
     }
 
     // -----------------------------------------------------------------------------
@@ -5449,8 +5466,8 @@ Impact Velocity: 2510 fps\n";
         include!("../tests/golden/browser_parity/cases.rs");
     }
     use browser_parity::{
-        sample_value, ParityCase, CASE_CASES, FIT_CASES, PARITY_CASES, REFUSAL_CASES, USAGE_CASES,
-        VALUE_OPTIONS,
+        sample_value, ParityCase, CASE_CASES, FIT_CASES, PARITY_CASES, REFUSAL_CASES,
+        SAMPLED_CASES, USAGE_CASES, VALUE_OPTIONS,
     };
 
     /// The browser half of `FIT_CASES`: the browser's `estimate-bc` fits the BCs the CLI does
@@ -5852,6 +5869,246 @@ Impact Velocity: 2510 fps\n";
                 && index.contains("cargo install ballistics-engine"),
             "{index}"
         );
+    }
+
+    /// Every browser command prints its own help, as the CLI prints a subcommand's: for
+    /// `<command> --help`, `-h` after the command word and `help <command>`, the command's
+    /// section of the help, the global options and its examples. 0.52.0 threw "unexpected
+    /// argument '--help' found" for twelve of them and printed the whole help for the other five.
+    #[wasm_bindgen_test]
+    fn every_browser_command_prints_its_own_help() {
+        use crate::terminal_commands::{CommandAvailability, CLI_COMMANDS};
+        let wasm = WasmBallistics::new();
+        let full = wasm.run_command("help").unwrap();
+        let mut checked = 0;
+        for command in CLI_COMMANDS {
+            if !matches!(command.availability, CommandAvailability::Browser { .. }) {
+                continue;
+            }
+            let name = command.name;
+            let own = wasm
+                .run_command(&format!("{name} --help"))
+                .unwrap_or_else(|e| panic!("{name} --help threw {:?}", e.as_string()));
+            let title = own.lines().next().unwrap_or_default();
+            assert!(
+                title.ends_with(" Command:") && full.contains(&format!("\n\n{title}\n")),
+                "{name}: {own}"
+            );
+            assert!(
+                own.contains(&format!("  ballistics {name}")),
+                "{name}: {own}"
+            );
+            assert!(
+                own.contains("\n\nGlobal Options:\n  -u, --units <SYSTEM>"),
+                "{name}: {own}"
+            );
+            assert!(
+                !own.contains("\nCommands:\n") && !own.contains("\nHost API"),
+                "{name} --help printed the whole help"
+            );
+            // Its section and nothing of another's.
+            assert_eq!(own.matches(" Command:\n").count(), 1, "{name}: {own}");
+            for line in [
+                format!("{name} -h"),
+                format!("help {name}"),
+                format!("ballistics {name} -v 800 --help"),
+                format!("--units metric {name} --help"),
+                format!("{name} --units metric -h"),
+            ] {
+                assert_eq!(wasm.run_command(&line).unwrap(), own, "{line}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 17, "every browser command");
+        assert_eq!(
+            wasm.run_command("montecarlo --help").unwrap(),
+            wasm.run_command("monte-carlo --help").unwrap()
+        );
+        let trajectory = wasm.run_command("trajectory --help").unwrap();
+        assert!(
+            trajectory.contains("--sample-interval <DIST>"),
+            "{trajectory}"
+        );
+        assert!(
+            trajectory.contains("\nExamples:\n  ballistics trajectory -v 2700")
+                && trajectory.contains("  ballistics --units metric trajectory -v 823"),
+            "{trajectory}"
+        );
+        // The whole help is still the whole help.
+        for line in ["help", "--help", "-h", "--units metric --help", "help help"] {
+            assert_eq!(wasm.run_command(line).unwrap(), full, "{line}");
+        }
+        // A word with no section answers as it answers alone.
+        assert_eq!(
+            wasm.run_command("help mpbr").unwrap(),
+            wasm.run_command("mpbr").unwrap()
+        );
+        assert_eq!(
+            wasm.run_command("help come-upz")
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some("unrecognized subcommand 'come-upz'")
+        );
+    }
+
+    /// `--version` and `-V` print the CLI's version line (0.52.0 called them unknown commands);
+    /// `trajectory --version` is refused, as the CLI refuses it. tests/browser_terminal_parity.rs
+    /// holds the CLI to the same line.
+    #[wasm_bindgen_test]
+    fn the_version_flags_print_the_clis_version_line() {
+        let wasm = WasmBallistics::new();
+        let line = format!("ballistics {}\n", env!("CARGO_PKG_VERSION"));
+        for command in [
+            "--version",
+            "-V",
+            "ballistics --version",
+            "--units metric -V",
+        ] {
+            assert_eq!(wasm.run_command(command).unwrap(), line, "{command}");
+        }
+        assert!(wasm
+            .run_command("version")
+            .unwrap()
+            .starts_with("Ballistics Engine v"));
+        assert_eq!(
+            wasm.run_command("trajectory --version")
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some("unexpected argument '--version' found")
+        );
+    }
+
+    /// `--sample-trajectory` makes the rows the solver's samples, every `--sample-interval`
+    /// meters as on the CLI: the CSV's drop column is the CLI's sampled CSV's, digit for digit
+    /// (`SAMPLED_CASES`), and the table prints the same rows with the CLI's Flags column. 0.52.0
+    /// ignored both flags and printed rows at its own 50/100 yd spacing (55, 106, 155 yd ...).
+    #[wasm_bindgen_test]
+    fn sample_trajectory_rows_follow_the_sample_interval() {
+        let wasm = WasmBallistics::new();
+        let table_ranges = |table: &str| -> Vec<String> {
+            table
+                .lines()
+                .skip_while(|line| !line.starts_with("------|"))
+                .skip(1)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.split('|').next().unwrap().trim().to_string())
+                .collect()
+        };
+        for case in SAMPLED_CASES {
+            let csv = wasm
+                .run_command(&format!("{} -o csv", case.command))
+                .unwrap();
+            let rows: Vec<Vec<&str>> = csv
+                .lines()
+                .skip(1)
+                .map(|l| l.split(',').collect())
+                .collect();
+            let column = |i: usize| rows.iter().map(|row| row[i]).collect::<Vec<_>>();
+            assert_eq!(column(0), case.ranges, "{csv}");
+            assert_eq!(column(1), case.drops, "{csv}");
+
+            let table = wasm.run_command(case.command).unwrap();
+            assert!(
+                table.contains(
+                    "Sampled Trajectory (every 100 yd)\n\
+                     Range | Drop | Drift | Velocity | Energy | Time | Flags\n"
+                ),
+                "{table}"
+            );
+            let expected: Vec<String> = case
+                .ranges
+                .iter()
+                .map(|range| format!("{:.0} yd", range.parse::<f64>().unwrap()))
+                .collect();
+            assert_eq!(table_ranges(&table), expected, "{table}");
+            // The page appends --full to every trajectory; the samples still decide the rows.
+            assert_eq!(
+                wasm.run_command(&format!("{} --full", case.command))
+                    .unwrap(),
+                table
+            );
+            // --sample-interval without --sample-trajectory does nothing, as on the CLI (the
+            // page appends `--sample-interval 10` to every trajectory it runs).
+            let interval_only = case.command.replace(" --sample-trajectory", "");
+            let neither = interval_only.replace(" --sample-interval 91.44", "");
+            assert_ne!(interval_only, neither);
+            assert_eq!(
+                wasm.run_command(&interval_only).unwrap(),
+                wasm.run_command(&neither).unwrap()
+            );
+            // A mover ring keeps its column, ahead of the flags.
+            let ring = wasm
+                .run_command(&format!("{} --target-speed 5", case.command))
+                .unwrap();
+            assert!(ring.contains("| Time | Ring(mil) | Flags\n"), "{ring}");
+        }
+        // Meters under either unit system: 100 is 100 m here.
+        let metric = wasm
+            .run_command(
+                "--units metric trajectory -v 823 -b 0.475 -m 10.9 -d 7.82 --max-range 300 \
+                 --sample-trajectory --sample-interval 100",
+            )
+            .unwrap();
+        assert!(
+            metric.contains("Sampled Trajectory (every 100 m)\n"),
+            "{metric}"
+        );
+        assert_eq!(
+            table_ranges(&metric),
+            ["0 m", "100 m", "200 m", "300 m"],
+            "{metric}"
+        );
+    }
+
+    /// Every refusal is thrown as the message alone, in the CLI's words where it has them: no
+    /// `Error: ` or `error: ` of its own, which the page showing it adds (it showed "Error:
+    /// Error: ..." for these).
+    #[wasm_bindgen_test]
+    fn no_refusal_carries_a_prefix_of_its_own() {
+        let wasm = WasmBallistics::new();
+        for (line, message) in [
+            (
+                "true-velocity --range 300 --measured-drop 1.8 -b 5 -m 168 -d 0.308",
+                "invalid value '5' for '--bc': must be in range 0.001..=2",
+            ),
+            (
+                "true-velocity --range 300 --measured-drop 1.8 -b 0.475 -m 0.01 -d 0.308",
+                "invalid value '0.01' for '--mass': must be in range 0.1..=2000",
+            ),
+            (
+                "true-wind --miss 500:12 -v 9000 -b 0.475 -m 168 -d 0.308 --twist-rate 10",
+                "invalid value '9000' for '--velocity': must be in range 0..=6000",
+            ),
+            (
+                "true-wind --miss 500:12 -v 2700 -b 0.475 -m 168 -d 0.308 --twist-rate 10 \
+                 --latitude 95",
+                "invalid value for '--latitude': must be in range -90..=90",
+            ),
+            (
+                "zero -v 900 -b 0.2 -m 168 -d 0.308 --target-distance 3000",
+                "Cannot find zero angle: trajectory cannot reach target distance at any angle",
+            ),
+        ] {
+            let thrown = wasm.run_command(line).expect_err(line).as_string();
+            assert_eq!(thrown.as_deref(), Some(message), "{line}");
+        }
+        for line in [
+            "come-upz",
+            "--bogus",
+            "estimate-bc -v 2700 -m 168 -d 0.308",
+            "trajectory --wind-ref bogus",
+            "trajectory --wind-direction bogus",
+            "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 3 --wind-direction bogus",
+            "trajectory -v 900 -b 0.2 -m 168 -d 0.308 --auto-zero 3000",
+        ] {
+            let thrown = wasm.run_command(line).expect_err(line).as_string().unwrap();
+            assert!(
+                !thrown.to_ascii_lowercase().starts_with("error"),
+                "{line}: {thrown}"
+            );
+        }
     }
 
     /// An argument a command does not take is refused, never ignored.
@@ -6409,10 +6666,10 @@ mod minimal_surface_tests {
                 "{line}"
             );
         }
-        let unknown = wasm.run_command("come-upz").unwrap();
-        assert!(
-            unknown.starts_with("Error: Unknown command 'come-upz'"),
-            "{unknown}"
+        let unknown = wasm.run_command("come-upz").unwrap_err().as_string();
+        assert_eq!(
+            unknown.as_deref(),
+            Some("unrecognized subcommand 'come-upz'")
         );
     }
 }
