@@ -195,10 +195,6 @@ fn solve_request(corrections: Option<Value>) -> Value {
 }
 
 fn drop_adjustments(result: &Value) -> Vec<f64> {
-    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
-    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
-    // 7 pins moved, by -9.3e-04 to -1.9e-07 relative; the largest 2.593194334216907e-5 ->
-    // 2.5907849276306244e-5.
     result["rows"]
         .as_array()
         .expect("rows")
@@ -261,6 +257,11 @@ const GOLDEN_SEGMENT_BC: f64 = 0.320_000_004_768_371_6;
 /// 0.5584010712699691`, `1.3847192689837515 -> 1.3847192737654472`, `2.407150226123941 ->
 /// 2.4071502156769298`, `3.6454048443069325 -> 3.6454047560526184` and `5.1437992792782845 ->
 /// 5.143798981853663` (-3.0e-7 mil, -5.8e-8 relative, at 600 yd).
+///
+/// Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+/// mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+/// 7 pins moved here and in [`GOLDEN_SOLVE_TERMINAL_DROP_M`], by -9.3e-04 to -1.9e-07 relative;
+/// the largest 2.593194334216907e-5 -> 2.5907849276306244e-5.
 const GOLDEN_CARD_DROP_ADJ: [f64; 6] = [
     2.5907849276306244e-5,
     0.5584009677537691,

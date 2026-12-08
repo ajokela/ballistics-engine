@@ -486,11 +486,16 @@ mod station_presence_exports {
         // 496.4039781654643 -> 496.40407051538887 (+1.9e-7), 0.12929012777614302 ->
         // 0.12929012746272325 (-2.4e-9), 647.3738723015441 -> 647.3738655023416 (-1.1e-8),
         // 1.8825988476707765 -> 1.8825988278983212 (-1.1e-8).
+        // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048, not the
+        // rounded 3.280 84; the old pins held with the rounded factors), old -> new:
+        // 496.40407051538887 -> 496.4040879692646 (+3.5e-8), 0.12929012746272325 ->
+        // 0.12929012798260564 (+4.0e-9), 647.3738655023416 -> 647.3738759981359 (+1.6e-8),
+        // 1.8825988278983212 -> 1.8825988584206688 (+1.6e-8).
         let pinned = [
-            0x407f067712a50df8,
-            0x3fc08c943292f3e3,
-            0x40843afdad324d47,
-            0x3ffe1f1ff2d4fac4,
+            0x407f067724f24b2d,
+            0x3fc08c9433b0c2d4,
+            0x40843afdb2b30606,
+            0x3ffe1f1ffb067595,
         ];
         let bits = |h: [f64; 4]| h.map(f64::to_bits);
         assert_eq!(bits(trajectory_headline(None).unwrap()), pinned);
@@ -593,7 +598,11 @@ mod station_presence_exports {
         // station's water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
         // range 510.40641841997 -> 510.40631936045986 (-1.9e-7), velocity 538.5846534556614 ->
         // 538.5844740696717 (-3.3e-7).
-        let pinned = (8, 0x407fe68048bace82_u64, 0x4080d4ad00bdb4cd_u64);
+        // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048, not the
+        // rounded 3.280 84; the old pins held with the rounded factors), old -> new: range
+        // 510.40631936045986 -> 510.4063249117889 (+1.1e-8), velocity 538.5844740696717 ->
+        // 538.5844872396693 (+2.4e-8).
+        let pinned = (8, 0x407fe6804e8cfaef_u64, 0x4080d4ad07a55a79_u64);
         let bits = |(n, range, velocity): (i32, f64, f64)| (n, range.to_bits(), velocity.to_bits());
         assert_eq!(bits(zero_sigma_monte_carlo(None).unwrap()), pinned);
         assert_eq!(bits(zero_sigma_monte_carlo(Some(0)).unwrap()), pinned);
