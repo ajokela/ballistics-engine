@@ -224,8 +224,11 @@ fn the_ekman_spiral_veers_north_and_backs_south_on_a_lofted_shot() {
         ),
         0.0
     );
-    assert_eq!(ekman("45"), -1.2950905523823837);
-    assert_eq!(ekman("-45"), 1.2950905523823837);
+    // Above the surface layer the wind comes from exp, sinh and atan2, whose last bits differ
+    // between platforms' libm (Linux gives -1.2950905523823875), so these are pinned to 1e-9 yd.
+    let (north, south) = (ekman("45"), ekman("-45"));
+    assert!((north - -1.2950905523823837).abs() < 1e-9, "{north}");
+    assert!((south - 1.2950905523823837).abs() < 1e-9, "{south}");
     // The turn grows with latitude's effect on the layer, never flips sign within a hemisphere.
     assert!(ekman("20") < 0.0 && ekman("-70") > 0.0);
 }
