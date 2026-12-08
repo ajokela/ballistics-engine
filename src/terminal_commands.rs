@@ -45,8 +45,8 @@ pub use stability::{stability, StabilityRequest};
 use crate::adjustment::{parse_click_value, AdjustmentUnit, ClickValue};
 use crate::atmosphere::{
     check_altitude_flag, check_pressure_flag, check_temperature_flag, AirField, AirUnits,
-    AtmosphereError, PressureReferenceMode, StationAtmospherePresence, StationOrigin,
-    DEFAULT_HUMIDITY_PERCENT,
+    AtmosphereError, FlightAboveAtmosphere, PressureReferenceMode, StationAtmospherePresence,
+    StationOrigin, DEFAULT_HUMIDITY_PERCENT,
 };
 use crate::cli_api::{AtmosphericConditions, BallisticsError, UnitSystem};
 use crate::constants::GRAINS_TO_KG;
@@ -451,13 +451,21 @@ pub fn apply_pressure_mode(
 
 /// A failed command's error as a terminal states it: a refusal of air that cannot exist aloft
 /// names the temperature by `temperature_label`, in the run's `units`
-/// ([`BallisticsError::in_terminal_words`]); any other error, and one already stated so,
-/// unchanged.
+/// ([`BallisticsError::in_terminal_words`]); a flight that left the modelled atmosphere names
+/// its speeds in the run's units ([`FlightAboveAtmosphere::message_in`]); any other error, and
+/// one already stated so, unchanged.
 pub fn in_terminal_words(
     error: Box<dyn Error>,
     units: UnitSystem,
     temperature_label: &str,
 ) -> Box<dyn Error> {
+    if let Some(flight) = FlightAboveAtmosphere::in_error(&*error) {
+        // Stated once in the run's units; a message that already says more (a load's name, a
+        // flag) keeps its own words around it.
+        let words = flight.message_in(matches!(units, UnitSystem::Imperial));
+        let message = error.to_string().replace(&flight.to_string(), &words);
+        return message.into();
+    }
     // An inner solve may already have applied its own station (notably the zero day).
     if let Some(named) = error.downcast_ref::<BallisticsError>() {
         if named

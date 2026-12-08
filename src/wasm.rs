@@ -937,13 +937,20 @@ fn refuse_resolved_terminal_air(
     }
 }
 
-/// Carry the same station labels into failures discovered by a flight or a search.
+/// Carry the same station labels into failures discovered by a flight or a search; a flight
+/// that left the modelled atmosphere names its speeds in the run's units.
 fn terminal_flight_error(
     error: &(dyn std::error::Error + 'static),
     units: UnitSystem,
     labels: [&str; 4],
     origin: Option<StationOrigin>,
 ) -> String {
+    if let Some(flight) = crate::atmosphere::FlightAboveAtmosphere::in_error(error) {
+        return error.to_string().replace(
+            &flight.to_string(),
+            &flight.message_in(units == UnitSystem::Imperial),
+        );
+    }
     match crate::atmosphere::AtmosphereError::in_error(error) {
         Some(air) => air
             .temperature_refusal_from(

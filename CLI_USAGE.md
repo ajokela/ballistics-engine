@@ -721,7 +721,14 @@ command now answers for every temperature a solve flies, wherever its density al
 
   The same station flies a flat shot (`--angle 1`: 693 m, apex 6.1 m) as it always did. Over a
   realistic station the air reaches 0 K only far above any flight: 183 km above 15 °C at sea
-  level.
+  level. A flight carried past the modelled atmosphere, which ends 84 km (275591 ft) up where
+  the ICAO table does, is the flight's fault, not the station's: an absurd muzzle velocity or
+  wind fails the trajectory naming both (0.53.0; up to 0.52.0 it blamed a 59 °F station):
+
+  ```
+  $ ballistics trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --wind-speed 1e300 --max-range 1000 --angle 30
+  Error: trajectory failed: at a muzzle velocity of 2700.0 fps and a wind of 1.000e300 mph the flight leaves the modelled atmosphere, which ends 275591 ft above mean sea level (check the muzzle velocity, the wind and their units)
+  ```
 
 #### One Rule for Each Station Pressure, Altitude and Density Altitude
 

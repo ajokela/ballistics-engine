@@ -3792,6 +3792,131 @@ fn absolute_zero_altitudes_m(base_temp_k: f64, base_alt_m: f64) -> (f64, f64) {
     (floor, ceiling)
 }
 
+/// The top of the atmosphere this engine models, metres above mean sea level: the ICAO table
+/// ends at 84 km (geometric). Above it the last layer's lapse is carried on, air no flight is
+/// meant to reach.
+pub const MODELLED_ATMOSPHERE_TOP_M: f64 = MAX_GEOMETRIC_ALTITUDE_M;
+
+/// A flight that left the atmosphere this engine models: at its muzzle velocity and in its wind
+/// a step of the flight reaches far above [`MODELLED_ATMOSPHERE_TOP_M`], into heights where the
+/// lapse from any realistic station takes the air to absolute zero (about 183 km above a
+/// 15 °C sea-level station). No rifle shot gets there: the speeds are wrong, or in the wrong
+/// unit. Every trajectory kernel refuses such a flight as this trajectory failure.
+///
+/// Up to 0.52.0 it was refused as air that cannot exist aloft
+/// ([`AtmosphereErrorReason::AirAloftBelowAbsoluteZero`]), on the station temperature, which
+/// told the shooter to check a temperature that was fine. That refusal now means only a
+/// station cold enough for its air to reach 0 K inside the modelled atmosphere.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlightAboveAtmosphere {
+    muzzle_velocity_mps: f64,
+    wind_speed_mps: f64,
+}
+
+impl FlightAboveAtmosphere {
+    /// The flight's muzzle velocity, m/s, and the largest speed of its wind, m/s.
+    pub(crate) fn new(muzzle_velocity_mps: f64, wind_speed_mps: f64) -> Self {
+        Self {
+            muzzle_velocity_mps,
+            wind_speed_mps,
+        }
+    }
+
+    /// The muzzle velocity the flight left at, m/s.
+    pub fn muzzle_velocity_mps(&self) -> f64 {
+        self.muzzle_velocity_mps
+    }
+
+    /// The largest speed of the wind it flew, m/s (a wind's horizontal and vertical speeds
+    /// together, the fastest segment or layer of a varying one).
+    pub fn wind_speed_mps(&self) -> f64 {
+        self.wind_speed_mps
+    }
+
+    /// The refusal in imperial units (fps, mph, ft) or SI (m/s, m), as a terminal states it.
+    pub fn message_in(&self, imperial: bool) -> String {
+        let (velocity, wind, top, speed_unit, wind_unit, height_unit) = if imperial {
+            (
+                self.muzzle_velocity_mps / 0.3048,
+                self.wind_speed_mps / 0.44704,
+                MODELLED_ATMOSPHERE_TOP_M / 0.3048,
+                "fps",
+                "mph",
+                "ft",
+            )
+        } else {
+            (
+                self.muzzle_velocity_mps,
+                self.wind_speed_mps,
+                MODELLED_ATMOSPHERE_TOP_M,
+                "m/s",
+                "m/s",
+                "m",
+            )
+        };
+        format!(
+            "trajectory failed: at a muzzle velocity of {} {speed_unit} and a wind of {} \
+             {wind_unit} the flight leaves the modelled atmosphere, which ends {top:.0} \
+             {height_unit} above mean sea level (check the muzzle velocity, the wind and their \
+             units)",
+            speed_text(velocity),
+            speed_text(wind)
+        )
+    }
+}
+
+/// A speed for [`FlightAboveAtmosphere::message_in`]: one decimal, or four significant figures
+/// in scientific notation once it is too long to read (1e9 m/s is `1.000e9`).
+fn speed_text(speed: f64) -> String {
+    if speed.abs() < 1e6 {
+        format!("{speed:.1}")
+    } else {
+        format!("{speed:.3e}")
+    }
+}
+
+impl fmt::Display for FlightAboveAtmosphere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message_in(false))
+    }
+}
+
+impl std::error::Error for FlightAboveAtmosphere {}
+
+impl FlightAboveAtmosphere {
+    /// The flight refusal in `error` or anywhere in its chain of sources.
+    pub fn in_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Self> {
+        let mut current = Some(error);
+        while let Some(error) = current {
+            if let Some(flight) = error.downcast_ref::<Self>() {
+                return Some(flight);
+            }
+            current = error.source();
+        }
+        None
+    }
+}
+
+/// Why a trajectory kernel refuses a step that failed to a non-finite state where its air runs
+/// out ([`air_aloft_refusal`]).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AloftRefusal {
+    /// The governing air is cold enough to reach absolute zero inside the modelled atmosphere
+    /// (or, falling, below its station): the temperature is wrong.
+    Air(AtmosphereError),
+    /// The flight left the modelled atmosphere: its speeds are wrong.
+    Flight(FlightAboveAtmosphere),
+}
+
+impl fmt::Display for AloftRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Air(error) => error.fmt(f),
+            Self::Flight(flight) => flight.fmt(f),
+        }
+    }
+}
+
 /// The refusal of a flight that went where its air cannot exist: the step that started at
 /// `downrange_m` and `altitude_m` (the last state a kernel accepted, geometric altitude above
 /// mean sea level) failed to a non-finite state, and the air within `reach_m` of where it started
@@ -3803,13 +3928,20 @@ fn absolute_zero_altitudes_m(base_temp_k: f64, base_alt_m: f64) -> (f64, f64) {
 /// so a step that failed for any other reason keeps its own error, and for uniform air, which
 /// does not lapse. Kernels call this only once a step has failed, so a flight that stays below
 /// the height its air reaches 0 K flies exactly as it did.
+///
+/// Air that reaches 0 K only above [`MODELLED_ATMOSPHERE_TOP_M`] is any realistic station's: the
+/// flight left the atmosphere, so the refusal is [`AloftRefusal::Flight`], naming the flight's
+/// `muzzle_velocity_mps` and `wind_speed_mps`. Air that reaches 0 K inside it, or below its
+/// station, is [`AloftRefusal::Air`], on the temperature.
 pub(crate) fn air_aloft_refusal(
     atmosphere: &KernelAtmosphere,
     zones: Option<&AtmoSock>,
     downrange_m: f64,
     altitude_m: f64,
     reach_m: f64,
-) -> Option<AtmosphereError> {
+    muzzle_velocity_mps: f64,
+    wind_speed_mps: f64,
+) -> Option<AloftRefusal> {
     let KernelAtmosphere::Station(station) = atmosphere else {
         return None;
     };
@@ -3826,9 +3958,19 @@ pub(crate) fn air_aloft_refusal(
             let (floor, ceiling) =
                 absolute_zero_altitudes_m(temperature_c + KELVIN_OFFSET, station.altitude_m);
             if altitude_m + reach_m >= ceiling {
-                Some(AtmosphereError::aloft(temperature_c, ceiling))
+                Some(if ceiling > MODELLED_ATMOSPHERE_TOP_M {
+                    AloftRefusal::Flight(FlightAboveAtmosphere::new(
+                        muzzle_velocity_mps,
+                        wind_speed_mps,
+                    ))
+                } else {
+                    AloftRefusal::Air(AtmosphereError::aloft(temperature_c, ceiling))
+                })
             } else if altitude_m - reach_m <= floor {
-                Some(AtmosphereError::aloft(temperature_c, floor))
+                Some(AloftRefusal::Air(AtmosphereError::aloft(
+                    temperature_c,
+                    floor,
+                )))
             } else {
                 None
             }

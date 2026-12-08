@@ -92,9 +92,18 @@ pub const BC_REFERENCE_STANDARD_INERT_WARNING: &str =
 pub struct BallisticsError {
     message: String,
     atmosphere: Option<crate::atmosphere::AtmosphereError>,
+    flight: Option<crate::atmosphere::FlightAboveAtmosphere>,
 }
 
 impl BallisticsError {
+    /// The flight refusal behind this error, when a solve's flight left the atmosphere this
+    /// engine models ([`crate::atmosphere::FlightAboveAtmosphere`]): its speeds are wrong, not its
+    /// air. Up to 0.52.0 such a flight was refused as air that cannot exist aloft, on the
+    /// temperature ([`Self::atmosphere_error`]).
+    pub fn flight_above_atmosphere(&self) -> Option<&crate::atmosphere::FlightAboveAtmosphere> {
+        self.flight.as_ref()
+    }
+
     /// The atmosphere refusal behind this error, when a solve refused its air: today, air that
     /// cannot exist aloft ([`crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero`]), which a
     /// trajectory kernel finds only in flight. A surface that names its readings states it in its
@@ -118,6 +127,12 @@ impl BallisticsError {
     /// Any other error, and one already stated in a terminal's words, is returned unchanged;
     /// [`Self::atmosphere_error`] still carries the refusal.
     pub fn in_terminal_words(mut self, units: UnitSystem, temperature_label: &str) -> Self {
+        // A flight that left the atmosphere, in the run's units (fps, mph and feet imperial).
+        if let Some(flight) = &self.flight {
+            if self.message == flight.to_string() {
+                self.message = flight.message_in(matches!(units, UnitSystem::Imperial));
+            }
+        }
         if let Some(error) = &self.atmosphere {
             if error.reason() == crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero
                 && self.message == error.to_string()
@@ -141,9 +156,11 @@ impl fmt::Display for BallisticsError {
 
 impl Error for BallisticsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.atmosphere
-            .as_ref()
-            .map(|error| error as &(dyn Error + 'static))
+        match (&self.atmosphere, &self.flight) {
+            (Some(error), _) => Some(error as &(dyn Error + 'static)),
+            (None, Some(flight)) => Some(flight as &(dyn Error + 'static)),
+            (None, None) => None,
+        }
     }
 }
 
@@ -152,6 +169,7 @@ impl From<String> for BallisticsError {
         BallisticsError {
             message: msg,
             atmosphere: None,
+            flight: None,
         }
     }
 }
@@ -161,6 +179,7 @@ impl From<&str> for BallisticsError {
         BallisticsError {
             message: msg.to_string(),
             atmosphere: None,
+            flight: None,
         }
     }
 }
@@ -170,6 +189,17 @@ impl From<crate::atmosphere::AtmosphereError> for BallisticsError {
         BallisticsError {
             message: error.to_string(),
             atmosphere: Some(error),
+            flight: None,
+        }
+    }
+}
+
+impl From<crate::atmosphere::FlightAboveAtmosphere> for BallisticsError {
+    fn from(flight: crate::atmosphere::FlightAboveAtmosphere) -> Self {
+        BallisticsError {
+            message: flight.to_string(),
+            atmosphere: None,
+            flight: Some(flight),
         }
     }
 }
@@ -2466,14 +2496,29 @@ impl TrajectorySolver {
             step_start.y,
             self.inputs.shooting_angle,
         );
-        crate::atmosphere::air_aloft_refusal(
+        match crate::atmosphere::air_aloft_refusal(
             &KernelAtmosphere::Station(*station),
             self.atmo_sock.as_ref(),
             step_start.x,
             altitude_m,
             step_s * self.speed_budget(end_time),
-        )
-        .map_or(error, BallisticsError::from)
+            self.inputs.muzzle_velocity,
+            self.wind_speed_bound(),
+        ) {
+            Some(crate::atmosphere::AloftRefusal::Air(refusal)) => BallisticsError::from(refusal),
+            Some(crate::atmosphere::AloftRefusal::Flight(flight)) => BallisticsError::from(flight),
+            None => error,
+        }
+    }
+
+    /// The largest wind speed this flight can meet, m/s: the scalar wind's horizontal and
+    /// vertical speeds together, or a segmented wind's fastest segment.
+    fn wind_speed_bound(&self) -> f64 {
+        let scalar_wind = self.wind.speed.abs() + self.wind.vertical_speed.abs();
+        match &self.wind_sock {
+            Some(sock) => scalar_wind.max(sock.max_speed_mps()),
+            None => scalar_wind,
+        }
     }
 
     /// Ceiling on ground-frame speed a physical trajectory can reach by time `t` (see
@@ -2481,12 +2526,8 @@ impl TrajectorySolver {
     /// wind-shear amplification and integrator transients; genuine divergence clears the
     /// budget by orders of magnitude.
     fn speed_budget(&self, time: f64) -> f64 {
-        let scalar_wind = self.wind.speed.abs() + self.wind.vertical_speed.abs();
-        let wind_bound = match &self.wind_sock {
-            Some(sock) => scalar_wind.max(sock.max_speed_mps()),
-            None => scalar_wind,
-        };
-        2.0 * (self.inputs.muzzle_velocity + wind_bound + 10.0) + self.gravity.magnitude() * time
+        2.0 * (self.inputs.muzzle_velocity + self.wind_speed_bound() + 10.0)
+            + self.gravity.magnitude() * time
     }
 
     /// Store one public trajectory point, collapsing a downrange stall, without exceeding the
