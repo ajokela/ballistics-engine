@@ -575,6 +575,16 @@ pub const TURRET_WITHOUT_ELEVATION_CLICK: &str =
      fields (clicks_per_revolution, zero_stop, the travel, turret-state and hold-bound fields)";
 
 impl ProfileData {
+    /// The zero this profile stores, in its own units: `auto_zero`, then `zero_distance`
+    /// (`trajectory`'s order). Every command that reads a profile's zero reads it here, beneath
+    /// a typed zero flag and a selected zero set, and `profile.export_a7p` writes it
+    /// (0.53.0; through 0.52.0 plan-truing and the a7p export read `zero_distance` first, and
+    /// the inverse solvers, hold-corridor and `reticle hold` read `zero_distance` alone, so a
+    /// profile storing two values flew two zeros).
+    pub fn stored_zero(&self) -> Option<f64> {
+        self.auto_zero.or(self.zero_distance)
+    }
+
     /// Assembles this profile's `OpticProfile` (MBA-1348) from `elevation_click`/
     /// `windage_click` (parsed via `parse_click_value`, windage falling back to the
     /// resolved elevation graduation — the same precedence `resolve_click_values` uses)
