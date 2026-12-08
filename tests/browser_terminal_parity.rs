@@ -127,7 +127,7 @@ fn the_cli_samples_every_sampled_case() {
         let mut lines = stdout.lines();
         assert_eq!(
             lines.next(),
-            Some("distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s")
+            Some("distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s,flags")
         );
         let rows: Vec<Vec<&str>> = lines.map(|line| line.split(',').collect()).collect();
         let drops: Vec<&str> = rows.iter().map(|row| row[1]).collect();

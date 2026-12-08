@@ -7429,15 +7429,15 @@ impl WasmBallistics {
                 let cells = match units {
                     UnitSystem::Imperial => [
                         format!("{:.0} yd", sample.distance_m * 1.09361),
-                        format!("{:.1} in", sample.drop_m * 39.3701),
-                        format!("{:.1} in", sample.wind_drift_m * 39.3701),
+                        format!("{} in", fixed(sample.drop_m * 39.3701, 1)),
+                        format!("{} in", fixed(sample.wind_drift_m * 39.3701, 1)),
                         format!("{:.0} fps", sample.velocity_mps * 3.28084),
                         format!("{:.0} ft-lb", sample.energy_j * 0.737562149),
                     ],
                     UnitSystem::Metric => [
                         format!("{:.0} m", sample.distance_m),
-                        format!("{:.1} cm", sample.drop_m * 100.0),
-                        format!("{:.1} cm", sample.wind_drift_m * 100.0),
+                        format!("{} cm", fixed(sample.drop_m * 100.0, 1)),
+                        format!("{} cm", fixed(sample.wind_drift_m * 100.0, 1)),
                         format!("{:.0} m/s", sample.velocity_mps),
                         format!("{:.0} J", sample.energy_j),
                     ],
@@ -8497,26 +8497,33 @@ impl WasmBallistics {
             }
         }
         if ring_enabled {
-            output.push_str(",Ring(mil)\n");
-        } else {
-            output.push('\n');
+            output.push_str(",Ring(mil)");
         }
+        // Sampled rows carry their flags as the last column, as the CLI's sampled CSV does.
+        if samples.is_some() {
+            output.push_str(",Flags");
+        }
+        output.push('\n');
 
         // One row, with its ring_mil cell from the row's time and downrange distance.
-        let mut push_row = |row: String, time: f64, downrange_m: f64| {
+        // `flags`: a sampled row's flags, the last column (`;`-joined, the CLI's names).
+        let mut push_row = |row: String, time: f64, downrange_m: f64, flags: Option<String>| {
+            let mut line = row;
             if ring_enabled {
                 let (_, ring_mil) = mover_ring(target_speed_mps, time, downrange_m);
                 match ring_mil {
                     // MBA-1358: dialed quantity — divided by the windage CF
                     // (/1.0 exact).
-                    Some(mil) => {
-                        output.push_str(&format!("{},{:.3}\n", row, mil / ring_windage_cf))
-                    }
-                    None => output.push_str(&format!("{},\n", row)),
+                    Some(mil) => line.push_str(&format!(",{:.3}", mil / ring_windage_cf)),
+                    None => line.push(','),
                 }
-            } else {
-                output.push_str(&format!("{}\n", row));
             }
+            if let Some(flags) = flags {
+                line.push(',');
+                line.push_str(&flags);
+            }
+            line.push('\n');
+            output.push_str(&line);
         };
 
         if let Some(samples) = samples {
@@ -8543,7 +8550,8 @@ impl WasmBallistics {
                         sample.time_s
                     ),
                 };
-                push_row(row, sample.time_s, sample.distance_m);
+                let flags: Vec<String> = sample.flags.iter().map(|flag| flag.to_string()).collect();
+                push_row(row, sample.time_s, sample.distance_m, Some(flags.join(";")));
             }
             return output;
         }
@@ -8610,7 +8618,7 @@ impl WasmBallistics {
                 };
                 // Downrange is position.x (McCoy frame) regardless of the CSV's
                 // lateral/downrange column swap above.
-                push_row(row, point.time, point.position.x);
+                push_row(row, point.time, point.position.x, None);
 
                 if range_display >= current_range {
                     current_range += sample_interval;
