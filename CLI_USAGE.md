@@ -5142,7 +5142,7 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --print-bc-segments | Print the BC5D-generated segment ladder as ready-to-paste `--bc-segment` arguments (requires `--bc-table-dir`) | false | fps | m/s |
 | --full | Show all trajectory points | false | - | - |
 | --enable-magnus | Enable Magnus effect | false | - | - |
-| --enable-coriolis | Enable Coriolis effect | false | - | - |
+| --enable-coriolis | Enable Coriolis effect; needs --latitude (refused without one), --shot-direction defaults to 0 (north) | false | - | - |
 | --enable-spin-drift | Enable empirical Litz spin drift | false | - | - |
 | --twist-rate | Barrel twist rate | 12 | inches/turn | inches/turn |
 | --twist-right | Right-hand twist | false | - | - |
