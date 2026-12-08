@@ -56,6 +56,11 @@ differ:
   since the browser's plain `-o csv` is the point table), `trajectory --target-height`, and
   `lead --range` and `--cd-scale` (the browser's `lead` solves one range, where the CLI's prints
   a table).
+- `zero` and `estimate-bc` print the browser's own table, not the CLI's. They take the CLI's
+  `-o` values: `-o table` is that table, `-o json` and `-o csv` are refused (`the browser
+  terminal does not offer -o json for zero (the installed CLI does)`), and `-o pdf` is refused
+  in the CLI's words (`PDF output is not supported for zero calculation.`), as neither surface
+  prints a PDF for them.
 - A flag given twice is refused by the CLI (`the argument '--bc <BC>' cannot be used multiple
   times`) but, except on `bc-convert`, taken at its last value by the browser.
 - The browser reads most option values in any case (`--drag-model G7`, `--adjustment-unit MIL`,

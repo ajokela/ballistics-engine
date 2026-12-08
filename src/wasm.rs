@@ -609,6 +609,26 @@ const LOAD_FLAGS: [&[&str]; 4] = [
     &["--diameter", "-d"],
 ];
 
+/// `-o`/`--output` on a command whose browser output is its own table (`zero`, `estimate-bc`):
+/// the CLI's values (json, csv, table, pdf), read in any case. `table` is the browser's table
+/// (`Ok(None)`); a value outside the set is refused at once, in the CLI's words; `json` and `csv`,
+/// which only the installed CLI prints, and `pdf`, which neither prints (`report` names the
+/// report in the CLI's refusal), come back as the refusal to give once the line has parsed.
+#[cfg(any(feature = "wasm-zero", feature = "wasm-estimate-bc"))]
+fn table_only_output(command: &str, report: &str, value: &str) -> Result<Option<String>, JsValue> {
+    match value.to_ascii_lowercase().as_str() {
+        "table" => Ok(None),
+        format @ ("json" | "csv") => Ok(Some(format!(
+            "the browser terminal does not offer -o {format} for {command} (the installed CLI \
+             does)"
+        ))),
+        "pdf" => Ok(Some(format!("PDF output is not supported for {report}."))),
+        _ => Err(JsValue::from_str(
+            &crate::terminal_commands::usage::invalid_value(command, "--output", value),
+        )),
+    }
+}
+
 /// The refusal of a flag that reads a saved profile from disk: the browser terminal has no
 /// disk, and saved profiles are in the installed CLI. `instead` says what to type.
 #[cfg(any(
@@ -3861,6 +3881,8 @@ impl WasmBallistics {
         let mut density_altitude: Option<f64> = None;
 
         // Parse arguments
+        // `-o`: the browser prints its own table; json, csv and pdf are refused once parsed.
+        let mut output_refusal: Option<String> = None;
         let mut i = 0;
         while i < args.len() {
             match args[i] {
@@ -4012,6 +4034,11 @@ impl WasmBallistics {
                     )?);
                     i += 1;
                 }
+                "-o" | "--output" => {
+                    require_value("zero", args, i)?;
+                    output_refusal = table_only_output("zero", "zero calculation", args[i + 1])?;
+                    i += 1;
+                }
                 // Anything else is refused as the CLI refuses it: a flag this command does not
                 // take, or a word where it takes none.
                 other => return Err(unexpected_argument(other)),
@@ -4024,6 +4051,9 @@ impl WasmBallistics {
             &LOAD_FLAGS,
             &[&["--target-distance"], &["--from-angle"]],
         )?;
+        if let Some(refusal) = output_refusal {
+            return Err(JsValue::from_str(&refusal));
+        }
 
         // Build inputs
         let mut inputs = InternalBallisticInputs::default();
@@ -6598,6 +6628,8 @@ impl WasmBallistics {
         }
 
         // Parse arguments
+        // `-o`: the browser prints its own table; json, csv and pdf are refused once parsed.
+        let mut output_refusal: Option<String> = None;
         let mut i = 0;
         while i < args.len() {
             match args[i] {
@@ -6704,6 +6736,12 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
+                "-o" | "--output" => {
+                    require_value("estimate-bc", args, i)?;
+                    output_refusal =
+                        table_only_output("estimate-bc", "BC estimation", args[i + 1])?;
+                    i += 1;
+                }
                 // Anything else is refused as the CLI refuses it: a flag this command does not
                 // take, or a word where it takes none.
                 other => return Err(unexpected_argument(other)),
@@ -6720,6 +6758,9 @@ impl WasmBallistics {
             ],
             &[],
         )?;
+        if let Some(refusal) = output_refusal {
+            return Err(JsValue::from_str(&refusal));
+        }
 
         if data_points.is_empty() && vel_points.is_empty() {
             return Ok("Error: No data provided. Use --data \"dist,drop;...\" and/or \
@@ -10244,7 +10285,9 @@ Zero Command:
                                  reading up to 5 outside is read as 0 or 100
     --altitude <ALT>             Zero-day altitude (ft/m)
     --density-altitude <DA>      Single-value atmosphere entry (ft/m); supersedes
-                                 --altitude and --pressure/--pressure-type"#,
+                                 --altitude and --pressure/--pressure-type
+    -o, --output <FORMAT>        table (json and csv are in the installed CLI;
+                                 neither prints a PDF)"#,
         );
         #[cfg(feature = "wasm-drag-curve")]
         help.push_str(
@@ -10529,6 +10572,8 @@ Estimate BC Command:
     --humidity <H>               Relative humidity (0-100%) [50]; a sensor
                                  reading up to 5 outside is read as 0 or 100
     --altitude <A>               Altitude the data was measured at (ft/m) [0]
+    -o, --output <FORMAT>        table (json and csv are in the installed CLI;
+                                 neither prints a PDF)
 
   Prints a BC for each drag model x data basis you supply. For a DOPE CARD, pass
   --zero-range (drop is below line of sight) and set the atmosphere it was made at.

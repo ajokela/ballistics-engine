@@ -789,6 +789,14 @@ pub const USAGE_CASES: &[UsageCase] = &[
         command: "reticle generate bdc",
         message: "the following required arguments were not provided:\n  --drop <RANGE:DROP_MIL>",
     },
+    UsageCase {
+        command: "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100 -o bogus",
+        message: "invalid value 'bogus' for '--output <OUTPUT>'",
+    },
+    UsageCase {
+        command: "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8 -o bogus",
+        message: "invalid value 'bogus' for '--output <OUTPUT>'",
+    },
 ];
 
 /// Every option each browser-terminal command takes with a value (space-separated), under the

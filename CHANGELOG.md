@@ -67,6 +67,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The browser terminal's `zero` and `estimate-bc` take `-o`**, which they refused as an
+  argument the command does not take (`unexpected argument '-o' found`), though the CLI takes it.
+  Their browser output is the browser's own table, so `-o table` (any case) prints it, `-o json`
+  and `-o csv` are refused saying only the installed CLI prints them, `-o pdf` is refused in
+  the CLI's words (neither surface prints one), and a value outside the CLI's set is refused in
+  its words (`invalid value 'bogus' for '--output <OUTPUT>'`).
+
 - **`-o pdf` on a report with no PDF form exits 1.** `zero` (both `--target-distance` and
   `--from-angle`), `estimate-bc`, `generate-bc-segments` and `true-velocity` (one drop or
   `--observed` points) printed `Error: PDF output is not supported for ...` and its hint, then

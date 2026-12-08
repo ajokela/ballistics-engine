@@ -2235,6 +2235,60 @@ Impact Velocity: 2510 fps\n";
         assert!(!wasm.has_drag_table());
     }
 
+    /// `zero` and `estimate-bc` take the CLI's `-o` values. The browser prints its own table for
+    /// them, so `-o table` (any case) is that table, byte for byte; `json` and `csv` are refused
+    /// as the installed CLI's, and `pdf` in the CLI's words, since neither surface prints one.
+    /// A value outside the set is a usage case, refused on both in the CLI's words.
+    #[wasm_bindgen_test]
+    fn zero_and_estimate_bc_take_the_clis_output_values() {
+        let wasm = WasmBallistics::new();
+        for (command, line, report) in [
+            (
+                "zero",
+                "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100",
+                "zero calculation",
+            ),
+            (
+                "estimate-bc",
+                "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8",
+                "BC estimation",
+            ),
+        ] {
+            let table = wasm.run_command(line).unwrap();
+            for value in ["table", "TABLE"] {
+                assert_eq!(
+                    wasm.run_command(&format!("{line} -o {value}")).unwrap(),
+                    table,
+                    "{command} -o {value}"
+                );
+            }
+            assert_eq!(
+                wasm.run_command(&format!("{line} --output=table")).unwrap(),
+                table
+            );
+            for format in ["json", "csv"] {
+                let refusal = wasm
+                    .run_command(&format!("{line} -o {format}"))
+                    .unwrap_err()
+                    .as_string()
+                    .unwrap_or_default();
+                assert_eq!(
+                    refusal,
+                    format!(
+                        "the browser terminal does not offer -o {format} for {command} (the \
+                         installed CLI does)"
+                    )
+                );
+            }
+            let pdf = wasm
+                .run_command(&format!("{line} -o pdf"))
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(pdf, format!("PDF output is not supported for {report}."));
+        }
+    }
+
     /// Deliverable #4, as the CLI has it: with a loaded table, `trajectory` runs without
     /// `-b`/`--bc` (the CLI's is optional), while `zero`, `lead` and `monte-carlo` require it,
     /// as the CLI's do, though the table replaces the BC for drag (CLI_USAGE.md). The browser
