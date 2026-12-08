@@ -430,6 +430,28 @@ impl BallisticInputs {
         self.humidity_percent
     }
 
+    /// These inputs as a rifle's zero is solved from them: without the shot's Coriolis
+    /// (`enable_coriolis` off, no `latitude`, `shot_azimuth` 0), everything else unchanged.
+    ///
+    /// A rifle is zeroed once and carried to every shot, so the Earth's rotation on a given
+    /// shot belongs to that shot, not to the zero. The CLI's `trajectory --auto-zero` has
+    /// always solved its zero this way (its zero inputs never carry Coriolis), and every engine
+    /// zero search now does: the zero trials apply [`Self::clear_shot_coriolis`], so
+    /// `solve-json`, the C ABI, the truing solves and the `calculate_zero_angle*` functions zero
+    /// a Coriolis shot where the CLI does, and only the flight after the zero carries Coriolis.
+    pub fn rifle_zero_inputs(&self) -> BallisticInputs {
+        let mut inputs = self.clone();
+        inputs.clear_shot_coriolis();
+        inputs
+    }
+
+    /// Leaves out the shot's Coriolis in place: [`Self::rifle_zero_inputs`] without the copy.
+    pub fn clear_shot_coriolis(&mut self) {
+        self.enable_coriolis = false;
+        self.latitude = None;
+        self.shot_azimuth = 0.0;
+    }
+
     /// Azimuth bias (radians) a zero solved at `zero_distance_m` applies to the launch
     /// direction. Two independent terms share this one convergence point:
     /// * MBA-1359 — the deliberate horizontal POI offset at the zero range
@@ -1552,7 +1574,9 @@ impl TrajectorySolver {
 
     /// Calculate a level-rifle zero with this solver's configured atmosphere, wind (including
     /// downrange segments), effects, integration method, and time step, then install the resulting
-    /// muzzle angle on this solver. The solver is mutated only after a zero has converged.
+    /// muzzle angle on this solver. The solver is mutated only after a zero has converged. The
+    /// zero leaves out the shot's Coriolis ([`BallisticInputs::rifle_zero_inputs`]), aerodynamic
+    /// jump and cant; the shot this solver then flies carries them.
     pub(crate) fn calculate_and_set_zero_angle(
         &mut self,
         target_distance_m: f64,
@@ -1741,6 +1765,10 @@ impl TrajectorySolver {
         // MBA-959: zero on the bare bore so aerodynamic jump remains an additive fire-time POI
         // shift rather than being silently absorbed by the zero search.
         trial.inputs.enable_aerodynamic_jump = false;
+        // A zero belongs to the rifle, the Earth's rotation to the shot: the trials fly without
+        // the shot's Coriolis, as the CLI's `trajectory --auto-zero` always has, and the flight
+        // after the zero carries it.
+        trial.inputs.clear_shot_coriolis();
         // MBA-1286: a zero is a property of a level rifle's sight geometry. Cant is applied only
         // to the subsequent shot.
         trial.inputs.cant_angle = 0.0;
@@ -5403,7 +5431,9 @@ pub fn run_monte_carlo_adaptive_seeded_with_station_presence(
     })
 }
 
-// Calculate zero angle for a target
+/// Calculate the zero angle for a target. Like every zero in this crate it leaves out the shot's
+/// Coriolis ([`BallisticInputs::rifle_zero_inputs`]): the inputs' `enable_coriolis`, `latitude`
+/// and `shot_azimuth` do not change it.
 pub fn calculate_zero_angle(
     inputs: BallisticInputs,
     target_distance: f64,

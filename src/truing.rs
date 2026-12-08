@@ -2663,3 +2663,125 @@ mod station_presence_tests {
         assert!(single > omitted + 0.1, "{single} vs omitted {omitted}");
     }
 }
+
+#[cfg(test)]
+mod zero_without_shot_coriolis_tests {
+    use super::*;
+
+    /// `trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g1 --sight-height 2
+    /// --auto-zero 100 --enable-coriolis --latitude 45 --shot-direction 90 -o json` reports
+    /// `zero_angle_degrees` 0.07168966552845386, the same as without the Coriolis flags: the
+    /// CLI's zero never carries the shot's Coriolis.
+    const CLI_AUTO_ZERO_DEG: f64 = 0.07168966552845386;
+
+    const EARTH: TruingEarthFrame = TruingEarthFrame {
+        latitude_deg: 45.0,
+        shot_azimuth_deg: 90.0,
+    };
+    // 59 F and 29.92124356615747 inHg are 15 C and 1013.25 hPa exactly: ICAO sea level.
+    const TEMP_F: f64 = 59.0;
+    const PRESS_INHG: f64 = 29.92124356615747;
+
+    /// The truing forward model's flight for the load, with Coriolis, launched at `zero_rad`.
+    fn flown_from(zero_rad: f64, range_yd: f64) -> TruingSample {
+        let diameter_m = 0.308 * 0.0254;
+        let mass_kg = 168.0 * GRAINS_TO_KG;
+        let range_m = range_yd * 0.9144;
+        let mut inputs = BallisticInputs {
+            muzzle_velocity: 2700.0 * 0.3048,
+            bc_value: 0.475,
+            bc_type: DragModel::G1,
+            bullet_mass: mass_kg,
+            bullet_diameter: diameter_m,
+            bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
+            sight_height: 2.0 * 0.0254,
+            target_distance: range_m + 100.0,
+            use_rk4: true,
+            muzzle_angle: zero_rad,
+            ..Default::default()
+        };
+        TruingEnvironment {
+            earth: Some(EARTH),
+            ..Default::default()
+        }
+        .apply_to(&mut inputs);
+        let atmosphere = AtmosphericConditions {
+            temperature: (TEMP_F - 32.0) * 5.0 / 9.0,
+            pressure: PRESS_INHG * 33.8639,
+            humidity: 50.0,
+            altitude: 0.0,
+        };
+        let mut solver = TrajectorySolver::new_with_station_presence(
+            inputs,
+            WindConditions::default(),
+            atmosphere,
+            StationAtmospherePresence::NEITHER,
+        );
+        solver.set_max_range(range_m + 100.0);
+        solver.set_time_step(0.0001);
+        sample_truing_result(&solver.solve().unwrap(), range_m, 2.0 * 0.0254, true).unwrap()
+    }
+
+    #[test]
+    fn an_earth_frame_flies_the_observed_shot_from_the_clis_zero() {
+        // The fitters see Coriolis on the observed shots only: the rifle was zeroed without it,
+        // as the CLI zeroes, so the forward model flies from the CLI's zero.
+        let env = TruingEnvironment {
+            earth: Some(EARTH),
+            ..Default::default()
+        };
+        let expected = flown_from(CLI_AUTO_ZERO_DEG.to_radians(), 600.0);
+        let single = solve_trajectory_sample(
+            2700.0,
+            0.475,
+            DragModelArg::G1,
+            168.0,
+            0.308,
+            100.0,
+            600.0,
+            2.0,
+            TEMP_F,
+            PRESS_INHG,
+            50.0,
+            0.0,
+            &None,
+            &env,
+            true,
+            StationAtmospherePresence::NEITHER,
+        )
+        .unwrap();
+        // The shot's Coriolis in the zero moved this drop by about 3 mm.
+        assert!(
+            (single.drop_m - expected.drop_m).abs() < 1e-6,
+            "single-range model: drop {} m, flown from the CLI's zero {} m",
+            single.drop_m,
+            expected.drop_m
+        );
+        assert!((single.lateral_m - expected.lateral_m).abs() < 1e-9);
+
+        let model = TruingForwardModel {
+            drag_model: DragModelArg::G1,
+            mass_gr: 168.0,
+            diameter_in: 0.308,
+            zero_yd: 100.0,
+            sight_in: 2.0,
+            temp_f: TEMP_F,
+            press_inhg: PRESS_INHG,
+            humidity: 50.0,
+            alt_ft: 0.0,
+            bc_segments: &None,
+            drop_unit: DropUnit::In,
+            env,
+            station_presence: StationAtmospherePresence::NEITHER,
+        };
+        let batched = model
+            .predict_many_in_unit(2700.0, 0.475, &[600.0], DropUnit::In)
+            .unwrap()[0]
+            .unwrap();
+        let expected_in = DropUnit::In.express_drop_m(expected.drop_m, expected.downrange_m);
+        assert!(
+            (batched - expected_in).abs() < 1e-4,
+            "batched model: drop {batched} in, flown from the CLI's zero {expected_in} in"
+        );
+    }
+}

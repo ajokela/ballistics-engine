@@ -712,8 +712,14 @@ runs its trials with the jump off (`zero_trial_height_at`, MBA-959) and the jump
 meant to be — an additive fire-time launch-angle perturbation. The visible consequence, which is
 physics and not a defect: with `aerodynamic_jump` enabled and a crosswind, the solved elevation is
 unchanged, so the trajectory sits off its own stated zero AT the zero distance by the jump. That
-offset is reported as `summary.aerodynamic_jump_moa`. Wind and Coriolis are not carved out; both
-reach the search and move the solved elevation.
+offset is reported as `summary.aerodynamic_jump_moa`.
+
+**`effects.coriolis` is excluded from the search too.** A rifle is zeroed once and carried to
+every shot, so the Earth's rotation on this shot belongs to the shot, not to the zero: the trials
+fly without Coriolis (and without `latitude_rad` and `shot_azimuth_rad`, which only Coriolis
+reads), as `ballistics trajectory --auto-zero` and the browser terminal always have, and the
+solved trajectory carries it. Wind is not carved out; it reaches the search and moves the solved
+elevation.
 
 `drops_reference` is an output-mode toggle only: it rescales each sample's `drop_m` and changes
 nothing else — not the solved trajectory, not `windage_m`, not the `summary` block, and not
@@ -741,8 +747,8 @@ two `solve` requests instead:
    engine uses the ICAO pressure for that `altitude_m`. Keep it level and uncanted, as a zeroing
    range usually is: omit `shooting_angle_rad` and `cant_angle_rad`. If the muzzle velocity on the
    sight-in day differed, for example at another powder temperature, send that velocity here.
-   Coriolis reaches the search, so with `effects.coriolis` on, give this request the sight-in
-   `atmosphere.latitude_rad` and `shot.shot_azimuth_rad`. Read the solved angle from
+   The search leaves Coriolis out, so `effects.coriolis`, `atmosphere.latitude_rad` and
+   `shot.shot_azimuth_rad` do not change the zero. Read the solved angle from
    `result.resolved_request.shot.muzzle_angle_rad`.
 2. **The shot request** sends the shot-day atmosphere, wind, geometry and effects, with that angle
    in `shot.muzzle_angle_rad`. Leave `zero_distance_m` out unless the request relies on the

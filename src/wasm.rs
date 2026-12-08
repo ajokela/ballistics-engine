@@ -3206,16 +3206,12 @@ impl WasmBallistics {
             // the zero, which is the wrong physics (Bero's PRS report).
             zero_inputs.shooting_angle = 0.0;
             zero_inputs.cant_angle = 0.0;
-            // Fix-half of MBA-1384: the native CLI zero solve never carries
-            // Coriolis — its zero_inputs literal ends in Default::default()
-            // (enable_coriolis=false, latitude=None, shot_azimuth=0), while this
-            // clone runs after the shot's Coriolis fields are set. Strip them so
-            // the terminal and the CLI agree on the rifle zero. Zero-day opt-in
-            // flags (--zero-latitude/--zero-azimuth) are the deferred feature
-            // half of MBA-1384.
-            zero_inputs.enable_coriolis = false;
-            zero_inputs.latitude = None;
-            zero_inputs.shot_azimuth = 0.0;
+            // Fix-half of MBA-1384: a rifle zero never carries the shot's Coriolis, as
+            // the native CLI's zero_inputs literal never has, while this clone runs after
+            // the shot's Coriolis fields are set. The one shared rule strips them (the
+            // engine's zero trials apply it too). Zero-day opt-in flags
+            // (--zero-latitude/--zero-azimuth) are the deferred feature half of MBA-1384.
+            zero_inputs.clear_shot_coriolis();
             let mut zero_atmosphere = atmosphere.clone();
             let mut zero_day_overridden = false;
             if let Some(zv) = zero_velocity {

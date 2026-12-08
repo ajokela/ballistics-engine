@@ -3241,7 +3241,8 @@ A horizontal miss is not purely wind, so the command insists on being able to se
   without a twist rate the fit would report spin drift as wind. It is modelled and
   therefore subtracted, always.
 - **`--latitude` + `--shot-direction` are optional but travel together.** Supply both and
-  Coriolis is modelled and subtracted too; supply neither and it stays absorbed in the
+  Coriolis is modelled on the observed shots and subtracted too (the rifle's zero leaves it
+  out, as `trajectory --auto-zero` does); supply neither and it stays absorbed in the
   solved wind, which the report says out loud. Supplying only one is a hard error — a
   half-specified Earth frame is a mistake, not a partially usable input.
 
@@ -5337,6 +5338,12 @@ slightly higher; a **west** shot is depressed and prints lower; north/south sit 
 between. The horizontal (left/right) Coriolis drift is essentially direction-independent
 in the northern hemisphere (always to the right). Prior to 0.21.0 `--shot-direction` was
 ignored by the local solver, so east and west gave identical output.
+
+**The zero leaves Coriolis out.** `--auto-zero` solves the rifle's zero without the shot's
+Coriolis, so `--enable-coriolis`, `--latitude` and `--shot-direction` move the trajectory and
+not the zero angle: a rifle is zeroed once and carried to every shot. Every surface follows
+this rule: solve-json, the bridge, the C ABI, the browser terminal and the `true-wind` fit,
+which models Coriolis only on the observed shots.
 
 ### Online Mode with ML Enhancements
 ```bash

@@ -42,6 +42,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   change. `monte-carlo --target-radius` (a radius in range units) and `mpbr --vital-zone` (a
   diameter) are separate flags and unchanged. The WEZ JSON's `target_size` keeps `radius_m` for
   a circle and adds `diameter_m` beside it.
+- **Every zero leaves out the shot's Coriolis, as `trajectory --auto-zero` does.** A rifle is
+  zeroed once and carried to every shot, so the Earth's rotation belongs to the shot. The CLI's
+  `trajectory --auto-zero` and the browser terminal always zeroed without it; the engine's own zero
+  search did not, so solve-json with `effects.coriolis` on and a `zero_distance_m` solved a
+  different zero from the CLI's for the same load. The search now flies its trials without
+  Coriolis, latitude and shot bearing, and the trajectory after the zero still carries them. For
+  a .308 168 gr G1 0.475 at 2700 ft/s with a 2 in sight, zeroed at 100 yd and shot East at 45
+  degrees north in ICAO sea-level air, solve-json's zero moves from 0.0713400 to 0.0716897 degrees,
+  the CLI's number, and its drops from 13.339 to 13.273 in at 300 yd and from 93.193 to 93.061 in
+  at 600 yd, which are the CLI's 13.27 and 93.06 in. What moves: solve-json and everything that
+  solves v1 requests (the bridge's `solve`, the WASM `bridge_call`, MCP, and the perturbation
+  kernel behind `error-budget`, `tolerance` and `explain`), the C ABI's
+  `ballistics_calculate_zero_angle*`, the Rust `calculate_zero_angle*` functions, and the truing
+  forward model when it is given an Earth frame (`true-wind --latitude --shot-direction`, where
+  the solved wind moves by about 1e-7 mph at 1000 yd). Shot West, the same load's zero moves from
+  0.0720394 to 0.0716897 degrees and its 600 yd drop from 94.667 to 94.799 in; shot North or
+  South, where the vertical Coriolis term vanishes, it does not move. Requests without Coriolis are
+  byte-identical, and so is everything that never modelled it (`zero`, the cards, `hold-corridor`,
+  `dsf`, `monte-carlo`). Slope handling is unchanged, including solve-json's `zero_frame`. The new
+  `BallisticInputs::rifle_zero_inputs()` and `clear_shot_coriolis()` state the rule for callers
+  that build their own zero inputs.
 - **solve-json zeroes an inclined shot the way the CLI does.** A request with a nonzero
   `shot.shooting_angle_rad`, a `zero_distance_m` and no `target_height_m` now zeroes the rifle
   level against its line of sight and then flies the shot inclined, as `ballistics trajectory
