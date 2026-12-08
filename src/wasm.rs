@@ -1630,6 +1630,16 @@ fn format_true_velocity_result(
     output: OutputFormat,
     used_bc_table: bool,
 ) -> Result<String, JsValue> {
+    use crate::terminal_commands::boxes::fixed;
+    // As the CLI's `signed_fixed`: the sign always shown, and a zero as "+0.0", never "-0.0".
+    let signed_fixed = |value: f64, decimals: usize| {
+        let text = fixed(value, decimals);
+        if text.starts_with('-') {
+            text
+        } else {
+            format!("+{text}")
+        }
+    };
     let mut out = String::new();
     match output {
         OutputFormat::Json => {
@@ -1661,7 +1671,7 @@ fn format_true_velocity_result(
         OutputFormat::Csv => {
             out.push_str("effective_velocity,unit,adjustment,adjustment_pct,confidence,iterations,final_error_mil,calculated_drop_mil,used_bc_table\n");
             out.push_str(&format!(
-                "{:.1},{},{},{},{},{},{:.4},{:.2},{}\n",
+                "{:.1},{},{},{},{},{},{},{:.2},{}\n",
                 effective_vel,
                 vel_unit,
                 velocity_adjustment
@@ -1670,15 +1680,13 @@ fn format_true_velocity_result(
                             UnitSystem::Imperial => v,
                             UnitSystem::Metric => v * 0.3048,
                         };
-                        format!("{:.1}", adj)
+                        fixed(adj, 1)
                     })
                     .unwrap_or_default(),
-                adjustment_percent
-                    .map(|v| format!("{:.2}", v))
-                    .unwrap_or_default(),
+                adjustment_percent.map(|v| fixed(v, 2)).unwrap_or_default(),
                 confidence,
                 iterations,
-                final_error_mil,
+                fixed(final_error_mil, 4),
                 calculated_drop_mil,
                 used_bc_table,
             ));
@@ -1698,19 +1706,24 @@ fn format_true_velocity_result(
                     UnitSystem::Metric => adj * 0.3048,
                 };
                 summary_box.line(format!(
-                    "  Adjustment from Chrono:    {:>+8.1} {:>4}",
-                    adj_display, vel_unit
+                    "  Adjustment from Chrono:    {:>8} {:>4}",
+                    signed_fixed(adj_display, 1),
+                    vel_unit
                 ));
                 if let Some(pct) = adjustment_percent {
-                    summary_box.line(format!("  Adjustment Percentage:     {:>+8.2}%", pct));
+                    summary_box.line(format!(
+                        "  Adjustment Percentage:     {:>8}%",
+                        signed_fixed(pct, 2)
+                    ));
                 }
             }
             summary_box.rule();
             summary_box.line(format!("  Confidence:                {:>8}", confidence));
             summary_box.line(format!("  Iterations:                {:>8}", iterations));
+            // As the CLI prints it: never "-0.0000".
             summary_box.line(format!(
-                "  Final Error:               {:>8.4} MIL",
-                final_error_mil
+                "  Final Error:               {:>8} MIL",
+                fixed(final_error_mil, 4)
             ));
             summary_box.line(format!(
                 "  Calculated Drop:           {:>8.2} MIL",

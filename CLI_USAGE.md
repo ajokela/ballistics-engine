@@ -5237,10 +5237,30 @@ Flask API, a separate HTTP service that is **G1/G7 only** — a wider drag model
 is treated as G1 for that remote request, same as `true-velocity`/`plan-truing`.
 
 The request describes the rifle the local solve flies: its `--sight-height` (omitted from the
-request, the service would use a default of its own), the ground `--bore-height` below the
-muzzle (or no ground with `--ignore-ground-impact`), and a typed `--bullet-length`. `--compare` lists every point
-the service returns, at `--sample-interval` (meters), and shows the service's BC confidence
-when it reports one.
+request, the service would use a default of its own) and a typed `--bullet-length`. The service
+zeroes every shot: at the `--auto-zero` range, or at 100 yd (100 m with `--units metric`) when
+none is given, where a local `trajectory` without `--auto-zero` flies the `--angle` it is given (a
+level bore by default). A plain `--online` run without `--auto-zero` says so on stderr:
+
+```
+note: the online service zeroes every shot: it flew this one zeroed at 100 yd (choose the range with --auto-zero RANGE)
+```
+
+`--compare` zeroes its local leg at the same range, so both legs fly the same rifle.
+
+The flight ends at the ground as a local one does. The service is asked for the flight past the
+ground (it refuses, with HTTP 400, a flight that strikes its ground short of `--max-range`, which
+the default 1000 yd from a 60 in bore always does), and the CLI ends it where it reaches the ground
+`--bore-height` below the bore: the crossing is interpolated between the returned rows, the rows
+past it are dropped, and Max Range, Time of Flight and the impact velocity and energy are the
+crossing's. The table closes with `Bullet struck ground at 512 yd`; JSON and CSV print the
+local trajectory's stderr warning, and the JSON carries its `truncated` block. `--compare` ends
+both legs at the ground and names each (`Bullet struck ground at 512 yd (API)`,
+`... 515 yd (local)`). `--ignore-ground-impact` flies the whole range on both.
+
+`--compare` lists every point the service returns, at `--sample-interval` (meters), and shows
+the service's BC confidence when it reports one. No online table prints a negative zero
+(`-0.00`); a difference that rounds to zero prints `+0.00`.
 
 An HTTP error from the service is reported as its status with the reason the service gave
 (`Error: API request failed: Server error 400: ...`); a 401 adds the `ballistics login` hint
@@ -5251,10 +5271,13 @@ same way.
 `true-velocity` without `--offline`) first fetches the terms in force from
 `https://ballistics.rs/terms.txt` and compares them, by their text, with the terms accepted in
 `~/.ballistics/tos.json`. Terms not yet accepted, or changed since they were accepted, are shown
-and asked for; any answer but `y`, or no answer at all (standard input closed or not a terminal),
-refuses them, and the run stops before anything is sent. If the terms cannot be fetched, a run
-that has accepted this release's terms goes on with a warning that they could not be checked;
-any other run is refused before anything is sent.
+at the terminal and asked for: `y` accepts them, and any other answer refuses them and is
+recorded, and the run stops before anything is sent. A run with no terminal to ask at (standard
+input closed or not a terminal: a script, cron, CI) is refused before anything is sent and records
+nothing, so an earlier acceptance stays on file; run the command once in a terminal to read and
+accept the terms. If the terms cannot be fetched, a run that has accepted this release's terms
+goes on with a warning that they could not be checked; any other run is refused before anything
+is sent.
 
 ### BC5D Table Parameters
 

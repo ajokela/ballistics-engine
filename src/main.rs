@@ -153,11 +153,16 @@ use ballistics_engine::terminal_commands::{
     MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE, TRAJECTORY_DEFAULT_BC,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
-use ballistics_engine::terminal_commands::boxes::{column_width, grid_row, grid_rule, SummaryBox};
+use ballistics_engine::terminal_commands::boxes::{
+    column_width, fixed, grid_row, grid_rule, SummaryBox,
+};
 // Only the online comparison box pads its lines by hand.
 #[cfg(feature = "online")]
 use ballistics_engine::terminal_commands::boxes::pad_right;
+// An online flight ends at the ground in the client, and says so as a local one does.
 use ballistics_engine::terminal_commands::range_table_unit_line;
+#[cfg(feature = "online")]
+use ballistics_engine::terminal_commands::ShortFlight;
 // MBA-1349: robust hold corridors over named segmented-wind scenarios.
 use ballistics_engine::wind_scenarios::{
     format_robust_hold_report, parse_target_spec, parse_wind_scenario_set, solve_robust_hold,
@@ -418,16 +423,63 @@ fn chrono_lite_timestamp() -> String {
     format!("{}", duration.as_secs())
 }
 
-/// Show the terms in force and ask for them to be accepted; records the answer, so a refusal
-/// also withdraws an acceptance of earlier terms. No answer (standard input closed, or not a
-/// terminal) is a refusal.
+/// What came back from asking for the terms to be accepted.
+#[cfg(feature = "online")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermsAnswer {
+    /// The person at the terminal accepted them.
+    Accepted,
+    /// The person at the terminal answered, and not "y": a refusal.
+    Refused,
+    /// Standard input is not a terminal (a script, cron, CI): there is nobody to ask.
+    NoTerminal,
+    /// The terminal gave no answer (end of input).
+    NoAnswer,
+}
+
+#[cfg(feature = "online")]
+impl TermsAnswer {
+    /// The answer, from whether standard input is a terminal and the line read from it (`None`
+    /// at end of input). Only a line a person typed at a terminal is an answer; an empty line
+    /// is the prompt's default, no.
+    fn from_input(stdin_is_terminal: bool, line: Option<&str>) -> Self {
+        if !stdin_is_terminal {
+            return TermsAnswer::NoTerminal;
+        }
+        match line {
+            None => TermsAnswer::NoAnswer,
+            Some(line) if matches!(line.trim().to_lowercase().as_str(), "y" | "yes") => {
+                TermsAnswer::Accepted
+            }
+            Some(_) => TermsAnswer::Refused,
+        }
+    }
+
+    /// What is recorded in the acceptance file: the answer a person gave, and nothing when
+    /// nobody answered, so a scripted run never withdraws an acceptance on file.
+    fn recorded(self) -> Option<bool> {
+        match self {
+            TermsAnswer::Accepted => Some(true),
+            TermsAnswer::Refused => Some(false),
+            TermsAnswer::NoTerminal | TermsAnswer::NoAnswer => None,
+        }
+    }
+}
+
+/// Show the terms in force and ask, at the terminal, for them to be accepted, recording the
+/// answer a person gives ([`TermsAnswer::recorded`]). With no terminal nothing is shown, asked
+/// or recorded.
 #[cfg(feature = "online")]
 fn prompt_tos_acceptance(
     online_use: &OnlineUse,
     text: &str,
     hash: &str,
     changed: bool,
-) -> Result<bool, String> {
+) -> Result<TermsAnswer, String> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() {
+        return Ok(TermsAnswer::NoTerminal);
+    }
     eprintln!("\n");
     eprintln!("================================================================================");
     if changed {
@@ -459,21 +511,20 @@ fn prompt_tos_acceptance(
     let read = io::stdin()
         .read_line(&mut input)
         .map_err(|e| format!("Failed to read input: {}", e))?;
-    let accepted = matches!(input.trim().to_lowercase().as_str(), "y" | "yes");
-
-    save_tos_acceptance(accepted, hash)?;
+    let answer = TermsAnswer::from_input(true, (read > 0).then_some(input.as_str()));
+    if let Some(accepted) = answer.recorded() {
+        save_tos_acceptance(accepted, hash)?;
+    }
 
     eprintln!();
-    if accepted {
+    if answer == TermsAnswer::Accepted {
         eprintln!(
             "Terms of Service accepted. This will not be shown again unless the terms change."
         );
-    } else if read == 0 {
-        eprintln!("No answer was read (standard input is closed or not a terminal).");
+        eprintln!();
     }
-    eprintln!();
 
-    Ok(accepted)
+    Ok(answer)
 }
 
 /// Why `trajectory --online -o pdf` is refused: an API result renders as a table, JSON or CSV,
@@ -522,13 +573,28 @@ fn ensure_tos_accepted(online_use: &OnlineUse) -> Result<(), String> {
             hash,
             changed,
         } => {
-            if prompt_tos_acceptance(online_use, &text, &hash, changed)? {
-                Ok(())
+            let state = if changed {
+                "have changed since you accepted them"
             } else {
-                Err(format!(
+                "have not been accepted"
+            };
+            match prompt_tos_acceptance(online_use, &text, &hash, changed)? {
+                TermsAnswer::Accepted => Ok(()),
+                TermsAnswer::Refused => Err(format!(
                     "Terms of Service not accepted: {} cannot use the online service.\nHint: {}",
                     online_use.what, online_use.local
-                ))
+                )),
+                TermsAnswer::NoAnswer => Err(format!(
+                    "No answer was given, so nothing was recorded: {} cannot use the online \
+                     service until its Terms of Service are accepted.\nHint: {}",
+                    online_use.what, online_use.local
+                )),
+                TermsAnswer::NoTerminal => Err(format!(
+                    "{} uses the online service, whose Terms of Service {state}, and they can only \
+                     be accepted at a terminal: run the command once in a terminal to read and \
+                     accept them ({url}). Nothing was sent or recorded.\nHint: {}",
+                    online_use.what, online_use.local
+                )),
             }
         }
     }
@@ -10500,16 +10566,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         .shooting_angle(shooting_angle)
                         .bullet_diameter(diameter_metric)
                         // The rifle the local solve flies: its sight height (omitted, the API
-                        // uses a default of its own), and the ground --bore-height below the
-                        // muzzle. The API measures the ground from the muzzle, so a ground at
-                        // 0 is at the muzzle: no zero can be found there, and every run
-                        // without --ignore-ground-impact failed (HTTP 400).
+                        // uses a default of its own). The flight is asked for past the ground:
+                        // the API refuses (HTTP 400) a flight that strikes its ground short of
+                        // the target, which the default 1000 yd from a 60 in bore always does,
+                        // so the ground --bore-height below the muzzle is applied to the answer
+                        // below, as the local solve applies it.
                         .sight_height(sight_height_metric)
-                        .ground_threshold(if ignore_ground_impact {
-                            f64::NEG_INFINITY
-                        } else {
-                            -bore_height_metric
-                        })
+                        .ground_threshold(f64::NEG_INFINITY)
                         .enable_weather_zones(enable_weather_zones)
                         .enable_3d_weather(enable_3d_weather)
                         .wind_shear_model(wind_shear_model.as_engine_str())
@@ -10547,10 +10610,29 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     let api_client = ApiClient::new(&api_url, api_timeout)
                         .with_token(ballistics_engine::credentials::load_token());
 
-                    let api_result = api_client.calculate_trajectory(&request);
+                    // The flight ends where it reaches the ground, the bore height plus the
+                    // sight height below the line of sight, unless --ignore-ground-impact.
+                    let api_result =
+                        api_client
+                            .calculate_trajectory(&request)
+                            .map(|mut response| {
+                                let reach = if ignore_ground_impact {
+                                    None
+                                } else {
+                                    response
+                                        .end_at_ground(-(bore_height_metric + sight_height_metric))
+                                };
+                                let short = reach.map(|reach_m| ShortFlight {
+                                    requested_m: max_range_metric,
+                                    reach_m,
+                                    bore_height_m: bore_height_metric,
+                                    cause: ShortFlightCause::Ground,
+                                });
+                                (response, short)
+                            });
 
                     match (&api_result, compare) {
-                        (Ok(api_response), true) => {
+                        (Ok((api_response, api_short)), true) => {
                             // Compare mode: run local calculation first, then display side-by-side (MBA-720)
                             eprintln!("Running comparison between local and API calculations...\n");
 
@@ -10822,31 +10904,68 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                             };
                                         let delta = api_drop_display - local_drop_display;
                                         println!(
-                                            "║ {:>8.1} │ {:>8.2} │ {:>8.2} │ {:>+8.2} ║",
+                                            "║ {:>8.1} │ {:>8} │ {:>8} │ {:>8} ║",
                                             range_display,
-                                            api_drop_display,
-                                            local_drop_display,
-                                            delta
+                                            fixed(api_drop_display, 2),
+                                            fixed(local_drop_display, 2),
+                                            signed_fixed(delta, 2)
                                         );
                                     } else {
                                         println!(
-                                            "║ {:>8.1} │ {:>8.2} │    ---   │    ---   ║",
-                                            range_display, api_drop_display
+                                            "║ {:>8.1} │ {:>8} │    ---   │    ---   ║",
+                                            range_display,
+                                            fixed(api_drop_display, 2)
                                         );
                                     }
                                 } else {
                                     println!(
-                                        "║ {:>8.1} │ {:>8.2} │  error   │    ---   ║",
-                                        range_display, api_drop_display
+                                        "║ {:>8.1} │ {:>8} │  error   │    ---   ║",
+                                        range_display,
+                                        fixed(api_drop_display, 2)
                                     );
                                 }
                             }
                             println!("╚══════════╧══════════╧══════════╧══════════╝");
+                            // Each leg ends at the ground the bore height below the bore, as a
+                            // local trajectory does, and says where, in the same words.
+                            let local_short = local_result
+                                .as_ref()
+                                .filter(|_| !ignore_ground_impact)
+                                .and_then(|local| {
+                                    short_flight(local, max_range_metric, bore_height_metric)
+                                })
+                                .filter(|short| short.cause == ShortFlightCause::Ground);
+                            for (leg, short) in [("API", api_short), ("local", &local_short)] {
+                                if let Some(short) = short {
+                                    println!(
+                                        "Bullet struck ground at {:.0} {} ({leg})",
+                                        UnitConverter::distance_from_metric(
+                                            short.reach_m,
+                                            cli.units
+                                        ),
+                                        card_distance_unit(cli.units)
+                                    );
+                                }
+                            }
                             println!();
                         }
-                        (Ok(api_response), false) => {
-                            // Online mode only: display API results
-                            display_api_trajectory_result(api_response, output, cli.units, full)?;
+                        (Ok((api_response, api_short)), false) => {
+                            // The service zeroes every shot, where the local solve flies the
+                            // --angle it is given unless --auto-zero asks for a zero.
+                            if final_auto_zero.is_none() {
+                                eprintln!(
+                                    "note: the online service zeroes every shot: it flew this one \
+                                     zeroed at 100 {} (choose the range with --auto-zero RANGE)",
+                                    card_distance_unit(cli.units)
+                                );
+                            }
+                            display_api_trajectory_result(
+                                api_response,
+                                *api_short,
+                                output,
+                                cli.units,
+                                full,
+                            )?;
                         }
                         (Err(e), _) => {
                             if offline_fallback {
@@ -16606,20 +16725,41 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Display trajectory results from API response
+/// `value` to `decimals` places with its sign always shown, as a difference column prints it,
+/// and a value that rounds to zero as `+0.00`, never `-0.00` ([`fixed`]).
+fn signed_fixed(value: f64, decimals: usize) -> String {
+    let text = fixed(value, decimals);
+    if text.starts_with('-') {
+        text
+    } else {
+        format!("+{text}")
+    }
+}
+
+/// Display trajectory results from API response. `short` is the ground the flight ended at,
+/// short of the requested range ([`TrajectoryResponse::end_at_ground`]), said as a local
+/// trajectory says it: the table's closing line, a stderr warning and the JSON's `truncated`
+/// block otherwise.
+///
+/// [`TrajectoryResponse::end_at_ground`]: ballistics_engine::api_client::TrajectoryResponse::end_at_ground
 #[cfg(feature = "online")]
 fn display_api_trajectory_result(
     response: &ballistics_engine::api_client::TrajectoryResponse,
+    short: Option<ShortFlight>,
     output: OutputFormat,
     units: UnitSystem,
     full: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(short) = short.filter(|_| !matches!(output, OutputFormat::Table)) {
+        eprintln!("warning: {}", short.message(units));
+    }
     match output {
         OutputFormat::Json => {
             // Re-serialize the response as JSON
             let result = serde_json::json!({
                 "source": "api",
                 "zero_angle_degrees": response.zero_angle.to_degrees(),
+                "max_range": response.max_range,
                 "time_of_flight": response.time_of_flight,
                 "bc_confidence": response.bc_confidence,
                 "ml_corrections_applied": response.ml_corrections_applied,
@@ -16639,7 +16779,10 @@ fn display_api_trajectory_result(
                     }).collect::<Vec<_>>()
                 } else {
                     vec![]
-                }
+                },
+                // As a local trajectory's: where the flight ended short of the range asked
+                // for, in the --units distance unit.
+                "truncated": short.map(|short| short.json(units)),
             });
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -16670,13 +16813,25 @@ fn display_api_trajectory_result(
                     let vel = UnitConverter::velocity_from_metric(p.velocity, units);
                     let energy = UnitConverter::energy_from_metric(p.energy, units);
                     println!(
-                        "{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
-                        range, drop, drift, vel, energy, p.time
+                        "{:.2},{},{},{:.2},{:.2},{:.4}",
+                        range,
+                        fixed(drop, 2),
+                        fixed(drift, 2),
+                        vel,
+                        energy,
+                        p.time
                     );
                 }
             } else {
                 println!("metric,value,unit");
                 println!("source,api,");
+                if let Some(max_range) = response.max_range {
+                    println!(
+                        "max_range,{:.2},{}",
+                        UnitConverter::distance_from_metric(max_range, units),
+                        dist_unit
+                    );
+                }
                 println!("time_of_flight,{:.4},s", response.time_of_flight);
                 println!("zero_angle,{:.4},degrees", response.zero_angle.to_degrees());
                 if let Some(confidence) = response.bc_confidence {
@@ -16716,6 +16871,13 @@ fn display_api_trajectory_result(
                 summary_box.rule();
             }
 
+            if let Some(max_range) = response.max_range {
+                summary_box.line(format!(
+                    " Max Range:         {:>8.2} {:3}",
+                    UnitConverter::distance_from_metric(max_range, units),
+                    range_unit
+                ));
+            }
             summary_box.line(format!(
                 " Time of Flight:    {:>8.3} s",
                 response.time_of_flight
@@ -16750,6 +16912,16 @@ fn display_api_trajectory_result(
             }
 
             print!("{}", summary_box.render());
+
+            // The same closing line a local trajectory's table prints.
+            if let Some(short) = short {
+                println!();
+                println!(
+                    "Bullet struck ground at {:.0} {}",
+                    UnitConverter::distance_from_metric(short.reach_m, units),
+                    range_unit
+                );
+            }
 
             // Display trajectory points if full mode
             if full && !response.trajectory.is_empty() {
@@ -16790,8 +16962,12 @@ fn display_api_trajectory_result(
                         let vel_display = UnitConverter::velocity_from_metric(p.velocity, units);
 
                         println!(
-                            "│ {:>8.1} │ {:>8.2} │ {:>8.2} │ {:>8.1} │ {:>8.4} │",
-                            range_display, drop_display, drift_display, vel_display, p.time
+                            "│ {:>8.1} │ {:>8} │ {:>8} │ {:>8.1} │ {:>8.4} │",
+                            range_display,
+                            fixed(drop_display, 2),
+                            fixed(drift_display, 2),
+                            vel_display,
+                            p.time
                         );
                     }
                 }
@@ -18516,7 +18692,7 @@ fn display_true_velocity_result(
         OutputFormat::Csv => {
             println!("effective_velocity,unit,adjustment,adjustment_pct,confidence,iterations,final_error_mil,calculated_drop_mil,used_bc_table");
             println!(
-                "{:.1},{},{},{},{},{},{:.4},{:.2},{}",
+                "{:.1},{},{},{},{},{},{},{:.2},{}",
                 effective_vel,
                 vel_unit,
                 velocity_adjustment
@@ -18525,15 +18701,13 @@ fn display_true_velocity_result(
                             UnitSystem::Imperial => v,
                             UnitSystem::Metric => v * 0.3048,
                         };
-                        format!("{:.1}", adj)
+                        fixed(adj, 1)
                     })
                     .unwrap_or_default(),
-                adjustment_percent
-                    .map(|v| format!("{:.2}", v))
-                    .unwrap_or_default(),
+                adjustment_percent.map(|v| fixed(v, 2)).unwrap_or_default(),
                 confidence,
                 iterations,
-                final_error_mil,
+                fixed(final_error_mil, 4),
                 calculated_drop_mil,
                 used_bc_table,
             );
@@ -18553,19 +18727,25 @@ fn display_true_velocity_result(
                     UnitSystem::Metric => adj * 0.3048,
                 };
                 summary_box.line(format!(
-                    "  Adjustment from Chrono:    {:>+8.1} {:>4}",
-                    adj_display, vel_unit
+                    "  Adjustment from Chrono:    {:>8} {:>4}",
+                    signed_fixed(adj_display, 1),
+                    vel_unit
                 ));
                 if let Some(pct) = adjustment_percent {
-                    summary_box.line(format!("  Adjustment Percentage:     {:>+8.2}%", pct));
+                    summary_box.line(format!(
+                        "  Adjustment Percentage:     {:>8}%",
+                        signed_fixed(pct, 2)
+                    ));
                 }
             }
             summary_box.rule();
             summary_box.line(format!("  Confidence:                {:>8}", confidence));
             summary_box.line(format!("  Iterations:                {:>8}", iterations));
+            // A search that reproduces the drop leaves an error that rounds to zero: never
+            // printed "-0.0000".
             summary_box.line(format!(
-                "  Final Error:               {:>8.4} MIL",
-                final_error_mil
+                "  Final Error:               {:>8} MIL",
+                fixed(final_error_mil, 4)
             ));
             summary_box.line(format!(
                 "  Calculated Drop:           {:>8.2} MIL",
@@ -29078,5 +29258,28 @@ mod terms_acceptance_tests {
             OnlineUse::trajectory(false, true).local,
             "omit --compare to calculate locally"
         );
+    }
+
+    /// Only an answer a person typed at a terminal is recorded. A run with no terminal (a
+    /// script, cron, CI) or no answer refuses itself and records nothing, so it never withdraws
+    /// an acceptance on file: up to this release it recorded a refusal, and a scripted run
+    /// under changed terms wiped the acceptance of the old ones.
+    #[test]
+    fn only_an_answer_a_person_gave_is_recorded() {
+        let cases = [
+            (false, Some("y"), TermsAnswer::NoTerminal, None),
+            (false, Some("n"), TermsAnswer::NoTerminal, None),
+            (false, None, TermsAnswer::NoTerminal, None),
+            (true, None, TermsAnswer::NoAnswer, None),
+            (true, Some("y\n"), TermsAnswer::Accepted, Some(true)),
+            (true, Some(" YES \n"), TermsAnswer::Accepted, Some(true)),
+            (true, Some("n\n"), TermsAnswer::Refused, Some(false)),
+            (true, Some("\n"), TermsAnswer::Refused, Some(false)),
+        ];
+        for (terminal, line, answer, recorded) in cases {
+            let got = TermsAnswer::from_input(terminal, line);
+            assert_eq!(got, answer, "{terminal} {line:?}");
+            assert_eq!(got.recorded(), recorded, "{terminal} {line:?}");
+        }
     }
 }
