@@ -67,6 +67,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`-o pdf` on a report with no PDF form exits 1.** `zero` (both `--target-distance` and
+  `--from-angle`), `estimate-bc`, `generate-bc-segments` and `true-velocity` (one drop or
+  `--observed` points) printed `Error: PDF output is not supported for ...` and its hint, then
+  exited 0, so a script saw success. The message is unchanged; the exit status is 1, as every
+  other refusal's. `trajectory --online -o pdf` sent its request, then printed the same kind of
+  refusal and exited 0; it is refused now before the terms prompt and before any request, with
+  exit 1. A test holds every such path to exit 1 and an empty stdout.
+
 - **The browser terminal refuses a line that leaves out an argument the CLI requires**, in the
   CLI's words (`the following required arguments were not provided:` and a line per argument,
   as the CLI lists them), where it flew a default the CLI never would. `zero` ran with no load and

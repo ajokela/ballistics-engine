@@ -381,6 +381,23 @@ fn prompt_tos_acceptance() -> Result<bool, String> {
     Ok(accepted)
 }
 
+/// Why `trajectory --online -o pdf` is refused: an API result renders as a table, JSON or CSV,
+/// never a PDF. Refused before the terms prompt and any request.
+#[cfg(feature = "online")]
+const API_TRAJECTORY_PDF_REFUSAL: &str =
+    "PDF output is not supported for API trajectory results.\n\
+     Hint: Use local calculation (without --online) for PDF dope card generation.";
+
+/// Why `-o pdf` is refused by a command whose report has no PDF form (`what` names the report,
+/// e.g. "zero calculation"): an error (exit 1), as every refusal is, never a message and exit 0.
+fn pdf_not_supported(what: &str) -> Box<dyn Error> {
+    format!(
+        "PDF output is not supported for {what}.\n\
+         Hint: Use --output json, --output csv, or --output table instead."
+    )
+    .into()
+}
+
 /// Check TOS acceptance and prompt if needed. Returns true if online mode can proceed.
 #[cfg(feature = "online")]
 fn ensure_tos_accepted() -> Result<bool, String> {
@@ -10152,6 +10169,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             #[cfg(feature = "online")]
             {
                 if online || compare {
+                    // An API result has no PDF form, so the line is refused here, before the
+                    // terms prompt and any request (it printed the refusal after a successful
+                    // request and exited 0).
+                    if online && !compare && matches!(output, OutputFormat::Pdf) {
+                        return Err(API_TRAJECTORY_PDF_REFUSAL.into());
+                    }
                     // Check TOS acceptance before proceeding with online mode
                     match ensure_tos_accepted() {
                         Ok(true) => {
@@ -16489,12 +16512,8 @@ fn display_api_trajectory_result(
             }
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for API trajectory results.");
-            eprintln!(
-                "Hint: Use local calculation (without --online) for PDF dope card generation."
-            );
-        }
+        // Refused before the request (see the online dispatch); kept as an error here too.
+        OutputFormat::Pdf => return Err(API_TRAJECTORY_PDF_REFUSAL.into()),
     }
 
     Ok(())
@@ -17418,10 +17437,7 @@ fn run_zero_calculation(
             print!("{}", summary_box.render());
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for zero calculation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("zero calculation")),
     }
 
     Ok(())
@@ -17781,10 +17797,7 @@ fn run_zero_range_calculation(
             print!("{}", summary_box.render());
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for zero calculation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("zero calculation")),
     }
 
     Ok(())
@@ -17894,10 +17907,7 @@ fn run_bc_segment_generation(
             print!("{}", summary_box.render());
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for BC segment generation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("BC segment generation")),
     }
 
     Ok(())
@@ -18167,10 +18177,7 @@ fn run_bc_estimation_multi(
             }
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for BC estimation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("BC estimation")),
     }
 
     Ok(())
@@ -18289,10 +18296,7 @@ fn display_true_velocity_result(
             println!();
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for velocity truing results.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("velocity truing results")),
     }
 
     Ok(())
@@ -18484,8 +18488,7 @@ fn run_multi_observation_truing(
     // helper is a no-op (/1.0 exact) without a CF, keeping output byte-identical.
     let display_report =
         ballistics_engine::truing::scale_report_dial_values(&report, observation_cf);
-    display_multi_truing_result(&display_report, drop_unit, units, chrono_fps, output);
-    Ok(())
+    display_multi_truing_result(&display_report, drop_unit, units, chrono_fps, output)
 }
 
 // rms_at and truing_quality_line moved to ballistics_engine::truing (MBA-1343).
@@ -18497,7 +18500,7 @@ fn display_multi_truing_result(
     units: UnitSystem,
     chrono_fps: Option<f64>,
     output: OutputFormat,
-) {
+) -> Result<(), Box<dyn Error>> {
     let vel_unit = match units {
         UnitSystem::Imperial => "fps",
         UnitSystem::Metric => "m/s",
@@ -18614,10 +18617,7 @@ fn display_multi_truing_result(
                 Some((_, hi_m)) => serde_json::json!(hi_m),
                 None => serde_json::Value::Null,
             };
-            match serde_json::to_string_pretty(&json_output) {
-                Ok(s) => println!("{s}"),
-                Err(e) => eprintln!("Error serializing JSON: {e}"),
-            }
+            println!("{}", serde_json::to_string_pretty(&json_output)?);
         }
         OutputFormat::Csv => {
             println!("range_{range_unit},observed_drop_{drop_label},predicted_drop_{drop_label},residual_{drop_label}");
@@ -18742,11 +18742,9 @@ fn display_multi_truing_result(
             println!("  for optimal observation ranges run: ballistics plan-truing");
             println!();
         }
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for velocity truing results.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("velocity truing results")),
     }
+    Ok(())
 }
 
 /// Convert a Rust enum's stable CamelCase variant name into the snake_case code
