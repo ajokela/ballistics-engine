@@ -671,6 +671,13 @@ multiply Sg by 1.0032 at 15 °C / 50 %, 1.0080 at 30 °C / 50 % and 1.0192 at 35
 .308 175 gr at 2600 fps (1:10 twist), spin drift at 1000 yd would move from 13.04 to 13.07 in at
 15 °C / 50 %, and from 12.83 to 13.00 in at 35 °C / 90 %.
 
+**`stability` flies the air `trajectory` flies** (0.53.0). A `--temperature` or `--pressure`
+left out is the ICAO standard value at `--altitude`, as on `trajectory`; a typed one flies as
+typed. Before 0.53.0 an omitted reading was the sea-level 59 °F / 29.92 inHg at any altitude, so
+`--altitude` alone changed nothing: `stability --mass 168 --diameter 0.308 --length 1.215
+--twist-rate 10 --velocity 2700 --altitude 10000` printed Sg 2.47, the sea-level number, where
+`trajectory` at 10000 ft reports 3.35. It now prints 3.35.
+
 #### Temperature: one rule on every command (0.50.0)
 
 A station temperature is held to one rule wherever it comes from: `--temperature`,

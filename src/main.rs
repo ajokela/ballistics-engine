@@ -3362,12 +3362,15 @@ enum Commands {
         velocity: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
-        /// stored temperature, else 59 F / 15 C
+        /// stored temperature, else ICAO standard at --altitude (59 F / 15 C at sea level), as
+        /// trajectory flies it; a typed value always flies as typed
         #[arg(long)]
         temperature: Option<f64>,
 
         /// Pressure (inHg or hPa based on --units). Omitted: the --profile's stored pressure
-        /// (with its stored --pressure-type), else 29.92 inHg / 1013.25 hPa
+        /// (with its stored --pressure-type), else ICAO standard at --altitude (29.92 inHg /
+        /// 1013.25 hPa at sea level), as trajectory flies it; a typed value always flies as
+        /// typed
         #[arg(long)]
         pressure: Option<f64>,
         /// How to interpret `--pressure` (MBA-1416): `absolute` is station pressure at your
@@ -13449,14 +13452,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             });
 
             handle_stability(
-                final_mass,
-                final_diameter,
-                length,
-                twist_rate,
-                final_velocity,
-                temperature,
-                pressure,
-                altitude,
+                StabilityRequest {
+                    mass: final_mass,
+                    diameter: final_diameter,
+                    length,
+                    twist_rate,
+                    velocity: final_velocity,
+                    temperature,
+                    pressure,
+                    altitude,
+                    presence: station.presence,
+                },
                 cli.units,
                 output,
             )?;
@@ -21559,34 +21565,11 @@ fn handle_wind_card(
     reason = "flat arguments mirror the stable stability CLI command shape"
 )]
 fn handle_stability(
-    mass: f64,
-    diameter: f64,
-    length: f64,
-    twist_rate: f64,
-    velocity: f64,
-    temperature: f64,
-    pressure: f64,
-    altitude: f64,
+    request: StabilityRequest,
     units: UnitSystem,
     output: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    print!(
-        "{}",
-        stability(
-            StabilityRequest {
-                mass,
-                diameter,
-                length,
-                twist_rate,
-                velocity,
-                temperature,
-                pressure,
-                altitude,
-            },
-            units,
-            command_format(output),
-        )?
-    );
+    print!("{}", stability(request, units, command_format(output))?);
     Ok(())
 }
 

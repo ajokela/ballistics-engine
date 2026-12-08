@@ -10109,6 +10109,7 @@ impl WasmBallistics {
                 temperature: station.temperature,
                 pressure: station.pressure,
                 altitude: station.altitude,
+                presence: station.presence,
             },
             engine_units,
             format,
@@ -11052,9 +11053,11 @@ Stability Command:
                                  [required]
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2700 fps /
                                  823 m/s]
-    --temperature <TEMP>         Temperature (F/C) [default: 59 F / 15 C]
-    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: 29.92 inHg /
-                                 1013.25 hPa]
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude, 59 F / 15 C at sea level]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude, 29.92 inHg / 1013.25 hPa at sea
+                                 level]
     --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
                                  setting is reduced against --altitude
     --altitude <ALT>             Altitude (feet/meters) [default: 0]
