@@ -1931,10 +1931,11 @@ mod tests {
                 );
                 for model in ["logarithmic", "power_law"] {
                     let (on, _) = run(shooting_angle, Some(model), segmented);
-                    // The RK45 kernel takes smaller steps with shear on, so allow for its
-                    // integration tolerance; level ground would move this drift by tens of %.
+                    // Below the 10 m reference height the ratio is the floor, 1, and shear
+                    // never changes the step, so shear on flies shear off bit for bit; level
+                    // ground would move this drift by tens of %.
                     assert!(
-                        (on - off).abs() <= 1e-4 * off.abs(),
+                        on.to_bits() == off.to_bits(),
                         "segmented={segmented}, {model}, shooting angle {shooting_angle} rad: \
                          shear moved a flat shot ({on} m vs {off} m)"
                     );

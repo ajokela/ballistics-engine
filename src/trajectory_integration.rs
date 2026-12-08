@@ -791,6 +791,16 @@ pub(crate) struct Flight {
     pub(crate) refusal: Option<AtmosphereError>,
 }
 
+/// The largest RK45 step, in seconds, a flight with wind shear takes to `target_distance_m`:
+/// 10 ms past 800 m, 20 ms within it. It only ever lowers the caller's `max_step`.
+fn rk45_shear_step_cap(target_distance_m: f64) -> f64 {
+    if target_distance_m > 800.0 {
+        0.01
+    } else {
+        0.02
+    }
+}
+
 /// The flight behind [`integrate_trajectory_from_muzzle_height`], with how it ended when a step
 /// failed to a non-finite state ([`Flight::failed_step`], for any cause), and the refusal of air
 /// that cannot exist aloft when that is why: the step's start, and every stage it evaluated,
@@ -937,20 +947,7 @@ pub(crate) fn integrate_trajectory_flight(
                 RK45_DEFAULT_TOLERANCE
             };
 
-            // OPTIMIZATION: Adjust max step size when wind shear is enabled
-            // This improves numerical stability at long ranges
-            let effective_max_step =
-                if params.enable_wind_shear && params.wind_shear_model != "none" {
-                    // Use smaller steps for wind shear, but not TOO small
-                    if params.target_distance_m > 800.0 {
-                        0.01 // Smaller steps for long range with shear (10ms)
-                    } else {
-                        0.02 // Normal steps for medium range with shear (20ms)
-                    }
-                } else {
-                    max_step // Use provided max_step when no wind shear
-                };
-            if !effective_max_step.is_finite() || effective_max_step <= 0.0 {
+            if !max_step.is_finite() || max_step <= 0.0 {
                 eprintln!("WARNING: RK45 max_step must be finite and positive");
                 return Flight {
                     trajectory,
@@ -958,6 +955,13 @@ pub(crate) fn integrate_trajectory_flight(
                     refusal: None,
                 };
             }
+            // With shear flown (the resolved shear, so a model name in any case that means
+            // none is none), cap the step: never above the caller's max_step, and at most
+            // 10 ms past 800 m or 20 ms within it.
+            let effective_max_step = match shear {
+                Some(_) => max_step.min(rk45_shear_step_cap(params.target_distance_m)),
+                None => max_step,
+            };
             let min_step = RK45_MIN_STEP.min(effective_max_step);
 
             // Set initial step size - ensure it's reasonable
@@ -2177,6 +2181,51 @@ mod tests {
 
         // Both should reach approximately the same downrange distance
         assert!((final_right[2] - final_left[2]).abs() < 10.0);
+    }
+
+    /// Shear caps the RK45 step, so it may only lower the caller's `max_step`. It raised a
+    /// 0.01 s `max_step` to 0.02 s within 800 m, so a flat shot flown with `logarithmic` shear
+    /// (whose ratio is 1 below the 10 m reference height) or with the model named "None" (no
+    /// shear, in capitals) left the unsheared shot by about 1.2e-4 of its drift.
+    #[test]
+    fn rk45_shear_never_raises_the_callers_max_step() {
+        let flat = [
+            0.0,
+            0.0,
+            0.0,
+            800.0 * 0.004_f64.cos(),
+            800.0 * 0.004_f64.sin(),
+            0.0,
+        ];
+        let fly = |shear: Option<&str>, max_step: f64| {
+            let mut params = create_test_params(600.0);
+            params.wind_segments = vec![WindSegment::new(36.0, 90.0, 2_000.0)];
+            if let Some(model) = shear {
+                params.enable_wind_shear = true;
+                params.wind_shear_model = model.to_string();
+            }
+            integrate_trajectory(flat, (0.0, 5.0), params, "RK45", 1e-6, max_step)
+        };
+
+        for max_step in [0.01, 0.005] {
+            let unsheared = fly(None, max_step);
+            let (_, end) = unsheared.last().unwrap();
+            assert!(end[2].abs() > 0.5, "the fixture must drift");
+            for model in ["None", "NONE", "logarithmic", "power_law"] {
+                let flown = fly(Some(model), max_step);
+                assert_eq!(flown.len(), unsheared.len(), "{model}, max_step {max_step}");
+                for ((t_a, a), (t_b, b)) in flown.iter().zip(&unsheared) {
+                    assert_eq!(t_a.to_bits(), t_b.to_bits(), "{model}, max_step {max_step}");
+                    for i in 0..6 {
+                        assert_eq!(
+                            a[i].to_bits(),
+                            b[i].to_bits(),
+                            "{model}, max_step {max_step}, t {t_a}, component {i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Asserts that the boundary-layer multiplier this kernel applies at `(x, y)` is
