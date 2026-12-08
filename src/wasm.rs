@@ -6616,12 +6616,13 @@ impl WasmBallistics {
             UnitSystem::Metric => sight_height / 1000.0,
         };
 
-        // Convert both series to metric (drop -> m, velocity -> m/s; metric drop input is mm).
+        // Convert both series to metric (drop -> m, velocity -> m/s). A metric drop is in
+        // metres, as native's is (it was read as mm here, a thousandth of what was typed).
         let drop_metric: Vec<(f64, f64)> = data_points
             .iter()
             .map(|(dist, drop)| match units {
                 UnitSystem::Imperial => (*dist * 0.9144, *drop * 0.0254),
-                UnitSystem::Metric => (*dist, *drop * 0.001),
+                UnitSystem::Metric => (*dist, *drop),
             })
             .collect();
         let vel_metric: Vec<(f64, f64)> = vel_points
@@ -10297,7 +10298,7 @@ Estimate BC Command:
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s)
     -m, --mass <MASS>            Mass (grains/grams)
     -d, --diameter <DIA>         Diameter (inches/mm)
-    --data <PAIRS>               Drop data: "dist,drop;..." (yd,in / m,mm)
+    --data <PAIRS>               Drop data: "dist,drop;..." (yd,in / m,m)
     --velocity-data <PAIRS>      Velocity data: "dist,vel;..." (yd,fps / m,m/s)
     --drag-model <MODEL>         g1, g7, both, or any single family (g2/g5/g6/g8/gi/gs/ra4) [default: both]
     --zero-range <DIST>          Zero range of the drop data (yd/m). Dope cards are

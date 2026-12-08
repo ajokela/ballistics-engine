@@ -765,3 +765,29 @@ pub const VALUE_OPTIONS: &[(&str, &str)] = &[
         "--adjustment-unit --altitude --elevation-cf --elevation-click-value --end --humidity --load --output --pressure --pressure-type --sight-height --sight-offset --start --step --temperature --wind-direction --wind-speed --windage-cf --windage-click-value --windage-unit --zero-distance --zero-poi-right --zero-poi-up -o",
     ),
 ];
+
+/// A command line both terminals' `estimate-bc` fit, and the BC each must report per variant.
+/// The two print different reports (the browser keeps its own table), so the parity pinned here
+/// is the fitted number, not the bytes.
+pub struct FitCase {
+    /// The command line, without the program name.
+    pub command: &'static str,
+    /// `(drag model, the browser's fit-basis label, BC)` for every variant the CLI prints.
+    pub fits: &'static [(&'static str, &'static str, f64)],
+}
+
+/// Captured from the CLI's `-o json`.
+pub const FIT_CASES: &[FitCase] = &[
+    // A metric drop is in metres on both surfaces (the browser read it as mm until 0.52.0,
+    // and fitted these drops as G1 1.200, at its search limit).
+    FitCase {
+        command: "--units metric estimate-bc -v 823 -m 10.9 -d 7.82 --zero-range 100 \
+                  --data 200,0.12012;300,0.44123;400,1.00113",
+        fits: &[("G1", "drop (3 pts)", 0.475), ("G7", "drop (3 pts)", 0.239)],
+    },
+    FitCase {
+        command: "estimate-bc -v 2700 -m 168 -d 0.308 --zero-range 100 \
+                  --data 200,3.527;300,13.476;400,30.937",
+        fits: &[("G1", "drop (3 pts)", 0.475), ("G7", "drop (3 pts)", 0.239)],
+    },
+];

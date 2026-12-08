@@ -3050,7 +3050,7 @@ data basis you supply.
   --drag-model both
 ```
 
-Options: `--data "dist,drop;..."` (yd,in / m,mm), `--velocity-data "dist,vel;..."`
+Options: `--data "dist,drop;..."` (yd,in / m,m), `--velocity-data "dist,vel;..."`
 (yd,fps / m,m/s), `--drag-model g1|g7|both` (default `both`), `-o table|json|csv`.
 
 **Dope-card (zeroed) data — use `--zero-range` and match the atmosphere.** A dope card's

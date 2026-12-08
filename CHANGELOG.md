@@ -274,6 +274,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fit, and a fit without `--zero-range` are unchanged. The README and CLI_USAGE examples that
   gave `--sight-height 0.055` "in yards" (0.055 in) now give `2.2` inches, and the trajectory
   options table says 2 in / 50 mm instead of 0.05 yards.
+- **The browser terminal's `estimate-bc` reads a metric drop in metres, as the CLI does.** It
+  read `--data` drops as millimetres under `--units metric` (its help and CLI_USAGE said
+  `m,mm`), a thousandth of what the CLI reads from the same line. `--units metric estimate-bc
+  -v 823 -m 10.9 -d 7.82 --zero-range 100 --data "200,0.12012;300,0.44123;400,1.00113"` fitted
+  G1 1.200 and G7 0.700 in the browser, both at the search limit and flagged UNRELIABLE; it now
+  fits G1 0.475 and G7 0.239, the CLI's answer. The help and CLI_USAGE say `m,m`. A shared fit
+  case holds both terminals to the CLI's BC for that line and an imperial one.
 - **`true-wind` says why it has no interval in one sentence.** When no 95% interval can be
   given, the line read `95% interval:        none — a single observation with no measurement
   sigma gives nothing to`, then a run of 22 spaces, then the rest of the sentence, with another

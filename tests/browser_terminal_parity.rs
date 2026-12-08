@@ -214,3 +214,37 @@ fn the_browser_parsers_drop_nothing() {
         );
     }
 }
+
+/// The CLI fits every `FIT_CASES` command to the BCs the browser half of the case pins.
+#[test]
+fn the_cli_fits_every_fit_case() {
+    for case in FIT_CASES {
+        let mut args = split(case.command);
+        args.extend(["-o".to_string(), "json".to_string()]);
+        let out = Command::new(bin())
+            .args(&args)
+            .output()
+            .expect("run the CLI");
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            case.command,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+        let variants = json["variants"].as_array().expect("variants");
+        assert_eq!(variants.len(), case.fits.len(), "{}", case.command);
+        for (model, _, bc) in case.fits {
+            let variant = variants
+                .iter()
+                .find(|v| v["drag_model"] == *model)
+                .unwrap_or_else(|| panic!("{}: no {model}", case.command));
+            assert_eq!(
+                variant["estimated_bc"].as_f64(),
+                Some(*bc),
+                "{} {model}",
+                case.command
+            );
+        }
+    }
+}

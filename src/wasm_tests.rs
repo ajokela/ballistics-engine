@@ -755,9 +755,8 @@ mod tests {
             wasm.run_command(&format!("{imperial} --sight-height 1.9685"))
                 .unwrap()
         );
-        // The browser reads a metric drop in mm.
         let metric = "--units metric estimate-bc -v 823 -m 10.9 -d 7.82 --zero-range 100 \
-                      --data \"200,120.12;300,441.23;400,1001.13\"";
+                      --data \"200,0.12012;300,0.44123;400,1.00113\"";
         assert_eq!(
             wasm.run_command(metric).unwrap(),
             wasm.run_command(&format!("{metric} --sight-height 50"))
@@ -5168,7 +5167,32 @@ Impact Velocity: 2510 fps\n";
     mod browser_parity {
         include!("../tests/golden/browser_parity/cases.rs");
     }
-    use browser_parity::{ParityCase, PARITY_CASES, REFUSAL_CASES, USAGE_CASES, VALUE_OPTIONS};
+    use browser_parity::{
+        ParityCase, FIT_CASES, PARITY_CASES, REFUSAL_CASES, USAGE_CASES, VALUE_OPTIONS,
+    };
+
+    /// The browser half of `FIT_CASES`: the browser's `estimate-bc` fits the BCs the CLI does
+    /// for the same command line (a metric drop in metres on both).
+    #[wasm_bindgen_test]
+    fn the_browser_fits_every_fit_case() {
+        let wasm = WasmBallistics::new();
+        for case in FIT_CASES {
+            let out = wasm.run_command(case.command).expect(case.command);
+            for (model, basis, bc) in case.fits {
+                let label = format!("{model:<6} {basis}");
+                let rest = &out[out
+                    .find(&label)
+                    .unwrap_or_else(|| panic!("{}: no {label:?} in {out}", case.command))
+                    + label.len()..];
+                let printed: f64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or_else(|| panic!("{}: no BC after {label:?}", case.command));
+                assert_eq!(printed, *bc, "{} {model}: {out}", case.command);
+            }
+        }
+    }
 
     /// What the browser terminal returns for a parity case: the native stdout for JSON and CSV;
     /// for a table, the native stdout with the native stderr where the native terminal shows it.
