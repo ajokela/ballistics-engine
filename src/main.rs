@@ -16274,13 +16274,9 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 println!("{}", grid_rule('└', '┴', '┘', &widths));
             }
 
-            // Display sampled trajectory points if available. The Flags column marks each
-            // line-of-sight crossing on the row nearest it, the row a reader takes for the zero.
-            if let Some(samples) = result.sampled_points.as_ref().map(|samples| {
-                let mut samples = samples.clone();
-                trajectory_sampling::zero_flags_at_nearest_sample(&mut samples);
-                samples
-            }) {
+            // Display sampled trajectory points if available. The Flags column prints the
+            // sampler's flags: each line-of-sight crossing on the sample nearest it.
+            if let Some(ref samples) = result.sampled_points {
                 if !samples.is_empty() {
                     println!();
                     println!(

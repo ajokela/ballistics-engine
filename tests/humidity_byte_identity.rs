@@ -34,6 +34,15 @@
 //!   a `ratio * 1.225 / 1.225` round trip), but the bits held through every change on every
 //!   platform measured, so 0.50.0 dropped the tolerance.
 //!
+//! - 0.53.0 moved the sampler's zero-crossing flag on purpose, to the sample nearest each
+//!   crossing of the line of sight (`trajectory_sampling`; it had flagged the first sample past
+//!   it, so the sampled table marked a 200 yd zero on its 300 yd row). That re-pinned the
+//!   `sampled_points` digest (it covers each sample's flag count) of the 48 cases whose flags
+//!   moved, in `TS_FLAT_DRY`, `TS_FLAT_HUMID`, `TS_EFFECTS_DRY` and `TS_EFFECTS_HUMID`, each
+//!   listed old -> new above its group. The released 0.49.0's flags are placed by the same rule
+//!   in its `shim::sample_flag_counts` before the comparison, so that comparison still holds
+//!   every other flag and every sampled value to 0.49.0 bit for bit. Nothing else moved.
+//!
 //! In-crate pins for the `pub(crate)` gravity-aware entry points live in
 //! `src/humidity_byte_identity_tests.rs` under the same rules.
 //!
@@ -658,6 +667,16 @@ mod current {
         use engine::{KernelAtmosphere, RelativeHumidity};
         use std::collections::HashMap;
 
+        /// Each sample's flag count, as the probes digest it: this engine's flags as they are.
+        pub(super) fn sample_flag_counts(
+            samples: &[engine::trajectory_sampling::TrajectorySample],
+        ) -> Vec<f64> {
+            samples
+                .iter()
+                .map(|sample| sample.flags.len() as f64)
+                .collect()
+        }
+
         /// The pinned kernel atmospheres were written as legacy tuples; 0.50.0 moved the kernels
         /// onto `KernelAtmosphere`, and `from_legacy_params` at 0 % RH is the one-line migration
         /// (a dry station keeps its tuple's ratio verbatim; the direct sentinel becomes uniform
@@ -927,6 +946,44 @@ mod released_0_49_0 {
         use engine::fast_trajectory::FastIntegrationParams;
         use engine::trajectory_integration::TrajectoryParams;
         use std::collections::HashMap;
+
+        /// Each sample's flag count, with the zero-crossing flag placed as 0.53.0 places it: on
+        /// the sample NEAREST each crossing of the line of sight (0.49.0 flagged the first
+        /// sample past it), by the rule `trajectory_sampling` documents. 0.53.0 moved that flag
+        /// on purpose, so the sampled table's Zero row is the zero; this migration is the whole
+        /// of that change, so every other flag and every sampled distance, drop, drift and time
+        /// is still held to 0.49.0 bit for bit.
+        pub(super) fn sample_flag_counts(
+            samples: &[engine::trajectory_sampling::TrajectorySample],
+        ) -> Vec<f64> {
+            use engine::trajectory_sampling::TrajectoryFlag;
+            const ON_THE_LINE_M: f64 = 1e-6;
+            let mut zero: Vec<bool> = samples
+                .iter()
+                .map(|sample| sample.drop_m.abs() <= ON_THE_LINE_M)
+                .collect();
+            for i in 0..samples.len().saturating_sub(1) {
+                let (current, next) = (samples[i].drop_m, samples[i + 1].drop_m);
+                if (current < -ON_THE_LINE_M && next >= -ON_THE_LINE_M)
+                    || (current > ON_THE_LINE_M && next <= ON_THE_LINE_M)
+                {
+                    let fraction = current / (current - next);
+                    zero[if fraction <= 0.5 { i } else { i + 1 }] = true;
+                }
+            }
+            samples
+                .iter()
+                .zip(zero)
+                .map(|(sample, zero)| {
+                    let others = sample
+                        .flags
+                        .iter()
+                        .filter(|flag| **flag != TrajectoryFlag::ZeroCrossing)
+                        .count();
+                    (others + usize::from(zero)) as f64
+                })
+                .collect()
+        }
 
         pub(super) fn trajectory_params(
             atmos_params: (f64, f64, f64, f64),
@@ -1594,6 +1651,25 @@ fn ulps_apart_counts_representable_values() {
 /// dry zones. RH 0 throughout.
 ///
 /// IMMUTABLE: nothing in 0.50.0 may change it, the aloft vapour model included.
+///
+/// Re-pinned by the 0.53.0 sampler fix, which moved the zero-crossing flag to the sample
+/// nearest each crossing of the line of sight (`trajectory_sampling`; 0.49.0 to 0.52.0 flagged
+/// the first sample past it). Only the `sampled_points` digest moved, through its per-sample
+/// flag count, in 12 of the group's cases; every sampled distance, drop, drift and time is
+/// unchanged (the 0.49.0 comparison places 0.49.0's zero flags by the new rule and passes).
+/// Digest, pinned before -> pinned now:
+/// - `flat/euler/icao-sea-level/rh0/no-zones`: 0x83eba179114eb2cd -> 0x66cd469348928df5
+/// - `flat/euler/icao-sea-level/rh0/zones-rh0-rh0`: 0xb9ba68e34787a7ec -> 0x3a2baf00045b2080
+/// - `flat/euler/1500m-25C-830hPa/rh0/no-zones`: 0x254c68a6f261b0fb -> 0x6c4b0b529ed4a587
+/// - `flat/euler/1500m-25C-830hPa/rh0/zones-rh0-rh0`: 0xcd265b6e48e03ce5 -> 0x3a55073e9cfe0e5d
+/// - `flat/rk4/icao-sea-level/rh0/no-zones`: 0xcf18b8e5b4398abf -> 0x524cad4e358871d3
+/// - `flat/rk4/icao-sea-level/rh0/zones-rh0-rh0`: 0xc5c7977ce3cd4073 -> 0xb0753c9e550e576b
+/// - `flat/rk4/1500m-25C-830hPa/rh0/no-zones`: 0x719d8bddea2f2b86 -> 0x3c4bb70a82ef225a
+/// - `flat/rk4/1500m-25C-830hPa/rh0/zones-rh0-rh0`: 0xfda2bac7b04dbcc0 -> 0x3032a35dfe90a5f0
+/// - `flat/rk45/icao-sea-level/rh0/no-zones`: 0x286921b765f8c763 -> 0x4973df2849aa2803
+/// - `flat/rk45/icao-sea-level/rh0/zones-rh0-rh0`: 0xa997a95b3938ef17 -> 0xd45bafe7a768f44f
+/// - `flat/rk45/1500m-25C-830hPa/rh0/no-zones`: 0xf391851593e3055a -> 0xd7c0572517d298d2
+/// - `flat/rk45/1500m-25C-830hPa/rh0/zones-rh0-rh0`: 0x4d2911556051cc32 -> 0xb973d1928507fd46
 #[rustfmt::skip]
 const TS_FLAT_DRY: Pinned = &[
     (
@@ -1612,7 +1688,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbffdfd61d7d836f2, 0x4077f80f564e8e3a, 0x0000000000000001, 0x3fdbae108d8ab609,
             0x3fff76297d72230e, 0x408f400000000000, 0xc028557d9f64ff43, 0xc0080a7a0dc4fdff,
             0x407430ebb4f7475c, 0x0000000000000001, 0x3fcc4caabfbfb6d5, 0x1aac9a4b637ca177,
-            0x0000000000000015, 0x83eba179114eb2cd,
+            0x0000000000000015, 0x66cd469348928df5,
         ],
     ),
     (
@@ -1631,7 +1707,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbffde6c4af1f6020, 0x4077f01691067a49, 0x0000000000000001, 0x3fdbb12a21940320,
             0x3fff73969366a763, 0x408f400000000000, 0xc0284534ba13f53e, 0xc008055439ae0691,
             0x40741ae5c9094414, 0x0000000000000001, 0x3fcafff5671916ca, 0x537717c2d126dcba,
-            0x0000000000000015, 0xb9ba68e34787a7ec,
+            0x0000000000000015, 0x3a2baf00045b2080,
         ],
     ),
     (
@@ -1650,7 +1726,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbff4db7a1d54b4d8, 0x407d1bc10b6404f2, 0x0000000000000001, 0x3fd97392635a8384,
             0x3ffbfe14213b4ab4, 0x408f400000000000, 0xc023ee2d01fa8ff2, 0xc0011a4f55574c4d,
             0x4078d06254767b67, 0x0000000000000001, 0x3fdb80aa677c4282, 0x5b883586de32a6c4,
-            0x0000000000000015, 0x254c68a6f261b0fb,
+            0x0000000000000015, 0x6c4b0b529ed4a587,
         ],
     ),
     (
@@ -1669,7 +1745,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbff4c706dbe4863b, 0x407d176431086026, 0x0000000000000001, 0x3fd975af10f6534b,
             0x3ffbfa7435b1aa25, 0x408f400000000000, 0xc023e1b1d6927107, 0xc001130f7e440b56,
             0x4078c2d9e9c2bef5, 0x0000000000000001, 0x3fdb8680b2b003a7, 0x4c22fcafa07e5293,
-            0x0000000000000015, 0xcd265b6e48e03ce5,
+            0x0000000000000015, 0x3a55073e9cfe0e5d,
         ],
     ),
     (
@@ -1688,7 +1764,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbffdee06c4dc4b28, 0x4077fc3971e5169c, 0x0000000000000001, 0x3fdbac6eb73ad5bd,
             0x3fff710706a4eb9d, 0x408f400000000000, 0xc02848423d96c88a, 0xc0080035202a8f1b,
             0x40743327745a4e9b, 0x0000000000000001, 0x3fcc72a456a11b12, 0x86c65b32859a15e5,
-            0x0000000000000015, 0xcf18b8e5b4398abf,
+            0x0000000000000015, 0x524cad4e358871d3,
         ],
     ),
     (
@@ -1707,7 +1783,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbffdd778dfc326a4, 0x4077f43d0446e15c, 0x0000000000000001, 0x3fdbaf8e0396f785,
             0x3fff6e7a92a4822b, 0x408f400000000000, 0xc028380f8ad7fce3, 0xc007fb1c3829bc0f,
             0x40741d23a7de38ce, 0x0000000000000001, 0x3fcb1e98c9b6385a, 0xc7b52f1d14f49005,
-            0x0000000000000015, 0xc5c7977ce3cd4073,
+            0x0000000000000015, 0xb0753c9e550e576b,
         ],
     ),
     (
@@ -1726,7 +1802,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbff4cf654e90ed8c, 0x407d1fcdd9715983, 0x0000000000000001, 0x3fd9719be44b0fbe,
             0x3ffbfacd69a594c0, 0x408f400000000000, 0xc023e4e3a6711b64, 0xc00113c1e62be087,
             0x4078d362f3ddd347, 0x0000000000000001, 0x3fdb7f5c3c8ad9d2, 0xc11789495d22f71a,
-            0x0000000000000015, 0x719d8bddea2f2b86,
+            0x0000000000000015, 0x3c4bb70a82ef225a,
         ],
     ),
     (
@@ -1745,7 +1821,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbff4bb000e18dc0c, 0x407d1b6c6e70604d, 0x0000000000000001, 0x3fd973bb5f3c75dd,
             0x3ffbf735944bebcb, 0x408f400000000000, 0xc023d878ac3fed62, 0xc0010c923b788e74,
             0x4078c5d1498c3947, 0x0000000000000001, 0x3fdb853ad6de0980, 0x5a06dd3153a14f8d,
-            0x0000000000000015, 0xfda2bac7b04dbcc0,
+            0x0000000000000015, 0x3032a35dfe90a5f0,
         ],
     ),
     (
@@ -1764,7 +1840,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbffdd2aedc383320, 0x4078047f76e39c2e, 0x0000000000000001, 0x3fdba92a038ff66d,
             0x3fff71092697ef90, 0x408f400000000000, 0xc028485039f65c70, 0xc008003960109324,
             0x4074332de0869631, 0x0000000000000001, 0x3fcc7312c34c6c75, 0xb5cabf62ef0684f0,
-            0x0000000000000015, 0x286921b765f8c763,
+            0x0000000000000015, 0x4973df2849aa2803,
         ],
     ),
     (
@@ -1783,7 +1859,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbffdc4dfb2085c02, 0x4077f9e51c96a81f, 0x0000000000000001, 0x3fdbad58b5dd64b6,
             0x3fff6e826ec0fedd, 0x408f400000000000, 0xc02838241f407985, 0xc007fb2bf062b1ba,
             0x40741d2697e1af0a, 0x0000000000000001, 0x3fcb1ec162fe8b42, 0x02f13fa5645c49d8,
-            0x0000000000000015, 0xa997a95b3938ef17,
+            0x0000000000000015, 0xd45bafe7a768f44f,
         ],
     ),
     (
@@ -1802,7 +1878,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbff4ce7c5d5f1815, 0x407d202ac73642fd, 0x0000000000000001, 0x3fd9716ed352d6b8,
             0x3ffbfad1572b59b3, 0x408f400000000000, 0xc023e4f15dedd7ee, 0xc00113c9c1376775,
             0x4078d3644023e104, 0x0000000000000001, 0x3fdb7f5babe07137, 0xbf5e375138f4c81a,
-            0x0000000000000015, 0xf391851593e3055a,
+            0x0000000000000015, 0xd7c0572517d298d2,
         ],
     ),
     (
@@ -1821,7 +1897,7 @@ const TS_FLAT_DRY: Pinned = &[
             0xbff4c13ad8fa83f0, 0x407d18e8960df8ce, 0x0000000000000001, 0x3fd974f31c997c8e,
             0x3ffbf73e984bb93c, 0x408f400000000000, 0xc023d88d903fb8d0, 0xc0010ca443782689,
             0x4078c5cc17b65839, 0x0000000000000001, 0x3fdb853d12580baa, 0x878500d03a31a800,
-            0x0000000000000015, 0x4d2911556051cc32,
+            0x0000000000000015, 0xb973d1928507fd46,
         ],
     ),
 ];
@@ -1868,6 +1944,42 @@ const TS_FLAT_DRY: Pinned = &[
 /// - `flat/rk45/1500m-25C-830hPa/rh50/zones-rh20-rh80` impact_energy: 899.6170526085074 -> 899.6236682738398 (+7.35e-06)
 /// - `flat/rk45/1500m-25C-830hPa/rh100/no-zones` impact_energy: 912.8500651048803 -> 912.8598149896424 (+1.07e-05)
 /// - `flat/rk45/1500m-25C-830hPa/rh100/zones-rh20-rh80` impact_energy: 899.6170526085074 -> 899.6236682738398 (+7.35e-06)
+///
+/// Re-pinned by the 0.53.0 sampler fix, which moved the zero-crossing flag to the sample
+/// nearest each crossing of the line of sight (`trajectory_sampling`; 0.49.0 to 0.52.0 flagged
+/// the first sample past it). Only the `sampled_points` digest moved, through its per-sample
+/// flag count, in 30 of the group's cases; every sampled distance, drop, drift and time is
+/// unchanged. Digest, pinned before -> pinned now:
+/// - `flat/euler/icao-sea-level/rh0/zones-rh20-rh80`: 0x6b27d4b4a197a35a -> 0x7079838234dd5ec6
+/// - `flat/euler/icao-sea-level/rh50/no-zones`: 0x36d8182c7d344e2f -> 0xdd85819f2d23425b
+/// - `flat/euler/icao-sea-level/rh50/zones-rh20-rh80`: 0x6b27d4b4a197a35a -> 0x7079838234dd5ec6
+/// - `flat/euler/icao-sea-level/rh100/no-zones`: 0x318ae756e1616dc7 -> 0x07d73d90159a1e03
+/// - `flat/euler/icao-sea-level/rh100/zones-rh20-rh80`: 0x6b27d4b4a197a35a -> 0x7079838234dd5ec6
+/// - `flat/euler/1500m-25C-830hPa/rh0/zones-rh20-rh80`: 0xef8105e6b8e9a2df -> 0x8c8c0efb42e6c2a7
+/// - `flat/euler/1500m-25C-830hPa/rh50/no-zones`: 0xddc6a919748a9d07 -> 0x34191ca81575f243
+/// - `flat/euler/1500m-25C-830hPa/rh50/zones-rh20-rh80`: 0xef8105e6b8e9a2df -> 0x8c8c0efb42e6c2a7
+/// - `flat/euler/1500m-25C-830hPa/rh100/no-zones`: 0xc31fe96a37d15305 -> 0xcb0395e41ab7f395
+/// - `flat/euler/1500m-25C-830hPa/rh100/zones-rh20-rh80`: 0xef8105e6b8e9a2df -> 0x8c8c0efb42e6c2a7
+/// - `flat/rk4/icao-sea-level/rh0/zones-rh20-rh80`: 0x2a32fcc0f491b817 -> 0x20dcef1c1d6949c3
+/// - `flat/rk4/icao-sea-level/rh50/no-zones`: 0xb189af175b696b30 -> 0xed4065e37e8c24e0
+/// - `flat/rk4/icao-sea-level/rh50/zones-rh20-rh80`: 0x2a32fcc0f491b817 -> 0x20dcef1c1d6949c3
+/// - `flat/rk4/icao-sea-level/rh100/no-zones`: 0x6186f69bfb179d86 -> 0x44c4ca9b866ee186
+/// - `flat/rk4/icao-sea-level/rh100/zones-rh20-rh80`: 0x2a32fcc0f491b817 -> 0x20dcef1c1d6949c3
+/// - `flat/rk4/1500m-25C-830hPa/rh0/zones-rh20-rh80`: 0x19fb630b6f496002 -> 0xc8ce7a882304929e
+/// - `flat/rk4/1500m-25C-830hPa/rh50/no-zones`: 0x9317f593ab2a2458 -> 0x8d08824001fc1eb8
+/// - `flat/rk4/1500m-25C-830hPa/rh50/zones-rh20-rh80`: 0x19fb630b6f496002 -> 0xc8ce7a882304929e
+/// - `flat/rk4/1500m-25C-830hPa/rh100/no-zones`: 0x85544df478312dc8 -> 0x6f0956f9ff44eef8
+/// - `flat/rk4/1500m-25C-830hPa/rh100/zones-rh20-rh80`: 0x19fb630b6f496002 -> 0xc8ce7a882304929e
+/// - `flat/rk45/icao-sea-level/rh0/zones-rh20-rh80`: 0x7e334f66ed409f2e -> 0xbee2554496724056
+/// - `flat/rk45/icao-sea-level/rh50/no-zones`: 0xc8abf4335c4c3468 -> 0x4be55b7955fed9ec
+/// - `flat/rk45/icao-sea-level/rh50/zones-rh20-rh80`: 0x67ae91e9d0fb7ec2 -> 0xddf130e9af5567ca
+/// - `flat/rk45/icao-sea-level/rh100/no-zones`: 0xe97af33d26e1013a -> 0xf9969f132a5d86de
+/// - `flat/rk45/icao-sea-level/rh100/zones-rh20-rh80`: 0x67ae91e9d0fb7ec2 -> 0xddf130e9af5567ca
+/// - `flat/rk45/1500m-25C-830hPa/rh0/zones-rh20-rh80`: 0x2d8559414f02b2a0 -> 0x20ef8d72c7e0bad8
+/// - `flat/rk45/1500m-25C-830hPa/rh50/no-zones`: 0x6773f99007fa4b86 -> 0x3e9502a73dc60306
+/// - `flat/rk45/1500m-25C-830hPa/rh50/zones-rh20-rh80`: 0x2d8559414f02b2a0 -> 0x20ef8d72c7e0bad8
+/// - `flat/rk45/1500m-25C-830hPa/rh100/no-zones`: 0xcdccca1fe7eb995b -> 0x7d2a2073243fbc8b
+/// - `flat/rk45/1500m-25C-830hPa/rh100/zones-rh20-rh80`: 0x2d8559414f02b2a0 -> 0x20ef8d72c7e0bad8
 #[rustfmt::skip]
 const TS_FLAT_HUMID: Pinned = &[
     (
@@ -1886,7 +1998,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdcbadb767af74, 0x4077ff00c5a2823b, 0x0000000000000001, 0x3fdbab56b02436e7,
             0x3fff69982140ab5b, 0x408f400000000000, 0xc028394aa818fb7d, 0xc007f15755620e81,
             0x40742705aa527cf0, 0x0000000000000001, 0x3fcbae1a010e294f, 0xfe49040c2f14f96e,
-            0x0000000000000015, 0x6b27d4b4a197a35a,
+            0x0000000000000015, 0x7079838234dd5ec6,
         ],
     ),
     (
@@ -1905,7 +2017,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdd5d13c36bd13, 0x407809d542e75e4c, 0x0000000000000001, 0x3fdbaa4c2766eaa0,
             0x3fff69ff2f0497e2, 0x408f400000000000, 0xc028450c97b06431, 0xc007f22570e9e789,
             0x40743c219f9dc3e4, 0x0000000000000001, 0x3fcc96c69f6a0f9d, 0x06609c64211bb41a,
-            0x0000000000000015, 0x36d8182c7d344e2f,
+            0x0000000000000015, 0xdd85819f2d23425b,
         ],
     ),
     (
@@ -1924,7 +2036,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdcbadb767af74, 0x4077ff00c5a2823b, 0x0000000000000001, 0x3fdbae8c37d14fc0,
             0x3fff69982140ab5b, 0x408f400000000000, 0xc028394aa818fb7d, 0xc007f15755620e81,
             0x40742705aa527cf0, 0x0000000000000001, 0x3fcb48dde4ca28d0, 0xfe49040c2f14f96e,
-            0x0000000000000015, 0x6b27d4b4a197a35a,
+            0x0000000000000015, 0x7079838234dd5ec6,
         ],
     ),
     (
@@ -1943,7 +2055,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdb70e39c3db4a, 0x407818fd06909e1a, 0x0000000000000001, 0x3fdba787b5d4d37a,
             0x3fff5ddd350c5d0f, 0x408f400000000000, 0xc02834aee34646dc, 0xc007d9e17cf971c8,
             0x407447624a01d315, 0x0000000000000001, 0x3fcce5a9f32844d7, 0xfc2c4a1a0e858782,
-            0x0000000000000015, 0x318ae756e1616dc7,
+            0x0000000000000015, 0x07d73d90159a1e03,
         ],
     ),
     (
@@ -1962,7 +2074,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdcbadb767af74, 0x4077ff00c5a2823b, 0x0000000000000001, 0x3fdbb1b4dd842df7,
             0x3fff69982140ab5b, 0x408f400000000000, 0xc028394aa818fb7d, 0xc007f15755620e81,
             0x40742705aa527cf0, 0x0000000000000001, 0x3fcaeac87ce3e356, 0xfe49040c2f14f96e,
-            0x0000000000000015, 0x6b27d4b4a197a35a,
+            0x0000000000000015, 0x7079838234dd5ec6,
         ],
     ),
     (
@@ -1981,7 +2093,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4a86ee65d1197, 0x407d315ac9067ec2, 0x0000000000000001, 0x3fd969137b1f2f42,
             0x3ffbebc5b9c50b37, 0x408f400000000000, 0xc023d2198f04e217, 0xc000f5b2866acd63,
             0x4078e24744fd68a8, 0x0000000000000001, 0x3fdb78d4e52ad476, 0xc6b3687204f95b8a,
-            0x0000000000000015, 0xef8105e6b8e9a2df,
+            0x0000000000000015, 0x8c8c0efb42e6c2a7,
         ],
     ),
     (
@@ -2000,7 +2112,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4aedb4dd4ebdb, 0x407d398cf9dfb329, 0x0000000000000001, 0x3fd9700aff6c0c22,
             0x3ffbebdc49dc8e2e, 0x408f400000000000, 0xc023d80a7ca670d0, 0xc000f5dfa699d32d,
             0x4078f0a04a9ca907, 0x0000000000000001, 0x3fdb7af9e60c95d4, 0x8cc5c6dafe2c1675,
-            0x0000000000000015, 0xddc6a919748a9d07,
+            0x0000000000000015, 0x34191ca81575f243,
         ],
     ),
     (
@@ -2019,7 +2131,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4a86ee65d1197, 0x407d315ac9067ec2, 0x0000000000000001, 0x3fd974012d108fad,
             0x3ffbebc5b9c50b37, 0x408f400000000000, 0xc023d2198f04e217, 0xc000f5b2866acd63,
             0x4078e24744fd68a8, 0x0000000000000001, 0x3fdb81388955b4b5, 0xc6b3687204f95b8a,
-            0x0000000000000015, 0xef8105e6b8e9a2df,
+            0x0000000000000015, 0x8c8c0efb42e6c2a7,
         ],
     ),
     (
@@ -2038,7 +2150,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff47b4f3f80ddc1, 0x407d5a4770dbb57e, 0x0000000000000001, 0x3fd96b0bccd1d91d,
             0x3ffbd9b96d8b7ac8, 0x408f400000000000, 0xc023c20a6126d0f1, 0xc000d199edf7ac75,
             0x407910f951a9a35c, 0x0000000000000001, 0x3fdb752af2aa5e9a, 0x41dce89e6a3f6b2f,
-            0x0000000000000015, 0xc31fe96a37d15305,
+            0x0000000000000015, 0xcb0395e41ab7f395,
         ],
     ),
     (
@@ -2057,7 +2169,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4a86ee65d1197, 0x407d315ac9067ec2, 0x0000000000000001, 0x3fd97ebd612242fe,
             0x3ffbebc5b9c50b37, 0x408f400000000000, 0xc023d2198f04e217, 0xc000f5b2866acd63,
             0x4078e24744fd68a8, 0x0000000000000001, 0x3fdb895ca2686553, 0xc6b3687204f95b8a,
-            0x0000000000000015, 0xef8105e6b8e9a2df,
+            0x0000000000000015, 0x8c8c0efb42e6c2a7,
         ],
     ),
     (
@@ -2076,7 +2188,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdc526a2b3f863, 0x4078007dc7106e9d, 0x0000000000000001, 0x3fdbaac04aa82659,
             0x3fff64805716bcfa, 0x408f400000000000, 0xc0282c2f9aa338f2, 0xc007e727c10e31b2,
             0x4074294661cf1bb2, 0x0000000000000001, 0x3fcbd0d551128e94, 0x392f07b4fa65a45e,
-            0x0000000000000015, 0x2a32fcc0f491b817,
+            0x0000000000000015, 0x20dcef1c1d6949c3,
         ],
     ),
     (
@@ -2095,7 +2207,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdcf3bd53472aa, 0x40780b5a7f0edaab, 0x0000000000000001, 0x3fdba9b233582fa9,
             0x3fff64e2a47bf614, 0x408f400000000000, 0xc02837e090ad0272, 0xc007e7ec5bd8a3d2,
             0x40743e60da479f63, 0x0000000000000001, 0x3fccbed52ee1b198, 0xd2619817cee01999,
-            0x0000000000000015, 0xb189af175b696b30,
+            0x0000000000000015, 0xed4065e37e8c24e0,
         ],
     ),
     (
@@ -2114,7 +2226,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdc526a2b3f863, 0x4078007dc7106e9d, 0x0000000000000001, 0x3fdbadf795748f00,
             0x3fff64805716bcfa, 0x408f400000000000, 0xc0282c2f9aa338f2, 0xc007e727c10e31b2,
             0x4074294661cf1bb2, 0x0000000000000001, 0x3fcb694348072022, 0x392f07b4fa65a45e,
-            0x0000000000000015, 0x2a32fcc0f491b817,
+            0x0000000000000015, 0x20dcef1c1d6949c3,
         ],
     ),
     (
@@ -2133,7 +2245,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffda7c8f4f877c8, 0x40781d27e54c0dd4, 0x0000000000000001, 0x3fdba5ddf05ff9e2,
             0x3fff58c694d8f3ab, 0x408f400000000000, 0xc028279222ed7eb8, 0xc007cfb43c929f16,
             0x407449a5434d892c, 0x0000000000000001, 0x3fcd101e5e438a3a, 0x03e0ad065b41d6ca,
-            0x0000000000000015, 0x6186f69bfb179d86,
+            0x0000000000000015, 0x44c4ca9b866ee186,
         ],
     ),
     (
@@ -2152,7 +2264,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdc526a2b3f863, 0x4078007dc7106e9d, 0x0000000000000001, 0x3fdbb121ff69dca1,
             0x3fff64805716bcfa, 0x408f400000000000, 0xc0282c2f9aa338f2, 0xc007e727c10e31b2,
             0x4074294661cf1bb2, 0x0000000000000001, 0x3fcb09042f3a7ae0, 0x392f07b4fa65a45e,
-            0x0000000000000015, 0x2a32fcc0f491b817,
+            0x0000000000000015, 0x20dcef1c1d6949c3,
         ],
     ),
     (
@@ -2171,7 +2283,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff49c738374b635, 0x407d35627235069b, 0x0000000000000001, 0x3fd9671c32b24bbb,
             0x3ffbe88d5da11641, 0x408f400000000000, 0xc023c8ebda976b49, 0xc000ef41ce22e373,
             0x4078e53bfc2fb538, 0x0000000000000001, 0x3fdb7786eaa42959, 0x6ebd632fe11449e8,
-            0x0000000000000015, 0x19fb630b6f496002,
+            0x0000000000000015, 0xc8ce7a882304929e,
         ],
     ),
     (
@@ -2190,7 +2302,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4a2d8daaabfcc, 0x407d3d97ccad90ef, 0x0000000000000001, 0x3fd96e15efd0c538,
             0x3ffbe89f6f022d9b, 0x408f400000000000, 0xc023ced39cceff8d, 0xc000ef65f0e51231,
             0x4078f39aeb232dc1, 0x0000000000000001, 0x3fdb79ab4d3d818c, 0x0eccd0920bdcc7af,
-            0x0000000000000015, 0x9317f593ab2a2458,
+            0x0000000000000015, 0x8d08824001fc1eb8,
         ],
     ),
     (
@@ -2209,7 +2321,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff49c738374b635, 0x407d35627235069b, 0x0000000000000001, 0x3fd9720ecd5389b9,
             0x3ffbe88d5da11641, 0x408f400000000000, 0xc023c8ebda976b49, 0xc000ef41ce22e373,
             0x4078e53bfc2fb538, 0x0000000000000001, 0x3fdb7ff0f1515707, 0x6ebd632fe11449e8,
-            0x0000000000000015, 0x19fb630b6f496002,
+            0x0000000000000015, 0xc8ce7a882304929e,
         ],
     ),
     (
@@ -2228,7 +2340,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff46f60ec8756b5, 0x407d5e509a606a41, 0x0000000000000001, 0x3fd9691776f39575,
             0x3ffbd68644ba56d5, 0x408f400000000000, 0xc023b8e5899dc759, 0xc000cb339c556496,
             0x407913ede7c90340, 0x0000000000000001, 0x3fdb73de208aead7, 0xced996a228229a14,
-            0x0000000000000015, 0x85544df478312dc8,
+            0x0000000000000015, 0x6f0956f9ff44eef8,
         ],
     ),
     (
@@ -2247,7 +2359,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff49c738374b635, 0x407d35627235069b, 0x0000000000000001, 0x3fd97ccf308d16a1,
             0x3ffbe88d5da11641, 0x408f400000000000, 0xc023c8ebda976b49, 0xc000ef41ce22e373,
             0x4078e53bfc2fb538, 0x0000000000000001, 0x3fdb881bff35d219, 0x6ebd632fe11449e8,
-            0x0000000000000015, 0x19fb630b6f496002,
+            0x0000000000000015, 0xc8ce7a882304929e,
         ],
     ),
     (
@@ -2266,7 +2378,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdbb5149db2ad2, 0x4078037b4595251b, 0x0000000000000001, 0x3fdba991452e6ef5,
             0x3fff6485bd0a65cb, 0x408f400000000000, 0xc0282c37f6bff4ad, 0xc007e7328cf57f98,
             0x4074294427e2af95, 0x0000000000000001, 0x3fcbd0b29c361719, 0x6aab593f2039841d,
-            0x0000000000000015, 0x7e334f66ed409f2e,
+            0x0000000000000015, 0xbee2554496724056,
         ],
     ),
     (
@@ -2285,7 +2397,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdc5640eac135a, 0x40780e56c6143b99, 0x0000000000000001, 0x3fdba8830e2dee1a,
             0x3fff64e2e1c2dcff, 0x408f400000000000, 0xc02837e21c7ddf58, 0xc007e7ecd6666e10,
             0x40743e6192986670, 0x0000000000000001, 0x3fccbee233b6df8e, 0x8c695b77715f8bcb,
-            0x0000000000000015, 0xc8abf4335c4c3468,
+            0x0000000000000015, 0x4be55b7955fed9ec,
         ],
     ),
     (
@@ -2304,7 +2416,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdbb5149db2ad2, 0x4078037b4595251b, 0x0000000000000001, 0x3fdbaccc1867aad4,
             0x3fff6485bd0a65cb, 0x408f400000000000, 0xc0282c37f6bff4ad, 0xc007e7328cf57f98,
             0x4074294427e2af95, 0x0000000000000001, 0x3fcb6922e8be823a, 0x6aab593f2039841d,
-            0x0000000000000015, 0x67ae91e9d0fb7ec2,
+            0x0000000000000015, 0xddf130e9af5567ca,
         ],
     ),
     (
@@ -2323,7 +2435,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdb81677061637, 0x4078183242923ef1, 0x0000000000000001, 0x3fdba7d862886433,
             0x3fff58c889bd1602, 0x408f400000000000, 0xc028279eb4f172d8, 0xc007cfb8265ae002,
             0x407449ac06aa6ffa, 0x0000000000000001, 0x3fcd109efaebfc76, 0xc5e5fce28fea924d,
-            0x0000000000000015, 0xe97af33d26e1013a,
+            0x0000000000000015, 0xf9969f132a5d86de,
         ],
     ),
     (
@@ -2342,7 +2454,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbffdbb5149db2ad2, 0x4078037b4595251b, 0x0000000000000001, 0x3fdbaffa0d188736,
             0x3fff6485bd0a65cb, 0x408f400000000000, 0xc0282c37f6bff4ad, 0xc007e7328cf57f98,
             0x4074294427e2af95, 0x0000000000000001, 0x3fcb08e5f9bd7466, 0x6aab593f2039841d,
-            0x0000000000000015, 0x67ae91e9d0fb7ec2,
+            0x0000000000000015, 0xddf130e9af5567ca,
         ],
     ),
     (
@@ -2361,7 +2473,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4b0d2deae05ed, 0x407d2d2da1372e6e, 0x0000000000000001, 0x3fd96b1c5b1c1fb2,
             0x3ffbe894029742ec, 0x408f400000000000, 0xc023c8fb765006df, 0xc000ef4f180f39de,
             0x4078e5383dfb8bae, 0x0000000000000001, 0x3fdb778891c09c3b, 0xd3da8f0dcdbaeb76,
-            0x0000000000000015, 0x2d8559414f02b2a0,
+            0x0000000000000015, 0x20ef8d72c7e0bad8,
         ],
     ),
     (
@@ -2380,7 +2492,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4b72c210d2ace, 0x407d3573feec8072, 0x0000000000000001, 0x3fd9720651c50aa7,
             0x3ffbe8a2c2c91292, 0x408f400000000000, 0xc023cedf46405d17, 0xc000ef6c9872d92c,
             0x4078f39c03818162, 0x0000000000000001, 0x3fdb79aad2102810, 0xd0b845658856206f,
-            0x0000000000000015, 0x6773f99007fa4b86,
+            0x0000000000000015, 0x3e9502a73dc60306,
         ],
     ),
     (
@@ -2399,7 +2511,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4b0d2deae05ed, 0x407d2d2da1372e6e, 0x0000000000000001, 0x3fd9760518f193f3,
             0x3ffbe894029742ec, 0x408f400000000000, 0xc023c8fb765006df, 0xc000ef4f180f39de,
             0x4078e5383dfb8bae, 0x0000000000000001, 0x3fdb7ff290b78c84, 0xd3da8f0dcdbaeb76,
-            0x0000000000000015, 0x2d8559414f02b2a0,
+            0x0000000000000015, 0x20ef8d72c7e0bad8,
         ],
     ),
     (
@@ -2418,7 +2530,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff45966f33673b2, 0x407d673378b26328, 0x0000000000000001, 0x3fd964c6f79483e3,
             0x3ffbd6892bef2cd2, 0x408f400000000000, 0xc023b8efbcbebee4, 0xc000cb396abf0da4,
             0x407913eedb3f7dc9, 0x0000000000000001, 0x3fdb73ddb564ae6c, 0x33e6aa6c8588f471,
-            0x0000000000000015, 0xcdccca1fe7eb995b,
+            0x0000000000000015, 0x7d2a2073243fbc8b,
         ],
     ),
     (
@@ -2437,7 +2549,7 @@ const TS_FLAT_HUMID: Pinned = &[
             0xbff4b0d2deae05ed, 0x407d2d2da1372e6e, 0x0000000000000001, 0x3fd980bd16c64856,
             0x3ffbe894029742ec, 0x408f400000000000, 0xc023c8fb765006df, 0xc000ef4f180f39de,
             0x4078e5383dfb8bae, 0x0000000000000001, 0x3fdb881d95d0ae86, 0xd3da8f0dcdbaeb76,
-            0x0000000000000015, 0x2d8559414f02b2a0,
+            0x0000000000000015, 0x20ef8d72c7e0bad8,
         ],
     ),
 ];
@@ -2946,6 +3058,15 @@ const TS_LOB_HUMID: Pinned = &[
 /// Magnus, at both stations, RH 0.
 ///
 /// IMMUTABLE: nothing in 0.50.0 may change it, the aloft vapour model included.
+///
+/// Re-pinned by the 0.53.0 sampler fix, which moved the zero-crossing flag to the sample
+/// nearest each crossing of the line of sight (`trajectory_sampling`; 0.49.0 to 0.52.0 flagged
+/// the first sample past it). Only the `sampled_points` digest moved, through its per-sample
+/// flag count, in 2 of the group's cases; every sampled distance, drop, drift and time is
+/// unchanged (the 0.49.0 comparison places 0.49.0's zero flags by the new rule and passes).
+/// Digest, pinned before -> pinned now:
+/// - `magnus/rk4/icao-sea-level/rh0`: 0xaa762a73a693ef92 -> 0x29cc27772030ac52
+/// - `magnus/rk4/1500m-25C-830hPa/rh0`: 0xae15ca3192a5ecd4 -> 0x3fa30ba1c3b43c38
 #[rustfmt::skip]
 const TS_EFFECTS_DRY: Pinned = &[
     (
@@ -2983,7 +3104,7 @@ const TS_EFFECTS_DRY: Pinned = &[
             0xbffdee06c920eb2c, 0x4077fc3974602873, 0x0000000000000001, 0x3fdbac6eb64144eb,
             0x3fff7107101ff208, 0x408f400000000000, 0xc02848902d8fb2cd, 0xc008003533209bd1,
             0x40743327780611d9, 0x0000000000000001, 0x3fcc72a495bcaf36, 0x71987e71af93d83a,
-            0x0000000000000015, 0xaa762a73a693ef92,
+            0x0000000000000015, 0x29cc27772030ac52,
         ],
     ),
     (
@@ -3021,7 +3142,7 @@ const TS_EFFECTS_DRY: Pinned = &[
             0xbff4cf6550dd380b, 0x407d1fcddb019791, 0x0000000000000001, 0x3fd9719be388f8c6,
             0x3ffbfacd6d3b1ca6, 0x408f400000000000, 0xc023e51707b817fd, 0xc00113c1ed56f059,
             0x4078d362f54d1ea0, 0x0000000000000001, 0x3fdb7f5c3beaf030, 0x903b459eb1743253,
-            0x0000000000000015, 0xae15ca3192a5ecd4,
+            0x0000000000000015, 0x3fa30ba1c3b43c38,
         ],
     ),
 ];
@@ -3045,6 +3166,16 @@ const TS_EFFECTS_DRY: Pinned = &[
 /// - `magnus/rk4/1500m-25C-830hPa/rh50` impact_energy: 903.6845756762455 -> 903.6894691302815 (+5.42e-06)
 /// - `spin-drift+aerodynamic-jump/rk4/1500m-25C-830hPa/rh100` impact_energy: 912.8529856128719 -> 912.862453914296 (+1.04e-05)
 /// - `magnus/rk4/1500m-25C-830hPa/rh100` impact_energy: 912.8490154369877 -> 912.8587649036949 (+1.07e-05)
+///
+/// Re-pinned by the 0.53.0 sampler fix, which moved the zero-crossing flag to the sample
+/// nearest each crossing of the line of sight (`trajectory_sampling`; 0.49.0 to 0.52.0 flagged
+/// the first sample past it). Only the `sampled_points` digest moved, through its per-sample
+/// flag count, in 4 of the group's cases; every sampled distance, drop, drift and time is
+/// unchanged. Digest, pinned before -> pinned now:
+/// - `magnus/rk4/icao-sea-level/rh50`: 0xab44e538aa017ab8 -> 0xc9ad69e8087a4a74
+/// - `magnus/rk4/icao-sea-level/rh100`: 0x774a224ff08633c5 -> 0x833490d9bd996ff1
+/// - `magnus/rk4/1500m-25C-830hPa/rh50`: 0x14523b9061886c8b -> 0xae60b5a4035634a7
+/// - `magnus/rk4/1500m-25C-830hPa/rh100`: 0x4a98230d824aa06c -> 0x70cf96e05973e5d8
 #[rustfmt::skip]
 const TS_EFFECTS_HUMID: Pinned = &[
     (
@@ -3082,7 +3213,7 @@ const TS_EFFECTS_HUMID: Pinned = &[
             0xbffdcf3bd96f9bc2, 0x40780b5a81877a7d, 0x0000000000000001, 0x3fdba9b2325dba28,
             0x3fff64e2add69864, 0x408f400000000000, 0xc028382e08c36af1, 0xc007e7ec6e8de883,
             0x40743e60dde64c96, 0x0000000000000001, 0x3fccbed57055c4d7, 0xb85beca88f1ee07b,
-            0x0000000000000015, 0xab44e538aa017ab8,
+            0x0000000000000015, 0xc9ad69e8087a4a74,
         ],
     ),
     (
@@ -3120,7 +3251,7 @@ const TS_EFFECTS_HUMID: Pinned = &[
             0xbffda7c8f92757c2, 0x40781d27e7c0ecc7, 0x0000000000000001, 0x3fdba5ddef645d28,
             0x3fff58c69e13a359, 0x408f400000000000, 0xc02827df243aaf8b, 0xc007cfb44f07fe63,
             0x407449a546df805b, 0x0000000000000001, 0x3fcd101ea2258476, 0x2c8ca9da48b1befc,
-            0x0000000000000015, 0x774a224ff08633c5,
+            0x0000000000000015, 0x833490d9bd996ff1,
         ],
     ),
     (
@@ -3158,7 +3289,7 @@ const TS_EFFECTS_HUMID: Pinned = &[
             0xbff4a2d8dcedcdf3, 0x407d3d97ce3d89ef, 0x0000000000000001, 0x3fd96e15ef0efd17,
             0x3ffbe89f7283c58f, 0x408f400000000000, 0xc023cf06938239fb, 0xc000ef65f7e84223,
             0x4078f39aec972251, 0x0000000000000001, 0x3fdb79ab4c9a1767, 0xf8d105441fc6a817,
-            0x0000000000000015, 0x14523b9061886c8b,
+            0x0000000000000015, 0xae60b5a4035634a7,
         ],
     ),
     (
@@ -3196,7 +3327,7 @@ const TS_EFFECTS_HUMID: Pinned = &[
             0xbff46f60eebf9b73, 0x407d5e509bef624f, 0x0000000000000001, 0x3fd9691776323f9d,
             0x3ffbd68648282306, 0x408f400000000000, 0xc023b9181713eb95, 0xc000cb33a330fcf8,
             0x407913ede9417ee5, 0x0000000000000001, 0x3fdb73de1fe539a4, 0x4169f6fdb3619709,
-            0x0000000000000015, 0x4a98230d824aa06c,
+            0x0000000000000015, 0x70cf96e05973e5d8,
         ],
     ),
 ];
