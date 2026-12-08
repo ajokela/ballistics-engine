@@ -525,14 +525,12 @@ pub struct DsfSolveInputs {
     /// earlier version of this doc comment claimed). `solve_for_dsf` ORs this with
     /// `bc_segments.is_some()` (reproducing the historical
     /// `profile.use_bc_segments.unwrap_or(false) || bc_segments_data.is_some()` exactly)
-    /// because the RK4 derivative path (`derivatives.rs`'s `get_bc_for_velocity` /
-    /// `estimate_bc_segments_for`) treats `use_bc_segments == true` with NO explicit
-    /// segments as an opt-in to AUTO-ESTIMATE a velocity-dependent BC curve from
-    /// diameter/mass/BC — a real drag-model change, not a no-op. Only the separate,
-    /// Mach-keyed gate in `cli_api.rs` (`use_bc_segments && !segments.is_empty()`) treats
-    /// an empty/absent table as inert; the derivative path does not. `profile save
-    /// --use-bc-segments` makes flag-true-with-no-array a real saved state, so this is
-    /// reachable, not theoretical.
+    /// because every solver path treats `use_bc_segments == true` with NO explicit segments
+    /// as an opt-in to AUTO-ESTIMATE a velocity-dependent BC curve from diameter/mass/BC
+    /// ([`crate::BallisticInputs::velocity_bc_schedule`]) — a real drag-model change, not a
+    /// no-op (0.53.0: `TrajectorySolver`, which this solve runs on, estimates it too; through
+    /// 0.52.0 it flew the scalar BC there). `profile save --use-bc-segments` makes
+    /// flag-true-with-no-array a real saved state, so this is reachable, not theoretical.
     pub use_bc_segments: bool,
     /// Velocity-banded BC schedule (MBA-1323 Phase 2). `None`/empty falls through to
     /// `use_bc_segments` above (auto-estimation if that's `true`, the scalar

@@ -3020,6 +3020,46 @@ mod tests {
         );
     }
 
+    /// Plain `fast_integrate` flies the ladder `use_bc_segments` estimates when the caller gives
+    /// none, as the segmented path and `TrajectorySolver` do (0.53.0; through 0.52.0 it flew the
+    /// scalar BC there).
+    #[test]
+    fn plain_fast_path_flies_the_estimated_ladder_under_use_bc_segments() {
+        let speed_at_1_5_s = |inputs: &BallisticInputs| {
+            let v = inputs.muzzle_velocity;
+            let elev = 0.012_f64;
+            let solution = fast_integrate(
+                inputs,
+                &WindSock::new(vec![]),
+                FastIntegrationParams {
+                    horiz: 1000.0,
+                    vert: 0.0,
+                    initial_state: [0.0, 0.0, 0.0, v * elev.cos(), v * elev.sin(), 0.0],
+                    t_span: (0.0, 5.0),
+                    atmosphere: legacy((0.0, 15.0, 1013.25, 1.0)),
+                    atmo_sock: None,
+                },
+            );
+            assert!(solution.success);
+            let s = solution.sol(&[1.5]);
+            (s[3][0].powi(2) + s[4][0].powi(2) + s[5][0].powi(2)).sqrt()
+        };
+        let scalar = mba1602_308_inputs();
+        let mut flagged = scalar.clone();
+        flagged.use_bc_segments = true;
+        let mut explicit = flagged.clone();
+        explicit.bc_segments_data = flagged.velocity_bc_schedule();
+        assert!(explicit.bc_segments_data.is_some());
+        let (scalar, flagged, explicit) = (
+            speed_at_1_5_s(&scalar),
+            speed_at_1_5_s(&flagged),
+            speed_at_1_5_s(&explicit),
+        );
+        eprintln!("scalar {scalar} m/s, flag only {flagged} m/s, explicit {explicit} m/s");
+        assert_eq!(flagged.to_bits(), explicit.to_bits());
+        assert!((flagged - scalar).abs() > 1.0, "{flagged} vs {scalar}");
+    }
+
     #[test]
     fn segmented_fast_path_converts_army_standard_metro_caller_ladder() {
         // MBA-1602 + MBA-1365: the ladder is threaded AFTER normalize_for_solve, so an ASM ladder

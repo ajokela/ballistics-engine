@@ -327,11 +327,12 @@ pub struct BallisticInputs {
     /// legacy behavior and remain active when this flag is false.
     ///
     /// An empty `bc_segments_data` is the same as `None`. With the flag on and no velocity
-    /// ladder, every solver flies a non-empty Mach `bc_segments` table. Without one,
-    /// `TrajectorySolver` and `fast_trajectory::fast_integrate` fly the scalar BC, while the RK45
-    /// kernel behind `fast_integrate_with_segments` /
-    /// `trajectory_integration::integrate_trajectory` / `derivatives::compute_derivatives`
-    /// auto-estimates a ladder when `bc_segments` is `None` (MBA-955, legacy opt-in).
+    /// ladder, every solver flies a non-empty Mach `bc_segments` table. Without one, every
+    /// solver path flies the ladder estimated from the bullet's BC, drag model, caliber and
+    /// weight ([`Self::velocity_bc_schedule`]; MBA-955, opt-in) when `bc_segments` is `None`.
+    /// Through 0.52.0 `TrajectorySolver` and `fast_trajectory::fast_integrate` flew the scalar
+    /// BC there while the RK45 kernel estimated the ladder; [`Self::normalize_for_solve`]
+    /// estimates it once for every path from 0.53.0.
     pub use_bc_segments: bool,
     pub bc_segments: Option<Vec<(f64, f64)>>, // Mach-BC pairs
     pub bc_segments_data: Option<Vec<crate::BCSegmentData>>, // Velocity-BC segments
@@ -582,6 +583,27 @@ impl BallisticInputs {
         }
     }
 
+    /// The velocity-keyed BC schedule these inputs fly, in fps bands: the explicit
+    /// `bc_segments_data` when `use_bc_segments` is on and it is non-empty, else (with no Mach
+    /// table) the schedule estimated from the bullet's BC, drag model, caliber and weight,
+    /// else `None` (the scalar BC, or the Mach table, flies). Every solver path flies exactly
+    /// this schedule (0.53.0); a caller can read it to label what flew.
+    pub fn velocity_bc_schedule(&self) -> Option<Vec<crate::BCSegmentData>> {
+        if !self.use_bc_segments {
+            return None;
+        }
+        if let Some(segments) = self.bc_segments_data.as_ref().filter(|s| !s.is_empty()) {
+            return Some(segments.clone());
+        }
+        if self.bc_segments.is_some() {
+            return None;
+        }
+        let mut derived = self.clone();
+        derived.caliber_inches = derived.bullet_diameter / 0.0254;
+        derived.weight_grains = derived.bullet_mass / crate::constants::GRAINS_TO_KG;
+        crate::derivatives::estimate_bc_segments_for(&derived, derived.bc_value)
+    }
+
     /// Apply every input-conditioning step integration requires, exactly once (MBA-1415).
     ///
     /// **Every public entry point into integration must call this**, not just
@@ -601,6 +623,32 @@ impl BallisticInputs {
     /// just converted into, so a second call finds nothing to do). A step that scales a value
     /// in place without disarming itself would double-apply silently — do not add one.
     pub fn normalize_for_solve(&mut self) {
+        // Derived imperial fields, recomputed from the canonical SI values. These are an
+        // absolute override, NOT a fallback: a caller that sets only `caliber_inches` /
+        // `weight_grains` and leaves the SI fields at their defaults has those imperial values
+        // overwritten here. SI is authoritative on these inputs. First, because the schedule
+        // estimate below reads them.
+        self.caliber_inches = self.bullet_diameter / 0.0254;
+        self.weight_grains = self.bullet_mass / crate::constants::GRAINS_TO_KG;
+
+        // `use_bc_segments` with no velocity schedule and no Mach table flies the schedule
+        // estimated from the bullet, on every solver path (0.53.0): the per-step derivative
+        // path always estimated it, while this solver flew the scalar BC, so a caller's flight
+        // depended on the path it took. Estimated from the declared BC before the reference
+        // conversion below, which then converts the schedule with every other BC. Disarms
+        // itself: the schedule it stores is a schedule.
+        if self.use_bc_segments
+            && self
+                .bc_segments_data
+                .as_ref()
+                .is_none_or(|segments| segments.is_empty())
+            && self.bc_segments.is_none()
+        {
+            if let Some(segments) = self.velocity_bc_schedule() {
+                self.bc_segments_data = Some(segments);
+            }
+        }
+
         // MBA-1365: normalize a declared Army-Standard-Metro BC reference to the ICAO
         // reference this engine's retardation constant (CD_TO_RETARD) is calibrated against,
         // before any retardation math runs. Every BC representation on these inputs (the
@@ -632,13 +680,6 @@ impl BallisticInputs {
             // makes a second call a no-op instead of a silent second scaling.
             self.bc_reference_standard = BcReferenceStandard::Icao;
         }
-
-        // Derived imperial fields, recomputed from the canonical SI values. These are an
-        // absolute override, NOT a fallback: a caller that sets only `caliber_inches` /
-        // `weight_grains` and leaves the SI fields at their defaults has those imperial values
-        // overwritten here. SI is authoritative on these inputs.
-        self.caliber_inches = self.bullet_diameter / 0.0254;
-        self.weight_grains = self.bullet_mass / crate::constants::GRAINS_TO_KG;
 
         // Resolve the muzzle velocity for the ambient temperature before integration. A
         // measured powder-temperature -> velocity curve (data-driven, non-linear) takes
@@ -8671,6 +8712,55 @@ mod cluster_bc_reference_space_tests {
             (corrected / 0.190 - 1.004).abs() < 1e-12,
             "solver selected the wrong G7 cluster multiplier: {}",
             corrected / 0.190
+        );
+    }
+
+    /// `use_bc_segments` with no schedule flies the schedule estimated from the bullet on
+    /// `TrajectorySolver`, as the per-step derivative path always did (0.53.0; through 0.52.0
+    /// the solver flew the scalar BC there, so a library caller's flight depended on the path).
+    #[test]
+    fn use_bc_segments_without_a_schedule_flies_the_estimated_schedule() {
+        let base = BallisticInputs {
+            muzzle_velocity: 2710.0 * 0.3048,
+            bc_value: 0.326,
+            bc_type: DragModel::G7,
+            bullet_mass: 140.0 * crate::constants::GRAINS_TO_KG,
+            bullet_diameter: 0.264 * 0.0254,
+            target_distance: 500.0 * 0.9144,
+            use_rk4: true,
+            ..BallisticInputs::default()
+        };
+        let impact_fps = |inputs: BallisticInputs| {
+            let mut solver = TrajectorySolver::new(
+                inputs,
+                WindConditions::default(),
+                AtmosphericConditions::default(),
+            );
+            solver.set_max_range(500.0 * 0.9144);
+            solver.solve().expect("solves").impact_velocity / 0.3048
+        };
+        let scalar = impact_fps(base.clone());
+        let flagged = BallisticInputs {
+            use_bc_segments: true,
+            ..base.clone()
+        };
+        let estimate = crate::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
+            0.326,
+            0.264,
+            140.0,
+            "140gr bullet",
+            "G7",
+        );
+        let explicit = BallisticInputs {
+            bc_segments_data: Some(estimate.clone()),
+            ..flagged.clone()
+        };
+        let (flag_only, with_schedule) = (impact_fps(flagged.clone()), impact_fps(explicit));
+        eprintln!("scalar {scalar} fps, flag only {flag_only} fps, explicit {with_schedule} fps");
+        assert_eq!(flag_only.to_bits(), with_schedule.to_bits());
+        assert!(
+            (flag_only - scalar).abs() > 1.0,
+            "{flag_only} vs scalar {scalar}"
         );
     }
 
