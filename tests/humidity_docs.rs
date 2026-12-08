@@ -2497,7 +2497,9 @@ fn come_ups_on_a_saved_profile(home: &Path, extra: &[&str]) -> (f64, f64) {
 /// 0.49.0 row is the profile flown with the flags' defaults typed (59 °F, 50 %), the air 0.49.0's
 /// `come-ups --profile` flew for every profile; the released 0.49.0 CLI gives 1199.5585 fps and
 /// 10.8345 mil there, the same at the table's precision (the aloft change moves the fourth
-/// decimal).
+/// decimal). Both rows type the omitted pressure those versions flew, the rounded 29.92 inHg:
+/// since 0.53.0 an omitted imperial pressure is the standard 1013.25 hPa, which reads
+/// 1199.52 fps and 1273.57 fps.
 #[cfg(feature = "cli")]
 #[test]
 fn the_saved_profile_weather_example_is_engine_output() {
@@ -2529,9 +2531,18 @@ fn the_saved_profile_weather_example_is_engine_output() {
         .output()
         .expect("spawn ballistics");
     assert!(saved.status.success(), "profile save failed");
-    let (old_v, old_c) =
-        come_ups_on_a_saved_profile(&home, &["--temperature", "59", "--humidity", "50"]);
-    let (new_v, new_c) = come_ups_on_a_saved_profile(&home, &[]);
+    let (old_v, old_c) = come_ups_on_a_saved_profile(
+        &home,
+        &[
+            "--temperature",
+            "59",
+            "--humidity",
+            "50",
+            "--pressure",
+            "29.92",
+        ],
+    );
+    let (new_v, new_c) = come_ups_on_a_saved_profile(&home, &["--pressure", "29.92"]);
     let _ = fs::remove_dir_all(&home);
     // The table sits inside its list item, so its lines are indented.
     let section = release_section();

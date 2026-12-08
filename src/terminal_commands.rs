@@ -139,14 +139,16 @@ impl UnitConverter {
 
     /// Resolve the pressure CLI argument AFTER --units is known.
     ///
-    /// `None` -> the per-unit standard atmosphere (29.92 inHg / 1013.25 hPa).
+    /// `None` -> the per-unit ICAO standard sea-level pressure: 1013.25 hPa, in inHg
+    /// [`crate::constants::STANDARD_PRESSURE_INHG`] (29.921 26, the same 1013.25 hPa; it was the
+    /// rounded 29.92 inHg, 1013.2079 hPa, before 0.53.0).
     /// `Some(v)` -> checked by the one station-pressure rule every surface applies (finite and
     /// above 0, [`check_pressure_flag`]; a near vacuum and twice sea level fly) and returned IN
     /// USER UNITS (the caller still applies `pressure_to_metric`).
     pub fn resolve_pressure(val: Option<f64>, units: UnitSystem) -> Result<f64, String> {
         match (val, units) {
-            (None, UnitSystem::Imperial) => Ok(29.92),
-            (None, UnitSystem::Metric) => Ok(1013.25),
+            (None, UnitSystem::Imperial) => Ok(crate::constants::STANDARD_PRESSURE_INHG),
+            (None, UnitSystem::Metric) => Ok(crate::constants::STANDARD_PRESSURE_HPA),
             (Some(v), units) => {
                 check_pressure_flag("--pressure", v, matches!(units, UnitSystem::Imperial))
                     .map(|()| v)
@@ -1042,6 +1044,21 @@ mod tests {
         );
     }
 
+    /// An omitted pressure is the ICAO standard 1013.25 hPa in either unit system, to the bit,
+    /// once converted the way every surface converts it. The imperial one was the rounded
+    /// 29.92 inHg, 1013.2079 hPa, before 0.53.0, so the same shot flew other air in imperial.
+    #[test]
+    fn an_omitted_pressure_is_1013_25_hpa_in_both_unit_systems() {
+        for units in [UnitSystem::Imperial, UnitSystem::Metric] {
+            let entered = UnitConverter::resolve_pressure(None, units).unwrap();
+            assert_eq!(
+                UnitConverter::pressure_to_metric(entered, units).to_bits(),
+                1013.25_f64.to_bits(),
+                "{units:?}: {entered}"
+            );
+        }
+    }
+
     /// The station the browser terminal flies from flags alone: defaults where nothing was
     /// typed, a typed reading checked in the flag's words, a QNH reduced at the altitude.
     #[test]
@@ -1055,7 +1072,7 @@ mod tests {
                 omitted.humidity,
                 omitted.altitude
             ),
-            (59.0, 29.92, 50.0, 0.0)
+            (59.0, crate::constants::STANDARD_PRESSURE_INHG, 50.0, 0.0)
         );
         assert_eq!(omitted.presence, StationAtmospherePresence::NEITHER);
         let metric =

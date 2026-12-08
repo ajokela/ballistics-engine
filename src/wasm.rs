@@ -2017,8 +2017,8 @@ impl WasmBallistics {
         // native CLI's own fallbacks (`terminal_commands`), so an omitted flag flies the same
         // load on both surfaces; they used to be 2700 fps / 823 m/s, 0.475 and 914.4 m.
         let (default_mass, default_diameter, default_temp, default_pressure) = match units {
-            UnitSystem::Imperial => (168.0, 0.308, 59.0, 29.92),
-            UnitSystem::Metric => (10.9, 7.82, 15.0, 1013.25),
+            UnitSystem::Imperial => (168.0, 0.308, 59.0, crate::constants::STANDARD_PRESSURE_INHG),
+            UnitSystem::Metric => (10.9, 7.82, 15.0, crate::constants::STANDARD_PRESSURE_HPA),
         };
         let default_velocity =
             crate::terminal_commands::trajectory_default_velocity(units.engine());
@@ -4586,10 +4586,10 @@ impl WasmBallistics {
         // Parsed as Option — an ABSENT flag leaves the pre-existing default objects
         // (WindConditions::default(), AtmosphericConditions::default(), BallisticInputs::
         // default()'s env fields) completely untouched, so a no-env-flag run stays
-        // byte-identical to the pre-flag build by construction. (A display-unit default
-        // like trajectory's 29.92 inHg would NOT: 29.92 inHg is 1013.21 hPa,
-        // whereas this command has always solved at AtmosphericConditions::default()'s
-        // 1013.25.) Explicit values convert exactly like handle_trajectory_command's.
+        // byte-identical to the pre-flag build by construction. (Trajectory's imperial
+        // default was the rounded 29.92 inHg, 1013.21 hPa, before 0.53.0, where this command
+        // has always solved at AtmosphericConditions::default()'s 1013.25; both are 1013.25
+        // now.) Explicit values convert exactly like handle_trajectory_command's.
         let mut temperature: Option<f64> = None;
         let mut pressure: Option<f64> = None;
         let mut humidity: Option<f64> = None;
@@ -6112,8 +6112,8 @@ impl WasmBallistics {
             }
         };
         let pressure = match (pressure, units) {
-            (None, UnitSystem::Imperial) => 29.92,
-            (None, UnitSystem::Metric) => 1013.25,
+            (None, UnitSystem::Imperial) => crate::constants::STANDARD_PRESSURE_INHG,
+            (None, UnitSystem::Metric) => crate::constants::STANDARD_PRESSURE_HPA,
             // Held to the one station-pressure rule where it was parsed.
             (Some(v), _) => v,
         };
@@ -6609,8 +6609,8 @@ impl WasmBallistics {
             }
         };
         let pressure = match (pressure, units) {
-            (None, UnitSystem::Imperial) => 29.92,
-            (None, UnitSystem::Metric) => 1013.25,
+            (None, UnitSystem::Imperial) => crate::constants::STANDARD_PRESSURE_INHG,
+            (None, UnitSystem::Metric) => crate::constants::STANDARD_PRESSURE_HPA,
             // Held to the one station-pressure rule where it was parsed.
             (Some(v), _) => v,
         };
@@ -11221,15 +11221,18 @@ impl Calculator {
     /// air that cannot exist, `setTemperature = NaN °F: must be finite`,
     /// `setPressure = -1 inHg: pressure must be greater than 0` or `setAltitude = NaN: must be
     /// finite` for a reading the station refuses on its own. The air is the terminal
-    /// `trajectory` command's for the flags `calculateTrajectory` passes it (59 °F and
-    /// 29.92 inHg when unset, flown by the omitted-value rule), so this refuses exactly what
+    /// `trajectory` command's for the flags `calculateTrajectory` passes it (59 °F and the
+    /// standard 1013.25 hPa when unset, flown by the omitted-value rule), so this refuses exactly what
     /// that command's solve would, in this API's words rather than the terminal's or the
     /// solver's (`--humidity`, `atmosphere.temperature`).
     fn refuse_air(&self) -> Result<(), JsValue> {
         use crate::atmosphere::{AirField, AirUnits};
         let atmosphere = AtmosphericConditions {
             temperature: (self.temperature_f.unwrap_or(59.0) - 32.0) * 5.0 / 9.0,
-            pressure: self.pressure_inhg.unwrap_or(29.92) * crate::constants::HPA_PER_INHG,
+            pressure: self
+                .pressure_inhg
+                .unwrap_or(crate::constants::STANDARD_PRESSURE_INHG)
+                * crate::constants::HPA_PER_INHG,
             humidity: self.humidity_percent,
             altitude: self.altitude_ft * 0.3048,
         };

@@ -1,4 +1,4 @@
-p1 Bridge Card Loc: Test Range DA:1 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
+p1 Bridge Card Loc: Test Range DA:0 ft Pressure:29.92/1013 Temp:59 Alt:0 Wind:10 Mph
 p1 TargetSpeed:10 Solver: offline - Pg 1
 p1 Range
 p1 Yd
@@ -30,7 +30,7 @@ p1 -5.5
 p1 61.5
 p1 525
 p1 159.6
-p1 -25.2
+p1 -25.3
 p1 81.3
 p1 150
 p1 12.6
@@ -61,7 +61,7 @@ p1 34.4
 p1 -9.9
 p1 66.0
 p1 625
-p1 219.6
+p1 219.7
 p1 -31.4
 p1 87.4
 p1 250
@@ -93,7 +93,7 @@ p1 68.7
 p1 -14.6
 p1 70.6
 p1 725
-p1 292.8
+p1 292.9
 p1 -38.3
 p1 94.3
 p1 350
@@ -127,7 +127,7 @@ p1 75.7
 p1 825
 p1 382.8
 p1 -46.0
-p1 102.0
+p1 102.1
 p1 450
 p1 121.5
 p1 -21.0

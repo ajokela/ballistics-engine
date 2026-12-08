@@ -217,7 +217,10 @@ fn the_legend_reads_windage_as_the_drift_a_wind_from_the_right_is_negative() {
     // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
     // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
     // 2 pins moved, by -1.4e-07 to +5.2e-07 relative; the largest -0.6514619802899152 ->
-    // -0.6514616406986049.
+    // -0.6514616406986049. Re-captured again in 0.53.0 when the omitted imperial pressure this
+    // run flies became the standard 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa):
+    // windage -0.6514616406986049 -> -0.6514922670524943 (+4.7e-5), elevation
+    // 1.2477395059643592 -> 1.2477555711357564 (+1.3e-5).
     let dir = tempfile_dir();
     let path = write_scenarios(
         &dir,
@@ -265,8 +268,8 @@ fn the_legend_reads_windage_as_the_drift_a_wind_from_the_right_is_negative() {
     assert!(ok, "{stderr}");
     let report: RobustHoldReportV1 = serde_json::from_str(&json).expect("report");
     let hold = &report.rows[0].scenarios[0];
-    assert_eq!(hold.windage_mil, -0.6514616406986049);
-    assert_eq!(hold.elevation_mil, 1.2477395059643592);
+    assert_eq!(hold.windage_mil, -0.6514922670524943);
+    assert_eq!(hold.elevation_mil, 1.2477555711357564);
     assert_eq!(report.rows[0].minimax_windage_mil, hold.windage_mil);
 }
 

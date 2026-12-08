@@ -692,8 +692,8 @@ command now answers for every temperature a solve flies, wherever its density al
 
   ```
   $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --temperature 482 --humidity 0 | grep Impact
-  ║ Impact Velocity:    2350.18 fps       ║
-  ║ Impact Energy:      2060.05 ft-lb     ║
+  ║ Impact Velocity:    2350.16 fps       ║
+  ║ Impact Energy:      2060.02 ft-lb     ║
   $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --temperature=-500
   Error: --temperature -500 F is at or below absolute zero (-459.67 F)
   ```
@@ -750,7 +750,7 @@ runs are dry where the density altitude is entered; actual stdout impact lines:
 $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --density-altitude=-60000 --humidity 0 | grep "Impact Vel"
 ║ Impact Velocity:    1088.15 fps       ║
 $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --auto-zero 100 --zero-density-altitude=-60000 --zero-humidity 0 | grep "Impact Vel"
-║ Impact Velocity:    2153.92 fps       ║
+║ Impact Velocity:    2153.90 fps       ║
 ```
 
 `atmosphere.density_altitude` also accepts every station the solve flies. Its pressure
@@ -822,7 +822,7 @@ engine's number exactly.
   --altitude 5000 --pressure 30.31 --pressure-type qnh
 ```
 
-An omitted `--pressure` is all but unaffected by `--pressure-type` in metric units: the sea-level standard default (1013.25 hPa) reduces to the ICAO-standard station pressure at any altitude to within rounding, though not bit for bit (1012.0492647136854 against 1012.0492647136847 hPa at 10 m). The imperial default, 29.92 inHg, is 1013.21 hPa, so under `qnh` it is reduced as a reading and lands 0.036 hPa below the ICAO-standard station pressure at 5,000 ft; leave `--pressure-type` off when no pressure was read.
+An omitted `--pressure` is all but unaffected by `--pressure-type` in either unit system: the sea-level standard default (1013.25 hPa, which is 29.92 inHg) reduces to the ICAO-standard station pressure at any altitude to within rounding, though not always bit for bit (1012.0492647136854 against 1012.0492647136847 hPa at 10 m). Before 0.53.0 the imperial default was the rounded 29.92 inHg, 1013.21 hPa, so under `qnh` it was reduced as a reading and landed 0.036 hPa below the ICAO-standard station pressure at 5,000 ft. Leave `--pressure-type` off when no pressure was read.
 
 **A pressure that does not fit the altitude is warned.** `trajectory` and `zero` print a `warning:` line on stderr when the absolute station pressure they fly is outside 0.85 to 1.08 times the ICAO standard pressure at `--altitude`. Recorded weather stays inside that band: the sea-level records, 870 hPa and 1089.1 hPa, are 0.859 and 1.075 times standard. Above the band the warning suggests `--pressure-type qnh` or a check of `--altitude`; below it, a check of `--altitude` and of the pressure's unit. The pressure is still used as given, and stdout does not change. It covers a pressure from `--pressure`, a `--location` CSV or a saved profile, and on `trajectory` the zero-day pair too, when `--zero-pressure` or `--zero-altitude` is given. An omitted pressure is never warned, because it flies the ICAO pressure at the altitude. A typed one is always checked, so 29.92 inHg typed at 5000 ft, 1.20 times standard there, is warned (since 0.49.0; before, it was read as omitted and silently replaced). Neither is a `qnh` pressure or a `--density-altitude` run. The other subcommands and the browser terminal do not check yet. Engine output for a weather report's QNH typed as station pressure at Cusco:
 
@@ -1935,7 +1935,7 @@ than these commands' flags when omitted, and stay that way so a saved card repri
 | `altitude_unit` | metres, whatever `units` says | `--altitude` in feet under imperial |
 
 So a G1 BC sent to the bridge without its `drag_model` is flown as a G7 BC: 2700 fps, BC 0.475,
-168 gr, 0.308 in, `--sight-height 2`, zeroed at 100 yd, reads 4.349 MIL at 1679 fps at 600 yd
+168 gr, 0.308 in, `--sight-height 2`, zeroed at 100 yd, reads 4.349 MIL at 1678 fps at 600 yd
 from `come-ups`, and 3.490 MIL at 2151 fps from a `card.come_ups` request that omits
 `drag_model`. A request that sends all four gets the CLI's card. See
 [docs/ANDROID_JNI_BRIDGE.md](docs/ANDROID_JNI_BRIDGE.md#card-defaults-that-differ-from-the-cli).
@@ -2275,7 +2275,7 @@ $ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 10 --max-range 
 
 The last point's lateral `x` is -1.2951 yd (left: the headwind veers to come from the right
 aloft); with `--latitude -45` it is +1.2951 yd, and with `logarithmic` 0. The 2-degree 1200 yd
-shot in the same 10 mph wind from 90°, whose apex is about 22 m, reads -4.6824 yd under
+shot in the same 10 mph wind from 90°, whose apex is about 22 m, reads -4.6827 yd under
 `ekman_spiral` at either latitude, as under `logarithmic`.
 
 ```text
@@ -2305,7 +2305,7 @@ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 2 --max-range 120
   --wind-layer 10:90:0 --wind-layer 20:90:100
 ```
 
-That shot reads -6.4038 yd at 1200 yd, where a constant 10 mph reads -4.4077. `--online` and
+That shot reads -6.4041 yd at 1200 yd, where a constant 10 mph reads -4.4080. `--online` and
 `--compare` refuse `--wind-layer`: the online request carries no layers.
 
 ### Zero Calculation

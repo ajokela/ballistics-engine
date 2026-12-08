@@ -162,12 +162,12 @@ fn solve_request(corrections: Option<Value>) -> Value {
             // defaults to 0 (return to bore height), so state the LOS height explicitly.
             "target_height_m": 1.5 * 0.0254
         },
-        // The CLI's imperial defaults, stated explicitly in SI: 59 F and 29.92 inHg
-        // (via the CLI's own `HPA_PER_INHG`), 50 % RH, sea level.
+        // The CLI's imperial defaults, stated explicitly in SI: 59 F and the standard
+        // 1013.25 hPa (29.92 inHg, 1013.2075 hPa, before 0.53.0), 50 % RH, sea level.
         "atmosphere": {
             "altitude_m": 0.0,
             "temperature_k": 288.15,
-            "pressure_pa": 29.92 * ballistics_engine::constants::HPA_PER_INHG * 100.0,
+            "pressure_pa": ballistics_engine::constants::STANDARD_PRESSURE_HPA * 100.0,
             "relative_humidity": 0.5
         },
         "wind": {},

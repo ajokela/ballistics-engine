@@ -76,7 +76,10 @@ fn library_request(miss_tokens: &[&str]) -> WindTruingRequest {
         zero_distance_yd: 100.0,
         sight_height_in: 2.0,
         temperature_f: ballistics_engine::StationReading::omitted(59.0),
-        pressure_inhg: ballistics_engine::StationReading::omitted(29.92),
+        // The CLI's omitted imperial pressure: the standard 1013.25 hPa since 0.53.0.
+        pressure_inhg: ballistics_engine::StationReading::omitted(
+            ballistics_engine::constants::STANDARD_PRESSURE_INHG,
+        ),
         humidity_pct: 50.0,
         altitude_ft: 0.0,
         twist: TruingTwist {
@@ -423,9 +426,17 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
     // 0.3137211864942836 -> 0.31372115935846967 (-8.7e-8), condition_number 164.60013117624405 ->
     // 164.59999067092036 (-8.5e-7) and mv_window_start_m 485.1346823453194 -> 485.1346911093253
     // (+1.8e-8). The quantized effective velocity and the iteration count did not move.
+    // Re-captured again in 0.53.0 when the omitted imperial pressure these runs fly became the
+    // standard 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa), old -> new:
+    // calculated_drop_mil 1.790474660820999 -> 1.7904809022234613 (+3.5e-6), fitted_muzzle_velocity
+    // 2751.860036918503 -> 2751.8600217667936 (-5.5e-9), fitted_bc 0.31372101286341175 ->
+    // 0.3137342256443235 (+4.2e-5, the air's density change), condition_number
+    // 164.59977115313072 -> 164.61957122256405 (+1.2e-4) and mv_window_start_m 485.1346911013489
+    // -> 485.13469193342127 (+1.7e-9). The quantized effective velocity and the iteration count
+    // did not move.
     assert_eq!(
         single["calculated_drop_mil"].as_f64().expect("f64"),
-        1.790474660820999
+        1.7904809022234613
     );
 
     let multi: Value = serde_json::from_slice(
@@ -454,18 +465,18 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
     .expect("json");
     assert_eq!(
         multi["fitted_muzzle_velocity"].as_f64().expect("f64"),
-        2751.860036918503
+        2751.8600217667936
     );
     assert_eq!(
         multi["fitted_bc"].as_f64().expect("f64"),
-        0.31372101286341175
+        0.3137342256443235
     );
     assert_eq!(
         multi["condition_number"].as_f64().expect("f64"),
-        164.59977115313072
+        164.61957122256405
     );
     assert_eq!(
         multi["mv_window_start_m"].as_f64().expect("f64"),
-        485.1346911013489
+        485.13469193342127
     );
 }

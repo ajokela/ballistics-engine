@@ -741,7 +741,11 @@ fn truing_dtos_accept_omitted_readings_on_the_wire() {
     map.remove("pressure_inhg");
     let omitted: TruingModelInputsV1 = serde_json::from_value(json.clone()).unwrap();
     assert_eq!(omitted.temperature_f, StationReading::omitted(59.0));
-    assert_eq!(omitted.pressure_inhg, StationReading::omitted(29.92));
+    // The standard 1013.25 hPa in inHg since 0.53.0; the rounded 29.92 inHg before.
+    assert_eq!(
+        omitted.pressure_inhg,
+        StationReading::omitted(ballistics_engine::constants::STANDARD_PRESSURE_INHG)
+    );
     // An omitted reading is not written back out.
     let round_trip = serde_json::to_value(omitted).unwrap();
     assert!(round_trip.get("temperature_f").is_none());
@@ -756,7 +760,10 @@ fn truing_dtos_accept_omitted_readings_on_the_wire() {
     null["pressure_inhg"] = serde_json::Value::Null;
     let from_null: TruingModelInputsV1 = serde_json::from_value(null).unwrap();
     assert_eq!(from_null.temperature_f, StationReading::omitted(59.0));
-    assert_eq!(from_null.pressure_inhg, StationReading::omitted(29.92));
+    assert_eq!(
+        from_null.pressure_inhg,
+        StationReading::omitted(ballistics_engine::constants::STANDARD_PRESSURE_INHG)
+    );
     let mut string = json;
     string["pressure_inhg"] = serde_json::json!("29.92");
     assert!(serde_json::from_value::<TruingModelInputsV1>(string).is_err());
@@ -772,13 +779,19 @@ fn truing_dtos_accept_omitted_readings_on_the_wire() {
     map.remove("pressure_inhg");
     let omitted: WindTruingRequest = serde_json::from_value(wind.clone()).unwrap();
     assert_eq!(omitted.temperature_f, StationReading::omitted(59.0));
-    assert_eq!(omitted.pressure_inhg, StationReading::omitted(29.92));
+    assert_eq!(
+        omitted.pressure_inhg,
+        StationReading::omitted(ballistics_engine::constants::STANDARD_PRESSURE_INHG)
+    );
     let mut null = wind.clone();
     null["temperature_f"] = serde_json::Value::Null;
     null["pressure_inhg"] = serde_json::Value::Null;
     let from_null: WindTruingRequest = serde_json::from_value(null).unwrap();
     assert_eq!(from_null.temperature_f, StationReading::omitted(59.0));
-    assert_eq!(from_null.pressure_inhg, StationReading::omitted(29.92));
+    assert_eq!(
+        from_null.pressure_inhg,
+        StationReading::omitted(ballistics_engine::constants::STANDARD_PRESSURE_INHG)
+    );
     wind["bogus"] = serde_json::json!(1);
     assert!(serde_json::from_value::<WindTruingRequest>(wind).is_err());
 }

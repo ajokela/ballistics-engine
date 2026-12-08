@@ -1420,14 +1420,17 @@ mod pdf_present {
     /// (MBA-1593) Where the solve flies exactly the air it was handed — sea level, or station
     /// air stated in full — the header is what it always was, digit for digit. 30.245 inHg is
     /// a reading whose hPa round trip lands on the other side of the 2-place rounding
-    /// (30.244999…), so it fails if the header ever re-derives a figure it should keep.
+    /// (30.244999…), so it fails if the header ever re-derives a figure it should keep. The
+    /// imperial card's omitted pressure has been the standard 1013.25 hPa since 0.53.0, so its
+    /// density altitude is the metric card's 0 ft; the rounded 29.92 inHg (1013.2075 hPa) it
+    /// flew before read `DA:1 ft`.
     #[test]
     fn sea_level_and_fully_stated_station_air_print_as_before() {
         let (bytes, _pages) = generate(fixture_request());
         assert_header_says(
             &bytes,
             "imperial sea level",
-            "DA:1 ft Pressure:29.92/1013 Temp:59",
+            "DA:0 ft Pressure:29.92/1013 Temp:59",
         );
 
         let (bytes, _pages) = generate(altitude_request(

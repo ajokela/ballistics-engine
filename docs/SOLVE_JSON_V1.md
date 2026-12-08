@@ -548,8 +548,8 @@ omitted sight height drops 94.10 in at 600 yd where the CLI's imperial default d
 `ground_threshold_m: 0` ends at the ground at 470.39 m (514 yd), where the omitted pair reaches
 600 yd; its drops agree to 0.06 mm at 400 m either way. The other defaults match the CLI's:
 1:12 twist, 50 % humidity, still air, every effect off, and sea-level ICAO air (15 °C,
-1013.25 hPa), which is the CLI's metric default; its imperial 29.92 inHg is 1013.21 hPa, which
-moves this load's 600 yd drop by 0.002 in. The bridge's `card.*` commands have their own
+1013.25 hPa), which is the CLI's default in both unit systems (before 0.53.0 its imperial
+default was the rounded 29.92 inHg, 1013.21 hPa). The bridge's `card.*` commands have their own
 contract, with their own defaults that differ from the CLI's (G7 when `drag_model` is omitted,
 against the CLI's G1): see
 [ANDROID_JNI_BRIDGE.md](ANDROID_JNI_BRIDGE.md#card-defaults-that-differ-from-the-cli).

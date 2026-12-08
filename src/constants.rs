@@ -59,6 +59,22 @@ pub const HPA_PER_INHG: f64 = 33.863_886_403_41;
 #[doc(hidden)]
 pub const PRE_0_53_HPA_PER_INHG: f64 = 33.8639;
 
+/// The ICAO standard sea-level pressure, hPa.
+pub const STANDARD_PRESSURE_HPA: f64 = 1013.25;
+
+/// The ICAO standard sea-level pressure in inches of mercury, 29.921 255 579 748 475 inHg, which
+/// converts back to [`STANDARD_PRESSURE_HPA`] exactly. Since 0.53.0 it is what an omitted
+/// imperial pressure flies on every surface, as 1013.25 hPa is an omitted metric one.
+pub const STANDARD_PRESSURE_INHG: f64 = STANDARD_PRESSURE_HPA / HPA_PER_INHG;
+
+/// The rounded 29.92 inHg (1013.2075 hPa, not the standard 1013.25 hPa) that was the omitted
+/// imperial pressure before 0.53.0, which [`STANDARD_PRESSURE_INHG`] replaced. Never fly it as a
+/// default. A saved profile still stores it, unmarked, for an omitted imperial pressure, as
+/// every version since 0.49.0 has, so every version reads that pressure as omitted and flies
+/// its own default in its place.
+#[doc(hidden)]
+pub const LEGACY_OMITTED_PRESSURE_INHG: f64 = 29.92;
+
 /// Joules per foot-pound-force, exact by definition: 0.3048 m x 0.45359237 kg x 9.80665 m/s^2
 /// (1.355817948...).
 pub const JOULES_PER_FOOT_POUND: f64 = 1.355_817_948_331_400_4;
@@ -275,6 +291,22 @@ mod tests {
             (1.0 / JOULES_PER_FOOT_POUND).to_bits()
         );
         assert!((KG_PER_POUND * 1000.0 / 7000.0 - GRAMS_PER_GRAIN).abs() < 1e-17);
+    }
+
+    /// The omitted imperial pressure is the standard 1013.25 hPa, to the bit, through the one
+    /// inHg-to-hPa conversion every surface applies (`value * HPA_PER_INHG`); the rounded
+    /// 29.92 inHg it replaced was 1013.2079 hPa as 0.52.0 converted it.
+    #[test]
+    fn the_standard_pressure_in_inhg_converts_back_to_1013_25_hpa() {
+        assert_eq!(
+            STANDARD_PRESSURE_INHG.to_bits(),
+            29.921_255_579_748_475_f64.to_bits()
+        );
+        assert_eq!(
+            (STANDARD_PRESSURE_INHG * HPA_PER_INHG).to_bits(),
+            1013.25_f64.to_bits()
+        );
+        assert!((LEGACY_OMITTED_PRESSURE_INHG * PRE_0_53_HPA_PER_INHG - 1_013.207_9).abs() < 1e-4);
     }
 
     /// Independent ground-truth check for the grain<->gram constants: this

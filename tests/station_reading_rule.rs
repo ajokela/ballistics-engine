@@ -1548,7 +1548,17 @@ fn station_rule_documentation_examples_are_measured() {
         pressure_rows.join("\n")
     );
     assert_quotes("CLI_USAGE.md", &cli_quotes);
-    assert_quotes("CHANGELOG.md", &cli_quotes);
+    // CHANGELOG.md's 0.50.0 entry quotes what 0.50.0 printed. The zero-day example's shot day
+    // omits its pressure, which 0.53.0 made the standard 1013.25 hPa (the rounded 29.92 inHg
+    // before), so it moved after that release: 2153.922043172516 -> 2153.900728145694 fps,
+    // 2153.92 -> 2153.90 as printed, the figure CLI_USAGE.md quotes. The entry keeps its own.
+    assert_eq!(
+        normalized(&cli_quotes[2]),
+        "║ Impact Velocity: 2153.90 fps ║"
+    );
+    let mut released = cli_quotes[..2].to_vec();
+    released.push("║ Impact Velocity:    2153.92 fps       ║".to_string());
+    assert_quotes("CHANGELOG.md", &released);
     for doc in ["CHANGELOG.md", "docs/SOLVE_JSON_V1.md"] {
         assert_quotes(doc, &solve_rows);
     }

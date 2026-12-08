@@ -1204,12 +1204,12 @@ impl Units {
             CardTemperatureUnit::Celsius => 15.0,
         }
     }
-    /// The CLI's 29.92 inHg / 1013.25 hPa standard pressure, in this request's
-    /// `pressure_unit`.
+    /// The CLI's standard pressure, 1013.25 hPa, in this request's `pressure_unit` (in inHg it
+    /// was the rounded 29.92, 1013.2079 hPa, before 0.53.0).
     fn default_pressure(&self) -> f64 {
         match self.pressure {
-            CardPressureUnit::InHg => 29.92,
-            CardPressureUnit::HPa => 1013.25,
+            CardPressureUnit::InHg => crate::constants::STANDARD_PRESSURE_INHG,
+            CardPressureUnit::HPa => crate::constants::STANDARD_PRESSURE_HPA,
         }
     }
 }

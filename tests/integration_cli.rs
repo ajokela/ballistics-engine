@@ -651,8 +651,9 @@ fn saved_metric_profile_preserves_physical_values_when_recalled_as_imperial() {
         let actual = recalled[field].as_f64().unwrap();
         let expected = explicit[field].as_f64().unwrap();
         // Both runs fly the same air (0.50.0: a profile with no stored weather flies the run's
-        // own default, 29.92 inHg here, not the 1013.25 hPa the metric save stored as its
-        // default), so what is left is the unit round trip of the BALLISTIC inputs: measured
+        // own default, not the one the metric save stored; both are 1013.25 hPa since 0.53.0,
+        // when the imperial default stopped being the rounded 29.92 inHg), so what is left is
+        // the unit round trip of the BALLISTIC inputs: measured
         // 0 on every field but the stability coefficient, 8.5e-16 relative. Under MBA-1417
         // alone the two flew 1013.25 hPa against 29.92 inHg = 1013.21 hPa, landing ~3e-6
         // apart in velocity, and this bound was 1e-6. A genuine unit-handling bug — feet read

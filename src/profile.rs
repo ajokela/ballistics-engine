@@ -376,9 +376,36 @@ fn default_unit_system() -> String {
 fn default_temperature() -> f64 {
     59.0
 }
+/// An absent `pressure`: the omitted imperial pressure as a profile stores it (the default unit
+/// system's), [`crate::constants::LEGACY_OMITTED_PRESSURE_INHG`], which every reader flies as
+/// the standard 1013.25 hPa.
 fn default_pressure() -> f64 {
-    29.92
+    crate::constants::LEGACY_OMITTED_PRESSURE_INHG
 }
+
+/// Whether an unmarked stored pressure, in hPa, is an omitted default `profile save` stored,
+/// to well within a unit conversion's rounding: 1013.25 hPa or 29.92 inHg
+/// ([`crate::constants::LEGACY_OMITTED_PRESSURE_INHG`]), each as stored or as converted into
+/// the other unit system, by this version or by one before 0.53.0 with its rounded
+/// 33.863 9 hPa per inHg (29.92 inHg was stored as 1013.207888 hPa, 1013.25 hPa as
+/// 29.921244 inHg), or the standard 1013.25 hPa in inHg, which converts back to it exactly.
+/// Every reader flies the standard 1013.25 hPa in its place.
+#[doc(hidden)]
+pub fn is_omitted_pressure_default_hpa(stored_hpa: f64) -> bool {
+    use crate::constants::{
+        HPA_PER_INHG, LEGACY_OMITTED_PRESSURE_INHG, PRE_0_53_HPA_PER_INHG, STANDARD_PRESSURE_HPA,
+    };
+    const SAME_VALUE_HPA: f64 = 1e-6;
+    [
+        STANDARD_PRESSURE_HPA,
+        LEGACY_OMITTED_PRESSURE_INHG * HPA_PER_INHG,
+        STANDARD_PRESSURE_HPA / PRE_0_53_HPA_PER_INHG * HPA_PER_INHG,
+        LEGACY_OMITTED_PRESSURE_INHG * PRE_0_53_HPA_PER_INHG,
+    ]
+    .into_iter()
+    .any(|default_hpa| (stored_hpa - default_hpa).abs() < SAME_VALUE_HPA)
+}
+
 fn default_humidity() -> f64 {
     crate::atmosphere::DEFAULT_HUMIDITY_PERCENT
 }
@@ -646,8 +673,9 @@ impl ProfileData {
     /// supplied; a stored `pressure_reference` of `qnh` is reduced to station pressure at the
     /// profile's altitude; otherwise each reading's presence is the profile's marker (a profile
     /// written before 0.49.0 has none and keeps the legacy rule). An unmarked stored default
-    /// (29.92 inHg, 1013.25 hPa) is taken as stored here; the CLI flies the run's own default in
-    /// its place, which differs from it by at most the 0.04 hPa between the two.
+    /// (29.92 inHg, 1013.25 hPa; [`is_omitted_pressure_default_hpa`]) flies the standard
+    /// 1013.25 hPa, as the CLI flies its own default in its place (before 0.53.0 it was taken
+    /// as stored here, 0.04 hPa below the CLI's metric default for 29.92 inHg).
     ///
     /// Returns the conditions (°C, hPa, the stored humidity percent, m), the presence a solver
     /// resolves them with, and where the station's readings came from (the stored reading, a
@@ -705,7 +733,16 @@ impl ProfileData {
             }
             None => {
                 let altitude_m = to_meters(self.altitude);
-                let entered_hpa = to_hpa(self.pressure, units);
+                // An unmarked stored omitted default flies the standard pressure, as the CLI
+                // flies its own default in its place (it flew the stored 29.92 inHg, 0.04 hPa
+                // lower, here before 0.53.0).
+                let omitted_default = !self.pressure_supplied
+                    && is_omitted_pressure_default_hpa(to_hpa(self.pressure, units));
+                let entered_hpa = if omitted_default {
+                    crate::constants::STANDARD_PRESSURE_HPA
+                } else {
+                    to_hpa(self.pressure, units)
+                };
                 let mode = match self.pressure_reference.as_deref().map(str::trim) {
                     None | Some("") => PressureReferenceMode::Absolute,
                     Some(text) => match text.to_ascii_lowercase().as_str() {
@@ -722,14 +759,9 @@ impl ProfileData {
                 let (pressure_hpa, pressure_supplied) = match mode {
                     PressureReferenceMode::Absolute => (entered_hpa, self.pressure_supplied),
                     PressureReferenceMode::Qnh => {
-                        // A stored QNH is a reading unless it is the omitted default of either
-                        // unit system (the CLI's `saved_pressure_is_reading`).
-                        let reading = self.pressure_supplied
-                            || [(UnitSystem::Metric, 1013.25), (UnitSystem::Imperial, 29.92)]
-                                .into_iter()
-                                .all(|(system, omitted)| {
-                                    (entered_hpa - to_hpa(omitted, system)).abs() >= 1e-6
-                                });
+                        // A stored QNH is a reading unless it is an omitted default `profile
+                        // save` stored (the CLI's `saved_pressure_is_reading`).
+                        let reading = !omitted_default;
                         (
                             reduce_qnh_to_station_pressure(entered_hpa, altitude_m),
                             reading,
@@ -1137,6 +1169,44 @@ mod tests {
         // This fixture also passes every load/save invariant `validation_warnings`
         // aggregates (units, CF band, optic assembly + validation).
         assert_eq!(second.validation_warnings(), Vec::<String>::new());
+    }
+
+    /// An unmarked stored omitted default flies the standard 1013.25 hPa in either unit system,
+    /// as the CLI flies its own default in its place; before 0.53.0 the stored 29.92 inHg flew
+    /// as stored here, 1013.2075 hPa. A marked 29.92 inHg is a reading and flies as typed.
+    #[test]
+    fn an_unmarked_stored_default_flies_the_standard_pressure() {
+        let station = |units: &str, pressure: f64, marked: bool, reference: &str| {
+            let text = format!(
+                r#"{{"name": "p", "velocity": 2700.0, "bc": 0.3, "mass": 175.0,
+                    "diameter": 0.308, "drag_model": "G7", "units": "{units}",
+                    "pressure": {pressure:?}, "pressure_supplied": {marked},
+                    "pressure_reference": "{reference}", "altitude": 0.0}}"#
+            );
+            let profile: ProfileData = serde_json::from_str(&text).unwrap();
+            profile.stored_station().unwrap().0.pressure
+        };
+        let qnh_standard = crate::atmosphere::reduce_qnh_to_station_pressure(1013.25, 0.0);
+        for (units, stored) in [
+            ("imperial", 29.92),
+            ("imperial", crate::constants::STANDARD_PRESSURE_INHG),
+            ("metric", 1013.25),
+            ("metric", 1_013.207_888),
+        ] {
+            let absolute = station(units, stored, false, "absolute");
+            assert_eq!(
+                absolute.to_bits(),
+                1013.25_f64.to_bits(),
+                "{units} {stored}"
+            );
+            let qnh = station(units, stored, false, "qnh");
+            assert_eq!(qnh.to_bits(), qnh_standard.to_bits(), "{units} {stored}");
+        }
+        let typed = station("imperial", 29.92, true, "absolute");
+        assert_eq!(
+            typed.to_bits(),
+            (29.92 * crate::constants::HPA_PER_INHG).to_bits()
+        );
     }
 
     /// The minimal legacy (pre-v2) document: only the five mandatory fields. The four

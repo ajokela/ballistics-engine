@@ -1082,10 +1082,11 @@ pub(crate) fn default_truing_temperature_f() -> StationReading {
     StationReading::omitted(59.0)
 }
 
-/// The serde default of an absent truing `pressure_inhg`: an omitted 29.92 inHg, which the
-/// legacy rule resolves to the ICAO standard pressure at a real altitude.
+/// The serde default of an absent truing `pressure_inhg`: the omitted standard 1013.25 hPa in
+/// inHg (the rounded 29.92 inHg, 1013.2079 hPa, before 0.53.0), which the legacy rule resolves
+/// to the ICAO standard pressure at a real altitude.
 pub(crate) fn default_truing_pressure_inhg() -> StationReading {
-    StationReading::omitted(29.92)
+    StationReading::omitted(crate::constants::STANDARD_PRESSURE_INHG)
 }
 
 /// A present truing `temperature_f`: a number is a supplied reading, and `null` is the same as

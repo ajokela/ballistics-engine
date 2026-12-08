@@ -108,15 +108,18 @@ const PINNED_JSON_BASELINE: &str = r#"{
 
 // The four value lines below were one column short of the box's right border until the
 // summary boxes were made to line up; one space before each `║` is the only change since the
-// pre-MBA-1366 capture.
+// pre-MBA-1366 capture, apart from the impact. That moved in 0.53.0, when the omitted imperial
+// pressure this run flies became the standard 1013.25 hPa (it was the rounded 29.92 inHg,
+// 1013.2075 hPa): 1912.6731869893006 -> 1912.6467186200443 fps (-1.4e-5) and
+// 1364.4482622613464 -> 1364.4104989144275 ft-lb (-2.8e-5).
 const PINNED_TABLE_BASELINE: &str = "╔════════════════════════════════════════╗
 ║         TRAJECTORY RESULTS             ║
 ╠════════════════════════════════════════╣
 ║ Max Range:           446.23 yd         ║
 ║ Max Height:            1.67 yd         ║
 ║ Time of Flight:       0.589 s          ║
-║ Impact Velocity:    1912.67 fps        ║
-║ Impact Energy:      1364.45 ft-lb      ║
+║ Impact Velocity:    1912.65 fps        ║
+║ Impact Energy:      1364.41 ft-lb      ║
 ╠════════════════════════════════════════╣
 ║ Stability (SG):        2.00            ║
 ║ Status:             assumed            ║

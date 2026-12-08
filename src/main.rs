@@ -7970,41 +7970,18 @@ fn parse_observed_drop(s: &str) -> Result<(f64, DropUnit), String> {
 /// already converted to them).
 ///
 /// A profile saved by 0.49.0 or later says so with `pressure_supplied`. An unmarked profile
-/// was saved without `--pressure`, or before 0.49.0. `profile save` stores exactly the CLI's
-/// omitted default for a missing `--pressure`, 29.92 inHg or 1013.25 hPa, so an unmarked value
-/// equal to one of [`omitted_pressure_defaults_hpa`] may be that default and stays omitted. The
-/// comparison is in hPa, to well within a unit conversion's rounding, because a profile loaded
-/// (or rewritten by `dsf`) in the other unit system carries the converted default. Any other
-/// stored value was a reading.
+/// was saved without `--pressure`, or before 0.49.0. `profile save` stores 1013.25 hPa or
+/// 29.92 inHg, unmarked, for a missing `--pressure`, so an unmarked value that is one of them
+/// ([`ballistics_engine::profile::is_omitted_pressure_default_hpa`]) may be that default; it
+/// stays omitted and flies the run's own default, the standard 1013.25 hPa. The comparison is
+/// in hPa, to well within a unit conversion's rounding, because a profile loaded (or rewritten
+/// by `dsf`) in the other unit system carries the converted default. Any other stored value was
+/// a reading.
 fn saved_pressure_is_reading(profile: &ProfileData, units: UnitSystem) -> bool {
-    const SAME_VALUE_HPA: f64 = 1e-6;
-    if profile.pressure_supplied {
-        return true;
-    }
-    let stored_hpa = UnitConverter::pressure_to_metric(profile.pressure, units);
-    !omitted_pressure_defaults_hpa()
-        .into_iter()
-        .any(|default_hpa| (stored_hpa - default_hpa).abs() < SAME_VALUE_HPA)
-}
-
-/// The hPa an unmarked stored pressure stands at when it is an omitted default `profile save`
-/// stored: the default of each unit system, and each one as a version before 0.53.0 converted it
-/// into the other unit system, with the rounded 33.863 9 hPa per inHg it converted with then
-/// (29.92 inHg was stored as 1013.207888 hPa, 1013.25 hPa as 29.921244 inHg).
-fn omitted_pressure_defaults_hpa() -> [f64; 4] {
-    use ballistics_engine::constants::{HPA_PER_INHG, PRE_0_53_HPA_PER_INHG};
-    let omitted = |system| {
-        UnitConverter::resolve_pressure(None, system)
-            .expect("the omitted pressure default is always in range")
-    };
-    let metric_hpa = omitted(UnitSystem::Metric);
-    let imperial_inhg = omitted(UnitSystem::Imperial);
-    [
-        metric_hpa,
-        imperial_inhg * HPA_PER_INHG,
-        metric_hpa / PRE_0_53_HPA_PER_INHG * HPA_PER_INHG,
-        imperial_inhg * PRE_0_53_HPA_PER_INHG,
-    ]
+    profile.pressure_supplied
+        || !ballistics_engine::profile::is_omitted_pressure_default_hpa(
+            UnitConverter::pressure_to_metric(profile.pressure, units),
+        )
 }
 
 /// Solve a saved profile's OWN trajectory for the `dsf` command's derivation step, using
@@ -13853,7 +13830,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     let temperature_supplied = temperature.is_some();
                     let pressure_supplied = pressure.is_some();
                     let temperature = UnitConverter::resolve_temperature(temperature, cli.units)?;
-                    let pressure = UnitConverter::resolve_pressure(pressure, cli.units)?;
+                    // An omitted pressure is stored unmarked as the omitted default every
+                    // version since 0.49.0 reads as one, 1013.25 hPa or 29.92 inHg (the omitted
+                    // imperial pressure up to 0.52.0), so the file is the one they all wrote;
+                    // every reader flies the standard 1013.25 hPa in its place.
+                    let pressure = match (pressure, cli.units) {
+                        (None, UnitSystem::Imperial) => {
+                            ballistics_engine::constants::LEGACY_OMITTED_PRESSURE_INHG
+                        }
+                        (pressure, units) => UnitConverter::resolve_pressure(pressure, units)?,
+                    };
                     check_station_flag(
                         StationQuantity::Altitude,
                         "--altitude",
@@ -23190,6 +23176,15 @@ mod profile_unit_tests {
             let legacy_metric_default_inhg = 1013.25 / PRE_0_53_HPA_PER_INHG;
             assert!(!reading(
                 with("imperial", legacy_metric_default_inhg, false),
+                target
+            ));
+            // The standard 1013.25 hPa in inHg, which the CLI flies for an omitted one.
+            assert!(!reading(
+                with(
+                    "imperial",
+                    ballistics_engine::constants::STANDARD_PRESSURE_INHG,
+                    false
+                ),
                 target
             ));
             assert!(reading(with("metric", 1013.25, true), target));

@@ -9,7 +9,12 @@
 //! (`tests/golden/dope_card_text/`). The one exception is header line 1 of the library and
 //! bridge cards, which a 77-character cut used to end before its wind reading (`Alt:0...`,
 //! `Alt:0 Wind...`) and which now prints it whole, since the header shortens only names
-//! (`tests/dope_card_layout.rs`).
+//! (`tests/dope_card_layout.rs`). The adaptive and bridge cards' headers, whose pressure is
+//! omitted, read `DA:0 ft` since 0.53.0, when an omitted imperial pressure became the standard
+//! 1013.25 hPa (the rounded 29.92 inHg, 1013.2075 hPa, they flew before read `DA:1 ft`). The
+//! adaptive card's rows did not move in the digits it prints; four of the bridge card's moved
+//! by 0.1 in their last printed digit, each a little larger (-25.2 -> -25.3, 219.6 -> 219.7,
+//! 292.8 -> 292.9 and 102.0 -> 102.1): the air is 0.04 hPa denser.
 //!
 //! The cards cover every surface that prints one (`trajectory -o pdf`, `adaptive-card -o pdf`,
 //! the bridge's `card.pdf` the apps print through, and the library call), both range units,

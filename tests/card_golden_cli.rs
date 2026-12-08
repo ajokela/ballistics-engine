@@ -50,6 +50,19 @@
 // - compare_json: rows[0].loads[1].drop -0.0002630840888485449 -> -0.00026311069412000853
 //   (-1.0e-4 of a near-zero value).
 //
+// Regenerated again in 0.53.0 when an omitted imperial pressure became the standard 1013.25 hPa
+// (29.921 255 579 748 475 inHg), not the rounded 29.92 inHg (1013.2075 hPa): the air is 4.2e-5
+// denser. Again only the four `*_json.txt` files moved (compare's echoed `conditions.pressure`
+// reads 29.921255579748475), every value by at most 4.9e-5 relative except the near-zero drops
+// (and compare's drop delta) at the 100 yd zero. Old -> new, the largest of each file:
+// - come_ups_json: data[2].energy 1771.7595742209246 -> 1771.7260506044822 (-1.9e-5),
+//   data[0].drop 0.00042702575561669745 -> 0.0004284370311321811 (+3.3e-3 of a near-zero value);
+// - range_table_json: data[2].wind_drift -6.645676804799652 -> -6.645986091015455 (-4.7e-5);
+// - wind_card_json: data[2].wind_20 -1.2307154771710704 -> -1.230772754072778 (-4.7e-5);
+// - compare_json: rows[2].loads[1].delta_drift 4.076037553573098 -> 4.076235828331555 (+4.9e-5),
+//   rows[0].loads[1].drop -0.00026311069412000853 -> -0.0002607113006099609 (+9.1e-3 of a
+//   near-zero value).
+//
 // The three `compare_*` files were regenerated on purpose when compare's default sight height
 // became 2 in (imperial) / 50 mm (metric), the default every other command uses; it had been a
 // bare 1.5 in both systems. At 300 yd the 175 SMK's drop moved from 1.40 to 1.31 mil and the

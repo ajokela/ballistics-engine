@@ -130,30 +130,34 @@ fn lateral_yd(geometry: &[&str], extra: &[&str]) -> f64 {
 }
 
 /// Lateral at 1200 yd for a .308 168 gr G1 0.475 at 2700 ft/s launched at 2 degrees in a 10 mph
-/// full-value crosswind: `none` -4.4077 yd, `power_law` -4.6462, `logarithmic` -4.6824, and
-/// `ekman_spiral` -4.6824 at either latitude: the shot never leaves the surface layer, where the
+/// full-value crosswind: `none` -4.4080 yd, `power_law` -4.6465, `logarithmic` -4.6827, and
+/// `ekman_spiral` -4.6827 at either latitude: the shot never leaves the surface layer, where the
 /// Ekman model is `logarithmic` bit for bit. Before 0.52.0 `ekman_spiral` and `custom_layers`
-/// read -4.4077, unsheared.
+/// read the unsheared value (-4.4077 yd then).
 #[test]
 fn every_model_moves_the_crosswind_shot_as_documented() {
     // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
     // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
     // 3 pins moved, by +6.0e-07 to +6.1e-07 relative; the largest -4.407711517266123 ->
-    // -4.407708841649302.
+    // -4.407708841649302. Re-captured again in 0.53.0 when the omitted imperial pressure these
+    // runs fly became the standard 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa),
+    // by -5.4e-5 to -5.5e-5 relative: -4.407708841649302 -> -4.407950153756694 (unsheared),
+    // -4.646232079179611 -> -4.646484214906973 (power law), -4.6824121675113535 ->
+    // -4.682666120358051 (logarithmic, and the Ekman spiral in the surface layer).
     for (extra, expected) in [
-        (&[][..], -4.407708841649302),
+        (&[][..], -4.407950153756694),
         (
             &["--enable-wind-shear", "--wind-shear-model", "none"][..],
-            -4.407708841649302,
+            -4.407950153756694,
         ),
-        (&["--enable-wind-shear"][..], -4.646232079179611),
+        (&["--enable-wind-shear"][..], -4.646484214906973),
         (
             &["--enable-wind-shear", "--wind-shear-model", "power_law"][..],
-            -4.646232079179611,
+            -4.646484214906973,
         ),
         (
             &["--enable-wind-shear", "--wind-shear-model", "logarithmic"][..],
-            -4.6824121675113535,
+            -4.682666120358051,
         ),
         (
             &[
@@ -163,7 +167,7 @@ fn every_model_moves_the_crosswind_shot_as_documented() {
                 "--latitude",
                 "45",
             ][..],
-            -4.6824121675113535,
+            -4.682666120358051,
         ),
         (
             &[
@@ -173,12 +177,12 @@ fn every_model_moves_the_crosswind_shot_as_documented() {
                 "--latitude",
                 "-45",
             ][..],
-            -4.6824121675113535,
+            -4.682666120358051,
         ),
         // Without --enable-wind-shear no model is read.
         (
             &["--wind-shear-model", "logarithmic"][..],
-            -4.407708841649302,
+            -4.407950153756694,
         ),
     ] {
         let lateral = lateral_yd(&CROSSWIND, extra);
@@ -232,23 +236,28 @@ fn the_ekman_spiral_veers_north_and_backs_south_on_a_lofted_shot() {
     // between platforms' libm (Linux gave -1.2950905523823875 where macOS gave
     // -1.2950905523823837 before 0.53.0), so these are pinned to 1e-9 yd. Re-captured on macOS in
     // 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048; the old pin held with the
-    // rounded factors): -1.2950905523823837 -> -1.2950905162340922 (+2.8e-8 relative).
+    // rounded factors): -1.2950905523823837 -> -1.2950905162340922 (+2.8e-8 relative), and
+    // again when the omitted imperial pressure became the standard 1013.25 hPa (the rounded
+    // 29.92 inHg, 1013.2075 hPa, before): -> -1.2950937904702946 (-2.5e-6 relative).
     let (north, south) = (ekman("45"), ekman("-45"));
-    assert!((north - -1.2950905162340922).abs() < 1e-9, "{north}");
-    assert!((south - 1.2950905162340922).abs() < 1e-9, "{south}");
+    assert!((north - -1.2950937904702946).abs() < 1e-9, "{north}");
+    assert!((south - 1.2950937904702946).abs() < 1e-9, "{south}");
     // The turn grows with latitude's effect on the layer, never flips sign within a hemisphere.
     assert!(ekman("20") < 0.0 && ekman("-70") > 0.0);
 }
 
 /// The layers are the wind. One layer is a constant wind at every height: 10 mph from 3
 /// o'clock at 33 ft flies as a 10 mph full-value crosswind; two, 10 mph at the ground and 20
-/// mph at 100 ft, are interpolated between and held above: -6.4038 yd, in either order.
+/// mph at 100 ft, are interpolated between and held above: -6.4041 yd, in either order.
 #[test]
 fn custom_layers_are_the_wind() {
     // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
     // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
     // 2 pins moved, by +5.9e-07 to +6.1e-07 relative; the largest -4.407711517266123 ->
-    // -4.407708841649302.
+    // -4.407708841649302. Re-captured again in 0.53.0 when the omitted imperial pressure these
+    // runs fly became the standard 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa):
+    // -4.407708841649302 -> -4.407950153756694 and -6.403752056179446 -> -6.404094002128892
+    // (-5.5e-5 and -5.3e-5).
     let layered = |layers: &[&'static str]| {
         let mut extra = vec!["--enable-wind-shear", "--wind-shear-model", "custom_layers"];
         for layer in layers {
@@ -256,10 +265,10 @@ fn custom_layers_are_the_wind() {
         }
         lateral_yd(&["--angle", "2", "--max-range", "1200"], &extra)
     };
-    assert_eq!(layered(&["10:3oc:33"]), -4.407708841649302);
-    assert_eq!(layered(&["10:90:0"]), -4.407708841649302);
-    assert_eq!(layered(&["10:90:0", "20:90:100"]), -6.403752056179446);
-    assert_eq!(layered(&["20:90:100", "10:90:0"]), -6.403752056179446);
+    assert_eq!(layered(&["10:3oc:33"]), -4.407950153756694);
+    assert_eq!(layered(&["10:90:0"]), -4.407950153756694);
+    assert_eq!(layered(&["10:90:0", "20:90:100"]), -6.404094002128892);
+    assert_eq!(layered(&["20:90:100", "10:90:0"]), -6.404094002128892);
 }
 
 #[test]

@@ -727,9 +727,11 @@ fn an_omitted_drag_model_flies_g7_where_the_cli_flies_g1() {
         format!("{:.3}", cli_row["come_up"].as_f64().unwrap()),
         "4.349"
     );
+    // 1678.5192241718764 fps until the omitted imperial pressure became the standard
+    // 1013.25 hPa in 0.53.0 (it was the rounded 29.92 inHg, 1013.2075 hPa): 1678.4826321468518.
     assert_eq!(
         format!("{:.0}", cli_row["velocity"].as_f64().unwrap()),
-        "1679"
+        "1678"
     );
 }
 

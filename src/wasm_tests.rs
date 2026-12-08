@@ -568,6 +568,21 @@ mod tests {
     }
 
     /// MBA-1426 item 3: --pressure-type on the calculators that take --pressure.
+    /// 0.53.0: an omitted imperial pressure flies the standard 1013.25 hPa, as the native CLI's
+    /// does (29.921 255 579 748 475 inHg, which converts back to it exactly), not the rounded
+    /// 29.92 inHg (1013.2079 hPa) it flew before. At sea level an omitted reading flies as its
+    /// own value, so it is the typed standard value there, and not a typed 29.92.
+    #[wasm_bindgen_test]
+    fn an_omitted_imperial_pressure_flies_the_standard_1013_25_hpa() {
+        let wasm = WasmBallistics::new();
+        let shot = "trajectory -v 2650 -b 0.262 --drag-model g7 -m 175 -d 0.308 \
+                    --max-range 1000 -o json";
+        let run = |extra: &str| wasm.run_command(&format!("{shot}{extra}")).unwrap();
+        let omitted = run("");
+        assert_eq!(omitted, run(" --pressure 29.921255579748475"));
+        assert_ne!(omitted, run(" --pressure 29.92"));
+    }
+
     #[wasm_bindgen_test]
     fn test_calculators_honor_pressure_type() {
         let wasm = WasmBallistics::new();

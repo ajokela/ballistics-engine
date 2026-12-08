@@ -478,7 +478,7 @@ the card it printed. An app that wants the CLI's card for a load sends every one
 
 The drag model is the costly one: a G1 BC sent without `"drag_model": "g1"` is flown as a G7 BC.
 For 2700 fps, BC 0.475, 168 gr, 0.308 in, a 2 in sight height and a 100 yd zero, `card.come_ups`
-reads 3.490 MIL at 2151 fps at 600 yd without it, and the CLI's 4.349 MIL at 1679 fps with it.
+reads 3.490 MIL at 2151 fps at 600 yd without it, and the CLI's 4.349 MIL at 1678 fps with it.
 `solve` has its own short list (sight height, bore height and ground): see
 [Defaults that differ from the CLI](SOLVE_JSON_V1.md#defaults-that-differ-from-the-cli).
 

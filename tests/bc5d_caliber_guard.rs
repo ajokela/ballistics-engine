@@ -262,13 +262,19 @@ const GOLDEN_SEGMENT_BC: f64 = 0.320_000_004_768_371_6;
 /// mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
 /// 7 pins moved here and in [`GOLDEN_SOLVE_TERMINAL_DROP_M`], by -9.3e-04 to -1.9e-07 relative;
 /// the largest 2.593194334216907e-5 -> 2.5907849276306244e-5.
+///
+/// Re-captured again in 0.53.0 when the card's omitted imperial pressure became the standard
+/// 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa): all six moved, by +1.7e-5 to
+/// +3.1e-5 relative beyond the near-zero 100 yd row (2.5907849276306244e-5 ->
+/// 2.808080544992854e-5 mil); 600 yd 5.143797217344004 -> 5.143956352249964. The solve below
+/// states its air and did not move.
 const GOLDEN_CARD_DROP_ADJ: [f64; 6] = [
-    2.5907849276306244e-5,
-    0.5584009677537691,
-    1.3847190042658932,
-    2.4071496530651135,
-    3.6454036991917156,
-    5.143797217344004,
+    2.808080544992854e-5,
+    0.558410303483196,
+    1.384743309369069,
+    2.4072003928126215,
+    3.6454990134721443,
+    5.143956352249964,
 ];
 
 /// Terminal sampled drop (m) for the solve path with the matching table, same provenance.

@@ -1427,6 +1427,38 @@ fn location_and_profile_csv_cells_are_readings() {
 /// Under a density altitude, a CSV, profile-CSV or marked saved-profile temperature is the
 /// explicit DA temperature, exactly like `--temperature`. An empty cell and an unmarked legacy
 /// profile are not.
+/// 0.53.0: an omitted imperial pressure flies the standard 1013.25 hPa the `--pressure` help
+/// promises and an omitted metric pressure flies, in inHg 29.921 255 579 748 475 (which
+/// converts back to 1013.25 hPa exactly), not the rounded 29.92 inHg (1013.2079 hPa) it flew
+/// before. At sea level an omitted reading flies as its own value, so the omitted run is the
+/// typed standard value's to the bit, and not a typed 29.92's.
+#[test]
+fn an_omitted_imperial_pressure_flies_the_standard_1013_25_hpa() {
+    let standard = "29.921255579748475";
+    let omitted = trajectory_impact("imperial", &[]);
+    assert_bits(
+        omitted,
+        trajectory_impact("imperial", &["--pressure", standard]),
+        "trajectory",
+    );
+    assert_ne!(
+        omitted.to_bits(),
+        trajectory_impact("imperial", &["--pressure", "29.92"]).to_bits()
+    );
+    let (omitted, _) = come_ups_600("imperial", &[]);
+    assert_bits(
+        omitted,
+        come_ups_600("imperial", &["--pressure", standard]).0,
+        "come-ups",
+    );
+    assert_ne!(
+        omitted.to_bits(),
+        come_ups_600("imperial", &["--pressure", "29.92"])
+            .0
+            .to_bits()
+    );
+}
+
 #[test]
 fn density_altitude_takes_a_supplied_temperature_from_any_source() {
     let home = private_home();
