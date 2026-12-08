@@ -24,7 +24,13 @@ use crate::reticle::ReticleDescription;
 use crate::truing_dsf::DsfPoint;
 
 /// Saved ballistic profile for quick recall
+///
+/// A document that leaves out `temperature` or `pressure` stores the omitted default of its own
+/// `units`: 59 °F and 29.92 inHg for an imperial one, 15 °C and 1013.25 hPa for a metric one,
+/// each the omitted default a reader flies as standard air. Up to 0.52.0 a metric document
+/// without them was read with the imperial numbers, 59 °C and 29.92 hPa.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ProfileData {
     pub name: String,
     pub velocity: f64,
@@ -40,9 +46,9 @@ pub struct ProfileData {
     pub zero_distance: Option<f64>,
     #[serde(default = "default_unit_system")]
     pub units: String,
-    #[serde(default = "default_temperature")]
+    #[serde(default = "unset_reading")]
     pub temperature: f64,
-    #[serde(default = "default_pressure")]
+    #[serde(default = "unset_reading")]
     pub pressure: f64,
     /// True when the stored temperature was a supplied reading (0.49.0+). Absent/false = unknown:
     /// files written before 0.49.0 cannot tell a typed 59 °F from the default, so they keep the
@@ -381,6 +387,41 @@ fn default_temperature() -> f64 {
 /// the standard 1013.25 hPa.
 fn default_pressure() -> f64 {
     crate::constants::LEGACY_OMITTED_PRESSURE_INHG
+}
+
+/// What the derived parse leaves in an absent `temperature` or `pressure` until
+/// [`ProfileData`]'s `Deserialize` puts the omitted default of the document's own `units`
+/// there. JSON has no NaN, so it never stands for a stored value.
+fn unset_reading() -> f64 {
+    f64::NAN
+}
+
+impl Serialize for ProfileData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The derived field-by-field form, unchanged.
+        ProfileData::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProfileData {
+    /// The derived form, with an absent `temperature` or `pressure` filled in with the omitted
+    /// default of the document's own unit system: 15 °C and 1013.25 hPa for a metric document,
+    /// 59 °F and 29.92 inHg otherwise (the default unit system's).
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut profile = ProfileData::deserialize(deserializer)?;
+        let metric = profile.units.trim().eq_ignore_ascii_case("metric");
+        if profile.temperature.is_nan() {
+            profile.temperature = if metric { 15.0 } else { default_temperature() };
+        }
+        if profile.pressure.is_nan() {
+            profile.pressure = if metric {
+                crate::constants::STANDARD_PRESSURE_HPA
+            } else {
+                default_pressure()
+            };
+        }
+        Ok(profile)
+    }
 }
 
 /// Whether an unmarked stored pressure, in hPa, is an omitted default `profile save` stored,
@@ -1207,6 +1248,51 @@ mod tests {
             typed.to_bits(),
             (29.92 * crate::constants::HPA_PER_INHG).to_bits()
         );
+    }
+
+    /// A document without `temperature` and `pressure` stores its own unit system's omitted
+    /// defaults: 15 °C and 1013.25 hPa for a metric one (it read 59 °C and 29.92 hPa up to
+    /// 0.52.0, the imperial numbers), 59 °F and 29.92 inHg for an imperial one, and the stored
+    /// values of a document that has them. A malformed field is still reported where it is.
+    #[test]
+    fn a_documents_missing_readings_are_its_own_unit_systems_defaults() {
+        let document = |units: &str, readings: &str| {
+            format!(
+                r#"{{"name": "p", "velocity": 800.0, "bc": 0.3, "mass": 10.0, "diameter": 7.8,
+                    "drag_model": "G7", "units": "{units}"{readings}}}"#
+            )
+        };
+        let load = |text: String| serde_json::from_str::<ProfileData>(&text).unwrap();
+        for units in ["metric", " Metric "] {
+            let metric = load(document(units, ""));
+            assert_eq!(
+                metric.temperature.to_bits(),
+                15.0_f64.to_bits(),
+                "{units:?}"
+            );
+            assert_eq!(
+                metric.pressure.to_bits(),
+                1013.25_f64.to_bits(),
+                "{units:?}"
+            );
+        }
+        let imperial = load(document("imperial", ""));
+        assert_eq!(imperial.temperature.to_bits(), 59.0_f64.to_bits());
+        assert_eq!(imperial.pressure.to_bits(), 29.92_f64.to_bits());
+        let stored = load(document(
+            "metric",
+            r#", "temperature": 21.5, "pressure": 900.0"#,
+        ));
+        assert_eq!((stored.temperature, stored.pressure), (21.5, 900.0));
+        // Saving writes the filled-in values; nothing else about the document changes.
+        let saved: serde_json::Value = serde_json::to_value(load(document("metric", ""))).unwrap();
+        assert_eq!(saved["temperature"], serde_json::json!(15.0));
+        assert_eq!(saved["pressure"], serde_json::json!(1013.25));
+        let error =
+            serde_json::from_str::<ProfileData>(&document("metric", r#", "pressure": "x""#))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("expected f64 at line 2 column"), "{error}");
     }
 
     /// The minimal legacy (pre-v2) document: only the five mandatory fields. The four
