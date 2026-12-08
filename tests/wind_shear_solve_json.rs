@@ -12,8 +12,9 @@
 //!       unrecognized model name (including `"none"`) to the power law, so deriving
 //!       `enable_wind_shear` from the model rather than carrying a separate flag is what
 //!       keeps that state unreachable;
-//!   (c) every accepted model is applied and echoed back in its canonical spelling, with
-//!       the `"ekman"` alias canonicalized to `"ekman_spiral"`;
+//!   (c) every accepted model is applied and echoed back in its canonical spelling, and
+//!       `"ekman_spiral"` and `"custom_layers"` (and their aliases), which no solver applies,
+//!       are refused with the reason every surface gives instead of flying unsheared;
 //!   (d) the shear actually MOVES the numbers: on a lofted shot the terminal windage shifts
 //!       by tens of percent, and the logarithmic and power-law profiles differ from each
 //!       other, so this cannot pass on a field that merely parses;
@@ -121,9 +122,6 @@ fn every_accepted_model_is_applied_and_echoed_canonically() {
         ("none", WindShearModelV1::None),
         ("logarithmic", WindShearModelV1::Logarithmic),
         ("power_law", WindShearModelV1::PowerLaw),
-        ("ekman_spiral", WindShearModelV1::EkmanSpiral),
-        // Alias in, canonical spelling out.
-        ("ekman", WindShearModelV1::EkmanSpiral),
     ] {
         let success = solve(&flat_request_json(&model_clause(requested)));
         assert_eq!(
@@ -143,30 +141,55 @@ fn every_accepted_model_is_applied_and_echoed_canonically() {
     }
 }
 
-/// The Ekman spiral is accepted for parity with the CLI and the engine's own model names, but
-/// this solve path's boundary-layer evaluator has no near-ground closed form for it and leaves
-/// the wind at the operative value. That is exactly the "applied but inert" state this feature
-/// exists to make visible, so it must carry a warning rather than pass quietly — and no other
-/// accepted model may carry it.
+/// No solver applies an Ekman spiral or custom layers: until this release `"ekman_spiral"` was
+/// accepted, flown exactly as `"none"` and flagged with a `wind_shear_model_not_modeled`
+/// warning, and `"custom_layers"` was refused as a misspelling. Both are now refused at the
+/// model's path, with the reason the CLI, the browser terminal and the solver give.
 #[test]
-fn ekman_spiral_is_warned_about_rather_than_silently_inert() {
-    let ekman = solve(&lofted_request_json(&model_clause("ekman_spiral")));
-    assert!(
-        ekman
-            .warnings
-            .iter()
-            .any(|w| w.code == "wind_shear_model_not_modeled"
-                && w.path.as_deref() == Some("$.effects.wind_shear_model")),
-        "ekman_spiral must warn that it leaves the wind unchanged: {:?}",
-        ekman.warnings
-    );
+fn ekman_spiral_and_custom_layers_are_refused_with_the_reason() {
+    for (requested, canonical) in [
+        ("ekman_spiral", "ekman_spiral"),
+        ("ekman", "ekman_spiral"),
+        ("custom_layers", "custom_layers"),
+        ("custom", "custom_layers"),
+    ] {
+        let error = decode_solve_request_v1(&lofted_request_json(&model_clause(requested)))
+            .expect_err("a model no solver applies must be refused");
+        let wire = serde_json::to_value(&error).unwrap();
+        assert_eq!(
+            wire["error"]["code"], "invalid_value",
+            "{requested}: {wire}"
+        );
+        assert_eq!(
+            wire["error"]["path"], "$.effects.wind_shear_model",
+            "{requested}: {wire}"
+        );
+        assert_eq!(
+            wire["error"]["message"].as_str(),
+            ballistics_engine::wind_shear::unapplied_wind_shear_model_reason(canonical).as_deref(),
+            "{requested}: {wire}"
+        );
+    }
 
-    let baseline = solve(&lofted_request_json(&model_clause("none")));
+    // A request built in Rust, which never meets the wire decoder, is refused the same way.
+    let mut request = decode_solve_request_v1(&lofted_request_json("")).expect("decode");
+    request.effects.wind_shear_model = Some(WindShearModelV1::EkmanSpiral);
+    let error = solve_v1(request).expect_err("ekman_spiral must be refused");
+    let wire = serde_json::to_value(&error).unwrap();
+    assert_eq!(wire["error"]["code"], "invalid_value", "{wire}");
     assert_eq!(
-        ekman.samples, baseline.samples,
-        "the warning must be telling the truth: ekman_spiral leaves the trajectory unchanged"
+        wire["error"]["path"], "$.effects.wind_shear_model",
+        "{wire}"
+    );
+    assert!(
+        wire["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("wind shear model 'ekman_spiral' is not applied to a trajectory"),
+        "{wire}"
     );
 
+    // The applied models carry no warning about it.
     for model in ["none", "logarithmic", "power_law"] {
         let success = solve(&lofted_request_json(&model_clause(model)));
         assert!(
@@ -174,7 +197,7 @@ fn ekman_spiral_is_warned_about_rather_than_silently_inert() {
                 .warnings
                 .iter()
                 .any(|w| w.code == "wind_shear_model_not_modeled"),
-            "`{model}` is modelled on this path and must not carry the not-modeled warning"
+            "`{model}` must not carry the retired not-modeled warning"
         );
     }
 }
@@ -230,15 +253,7 @@ fn shear_moves_the_trajectory_on_a_lofted_shot() {
 // (e)
 #[test]
 fn unknown_models_are_structured_errors_not_silent_fallbacks() {
-    for bogus in [
-        "gibberish",
-        "",
-        "POWER_LAW",
-        "power-law",
-        // A real engine model deliberately left off the wire: it needs a caller-supplied
-        // layer table this contract has no field for, and would degrade to the surface wind.
-        "custom_layers",
-    ] {
+    for bogus in ["gibberish", "", "POWER_LAW", "power-law"] {
         let error = decode_solve_request_v1(&flat_request_json(&model_clause(bogus)))
             .expect_err("an unknown wind_shear_model must be rejected");
         let rendered = serde_json::to_string(&error).unwrap();
@@ -268,7 +283,7 @@ fn unknown_models_are_structured_errors_not_silent_fallbacks() {
 // (f)
 #[test]
 fn the_model_survives_a_resolved_request_round_trip() {
-    for model in ["none", "logarithmic", "power_law", "ekman_spiral"] {
+    for model in ["none", "logarithmic", "power_law"] {
         let first = solve(&lofted_request_json(&model_clause(model)));
         let rebuilt: SolveRequestV1 = (&first.resolved_request).into();
         assert_eq!(
@@ -320,7 +335,7 @@ fn segmented_wind_and_shear_are_a_conflict_not_a_silently_dropped_model() {
         )
     };
 
-    for model in ["logarithmic", "power_law", "ekman_spiral"] {
+    for model in ["logarithmic", "power_law"] {
         let request = decode_solve_request_v1(&segmented(&model_clause(model)))
             .expect("the pair is structurally valid; it is refused semantically");
         let error = solve_v1(request).expect_err("segments plus shear must be refused");

@@ -2041,6 +2041,15 @@ impl TrajectorySolver {
     /// fields, so validation belongs here: it sees the effective muzzle velocity, covers values
     /// changed through solver setters, and applies uniformly to Euler, RK4, and RK45.
     fn validate_for_solve(&self) -> Result<(), BallisticsError> {
+        // A shear model the solver would leave as the entered wind is refused, never flown as
+        // if it were applied.
+        if self.inputs.enable_wind_shear {
+            if let Some(reason) =
+                crate::wind_shear::unapplied_wind_shear_model_reason(&self.inputs.wind_shear_model)
+            {
+                return Err(BallisticsError::from(reason));
+            }
+        }
         let require_finite = |name: &str, value: f64| {
             if value.is_finite() {
                 Ok(())

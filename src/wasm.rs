@@ -2105,6 +2105,8 @@ impl WasmBallistics {
         let mut use_rk4_fixed = false; // Use fixed-step RK4 instead of adaptive RK45
         let mut enable_spin_drift = false;
         let mut enable_wind_shear = false;
+        // The CLI's --wind-shear-model default; used only with --enable-wind-shear.
+        let mut wind_shear_model = "power_law";
         let mut sample_trajectory = false;
         let mut sample_interval = 10.0;
         let mut enable_pitch_damping = false;
@@ -2467,6 +2469,28 @@ impl WasmBallistics {
                 "--use-rk4-fixed" => use_rk4_fixed = true,
                 "--enable-spin-drift" => enable_spin_drift = true,
                 "--enable-wind-shear" => enable_wind_shear = true,
+                // The CLI's values and aliases, in any case. ekman_spiral and custom_layers are
+                // read so they can be refused below with the reason, as the CLI refuses them.
+                "--wind-shear-model" => {
+                    let value = require_value("trajectory", args, i)?;
+                    wind_shear_model = match value.to_ascii_lowercase().as_str() {
+                        "none" => "none",
+                        "logarithmic" => "logarithmic",
+                        "power_law" | "power-law" | "powerlaw" | "exponential" => "power_law",
+                        "ekman_spiral" | "ekman-spiral" | "ekman" => "ekman_spiral",
+                        "custom_layers" | "custom-layers" | "custom" => "custom_layers",
+                        _ => {
+                            return Err(JsValue::from_str(
+                                &crate::terminal_commands::usage::invalid_value(
+                                    "trajectory",
+                                    args[i],
+                                    value,
+                                ),
+                            ))
+                        }
+                    };
+                    i += 1;
+                }
                 "--sample-trajectory" => sample_trajectory = true,
                 "--sample-interval" => {
                     require_value("trajectory", args, i)?;
@@ -2732,6 +2756,13 @@ impl WasmBallistics {
             i += 1;
         }
 
+        // A shear model no solver applies is refused with or without --enable-wind-shear, in
+        // the CLI's words, before anything else is checked.
+        if let Some(reason) = crate::wind_shear::unapplied_wind_shear_model_reason(wind_shear_model)
+        {
+            return Err(JsValue::from_str(&reason));
+        }
+
         // MBA-1433: --csv-summary changes the shape of a CSV document and has no meaning for
         // the other two formats. Refuse it rather than accept-and-ignore, which is how the
         // caller who reported the missing zero angle came to believe the field was absent
@@ -2889,6 +2920,14 @@ impl WasmBallistics {
         }
         inputs.use_enhanced_spin_drift = enable_spin_drift;
         inputs.enable_wind_shear = enable_wind_shear;
+        // As the CLI hands it over: the model with --enable-wind-shear, none without. The
+        // inputs' own default is none, which left --enable-wind-shear without any shear here.
+        inputs.wind_shear_model = if enable_wind_shear {
+            wind_shear_model
+        } else {
+            "none"
+        }
+        .to_string();
         inputs.enable_trajectory_sampling = sample_trajectory;
         inputs.sample_interval = sample_interval;
         // MBA-1403: sampled-drop reference. Los (the default) is byte-identical to the
@@ -10276,6 +10315,8 @@ Trajectory Command:
     --enable-coriolis            Enable Coriolis effect
     --enable-spin-drift          Enable empirical Litz spin drift
     --enable-wind-shear          Enable altitude-dependent wind
+    --wind-shear-model <MODEL>   Shear model with --enable-wind-shear: power_law,
+                                 logarithmic or none [default: power_law]
     --enable-pitch-damping       Enable transonic stability
     --enable-precession          Enable angular motion physics
     --use-euler                  Use Euler integration (less accurate)

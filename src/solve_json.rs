@@ -1035,9 +1035,9 @@ pub struct EffectsV1 {
 ///
 /// These are the engine's own model names (see [`crate::wind_shear`]), so a v1 request and the
 /// CLI's `--wind-shear-model` name the same physics with the same spelling.
-/// [`crate::wind_shear::WindShearModel::CustomLayers`] is deliberately NOT exposed: it needs a
-/// caller-supplied layer table that this contract has no field for, and would silently degrade
-/// to the surface wind.
+/// [`crate::wind_shear::WindShearModel::CustomLayers`] has no variant: it needs a caller-supplied
+/// layer table that this contract has no field for, so `"custom_layers"` and `"custom"` are
+/// refused at the decoder with the reason every surface gives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindShearModelV1 {
@@ -1049,10 +1049,11 @@ pub enum WindShearModelV1 {
     Logarithmic,
     /// 1/7 power-law boundary-layer profile, `(z / z_ref)^(1/7)`.
     PowerLaw,
-    /// Ekman spiral. Accepted for parity with the CLI and the engine's model names, but this
-    /// solve path's boundary-layer evaluator has no near-ground closed form for it, so it
-    /// leaves the wind at the operative value. Enabling it emits a
-    /// `wind_shear_model_not_modeled` warning rather than passing silently.
+    /// Ekman spiral. Refused: the wire decoder answers `"ekman_spiral"` and `"ekman"` with an
+    /// `invalid_value` at `$.effects.wind_shear_model`, and a request built in Rust with this
+    /// variant fails the same way in [`crate::solve_v1()`], with the reason every surface gives
+    /// ([`crate::wind_shear::unapplied_wind_shear_model_reason`]). Through 0.51.0 it was
+    /// accepted, flown unsheared and flagged with a `wind_shear_model_not_modeled` warning.
     #[serde(alias = "ekman")]
     EkmanSpiral,
 }
@@ -2415,17 +2416,22 @@ fn validate_effects(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
     // rather than deserializing to the `none` default. Silently unsheared numbers are
     // indistinguishable from sheared ones downstream.
     if let Some(model) = object.get("wind_shear_model") {
+        // `ekman_spiral` and `custom_layers` (and their aliases) are refused with the reason the
+        // trajectory solvers give on every surface, not as a misspelling.
+        if let Some(reason) = model
+            .as_str()
+            .and_then(crate::wind_shear::unapplied_wind_shear_model_reason)
+        {
+            return Err(protocol_error(
+                SolveErrorCodeV1::InvalidValue,
+                reason,
+                "$.effects.wind_shear_model",
+            ));
+        }
         validate_string_enum(
             model,
             "$.effects.wind_shear_model",
-            &[
-                "none",
-                "logarithmic",
-                "power_law",
-                "ekman_spiral",
-                // Alias, canonicalized to `ekman_spiral` in the resolved echo.
-                "ekman",
-            ],
+            &["none", "logarithmic", "power_law"],
         )?;
     }
 

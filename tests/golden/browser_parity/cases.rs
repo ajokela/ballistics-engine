@@ -350,6 +350,16 @@ pub const PARITY_CASES: &[ParityCase] = &[
 /// Every command line both surfaces refuse.
 pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model ekman_spiral",
+        message: "wind shear model 'ekman_spiral' is not applied to a trajectory: an Ekman spiral is the wind above the surface layer and needs a geostrophic wind that no input supplies. The models applied are logarithmic and power_law; none applies no shear",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --wind-shear-model Custom",
+        message: "wind shear model 'custom_layers' is not applied to a trajectory: no input supplies the wind layers it needs. The models applied are logarithmic and power_law; none applies no shear",
+        browser_message: None,
+    },
+    RefusalCase {
         command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass --shot-direction 0 --wind-speed 10 --wind-direction 3oc",
         message: "clock positions are shooter-relative by definition; use degrees with --wind-ref compass",
         browser_message: None,
@@ -515,6 +525,10 @@ pub struct UsageCase {
 /// twice is refused at its second occurrence, under any of its spellings (`-v` and `--velocity`,
 /// `--cant` and `--cant-angle`), unless its value is missing there.
 pub const USAGE_CASES: &[UsageCase] = &[
+    UsageCase {
+        command: "trajectory --wind-shear-model bogus",
+        message: "invalid value 'bogus' for '--wind-shear-model <WIND_SHEAR_MODEL>'",
+    },
     UsageCase {
         command: "trajectory bogus",
         message: "unexpected argument 'bogus' found",
@@ -838,7 +852,7 @@ pub const USAGE_CASES: &[UsageCase] = &[
 pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     (
         "trajectory",
-        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-ref --wind-segment --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
+        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-ref --wind-segment --wind-shear-model --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
     ),
     (
         "zero",
@@ -957,6 +971,7 @@ pub fn sample_value(option: &str) -> &'static str {
         "--output" | "-o" => "json",
         "--pressure-type" | "--zero-pressure-type" => "absolute",
         "--wind-ref" => "shooter",
+        "--wind-shear-model" => "power_law",
         "--firearm-type" => "rifle",
         "--focal-plane" => "ffp",
         "--organization" => "uspsa",
@@ -1013,6 +1028,11 @@ pub const CASE_CASES: &[CaseCase] = &[
         line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
         option: "--drops-reference",
         values: "los target",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 2 --max-range 600 --wind-speed 10 --wind-direction 90 --enable-wind-shear",
+        option: "--wind-shear-model",
+        values: "logarithmic none power_law",
     },
     CaseCase {
         line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",

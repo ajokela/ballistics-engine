@@ -422,6 +422,43 @@ pub(crate) fn boundary_layer_speed_ratio_agl(height_agl_m: f64, model: WindShear
     ratio.max(1.0)
 }
 
+/// Why the trajectory solvers refuse the wind shear model named `model`, or `None` when they
+/// apply it (or `model` is not one of the names refused here).
+///
+/// The trajectory solvers apply two boundary-layer profiles, `logarithmic` and `power_law`, which
+/// scale the wind entered at the 10 m reference height to the bullet's height above the ground;
+/// `none` applies no shear. `ekman_spiral` and `custom_layers` used to be accepted by every
+/// front end and then left the wind exactly as entered, so a sheared solve and an unsheared one
+/// were bit-identical. Every surface now refuses them with this reason instead:
+///
+/// * An Ekman spiral describes the wind above the surface layer, turned and sped up toward a
+///   geostrophic wind no input supplies. At the heights a bullet flies it says almost nothing:
+///   [`WindShearProfile`]'s Ekman profile, scaled from the entered wind, gives 1.0008 of it at
+///   1.5 m and 1.05 at 100 m, where the surface-layer profiles give 0.67 to 0.76 and 1.39 to
+///   1.40, and the constant-eddy-viscosity solution ([`crate::wind::EkmanProfile`]) has no
+///   surface layer at all.
+/// * Custom layers need the layers, and no trajectory input carries them.
+///
+/// Aliases are read as the solvers read them: `ekman` and `custom`.
+pub fn unapplied_wind_shear_model_reason(model: &str) -> Option<String> {
+    let (name, why) = match model {
+        "ekman_spiral" | "ekman" => (
+            "ekman_spiral",
+            "an Ekman spiral is the wind above the surface layer and needs a geostrophic wind \
+             that no input supplies",
+        ),
+        "custom_layers" | "custom" => (
+            "custom_layers",
+            "no input supplies the wind layers it needs",
+        ),
+        _ => return None,
+    };
+    Some(format!(
+        "wind shear model '{name}' is not applied to a trajectory: {why}. The models applied are \
+         logarithmic and power_law; none applies no shear"
+    ))
+}
+
 pub(crate) fn boundary_layer_model_from_name(model: &str) -> WindShearModel {
     match model {
         "logarithmic" => WindShearModel::Logarithmic,

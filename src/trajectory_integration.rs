@@ -26,6 +26,10 @@ pub enum KernelInputError {
     /// A downrange atmosphere zone that [`crate::AtmoSock::validate`] refuses.
     #[error(transparent)]
     Atmosphere(#[from] AtmosphereError),
+    /// Wind shear switched on with a model the kernels do not apply, `ekman_spiral` or
+    /// `custom_layers`; the reason is [`crate::wind_shear::unapplied_wind_shear_model_reason`]'s.
+    #[error("{0}")]
+    UnappliedWindShearModel(String),
 }
 
 const RK45_MIN_STEP: f64 = 1e-6;
@@ -577,7 +581,10 @@ fn interpolate_target_crossing(
 /// ([`KernelInputError::Atmosphere`], from [`crate::AtmoSock::validate`]) **before** sorting,
 /// vector precomputation, or producing any trajectory points, so a caller can never receive a
 /// poisoned trajectory. A wind error's `index` refers to the caller's own segment ordering.
-/// The station itself is valid by construction ([`KernelAtmosphere`]).
+/// The station itself is valid by construction ([`KernelAtmosphere`]). Wind shear switched on
+/// with `ekman_spiral` or `custom_layers`, which no kernel applies, is refused too
+/// ([`KernelInputError::UnappliedWindShearModel`]); [`integrate_trajectory`], unchecked, flies it
+/// unsheared.
 ///
 /// A flight that reaches air that cannot exist aloft (the station's, or a zone's, lapse takes
 /// it to absolute zero at a height the flight gets to) is refused too, at the step that gets
@@ -592,6 +599,13 @@ pub fn try_integrate_trajectory(
     tolerance: f64,
     max_step: f64,
 ) -> Result<Vec<(f64, Vector6<f64>)>, KernelInputError> {
+    if params.enable_wind_shear {
+        if let Some(reason) =
+            crate::wind_shear::unapplied_wind_shear_model_reason(&params.wind_shear_model)
+        {
+            return Err(KernelInputError::UnappliedWindShearModel(reason));
+        }
+    }
     crate::wind::validate_wind_segments(&params.wind_segments)?;
     if let Some(sock) = &params.atmo_sock {
         sock.validate()?;
@@ -1179,6 +1193,43 @@ mod tests {
             assert!(inputs.custom_drag_table.is_some());
             assert_eq!(inputs.cd_scale, cd_scale);
             assert_eq!(inputs.custom_drag_reference, reference);
+        }
+    }
+
+    /// Shear switched on with a model no kernel applies is refused, not flown unsheared;
+    /// switched off, the model is not read, as for every model.
+    #[test]
+    fn try_integrate_trajectory_refuses_a_shear_model_it_does_not_apply() {
+        for (model, canonical) in [
+            ("ekman_spiral", "ekman_spiral"),
+            ("ekman", "ekman_spiral"),
+            ("custom_layers", "custom_layers"),
+            ("custom", "custom_layers"),
+        ] {
+            let run = |enable_wind_shear| {
+                let params = TrajectoryParams {
+                    enable_wind_shear,
+                    wind_shear_model: model.to_string(),
+                    ..create_test_params(300.0)
+                };
+                try_integrate_trajectory(
+                    [0.0, 0.0, 0.0, 800.0, 0.0, 0.0],
+                    (0.0, 2.0),
+                    params,
+                    "RK4",
+                    1e-6,
+                    0.001,
+                )
+            };
+            let err = run(true).unwrap_err();
+            assert_eq!(
+                err,
+                KernelInputError::UnappliedWindShearModel(
+                    crate::wind_shear::unapplied_wind_shear_model_reason(canonical).unwrap()
+                ),
+                "{model}"
+            );
+            assert!(run(false).is_ok(), "{model} with shear off");
         }
     }
 

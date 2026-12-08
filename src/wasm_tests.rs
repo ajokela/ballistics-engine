@@ -2921,6 +2921,83 @@ Impact Velocity: 2510 fps\n";
         );
     }
 
+    /// `--enable-wind-shear` applies the CLI's default model, power_law, as the CLI does: the
+    /// browser used to leave the model at none, so the flag changed nothing here. Lateral at
+    /// 1200 yd for a .308 168 gr G1 0.475 at 2700 ft/s launched at 2 degrees in a 10 mph
+    /// full-value crosswind, as the CLI's `--full -o json` reports it: none -4.4077 yd,
+    /// power_law -4.6462, logarithmic -4.6824. The browser reads 1.2e-7 to 1.5e-7 yd wider in
+    /// every case, unsheared included.
+    #[wasm_bindgen_test]
+    fn wind_shear_applies_the_clis_models() {
+        let wasm = WasmBallistics::new();
+        let lateral_in = |extra: &str| {
+            let out = wasm
+                .run_command(&format!(
+                    "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g1 --angle 2 \
+                     --wind-speed 10 --wind-direction 90 --max-range 1200 \
+                     --ignore-ground-impact -o json {extra}"
+                ))
+                .unwrap_or_else(|e| panic!("{extra}: {:?}", e.as_string()));
+            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+            json["trajectory"].as_array().unwrap().last().unwrap()["drift_inches"]
+                .as_f64()
+                .unwrap()
+        };
+        let unsheared = lateral_in("");
+        assert_eq!(
+            lateral_in("--enable-wind-shear --wind-shear-model none"),
+            unsheared
+        );
+        for (extra, cli_yd) in [
+            ("", -4.407711517266123),
+            ("--enable-wind-shear", -4.646234874802387),
+            (
+                "--enable-wind-shear --wind-shear-model power_law",
+                -4.646234874802387,
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model logarithmic",
+                -4.682414983281403,
+            ),
+        ] {
+            let lateral_yd = lateral_in(extra) / 36.0;
+            assert!(
+                (lateral_yd - cli_yd).abs() < 1e-6,
+                "{extra}: {lateral_yd} yd, the CLI's {cli_yd}"
+            );
+        }
+        // Without --enable-wind-shear no model is applied, as on the CLI.
+        assert_eq!(lateral_in("--wind-shear-model logarithmic"), unsheared);
+    }
+
+    /// The models no solver applies are refused in the CLI's words, with or without
+    /// --enable-wind-shear, before anything else is read.
+    #[wasm_bindgen_test]
+    fn wind_shear_refuses_the_models_no_solver_applies() {
+        let wasm = WasmBallistics::new();
+        for (typed, canonical) in [
+            ("ekman_spiral", "ekman_spiral"),
+            ("EKMAN", "ekman_spiral"),
+            ("custom-layers", "custom_layers"),
+        ] {
+            for enable in ["", "--enable-wind-shear"] {
+                let refused = wasm
+                    .run_command(&format!(
+                        "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 {enable} \
+                         --wind-shear-model {typed}"
+                    ))
+                    .expect_err(typed)
+                    .as_string()
+                    .unwrap();
+                assert_eq!(
+                    Some(refused),
+                    crate::wind_shear::unapplied_wind_shear_model_reason(canonical),
+                    "{typed} {enable}"
+                );
+            }
+        }
+    }
+
     #[wasm_bindgen_test]
     fn test_auto_zero_ignores_shot_coriolis() {
         // Fix-half of MBA-1384: the zero is torn on a known range without Coriolis

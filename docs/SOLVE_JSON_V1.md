@@ -952,7 +952,7 @@ explicit `shot.shot_azimuth_rad` — omitting it is a `conflicting_fields` error
 | `effects.magnus` | `false` | Enable the engine's Magnus-force model. |
 | `effects.coriolis` | `false` | Enable Earth-rotation deflection. |
 | `effects.enhanced_spin_drift` | `false` | Enable enhanced spin-drift modeling. |
-| `effects.wind_shear_model` | omitted (`"none"`) | Altitude-dependent wind shear: `none`, `logarithmic`, `power_law`, or `ekman_spiral` (alias `ekman`). |
+| `effects.wind_shear_model` | omitted (`"none"`) | Altitude-dependent wind shear: `none`, `logarithmic` or `power_law`. `ekman_spiral` and `custom_layers` are refused. |
 | `effects.aerodynamic_jump` | omitted (`false`) | Enable crosswind aerodynamic (gyroscopic) jump as a muzzle launch-angle perturbation. |
 | `sampling.interval_m` | `10` | Regular downrange result interval. |
 
@@ -1047,18 +1047,25 @@ already carries.
 | omitted / `none` | No altitude dependence. The request's wind applies at every height. |
 | `logarithmic` | `ln(z / z0) / ln(z_ref / z0)`, with `z0 = 0.03 m` (short grass) and `z_ref = 10 m`. |
 | `power_law` | `(z / z_ref)^(1/7)`, the neutral-stability power law. |
-| `ekman_spiral` (alias `ekman`) | Accepted for parity with the CLI's `--wind-shear-model`, but this solve path's evaluator has no near-ground profile for it and leaves the wind at the operative value. Emits a `wind_shear_model_not_modeled` warning; it is never silently inert. |
+
+`ekman_spiral` (alias `ekman`) and `custom_layers` (alias `custom`) are refused with an
+`invalid_value` at `$.effects.wind_shear_model` whose message gives the reason, the same words the
+CLI's `--wind-shear-model` and every other surface use. An Ekman spiral is the wind above the
+surface layer, turned toward a geostrophic wind that no request field supplies; scaled from the
+request's wind it gives 1.0008 of it at 1.5 m and 1.05 at 100 m, where `logarithmic` and
+`power_law` give 0.67 to 0.76 and 1.39 to 1.40, so it says almost nothing about the wind at the
+heights a bullet flies. Custom layers need a layer table, and no request field carries one. Until
+0.51.0 `ekman_spiral` was accepted, flown exactly as `none` and flagged with a
+`wind_shear_model_not_modeled` warning, which is no longer emitted.
 
 An unrecognized model is an `invalid_value` error at `$.effects.wind_shear_model` listing the
 accepted spellings — never a silent fall back to `"none"`, which would return unsheared numbers
-indistinguishable from sheared ones. The engine's `custom_layers` model is deliberately not
-exposed: it needs a caller-supplied layer table this contract has no field for.
+indistinguishable from sheared ones.
 
 The model is echoed at `resolved_request.effects.wind_shear_model` whenever the request supplies
 one, including an explicit `"none"` — which therefore solves identically to omission but is no
 longer byte-identical at the envelope level, since the echo then appears where an omitted-field
-response leaves it absent. Aliases are canonicalized in the echo: `"ekman"` in, `"ekman_spiral"`
-out.
+response leaves it absent.
 
 Wind shear cannot be combined with `wind.segments`: downrange segments plus altitude shear is not
 a defined model, and the solver's segment lookup takes precedence over its shear branch, so the
@@ -1122,9 +1129,7 @@ inferred projectile geometry. Stable v1 warning codes are `partial_wind_coverage
 explicit `muzzle_angle_rad` supplied together with `zero_distance_m`, so the elevation search did
 not run — see `shot.muzzle_angle_rad` above), `bc5d_drag_model_coerced` (a
 `corrections.bc5d_table_path` request whose drag model is outside the table's G1/G7 planes — see
-the optional `corrections` block above), `wind_shear_model_not_modeled` (an accepted
-`effects.wind_shear_model` this solve path has no profile for, so the wind is left unchanged — see
-`effects.wind_shear_model` above), `aerodynamic_jump_assumed_geometry` (`effects.aerodynamic_jump`
+the optional `corrections` block above), `aerodynamic_jump_assumed_geometry` (`effects.aerodynamic_jump`
 enabled without `rifle.twist_rate_m_per_turn` or `projectile.length_m`, so the jump was computed
 from an assumed barrel rather than disabled — see `effects.aerodynamic_jump` above),
 `spin_effect_assumed_twist_rate` (`effects.magnus` or `effects.enhanced_spin_drift` enabled without
@@ -1138,7 +1143,8 @@ assumed 1:12 barrel — this one is not gated on any flag, because Sg is compute
 an altimeter setting sent as station pressure, or a wrong `altitude_m`; see
 [`atmosphere`](#atmosphere) above). More than one of these can be
 present at once: they are keyed to the consumer, not to the missing field. Messages are descriptive
-text rather than a compatibility surface.
+text rather than a compatibility surface. `wind_shear_model_not_modeled`, which 0.36.0 to 0.51.0 emitted for
+`effects.wind_shear_model: "ekman_spiral"`, is retired: that model is now refused.
 
 ```json
 {

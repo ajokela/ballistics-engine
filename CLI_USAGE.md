@@ -2156,7 +2156,7 @@ ballistics trajectory -v 2700 -m 168 -d 0.308 --bc 0.5 --max-range 1000 \
   exactly as it did.
 
 **Shear pass-through.** `--enable-wind-shear`'s boundary-layer models (logarithmic /
-power-law / Ekman spiral) scale **horizontal** wind speed with altitude only. Vertical wind
+power-law) scale **horizontal** wind speed with altitude only. Vertical wind
 passes through unscaled wherever shear is layered on top of it — a 5 m/s updraft is a
 5 m/s updraft at every altitude the shot climbs through, shear on or off. (`--wind-segment`
 itself is not compatible with `--enable-wind-shear` — see below — so in practice this rule
@@ -2172,6 +2172,19 @@ already assumes: the height is measured perpendicular to the line of sight, so a
 or down a hill keeps the wind you entered and only the arc above the line of sight sees more.
 
 `--wind-shear-model none` applies no shear even with `--enable-wind-shear`.
+
+**Refused models.** `--wind-shear-model ekman_spiral` and `custom_layers` (and their aliases)
+are refused, with or without `--enable-wind-shear`, on the CLI and in the browser terminal, as
+`effects.wind_shear_model` is in solve-json; they used to be accepted and fly exactly as `none`.
+An Ekman spiral is the wind above the surface layer, turned toward a geostrophic wind no flag
+supplies: scaled from the wind you enter it gives 1.0008 of it at 1.5 m and 1.05 at 100 m, where
+`logarithmic` and `power_law` give 0.67 to 0.76 and 1.39 to 1.40. Custom layers need a layer
+table, and no flag carries one.
+
+```text
+$ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model ekman_spiral
+Error: wind shear model 'ekman_spiral' is not applied to a trajectory: an Ekman spiral is the wind above the surface layer and needs a geostrophic wind that no input supplies. The models applied are logarithmic and power_law; none applies no shear
+```
 
 **Precedence.** `--wind-segment`, when given, overrides the scalar wind entirely —
 including `--wind-vertical`. Once segments are set, each segment's own 4th field is the
@@ -5144,7 +5157,7 @@ When using `--online`, calculations are routed through the Flask API for ML-enha
 | --compare | Compare local vs API results | false |
 | --enable-weather-zones | Enable weather zone generation | false |
 | --enable-3d-weather | Enable altitude weather corrections | false |
-| --wind-shear-model | Wind shear model (none/logarithmic/power_law/ekman_spiral) | logarithmic |
+| --wind-shear-model | Wind shear model (power_law/logarithmic/none) | power_law |
 | --weather-zone-interpolation | Zone interpolation (linear/cubic/step) | linear |
 
 **Note:** Weather features require `--latitude`, `--longitude`, and `--shot-direction`. A negative value works either way, `--longitude -115.2` or `--longitude=-115.2`.

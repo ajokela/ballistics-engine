@@ -98,6 +98,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking (CLI)
 
+- **A wind shear model is applied or refused, never accepted and left out.** `--wind-shear-model
+  ekman_spiral` and `custom_layers` (and their aliases `ekman` and `custom`) were accepted by the
+  CLI, `effects.wind_shear_model: "ekman_spiral"` by solve-json, and both names by
+  `BallisticInputs::wind_shear_model`, and every solver then flew the wind exactly as entered: for
+  a .308 168 gr G1 0.475 at 2700 ft/s launched at 2 degrees in a 10 mph full-value crosswind, the
+  lateral at 1200 yd was -4.4077 yd under both, bit-identical to `none`, where `power_law` gives
+  -4.6462 and `logarithmic` -4.6824. No solver applies either model, so every surface now refuses
+  them with one reason: the CLI (exit 1, with or without `--enable-wind-shear`, before any
+  `--online` request), the browser terminal, solve-json (an `invalid_value` at
+  `$.effects.wind_shear_model`, on the wire and for a request built in Rust, and so through the
+  bridge's `solve`, the WASM `bridge_call` and MCP), `TrajectorySolver::solve` when
+  `enable_wind_shear` is set, and the checked `try_integrate_trajectory`
+  (`KernelInputError::UnappliedWindShearModel`). The message is "wind shear model 'ekman_spiral'
+  is not applied to a trajectory: an Ekman spiral is the wind above the surface layer and needs a
+  geostrophic wind that no input supplies. The models applied are logarithmic and power_law; none
+  applies no shear" (for `custom_layers`: "no input supplies the wind layers it needs"). Refused
+  rather than implemented: the engine's Ekman profile, scaled from the entered wind, gives 1.0008
+  of it at 1.5 m and 1.05 at 100 m, where `logarithmic` and `power_law` give 0.67 to 0.76 and 1.39
+  to 1.40, so at the heights a bullet flies it describes the wind above the surface layer rather
+  than the wind the bullet meets, and its geostrophic wind (1.5 times the entered speed, veered 30
+  degrees) is a fixed guess. solve-json's `wind_shear_model_not_modeled` warning is no longer
+  emitted, and MCP's schema lists `none`, `logarithmic` and `power_law`. The C ABI cannot name a
+  model and is unchanged. The unchecked kernels `fast_integrate`, `fast_integrate_with_segments`
+  and `integrate_trajectory` have no way to refuse and still fly the two names unsheared.
 - **`lead` refuses `--sight-height`, on the CLI and in the browser terminal.** Lead flies the
   bore level and solves no zero, so the flag never changed its answer: `lead --target-speed 5
   -v 2700 -b 0.475 -m 168 -d 0.308` printed the same bytes with any `--sight-height`. A typed
@@ -107,6 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The browser terminal's `--enable-wind-shear` applies shear.** It set the flag and left the
+  model at `none`, so it changed nothing; it now applies the CLI's default, `power_law`, and
+  takes `--wind-shear-model power_law|logarithmic|none` as the CLI does, in any case and with the
+  CLI's aliases. The 1200 yd shot above moves from -158.678 in (-4.4077 yd) to -167.264 in
+  (-4.6462 yd) with `--enable-wind-shear`, and to -168.567 in (-4.6824 yd) with `logarithmic`,
+  each within 2e-7 yd of the CLI.
 - **The browser terminal's `zero` and `estimate-bc` take `-o`**, which they refused as an
   argument the command does not take (`unexpected argument '-o' found`), though the CLI takes it.
   Their browser output is the browser's own table, so `-o table` (any case) prints it, `-o json`

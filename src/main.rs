@@ -1447,7 +1447,8 @@ enum Commands {
             long,
             value_enum,
             default_value = "power_law",
-            help = "Wind shear model: none, logarithmic, power_law, ekman_spiral, custom_layers"
+            help = "Wind shear model used with --enable-wind-shear: power_law, logarithmic or none \
+                    (ekman_spiral and custom_layers are refused: no solver applies them)"
         )]
         wind_shear_model: WindShearModelArg,
 
@@ -5144,9 +5145,21 @@ enum WindShearModelArg {
         alias = "exponential"
     )]
     PowerLaw,
-    #[value(name = "ekman_spiral", alias = "ekman-spiral", alias = "ekman")]
+    // Read so they can be refused with the reason, not as a misspelling; hidden from the
+    // possible values because no solver applies them.
+    #[value(
+        name = "ekman_spiral",
+        alias = "ekman-spiral",
+        alias = "ekman",
+        hide = true
+    )]
     EkmanSpiral,
-    #[value(name = "custom_layers", alias = "custom-layers", alias = "custom")]
+    #[value(
+        name = "custom_layers",
+        alias = "custom-layers",
+        alias = "custom",
+        hide = true
+    )]
     CustomLayers,
 }
 
@@ -8561,6 +8574,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let _ = longitude;
             #[cfg(not(feature = "pdf"))]
             let _ = &font_preset;
+            // A shear model no solver applies is refused before anything is read or sent, with
+            // or without --enable-wind-shear, as every other surface refuses it.
+            if let Some(reason) = ballistics_engine::wind_shear::unapplied_wind_shear_model_reason(
+                wind_shear_model.as_engine_str(),
+            ) {
+                return Err(reason.into());
+            }
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =
                 if let (Some(path), Some(row)) = (&profile, &profile_row) {

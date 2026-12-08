@@ -393,15 +393,15 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
     // shear model is a documented `conflicting_fields` refusal (the solver's segment lookup
     // takes precedence over its shear branch), and this generator's contract is that every
     // request it produces solves, so the model stays absent whenever segments were generated.
+    // `EkmanSpiral` is never drawn: the service refuses it, as no solver applies it.
     let wind_shear_model = if wind.segments.is_some() {
         None
     } else {
-        match u.int_in_range(0u8..=4)? {
+        match u.int_in_range(0u8..=3)? {
             0 => None,
             1 => Some(WindShearModelV1::None),
             2 => Some(WindShearModelV1::Logarithmic),
-            3 => Some(WindShearModelV1::PowerLaw),
-            _ => Some(WindShearModelV1::EkmanSpiral),
+            _ => Some(WindShearModelV1::PowerLaw),
         }
     };
 

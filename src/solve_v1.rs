@@ -71,12 +71,11 @@ pub const WARNING_ZERO_DISTANCE_ELEVATION_NOT_RESOLVED: &str =
 /// model outside the table's G1/G7 planes and the lookup is typed as G1 (the same coercion
 /// the CLI's `--bc-table-dir` path performs, surfaced instead of silent).
 pub const WARNING_BC5D_DRAG_MODEL_COERCED: &str = "bc5d_drag_model_coerced";
-/// Stable warning code emitted when an accepted `effects.wind_shear_model` has no profile on
-/// this solve path and therefore leaves the wind unchanged (0.36.0). Only `"ekman_spiral"`
-/// reaches it today: the boundary-layer evaluator behind `TrajectorySolver` implements the
-/// logarithmic and power-law profiles, and returns the operative wind for anything else. The
-/// model is still echoed in `resolved_request`, so this warning is what distinguishes "applied
-/// and it moved the numbers" from "applied and it could not".
+/// Stable warning code that 0.36.0 to 0.51.0 emitted when `effects.wind_shear_model` was
+/// `"ekman_spiral"`, which the solver accepted and flew unsheared. It is no longer emitted:
+/// the model is refused with an `invalid_value` at `$.effects.wind_shear_model` (see
+/// [`crate::wind_shear::unapplied_wind_shear_model_reason`]). Kept so code that matches on it
+/// still compiles.
 pub const WARNING_WIND_SHEAR_MODEL_NOT_MODELED: &str = "wind_shear_model_not_modeled";
 
 /// `effects.aerodynamic_jump` was enabled while the request left the geometry the estimator
@@ -2095,18 +2094,13 @@ fn resolve_effects(
     // `$.effects.wind_shear_model`, and the typed enum makes them unrepresentable for a
     // caller that builds the DTO in Rust.
     let wind_shear_model = effects.wind_shear_model;
-    if wind_shear_model == Some(WindShearModelV1::EkmanSpiral) {
-        // Not silence: `cli_api`'s boundary-layer evaluator scales the operative wind by a
-        // height ratio, and it has no near-ground closed form for the Ekman spiral, so the
-        // ratio is 1.0 and the solve matches an unsheared one. Say so in the response
-        // instead of letting a caller read "ekman_spiral applied" off the echo and believe
-        // the numbers moved.
-        warnings.push(notice(
-            WARNING_WIND_SHEAR_MODEL_NOT_MODELED,
-            "The ekman_spiral wind shear model has no near-ground profile on this solve path; \
-             the wind is left at the operative value, so the result matches an unsheared solve.",
-            "$.effects.wind_shear_model",
-        ));
+    // The trajectory solver applies no Ekman spiral, so a request that names one is refused
+    // with the reason every surface gives, never flown unsheared under the model's name. The
+    // wire decoder refuses it first; this catches a request built in Rust.
+    if let Some(reason) = wind_shear_model.and_then(|model| {
+        crate::wind_shear::unapplied_wind_shear_model_reason(model.as_engine_str())
+    }) {
+        return Err(invalid_value("$.effects.wind_shear_model", reason));
     }
 
     // The jump is a function of stability and bullet length, so a defaulted barrel does not
