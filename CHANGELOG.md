@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The CLI reads an option's value in any case, on every command.** `--drag-model G7`,
+  `-o JSON`, `--units METRIC`, `--adjustment-unit MIL` and every other option with a fixed set
+  of values was refused unless typed in lower case (`invalid value 'G7' for '--drag-model
+  <DRAG_MODEL>'`), though some help text prints the values in capitals (`G1, G7, ...`). They
+  are now read as their lower-case spelling; a value outside the set is still refused. The
+  browser terminal reads them in any case too, where `--units`, `trajectory --plot`,
+  `--drops-reference`, and `-o` on `powder`, `recoil` and `power-factor` were lower case only.
+  Shared cases run every value of every such option on both surfaces in capitals and in lower
+  case and hold the two to the same output.
+- **The browser terminal refuses an option given twice, as the CLI does**
+  (`the argument '--bc <BC>' cannot be used multiple times`, `the argument '--full' cannot be
+  used multiple times`), at the second occurrence and under any of its spellings, where it took
+  the last value on every command but `bc-convert`. The lists the CLI takes again (`--load`,
+  `--miss`, `--observed`, `--bc-segment`, `--wind-segment`, `reticle generate bdc --drop`)
+  still repeat. `--units` follows the CLI's rule: once before the command word and once after
+  it, the later one the run's (the browser flew the first, so `-u metric trajectory -u
+  imperial` ran metric where the CLI runs imperial). `lead --sight-height` is refused after the
+  line parses, as on the CLI, so a second `--sight-height` is refused as a repeat first.
+
 - **Every target size reads one way: `WIDTHxHEIGHT`, `rect:WIDTHxHEIGHT` or `circle:DIAMETER`
   (breaking for a bare `--target-size` number).** `monte-carlo --wez --target-size 12` read a
   bare number as a circle's RADIUS, while `hold-corridor`, `error-budget` and `tolerance`

@@ -513,6 +513,75 @@ fn required(flag: &str) -> JsValue {
     JsValue::from_str(&format!("{flag} is required"))
 }
 
+/// `value` as the output format it names in lower case (`JSON` is `json`), as the CLI reads it,
+/// or as typed when it names none, for the caller's own refusal.
+#[cfg(any(
+    feature = "wasm-powder",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor"
+))]
+fn output_format_in_any_case(value: &str) -> &str {
+    ["table", "json", "csv", "pdf"]
+        .into_iter()
+        .find(|format| format.eq_ignore_ascii_case(value))
+        .unwrap_or(value)
+}
+
+/// The options one parse loop has read, to refuse an option given twice as the CLI refuses it:
+/// [`Occurrences::read`] runs at the top of each turn of the loop, where `args[i]` is an option
+/// or a word, before its arm parses it. Like the CLI it refuses the second occurrence before
+/// parsing its value, after the missing-value check (`-v 2700 -v` is a missing value), and
+/// leaves the options a command takes as a list ([`usage::repeatable`]) alone.
+///
+/// [`usage::repeatable`]: crate::terminal_commands::usage::repeatable
+struct Occurrences<'a> {
+    command: &'a str,
+    /// Each option read once so far, by its long flag, and where.
+    options: Vec<(&'a str, usize)>,
+    /// Every position the loop read an option or a word at; a position it skipped was a value.
+    read_at: Vec<usize>,
+}
+
+impl<'a> Occurrences<'a> {
+    fn new(command: &'a str) -> Self {
+        Occurrences {
+            command,
+            options: Vec::new(),
+            read_at: Vec::new(),
+        }
+    }
+
+    /// Notes `args[i]`, refusing it in the CLI's words if it repeats an option given once.
+    fn read(&mut self, args: &[&'a str], i: usize) -> Result<(), JsValue> {
+        use crate::terminal_commands::usage;
+        self.read_at.push(i);
+        let token = args[i];
+        let is_option = token.len() > 1
+            && token.starts_with('-')
+            && token[1..].starts_with(|c: char| c == '-' || c.is_ascii_alphabetic());
+        if !is_option || matches!(token, "-h" | "--help") {
+            return Ok(());
+        }
+        let long = usage::long_flag(self.command, token);
+        if usage::repeatable(self.command, long) {
+            return Ok(());
+        }
+        let Some(&(_, first)) = self.options.iter().find(|(seen, _)| *seen == long) else {
+            self.options.push((long, i));
+            return Ok(());
+        };
+        // The first occurrence took a value if the loop skipped the position after it.
+        let takes_value = !self.read_at.contains(&(first + 1));
+        let refusal = if takes_value {
+            require_value(self.command, args, i)?;
+            usage::used_multiple_times(self.command, token)
+        } else {
+            usage::flag_used_multiple_times(self.command, token)
+        };
+        Err(JsValue::from_str(&refusal))
+    }
+}
+
 /// Whether a parsed command line gave the option spelled any of `spellings`. Read once the line
 /// has parsed, where every value has been taken by its flag (a value is never a long flag, and a
 /// short flag's spelling as a value would not have parsed).
@@ -1841,33 +1910,37 @@ impl WasmBallistics {
             return Ok(self.show_help());
         }
 
-        // Parse global unit system first. Like the CLI's, it takes exactly `metric` or
-        // `imperial`, and refuses a missing or other value rather than reading it as imperial.
+        // The global unit system. Like the CLI's, it takes `metric` or `imperial` in any case,
+        // and refuses a missing or other value rather than reading it as imperial.
+        //
+        // MBA-1289: `--units <system>` may appear anywhere, including BEFORE the command word,
+        // the order the help text advertises, so it is stripped here; otherwise the dispatch
+        // below would read `--units` as the command. As on the CLI it is given at most once
+        // before the command word and once after it, and the later one is the run's.
         let mut units = UnitSystem::Imperial;
-        for i in 0..args.len() {
-            if args[i] == "--units" || args[i] == "-u" {
-                units = match require_value("", args, i)? {
-                    "metric" => UnitSystem::Metric,
-                    "imperial" => UnitSystem::Imperial,
-                    other => {
-                        return Err(JsValue::from_str(
-                            &crate::terminal_commands::usage::invalid_value("", args[i], other),
-                        ))
-                    }
-                };
-                break;
-            }
-        }
-
-        // MBA-1289: `--units <system>` may appear anywhere — including BEFORE the command
-        // word, the order the help text advertises. Units were already parsed from the
-        // full list above, so strip the flag and its value here; otherwise the dispatch
-        // below would read `--units` as the command and fail with "Unknown command".
+        let mut given = [false; 2];
         let mut stripped: Vec<&str> = Vec::with_capacity(args.len());
         let mut i = 0;
         while i < args.len() {
             if args[i] == "--units" || args[i] == "-u" {
-                i += 2; // skip the flag and its value
+                let value = require_value("", args, i)?;
+                let given_here = &mut given[usize::from(!stripped.is_empty())];
+                if *given_here {
+                    return Err(JsValue::from_str(
+                        &crate::terminal_commands::usage::used_multiple_times("", args[i]),
+                    ));
+                }
+                *given_here = true;
+                units = match value.to_ascii_lowercase().as_str() {
+                    "metric" => UnitSystem::Metric,
+                    "imperial" => UnitSystem::Imperial,
+                    _ => {
+                        return Err(JsValue::from_str(
+                            &crate::terminal_commands::usage::invalid_value("", args[i], value),
+                        ))
+                    }
+                };
+                i += 2; // the flag and its value
             } else {
                 stripped.push(args[i]);
                 i += 1;
@@ -2129,8 +2202,10 @@ impl WasmBallistics {
         let mut windage_cf: f64 = 1.0;
 
         // Parse arguments
+        let mut seen = Occurrences::new("trajectory");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
                     require_value("trajectory", args, i)?;
@@ -2337,15 +2412,16 @@ impl WasmBallistics {
                     // hard error, exactly like the native CLI.
                     plot = Some(crate::terminal_plot::CanvasStyle::Braille);
                     if i + 1 < args.len() && !args[i + 1].starts_with('-') {
-                        match args[i + 1] {
+                        match args[i + 1].to_ascii_lowercase().as_str() {
                             "braille" => i += 1,
                             "ascii" => {
                                 plot = Some(crate::terminal_plot::CanvasStyle::Ascii);
                                 i += 1;
                             }
-                            other => {
+                            _ => {
                                 return Err(JsValue::from_str(&format!(
-                                    "Invalid value '{other}' for --plot (expected braille or ascii)"
+                                    "Invalid value '{}' for --plot (expected braille or ascii)",
+                                    args[i + 1]
                                 )));
                             }
                         }
@@ -2605,13 +2681,14 @@ impl WasmBallistics {
                 }
                 // MBA-1403: sampled-drop reference toggle (los | target).
                 "--drops-reference" => {
-                    drops_reference_target = match require_value("trajectory", args, i)? {
+                    let value = require_value("trajectory", args, i)?;
+                    drops_reference_target = match value.to_ascii_lowercase().as_str() {
                         "los" => false,
                         "target" => true,
-                        other => {
+                        _ => {
                             return Err(JsValue::from_str(&format!(
                                 "Invalid drops reference '{}': expected 'los' or 'target'",
-                                other
+                                value
                             )))
                         }
                     };
@@ -3883,8 +3960,10 @@ impl WasmBallistics {
         // Parse arguments
         // `-o`: the browser prints its own table; json, csv and pdf are refused once parsed.
         let mut output_refusal: Option<String> = None;
+        let mut seen = Occurrences::new("zero");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
                     require_value("zero", args, i)?;
@@ -4451,8 +4530,11 @@ impl WasmBallistics {
         let mut wind_direction: Option<f64> = None;
 
         // Parse arguments
+        let mut sight_height_typed = false;
+        let mut seen = Occurrences::new("lead");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
                     require_value("lead", args, i)?;
@@ -4498,11 +4580,12 @@ impl WasmBallistics {
                 }
                 "--sight-height" => {
                     // Refused as native refuses it: lead solves no zero, so no sight height
-                    // can change its answer. The value is still required first, as clap does.
+                    // can change its answer. Like the CLI, the line parses first (a missing
+                    // value, a second --sight-height, a missing --target-speed are refused as
+                    // such), then this is refused, before the load is checked.
                     require_value("lead", args, i)?;
-                    return Err(JsValue::from_str(
-                        crate::terminal_commands::LEAD_SIGHT_HEIGHT_REFUSAL,
-                    ));
+                    sight_height_typed = true;
+                    i += 1;
                 }
                 "--temperature" => {
                     require_value("lead", args, i)?;
@@ -4659,6 +4742,11 @@ impl WasmBallistics {
             i += 1;
         }
         refuse_missing("lead", args, &[&["--target-speed"]], &[])?;
+        if sight_height_typed {
+            return Err(JsValue::from_str(
+                crate::terminal_commands::LEAD_SIGHT_HEIGHT_REFUSAL,
+            ));
+        }
         // The load the CLI requires unless a saved profile gives it (which this terminal
         // refuses), in its order and words.
         if let Some(spellings) = LOAD_FLAGS.iter().find(|spellings| !typed(args, spellings)) {
@@ -4696,11 +4784,13 @@ impl WasmBallistics {
             }
         };
 
+        // Read in any case, as the CLI reads it; the refusal names the value in lower case, so
+        // `CSV` is refused in `csv`'s words.
         let lead_output_lower = lead_output.to_lowercase();
         if lead_output_lower != "table" && lead_output_lower != "json" {
             return Err(JsValue::from_str(&format!(
                 "Invalid --output '{}' (expected table or json)",
-                lead_output
+                lead_output_lower
             )));
         }
 
@@ -5007,8 +5097,10 @@ impl WasmBallistics {
         // Parse arguments. Every value-taking flag goes through `require_value`, so a
         // flag dangling at the end of the line is an error, never a silent skip; bare
         // non-flag tokens are rejected like native clap's "unexpected argument".
+        let mut seen = Occurrences::new("monte-carlo");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
                     velocity = require_value("monte-carlo", args, i)?
@@ -5721,8 +5813,10 @@ impl WasmBallistics {
         // tokens are rejected like native clap's "unexpected argument" (a space-
         // separated second observation, e.g. `--observed 600:4.8 700:5.9`, used to
         // silently drop the second point and corrupt the fit — MBA-1343 review).
+        let mut seen = Occurrences::new("true-velocity");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--measured-drop" => {
                     measured_drop = Some(
@@ -6221,8 +6315,10 @@ impl WasmBallistics {
         // exception and deliberately so: native clap declares it `num_args = 0..=1`, i.e.
         // its value is genuinely optional, so a bare flag means "right-hand" and a
         // following flag is left for the loop rather than swallowed.
+        let mut seen = Occurrences::new("true-wind");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--miss" => {
                     miss.push(require_value("true-wind", args, i)?.to_string());
@@ -6630,8 +6726,10 @@ impl WasmBallistics {
         // Parse arguments
         // `-o`: the browser prints its own table; json, csv and pdf are refused once parsed.
         let mut output_refusal: Option<String> = None;
+        let mut seen = Occurrences::new("estimate-bc");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
                     require_value("estimate-bc", args, i)?;
@@ -7243,14 +7341,6 @@ impl WasmBallistics {
             return Ok(self.show_help());
         }
 
-        // A flag given twice is refused as the CLI refuses it, after the missing-value check
-        // each arm makes first (the CLI's order: `--bc` at the end is a missing value).
-        let duplicate = |flag: &str| {
-            JsValue::from_str(&crate::terminal_commands::usage::used_multiple_times(
-                "bc-convert",
-                flag,
-            ))
-        };
         let parse_bounded = |value: &str, flag: &str, min: f64, max: f64| -> Result<f64, JsValue> {
             let parsed = parse_f64_arg(value, flag)?;
             if !parsed.is_finite() || parsed < min || parsed > max {
@@ -7278,16 +7368,13 @@ impl WasmBallistics {
         let mut segment_values: Vec<&str> = Vec::new();
         let mut speed_of_sound = None;
         let mut output = BcConversionFormat::Table;
-        let mut output_seen = false;
 
+        let mut seen = Occurrences::new("bc-convert");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--source-model" => {
-                    require_value("bc-convert", args, i)?;
-                    if source_model.is_some() {
-                        return Err(duplicate("--source-model"));
-                    }
                     source_model = Some(parse_model(
                         require_value("bc-convert", args, i)?,
                         "--source-model",
@@ -7295,10 +7382,6 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--target-model" => {
-                    require_value("bc-convert", args, i)?;
-                    if target_model.is_some() {
-                        return Err(duplicate("--target-model"));
-                    }
                     target_model = Some(parse_model(
                         require_value("bc-convert", args, i)?,
                         "--target-model",
@@ -7306,10 +7389,6 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    require_value("bc-convert", args, i)?;
-                    if bc.is_some() {
-                        return Err(duplicate("--bc"));
-                    }
                     bc = Some(parse_bounded(
                         require_value("bc-convert", args, i)?,
                         "--bc",
@@ -7319,10 +7398,6 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--mach" => {
-                    require_value("bc-convert", args, i)?;
-                    if mach.is_some() {
-                        return Err(duplicate("--mach"));
-                    }
                     mach = Some(parse_bounded(
                         require_value("bc-convert", args, i)?,
                         "--mach",
@@ -7332,10 +7407,6 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--velocity" => {
-                    require_value("bc-convert", args, i)?;
-                    if velocity.is_some() {
-                        return Err(duplicate("--velocity"));
-                    }
                     velocity = Some(parse_bounded(
                         require_value("bc-convert", args, i)?,
                         "--velocity",
@@ -7349,10 +7420,6 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--speed-of-sound" => {
-                    require_value("bc-convert", args, i)?;
-                    if speed_of_sound.is_some() {
-                        return Err(duplicate("--speed-of-sound"));
-                    }
                     speed_of_sound = Some(parse_bounded(
                         require_value("bc-convert", args, i)?,
                         "--speed-of-sound",
@@ -7362,11 +7429,6 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    require_value("bc-convert", args, i)?;
-                    if output_seen {
-                        return Err(duplicate("--output"));
-                    }
-                    output_seen = true;
                     output = match require_value("bc-convert", args, i)?
                         .to_ascii_lowercase()
                         .as_str()
@@ -7517,8 +7579,10 @@ impl WasmBallistics {
         let mut drag_model = DragModel::G7; // native's default
         let mut output = "table".to_string();
 
+        let mut seen = Occurrences::new("drag-curve");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--drag-model" => {
                     require_value("drag-curve", args, i)?;
@@ -7641,8 +7705,10 @@ impl WasmBallistics {
                 let mut reference_mag = 1.0_f64;
                 let mut format = ReticleFormat::Table;
 
+                let mut seen = Occurrences::new(command);
                 let mut i = 0;
                 while i < layout_args.len() {
+                    seen.read(layout_args, i)?;
                     let flag = layout_args[i];
                     const LAYOUT_ONLY: [&str; 6] = [
                         "--spacing",
@@ -7777,8 +7843,10 @@ impl WasmBallistics {
                 let mut mag = 10.0_f64;
                 let mut format = ReticleFormat::Table;
 
+                let mut seen = Occurrences::new("reticle hold");
                 let mut i = 0;
                 while i < rest.len() {
+                    seen.read(rest, i)?;
                     match rest[i] {
                         "--reticle-json" => {
                             reticle_json =
@@ -8258,8 +8326,10 @@ impl WasmBallistics {
         let mut out_fmt = "table";
 
         // Parse arguments
+        let mut seen = Occurrences::new("powder");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
                     require_value("powder", args, i)?;
@@ -8317,8 +8387,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    require_value("powder", args, i)?;
-                    out_fmt = args[i + 1];
+                    out_fmt = output_format_in_any_case(require_value("powder", args, i)?);
                     i += 1;
                 }
                 // Anything else is refused as the CLI refuses it: a flag this command does not
@@ -8650,8 +8719,10 @@ impl WasmBallistics {
         let mut gas_velocity: Option<f64> = None;
         let mut out_fmt = "table";
 
+        let mut seen = Occurrences::new("recoil");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-b" | "--bullet-weight" => {
                     require_value("recoil", args, i)?;
@@ -8713,8 +8784,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    require_value("recoil", args, i)?;
-                    out_fmt = args[i + 1];
+                    out_fmt = output_format_in_any_case(require_value("recoil", args, i)?);
                     i += 1;
                 }
                 // Anything else is refused as the CLI refuses it: a flag this command does not
@@ -8979,8 +9049,10 @@ impl WasmBallistics {
         let mut organization: Option<String> = None;
         let mut out_fmt = "table";
 
+        let mut seen = Occurrences::new("power-factor");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-w" | "--weight" => {
                     require_value("power-factor", args, i)?;
@@ -9006,8 +9078,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    require_value("power-factor", args, i)?;
-                    out_fmt = args[i + 1];
+                    out_fmt = output_format_in_any_case(require_value("power-factor", args, i)?);
                     i += 1;
                 }
                 // Anything else is refused as the CLI refuses it: a flag this command does not
@@ -9207,8 +9278,10 @@ impl WasmBallistics {
         let mut wind_direction = 0.0;
         let mut format = CommandFormat::Table;
 
+        let mut seen = Occurrences::new("come-ups");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
                 "--zero-set" => return Err(no_saved_zero_sets()),
@@ -9436,8 +9509,10 @@ impl WasmBallistics {
         let mut air = TypedAirFlags::default();
         let mut format = CommandFormat::Table;
 
+        let mut seen = Occurrences::new("range-table");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
                 "--zero-set" => return Err(no_saved_zero_sets()),
@@ -9670,8 +9745,10 @@ impl WasmBallistics {
         let mut air = TypedAirFlags::default();
         let mut format = CommandFormat::Table;
 
+        let mut seen = Occurrences::new("compare");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--profile" => {
                     return Err(no_saved_profiles(
@@ -9875,8 +9952,10 @@ impl WasmBallistics {
         let mut air = TypedAirFlags::default();
         let mut format = CommandFormat::Table;
 
+        let mut seen = Occurrences::new("stability");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--profile" => return Err(no_saved_profiles("--profile", "-m and -d")),
                 "-m" | "--mass" => {

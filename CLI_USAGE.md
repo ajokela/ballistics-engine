@@ -42,9 +42,15 @@ Every browser command refuses, in the CLI's words, the arguments the CLI's parse
 argument the command does not take (`unexpected argument '--bogus' found`, for a stray word too),
 an option given last with no value (`a value is required for '--velocity <VELOCITY>' but none
 was supplied`), a `--units` or `trajectory -o` value outside its set (`invalid value 'bogus' for
-'--units <UNITS>'`), one `reticle generate` layout's flag given to another, and the required
+'--units <UNITS>'`), one `reticle generate` layout's flag given to another, the required
 arguments a line leaves out (`the following required arguments were not provided:`, then each
-one, `  --mass <MASS>`). The browser never flies a default for an argument the CLI requires:
+one, `  --mass <MASS>`), and an option given twice (`the argument '--bc <BC>' cannot be used
+multiple times`, under any of its spellings, `-b` and `--bc` alike) except the lists the CLI
+takes again (`--load`, `--miss`, `--observed`, `--bc-segment`, `--wind-segment`, and
+`reticle generate bdc --drop`). `--units` is taken once before the command word and once
+after it, and the later one is the run's. Both read an option's value in any case
+(`--drag-model G7`, `--adjustment-unit MIL`, `-o JSON`). The browser never flies a default for
+an argument the CLI requires:
 `zero` needs `-v -b -m -d` and `--target-distance` or `--from-angle`, `monte-carlo` and `lead`
 `-v -b -m -d`, `estimate-bc` `-v -m -d`, `true-velocity` `-b -m -d`, `true-wind` `-v -b -m -d`
 and `--twist-rate`, as on the CLI. The browser shows the refusal's first line (for required
@@ -61,12 +67,8 @@ differ:
   terminal does not offer -o json for zero (the installed CLI does)`), and `-o pdf` is refused
   in the CLI's words (`PDF output is not supported for zero calculation.`), as neither surface
   prints a PDF for them.
-- A flag given twice is refused by the CLI (`the argument '--bc <BC>' cannot be used multiple
-  times`) but, except on `bc-convert`, taken at its last value by the browser.
-- The browser reads most option values in any case (`--drag-model G7`, `--adjustment-unit MIL`,
-  `-o JSON`), which the CLI refuses (`invalid value 'G7' for '--drag-model <DRAG_MODEL>'`), and
-  refuses a value outside an option's set in its own words, except `--units` and
-  `trajectory -o`.
+- The browser refuses a value outside an option's set in its own words, except `--units`,
+  `trajectory -o`, and `-o` on `zero` and `estimate-bc`.
 
 `come-ups`, `range-table`, `compare` and `stability` run the same code on both surfaces, so the
 same flags print the same table, CSV and JSON, byte for byte, in both unit systems, and refuse

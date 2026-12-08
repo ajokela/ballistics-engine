@@ -5247,7 +5247,8 @@ Impact Velocity: 2510 fps\n";
         include!("../tests/golden/browser_parity/cases.rs");
     }
     use browser_parity::{
-        ParityCase, FIT_CASES, PARITY_CASES, REFUSAL_CASES, USAGE_CASES, VALUE_OPTIONS,
+        sample_value, ParityCase, CASE_CASES, FIT_CASES, PARITY_CASES, REFUSAL_CASES, USAGE_CASES,
+        VALUE_OPTIONS,
     };
 
     /// The browser half of `FIT_CASES`: the browser's `estimate-bc` fits the BCs the CLI does
@@ -5463,6 +5464,74 @@ Impact Velocity: 2510 fps\n";
                     crate::terminal_commands::usage::value_required(command, option),
                     "{line}"
                 );
+            }
+        }
+    }
+
+    /// Every option a command takes with a value, given twice, is refused at the second in the
+    /// CLI's words, unless the command takes it as a list, as the CLI does
+    /// (`tests/browser_terminal_parity.rs`); a list's second value is taken.
+    #[wasm_bindgen_test]
+    fn every_option_given_twice_is_refused_unless_it_is_a_list() {
+        use crate::terminal_commands::usage::{repeatable, used_multiple_times};
+        let wasm = WasmBallistics::new();
+        for (command, options) in VALUE_OPTIONS {
+            for option in options.split_whitespace() {
+                let value = sample_value(option);
+                let line = format!("{command} {option} {value} {option} {value}");
+                let refusal = wasm
+                    .run_command(&line)
+                    .err()
+                    .and_then(|thrown| thrown.as_string())
+                    .unwrap_or_default();
+                if repeatable(command, option) {
+                    assert!(
+                        !refusal.contains("cannot be used multiple times"),
+                        "{line}: {refusal}"
+                    );
+                } else {
+                    assert_eq!(refusal, used_multiple_times(command, option), "{line}");
+                }
+            }
+        }
+    }
+
+    /// `--units` is given at most once before the command word and once after it, as on the
+    /// CLI, and the later one is the run's: `-u metric trajectory -u imperial` flies imperial.
+    #[wasm_bindgen_test]
+    fn units_before_and_after_the_command_word_take_the_later() {
+        let wasm = WasmBallistics::new();
+        let load = "-v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300";
+        for (both, later) in [
+            ("-u metric trajectory -u imperial", "trajectory -u imperial"),
+            (
+                "--units imperial trajectory --units metric",
+                "trajectory -u metric",
+            ),
+        ] {
+            assert_eq!(
+                wasm.run_command(&format!("{both} {load}")).unwrap(),
+                wasm.run_command(&format!("{later} {load}")).unwrap(),
+                "{both}"
+            );
+        }
+    }
+
+    /// Every value of every option with a fixed set is read in any case: with the value in
+    /// capitals, each case's line prints and refuses exactly what it does with the value in
+    /// lower case, as on the CLI (`tests/browser_terminal_parity.rs`).
+    #[wasm_bindgen_test]
+    fn every_enumerated_value_is_read_in_any_case() {
+        let wasm = WasmBallistics::new();
+        let run = |line: &str| {
+            wasm.run_command(line)
+                .map_err(|thrown| thrown.as_string().unwrap_or_default())
+        };
+        for case in CASE_CASES {
+            for value in case.values.split_whitespace() {
+                let lower = run(&format!("{} {} {value}", case.line, case.option));
+                let upper = format!("{} {} {}", case.line, case.option, value.to_uppercase());
+                assert_eq!(run(&upper), lower, "{upper}");
             }
         }
     }

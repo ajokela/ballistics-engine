@@ -1,6 +1,7 @@
 //! The CLI's words for a command line it refuses before running anything: an argument the
-//! command does not take, an option given without its value or given twice, a value outside
-//! an option's fixed set, or a required argument left out.
+//! command does not take, an option given without its value or given twice (unless the command
+//! takes it as a list, [`repeatable`]), a value outside an option's fixed set, or a required
+//! argument left out.
 //!
 //! The CLI's parser (clap) writes these; the browser terminal parses its own argv and throws the
 //! same words through these functions, so both surfaces refuse the same command line alike.
@@ -43,6 +44,31 @@ pub fn used_multiple_times(command: &str, option: &str) -> String {
     )
 }
 
+/// The refusal of a flag that takes no value (`--full`) given a second time.
+pub fn flag_used_multiple_times(command: &str, option: &str) -> String {
+    format!(
+        "the argument '{}' cannot be used multiple times",
+        long_flag(command, option)
+    )
+}
+
+/// Whether `command` takes `option` (as typed) more than once, each time adding to a list, as the
+/// CLI takes `--load`, `--miss` or `--bc-segment`. The CLI refuses every other option given
+/// twice. `trajectory --dsf-point` is the browser terminal's own list, so it repeats too.
+pub fn repeatable(command: &str, option: &str) -> bool {
+    matches!(
+        (command, long_flag(command, option)),
+        (
+            "trajectory",
+            "--bc-segment" | "--wind-segment" | "--dsf-point"
+        ) | ("true-velocity", "--observed")
+            | ("true-wind", "--miss")
+            | ("bc-convert", "--bc-segment")
+            | ("reticle generate bdc", "--drop")
+            | ("compare", "--load")
+    )
+}
+
 /// The refusal of a command line that leaves out arguments the command requires, as the CLI
 /// lists them: each missing argument's long flag and value placeholder on a line of its own, in
 /// the order given (the CLI's: `missing` holds the options as typed or as long flags). A group
@@ -70,7 +96,7 @@ pub fn invalid_value(command: &str, option: &str, value: &str) -> String {
 
 /// The long flag the CLI names for `option`: a short flag or an alias resolves to its long
 /// flag; a long flag is itself.
-fn long_flag<'a>(command: &str, option: &'a str) -> &'a str {
+pub fn long_flag<'a>(command: &str, option: &'a str) -> &'a str {
     match option {
         "-a" => "--angle",
         "-b" if command == "recoil" => "--bullet-weight",

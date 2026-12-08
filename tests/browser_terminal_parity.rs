@@ -249,3 +249,162 @@ fn the_cli_fits_every_fit_case() {
         }
     }
 }
+
+/// The CLI run on `args` with a private, empty `HOME` (no saved profile, token or terms) and
+/// every proxy variable pointed at a closed local port, so a line that reached the network would
+/// fail on this machine rather than leave it. Returns the exit status, stdout and stderr.
+fn isolated(args: &[String]) -> (Option<i32>, String, String) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    let home = std::env::temp_dir().join(format!(
+        "bx-browser-parity-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = Command::new(bin());
+    command
+        .env("HOME", &home)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .stdin(std::process::Stdio::null())
+        .args(args);
+    for proxy in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        command.env(proxy, "http://127.0.0.1:9");
+    }
+    let out = command.output().expect("run the CLI");
+    let _ = std::fs::remove_dir_all(&home);
+    (
+        out.status.code(),
+        String::from_utf8(out.stdout).expect("utf8"),
+        String::from_utf8(out.stderr).expect("utf8"),
+    )
+}
+
+/// Each option the browser terminal takes with a value, given twice, is refused by the CLI at
+/// the second in the words `usage::used_multiple_times` gives, which the browser terminal throws
+/// (`src/wasm_tests.rs`), unless the command takes it as a list (`usage::repeatable`), which the
+/// CLI takes again.
+#[test]
+fn the_cli_refuses_every_option_given_twice_unless_it_is_a_list() {
+    use ballistics_engine::terminal_commands::usage::{repeatable, used_multiple_times};
+    let lines: Vec<(&str, &str)> = VALUE_OPTIONS
+        .iter()
+        .flat_map(|(command, options)| {
+            options
+                .split_whitespace()
+                .map(move |option| (*command, option))
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for chunk in lines.chunks(lines.len().div_ceil(8)) {
+            scope.spawn(move || {
+                for &(command, option) in chunk {
+                    let value = sample_value(option);
+                    let line = format!("{command} {option} {value} {option} {value}");
+                    let (code, _, stderr) = isolated(&split(&line));
+                    let first = stderr.lines().next().unwrap_or_default();
+                    if repeatable(command, option) {
+                        assert!(
+                            !first.contains("cannot be used multiple times"),
+                            "{line}: {first}"
+                        );
+                    } else {
+                        assert_eq!(code, Some(2), "{line}: {stderr}");
+                        assert_eq!(
+                            first,
+                            format!("error: {}", used_multiple_times(command, option)),
+                            "{line}"
+                        );
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// The CLI reads every value of every option with a fixed set in any case: with the value in
+/// capitals, each case's line prints and refuses exactly what it does with the value in lower
+/// case, as the browser terminal's does (`src/wasm_tests.rs`).
+#[test]
+fn the_cli_reads_every_enumerated_value_in_any_case() {
+    let lines: Vec<(&CaseCase, &str)> = CASE_CASES
+        .iter()
+        .flat_map(|case| {
+            case.values
+                .split_whitespace()
+                .map(move |value| (case, value))
+        })
+        .collect();
+    std::thread::scope(|scope| {
+        for chunk in lines.chunks(lines.len().div_ceil(8)) {
+            scope.spawn(move || {
+                for &(case, value) in chunk {
+                    let typed = |value: &str| {
+                        let mut args = split(case.line);
+                        args.push(case.option.to_string());
+                        args.push(value.to_string());
+                        isolated(&args)
+                    };
+                    let lower = typed(value);
+                    assert!(
+                        !lower.2.contains("invalid value"),
+                        "{} {} {value}: {}",
+                        case.line,
+                        case.option,
+                        lower.2
+                    );
+                    assert_eq!(
+                        typed(&value.to_uppercase()),
+                        lower,
+                        "{} {} {}",
+                        case.line,
+                        case.option,
+                        value.to_uppercase()
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// The case cases cover every option of every browser-terminal command whose values the CLI
+/// lists as a fixed set, with every value but `pdf`.
+#[test]
+fn the_case_cases_cover_every_option_with_a_fixed_set() {
+    for (command, options) in VALUE_OPTIONS {
+        for option in options.split_whitespace() {
+            if !option.starts_with("--") || (*command, option) == ("reticle hold", "--output") {
+                continue;
+            }
+            let (_, _, stderr) = isolated(&split(&format!("{command} {option} zzzz")));
+            let Some(listed) = stderr
+                .split("[possible values: ")
+                .nth(1)
+                .and_then(|rest| rest.split(']').next())
+            else {
+                continue;
+            };
+            let mut expected: Vec<&str> =
+                listed.split(", ").filter(|value| *value != "pdf").collect();
+            expected.sort_unstable();
+            let case = CASE_CASES
+                .iter()
+                .find(|case| {
+                    case.option == option
+                        && (case.line == *command || case.line.starts_with(&format!("{command} ")))
+                })
+                .unwrap_or_else(|| panic!("no case case for {command} {option}"));
+            let mut covered: Vec<&str> = case.values.split_whitespace().collect();
+            covered.sort_unstable();
+            assert_eq!(covered, expected, "{command} {option}");
+        }
+    }
+}

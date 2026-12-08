@@ -511,7 +511,9 @@ pub struct UsageCase {
 /// take (every browser command, a flag and a word), a reticle layout's flag given to another,
 /// the browser's former aliases the CLI never had (`-z`, `--wind-speed-std`, `true-wind
 /// --offline`), a `--units` or `-o` value outside its set, an option given twice or with no
-/// value, and required arguments left out (every browser command that has any).
+/// value, and required arguments left out (every browser command that has any). An option given
+/// twice is refused at its second occurrence, under any of its spellings (`-v` and `--velocity`,
+/// `--cant` and `--cant-angle`), unless its value is missing there.
 pub const USAGE_CASES: &[UsageCase] = &[
     UsageCase {
         command: "trajectory bogus",
@@ -797,6 +799,34 @@ pub const USAGE_CASES: &[UsageCase] = &[
         command: "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8 -o bogus",
         message: "invalid value 'bogus' for '--output <OUTPUT>'",
     },
+    UsageCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --full --full",
+        message: "the argument '--full' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez --wez",
+        message: "the argument '--wez' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "trajectory -v 2700 --velocity 2600",
+        message: "the argument '--velocity <VELOCITY>' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "trajectory --cant 1 --cant-angle 2",
+        message: "the argument '--cant <DEGREES>' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "trajectory -v 2700 -v",
+        message: "a value is required for '--velocity <VELOCITY>' but none was supplied",
+    },
+    UsageCase {
+        command: "trajectory -u metric -u imperial",
+        message: "the argument '--units <UNITS>' cannot be used multiple times",
+    },
+    UsageCase {
+        command: "-u metric --units imperial trajectory",
+        message: "the argument '--units <UNITS>' cannot be used multiple times",
+    },
 ];
 
 /// Every option each browser-terminal command takes with a value (space-separated), under the
@@ -911,5 +941,347 @@ pub const FIT_CASES: &[FitCase] = &[
         command: "estimate-bc -v 2700 -m 168 -d 0.308 --zero-range 100 \
                   --data 200,3.527;300,13.476;400,30.937",
         fits: &[("G1", "drop (3 pts)", 0.475), ("G7", "drop (3 pts)", 0.239)],
+    },
+];
+
+/// A value a browser-terminal command takes for `option`, valid on both surfaces wherever the
+/// option is: given twice, the first is parsed before the second is refused, or, for an option
+/// the command takes as a list, added to.
+pub fn sample_value(option: &str) -> &'static str {
+    match option {
+        "--adjustment-unit" | "--windage-unit" | "--drop-unit" => "mil",
+        "--bc-reference" => "icao",
+        "--drag-model" | "--source-model" => "g1",
+        "--target-model" => "g7",
+        "--drops-reference" => "los",
+        "--output" | "-o" => "json",
+        "--pressure-type" | "--zero-pressure-type" => "absolute",
+        "--wind-ref" => "shooter",
+        "--firearm-type" => "rifle",
+        "--focal-plane" => "ffp",
+        "--organization" => "uspsa",
+        "--units" | "-u" => "imperial",
+        "--bc-segment" => "1500:2500:0.4",
+        "--wind-segment" => "10:90:100",
+        "--observed" => "600:5.1",
+        "--miss" => "500:12.4",
+        "--load" => "a:g7:0.243:175:2650",
+        "--target-size" => "18x30",
+        "--powder-temp-curve" => "59:2700",
+        "--drop" => "300:1.5",
+        "--data" => "100,2.1",
+        "--velocity-data" => "100,2600",
+        "--elevation-click-value" | "--windage-click-value" => "0.1mil",
+        "--time-step" => "0.001",
+        "--humidity" | "--zero-humidity" => "50",
+        "--num-sims" | "-n" => "10",
+        _ => "1",
+    }
+}
+
+/// An option whose values are a fixed set, on a line that runs without it.
+pub struct CaseCase {
+    /// The command line, without the option.
+    pub line: &'static str,
+    /// The option.
+    pub option: &'static str,
+    /// Its values in lower case, space-separated. `pdf` is left out: the CLI writes a file.
+    pub values: &'static str,
+}
+
+/// Every option with a fixed set of values each browser-terminal command takes (`reticle hold`'s
+/// `-o` aside: its reticle is a file on the CLI and text in the browser, so no one line runs on
+/// both). Both surfaces read a value in any case: with the value in capitals, a line prints, and
+/// refuses, exactly what it does with the value in lower case.
+pub const CASE_CASES: &[CaseCase] = &[
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--adjustment-unit",
+        values: "mil moa smoa iphy clicks",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--bc-reference",
+        values: "icao army-standard-metro",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--drops-reference",
+        values: "los target",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--wind-ref",
+        values: "shooter compass",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--zero-pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--units",
+        values: "imperial metric",
+    },
+    CaseCase {
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",
+        option: "--plot",
+        values: "braille ascii",
+    },
+    CaseCase {
+        line: "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100",
+        option: "--bc-reference",
+        values: "icao army-standard-metro",
+    },
+    CaseCase {
+        line: "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 -a 0.1 --wez --target-size 18x30 --wez-start 100 --wez-end 200 --wez-step 100",
+        option: "--bc-reference",
+        values: "icao army-standard-metro",
+    },
+    CaseCase {
+        line: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 -a 0.1 --wez --target-size 18x30 --wez-start 100 --wez-end 200 --wez-step 100",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 -a 0.1 --wez --target-size 18x30 --wez-start 100 --wez-end 200 --wez-step 100",
+        option: "--output",
+        values: "summary json statistics",
+    },
+    CaseCase {
+        line: "true-velocity --offline --range 300 --measured-drop 1.8 -b 0.475 -m 168 -d 0.308",
+        option: "--drag-model",
+        values: "g1 g7",
+    },
+    CaseCase {
+        line: "true-velocity --offline --range 300 --measured-drop 1.8 -b 0.475 -m 168 -d 0.308",
+        option: "--drop-unit",
+        values: "mil moa in",
+    },
+    CaseCase {
+        line: "true-velocity --offline --range 300 --measured-drop 1.8 -b 0.475 -m 168 -d 0.308",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "true-velocity --offline --range 300 --measured-drop 1.8 -b 0.475 -m 168 -d 0.308",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "true-wind --miss 500:12.4 --miss 700:26.8 -v 2700 -b 0.475 -m 168 -d 0.308 --twist-rate 11",
+        option: "--drag-model",
+        values: "g1 g7",
+    },
+    CaseCase {
+        line: "true-wind --miss 500:12.4 --miss 700:26.8 -v 2700 -b 0.475 -m 168 -d 0.308 --twist-rate 11",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "true-wind --miss 500:12.4 --miss 700:26.8 -v 2700 -b 0.475 -m 168 -d 0.308 --twist-rate 11",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "bc-convert --target-model g7 -b 0.475 --velocity 2700",
+        option: "--source-model",
+        values: "g1 g7",
+    },
+    CaseCase {
+        line: "bc-convert --source-model g1 -b 0.475 --velocity 2700",
+        option: "--target-model",
+        values: "g1 g7",
+    },
+    CaseCase {
+        line: "bc-convert --source-model g1 --target-model g7 -b 0.475 --velocity 2700",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8",
+        option: "--drag-model",
+        values: "both all g1,g7 g1g7 g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10",
+        option: "--adjustment-unit",
+        values: "mil moa smoa iphy clicks",
+    },
+    CaseCase {
+        line: "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "powder -v 2800 --temperature 40",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "recoil -b 168 -c 43 -v 2700 -f 8.5",
+        option: "--firearm-type",
+        values: "rifle pistol shotgun-average shotgun-long",
+    },
+    CaseCase {
+        line: "recoil -b 168 -c 43 -v 2700 -f 8.5",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "drag-curve",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "drag-curve",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "power-factor -w 147 -v 900",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "power-factor -w 147 -v 900",
+        option: "--organization",
+        values: "uspsa idpa sass",
+    },
+    CaseCase {
+        line: "come-ups -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--adjustment-unit",
+        values: "mil moa smoa iphy clicks",
+    },
+    CaseCase {
+        line: "come-ups -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "come-ups -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "come-ups -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--adjustment-unit",
+        values: "mil moa smoa iphy clicks",
+    },
+    CaseCase {
+        line: "range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--drag-model",
+        values: "g1 g2 g5 g6 g7 g8 gi gs ra4",
+    },
+    CaseCase {
+        line: "range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 300",
+        option: "--windage-unit",
+        values: "mil moa smoa iphy clicks",
+    },
+    CaseCase {
+        line: "stability -m 168 -d 0.308 -l 1.215 -t 10",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "stability -m 168 -d 0.308 -l 1.215 -t 10",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "reticle generate mil-grid",
+        option: "--focal-plane",
+        values: "ffp sfp",
+    },
+    CaseCase {
+        line: "reticle generate mil-grid",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "compare --load a:g7:0.243:175:2650 --load b:g7:0.523:168:2700 --zero-distance 100 --end 300",
+        option: "--adjustment-unit",
+        values: "mil moa smoa iphy clicks",
+    },
+    CaseCase {
+        line: "compare --load a:g7:0.243:175:2650 --load b:g7:0.523:168:2700 --zero-distance 100 --end 300",
+        option: "--output",
+        values: "json csv table",
+    },
+    CaseCase {
+        line: "compare --load a:g7:0.243:175:2650 --load b:g7:0.523:168:2700 --zero-distance 100 --end 300",
+        option: "--pressure-type",
+        values: "absolute qnh",
+    },
+    CaseCase {
+        line: "compare --load a:g7:0.243:175:2650 --load b:g7:0.523:168:2700 --zero-distance 100 --end 300",
+        option: "--windage-unit",
+        values: "mil moa smoa iphy clicks",
     },
 ];

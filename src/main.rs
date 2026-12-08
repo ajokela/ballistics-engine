@@ -6909,6 +6909,40 @@ mod browser_station_parity_tests {
 /// later is either ported to the browser terminal or answered there as a CLI command, never as
 /// an unknown word.
 #[cfg(test)]
+mod value_case_tests {
+    use super::cli_command;
+
+    /// Every option of every command whose values are a fixed set takes them in any case.
+    #[test]
+    fn every_option_with_a_fixed_set_of_values_ignores_case() {
+        fn check(command: &clap::Command, path: &str, checked: &mut usize) {
+            for arg in command.get_arguments() {
+                if arg.get_action().takes_values() && !arg.get_possible_values().is_empty() {
+                    assert!(arg.is_ignore_case_set(), "{path} --{}", arg.get_id());
+                    *checked += 1;
+                }
+            }
+            for sub in command.get_subcommands() {
+                check(sub, &format!("{path} {}", sub.get_name()), checked);
+            }
+        }
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut command = cli_command();
+                command.build();
+                let mut checked = 0;
+                check(&command, "ballistics", &mut checked);
+                // `--units`, `-o` and `--drag-model` alone appear on dozens of commands.
+                assert!(checked > 100, "only {checked} options checked");
+            })
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+}
+
+#[cfg(test)]
 mod terminal_command_list_tests {
     use super::Cli;
     use ballistics_engine::terminal_commands::{CommandAvailability, CLI_COMMANDS};
@@ -8200,8 +8234,28 @@ fn main() -> std::process::ExitCode {
 /// is a number is taken as the value, so a flag that follows a flag missing its value is still
 /// a flag. Flags whose text value can start with a negative number (`--powder-temp-curve`,
 /// `powder --sweep`) say so themselves, with `allow_hyphen_values`.
+///
+/// Every option with a fixed set of values (`--drag-model`, `-o`, `--units`,
+/// `--adjustment-unit`, ...) also takes them in any case: `G7` and `JSON` as `g7` and `json`.
+/// The help prints some of them in capitals (`G1, G7, ...`), and the browser terminal reads them
+/// in any case, so a value is never refused for its case alone.
 fn cli_command() -> clap::Command {
-    negative_numbers_as_values(Cli::command())
+    values_in_any_case(negative_numbers_as_values(Cli::command()))
+}
+
+/// [`cli_command`]'s case rule, applied to `command` and every subcommand beneath it: an option
+/// whose values are a fixed set ignores their case. An option parsed by its own function (a
+/// number, `--wind-direction 3oc`) has no such set and is left as declared.
+fn values_in_any_case(command: clap::Command) -> clap::Command {
+    command
+        .mut_args(|arg| {
+            if arg.get_action().takes_values() && !arg.get_possible_values().is_empty() {
+                arg.ignore_case(true)
+            } else {
+                arg
+            }
+        })
+        .mut_subcommands(values_in_any_case)
 }
 
 /// [`cli_command`]'s rule, applied to `command` and every subcommand beneath it.
