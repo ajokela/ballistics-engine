@@ -433,6 +433,37 @@ fn engine_info_tool_definition() -> Value {
     })
 }
 
+/// The schema of a drag model name. The decoder reads one in any case (`g7` is `G7`), which a
+/// JSON Schema `enum` (case-sensitive) cannot say: the names are the `examples`, the `pattern`
+/// accepts each in any case, and the description says so. Through 0.52.0 the schema's `enum`
+/// listed only the capital names, so a validating client refused `g7`.
+fn drag_model_schema() -> Value {
+    let any_case = |name: &str| -> String {
+        name.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() {
+                    format!("[{}{}]", c.to_ascii_uppercase(), c.to_ascii_lowercase())
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    };
+    let alternatives: Vec<String> = DRAG_MODEL_WIRE_NAMES_V1
+        .iter()
+        .map(|n| any_case(n))
+        .collect();
+    json!({
+        "type": "string",
+        "description": format!(
+            "drag model of ballistic_coefficient: one of {}, read in any case (g7 = G7)",
+            DRAG_MODEL_WIRE_NAMES_V1.join(", ")
+        ),
+        "pattern": format!("^(?:{})$", alternatives.join("|")),
+        "examples": DRAG_MODEL_WIRE_NAMES_V1,
+    })
+}
+
 /// A JSON Schema for [`ballistics_engine::solve_json::SolveRequestV1`], kept consistent with
 /// that type's `deny_unknown_fields` shape and the field reference in `docs/SOLVE_JSON_V1.md`.
 /// This schema is advisory for MCP clients; the "solve" tool itself always re-validates
@@ -456,7 +487,7 @@ fn solve_input_schema() -> Value {
                     "mass_kg": {"type": "number"},
                     "diameter_m": {"type": "number"},
                     "length_m": {"type": "number"},
-                    "drag_model": {"type": "string", "enum": DRAG_MODEL_WIRE_NAMES_V1},
+                    "drag_model": drag_model_schema(),
                     "ballistic_coefficient": {"type": "number"},
                     "drag_table": {
                         "type": "object",
@@ -1239,7 +1270,8 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
         assert_eq!(
-            tools[0]["inputSchema"]["properties"]["projectile"]["properties"]["drag_model"]["enum"],
+            tools[0]["inputSchema"]["properties"]["projectile"]["properties"]["drag_model"]
+                ["examples"],
             json!(DRAG_MODEL_WIRE_NAMES_V1)
         );
         // MBA-1597: the drag table's kinds and point limits mirror the decoder's.
@@ -1287,6 +1319,89 @@ mod tests {
         let response =
             dispatch(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}"#);
         assert_eq!(response["error"]["code"], JSON_RPC_INVALID_PARAMS);
+    }
+
+    /// Whether `schema` (a string schema with an `enum` and/or a `pattern` of the anchored
+    /// `^(?:A|B|...)$` form, each alternative literal characters and `[..]` classes) accepts
+    /// `value`.
+    fn string_schema_accepts(schema: &Value, value: &str) -> bool {
+        if let Some(names) = schema.get("enum").and_then(Value::as_array) {
+            if !names.iter().any(|name| name == value) {
+                return false;
+            }
+        }
+        let Some(pattern) = schema.get("pattern").and_then(Value::as_str) else {
+            return true;
+        };
+        let body = pattern
+            .strip_prefix("^(?:")
+            .and_then(|p| p.strip_suffix(")$"))
+            .expect("an anchored alternation");
+        body.split('|').any(|alternative| {
+            let mut chars = value.chars();
+            let mut tokens = alternative.chars();
+            loop {
+                match tokens.next() {
+                    None => return chars.next().is_none(),
+                    Some('[') => {
+                        let class: String = tokens.by_ref().take_while(|c| *c != ']').collect();
+                        if !chars.next().is_some_and(|c| class.contains(c)) {
+                            return false;
+                        }
+                    }
+                    Some(literal) => {
+                        if chars.next() != Some(literal) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    /// The solve tool's schema accepts every drag model name the decoder reads, in any case,
+    /// and says so; it refuses a name the decoder refuses.
+    #[test]
+    fn the_schema_accepts_every_drag_model_spelling_the_decoder_reads() {
+        let response = dispatch(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let schema = &response["result"]["tools"][0]["inputSchema"]["properties"]["projectile"]
+            ["properties"]["drag_model"];
+        assert!(
+            schema["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("any case")),
+            "{schema}"
+        );
+        for name in DRAG_MODEL_WIRE_NAMES_V1 {
+            let mixed: String = name
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_lowercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            for spelling in [name.to_string(), name.to_ascii_lowercase(), mixed] {
+                assert!(
+                    ballistics_engine::solve_json::DragModelV1::from_name(&spelling).is_some(),
+                    "the decoder reads {spelling}"
+                );
+                assert!(
+                    string_schema_accepts(schema, &spelling),
+                    "the schema refuses {spelling}, which the decoder reads: {schema}"
+                );
+            }
+        }
+        for refused in ["G4", "g", "G77", " G7", "custom"] {
+            assert!(ballistics_engine::solve_json::DragModelV1::from_name(refused).is_none());
+            assert!(
+                !string_schema_accepts(schema, refused),
+                "the schema accepts {refused:?}, which the decoder refuses"
+            );
+        }
     }
 
     #[test]

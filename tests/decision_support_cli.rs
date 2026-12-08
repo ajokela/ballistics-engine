@@ -48,11 +48,9 @@ fn run(args: &[&str]) -> (String, String, bool) {
     )
 }
 
-/// A small solve-json v1 request. NOTE: the decoder requires the exact-case built-in spellings
-/// (`"G1"`/`"G2"`/`"G5"`/`"G6"`/`"G7"`/`"G8"`/`"GI"`/`"GS"`/`"RA4"`) -- the task-14 brief's
-/// own literal used lowercase `"g7"`, which `decode_solve_request_v1` rejects with
-/// `InvalidValue` (the same brief-fixture mistake Tasks 7 and 12 already hit and fixed; see
-/// their reports and `src/tolerance.rs`'s own test module doc comment).
+/// A small solve-json v1 request. `drag_model` is written in the capitals a response uses
+/// (`"G7"`); since 0.53.0 the decoder reads it in any case (through 0.52.0 a lowercase `"g7"`
+/// was refused with `InvalidValue`).
 fn small_request(mv: f64) -> serde_json::Value {
     serde_json::json!({
         "schema_version": 1,
@@ -409,9 +407,9 @@ fn explain_attributes_a_bc_ladder_to_projectile_drag() {
 fn explain_names_which_of_the_two_files_is_broken() {
     let dir = tempfile_dir();
     let mut broken = small_request(823.0);
-    // The same "g7" lowercase defect this file's own `small_request` doc warns about --
-    // reused here deliberately, since it is a real, guaranteed-to-fail `InvalidValue`.
-    broken["projectile"]["drag_model"] = serde_json::json!("g7");
+    // A drag model no table backs: a real, guaranteed-to-fail `InvalidValue`. (This was a
+    // lowercase "g7" through 0.52.0, which 0.53.0 reads as G7.)
+    broken["projectile"]["drag_model"] = serde_json::json!("G4");
     let broken_path = write_json(&dir, "broken.json", &broken);
     let good_path = write_json(&dir, "good.json", &small_request(870.0));
     let (broken_str, good_str) = (broken_path.to_str().unwrap(), good_path.to_str().unwrap());

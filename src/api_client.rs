@@ -94,7 +94,8 @@ pub struct TrajectoryRequest {
     /// Enable 3D weather corrections (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_3d_weather: Option<bool>,
-    /// Wind shear model (optional: none, logarithmic, power_law)
+    /// Wind shear model (optional), in the engine's spelling: `none`, `logarithmic`,
+    /// `power_law`, `ekman_spiral` or `custom_layers` (see [`crate::wind_shear`])
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wind_shear_model: Option<String>,
     /// Weather zone interpolation method (optional: linear, cubic, step)

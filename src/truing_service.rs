@@ -186,9 +186,12 @@ pub enum DsfServiceErrorV1 {
     Atmosphere(#[source] crate::atmosphere::AtmosphereError),
     #[error("invalid dsf request: {0}")]
     InvalidInput(String),
+    /// Worded for every surface (through 0.52.0 it said "use true.fit", a bridge command the
+    /// CLI and the bindings do not have): a supersonic miss is the muzzle velocity's to explain.
     #[error(
-        "observation at Mach {mach:.2} is supersonic (ceiling {ceiling:.2}); \
-         use true.fit to correct muzzle velocity instead"
+        "observation at Mach {mach:.2} is supersonic (the DSF ceiling is Mach {ceiling:.2}); \
+         calibrate the muzzle velocity first, then derive DSF points at Mach {ceiling:.2} or \
+         below"
     )]
     Supersonic { mach: f64, ceiling: f64 },
     #[error("trajectory does not reach {range_yd:.0} yd (solved to {solved_yd:.0} yd)")]

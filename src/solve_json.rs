@@ -15,7 +15,9 @@ use std::{fmt, num::NonZeroUsize};
 /// The only solve-json schema version understood by this module.
 pub const SOLVE_JSON_SCHEMA_VERSION_V1: u32 = 1;
 
-/// Exact, case-sensitive wire names accepted for solve-json v1 reference drag models.
+/// The canonical wire names of solve-json v1's reference drag models, as a response writes
+/// them. A request may spell them in any case (`"g7"`, `"Ra4"`) since 0.53.0, as the CLI's
+/// `--drag-model` reads them; see [`DragModelV1::from_name`].
 ///
 /// Kept as the single metadata source for protocol validation and the MCP schema/engine-info
 /// mirrors so those public surfaces cannot drift apart when the engine gains a model.
@@ -482,7 +484,11 @@ fn validate_drag_table_name_v1(name: &str) -> Result<(), SolveErrorEnvelopeV1> {
 }
 
 /// Built-in reference-projectile drag models supported by solve-json v1.
+///
+/// Read in any case (0.53.0: `"g7"` was refused, though the CLI and the card requests read it),
+/// written in the capitals of [`DRAG_MODEL_WIRE_NAMES_V1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub enum DragModelV1 {
     #[serde(rename = "G1")]
     G1,
@@ -502,6 +508,38 @@ pub enum DragModelV1 {
     GS,
     #[serde(rename = "RA4")]
     RA4,
+}
+
+impl DragModelV1 {
+    /// The model `name` spells, in any case (`"G7"`, `"g7"`, `"Ra4"`); `None` for any other
+    /// text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_uppercase().as_str() {
+            "G1" => DragModelV1::G1,
+            "G2" => DragModelV1::G2,
+            "G5" => DragModelV1::G5,
+            "G6" => DragModelV1::G6,
+            "G7" => DragModelV1::G7,
+            "G8" => DragModelV1::G8,
+            "GI" => DragModelV1::GI,
+            "GS" => DragModelV1::GS,
+            "RA4" => DragModelV1::RA4,
+            _ => return None,
+        })
+    }
+}
+
+impl TryFrom<String> for DragModelV1 {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        DragModelV1::from_name(&name).ok_or_else(|| {
+            format!(
+                "invalid value `{name}`; expected one of {} (in any case)",
+                DRAG_MODEL_WIRE_NAMES_V1.join(", ")
+            )
+        })
+    }
 }
 
 /// Rifle and sight geometry.
@@ -1055,9 +1093,10 @@ pub struct EffectsV1 {
 /// Wire values for [`EffectsV1::wind_shear_model`] (0.36.0).
 ///
 /// These are the engine's own model names (see [`crate::wind_shear`]), so a v1 request and the
-/// CLI's `--wind-shear-model` name the same physics with the same spelling. Since 0.52.0 every
-/// model has a variant: `"custom_layers"` (alias `"custom"`) flies the layer table in
-/// `wind.layers`, as `--wind-shear-model custom_layers` flies the CLI's `--wind-layer`s.
+/// CLI's `--wind-shear-model` name the same physics with the same spelling. Every model the
+/// engine flies has a variant: `"custom_layers"` (alias `"custom"`) flies the layer table in
+/// [`WindV1::layers`], which it requires (0.52.0; through 0.51.0 it was refused here because
+/// the contract had no field for the layers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindShearModelV1 {
@@ -2011,10 +2050,9 @@ fn validate_projectile(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
         &["mass_kg", "diameter_m", "ballistic_coefficient"],
     )?;
     validate_optional_number(object, path, "length_m")?;
-    validate_string_enum(
+    validate_drag_model_name(
         required_value(object, "drag_model", path)?,
         "$.projectile.drag_model",
-        &DRAG_MODEL_WIRE_NAMES_V1,
     )?;
     if let Some(drag_table) = object.get("drag_table") {
         validate_drag_table_shape(drag_table)?;
@@ -2553,6 +2591,26 @@ pub(crate) fn validate_members(
         ));
     }
     Ok(())
+}
+
+/// A drag model name, read in any case ([`DragModelV1::from_name`]); anything else is refused
+/// with the canonical names.
+fn validate_drag_model_name(value: &Value, path: &str) -> Result<(), SolveErrorEnvelopeV1> {
+    let Some(name) = value.as_str() else {
+        return Err(protocol_error(
+            SolveErrorCodeV1::InvalidValue,
+            "expected a string enum value",
+            path,
+        ));
+    };
+    match DragModelV1::try_from(name.to_string()) {
+        Ok(_) => Ok(()),
+        Err(message) => Err(protocol_error(
+            SolveErrorCodeV1::InvalidValue,
+            message,
+            path,
+        )),
+    }
 }
 
 fn validate_string_enum(

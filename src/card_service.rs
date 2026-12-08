@@ -683,8 +683,11 @@ fn default_cf() -> f64 {
 /// Its default, the drag model of a [`CardRequestV1`] that omits `drag_model`, is G7, while the
 /// CLI's card commands default to G1 (see [`CardRequestV1::drag_model`]). It stays G7 so that
 /// a stored card request reprints the card it printed.
+///
+/// Read in any case (0.53.0: `"G7"` was refused, though the CLI and solve-json read it),
+/// written in lower case.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum DragModelV1 {
     G1,
     /// The default when a card request omits `drag_model`; the CLI's card commands use G1.
@@ -697,6 +700,31 @@ pub enum DragModelV1 {
     GI,
     GS,
     RA4,
+}
+
+impl TryFrom<String> for DragModelV1 {
+    type Error = String;
+
+    /// A model name in any case (`"g7"`, `"G7"`, `"Ra4"`).
+    fn try_from(name: String) -> Result<Self, String> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "g1" => DragModelV1::G1,
+            "g7" => DragModelV1::G7,
+            "g2" => DragModelV1::G2,
+            "g5" => DragModelV1::G5,
+            "g6" => DragModelV1::G6,
+            "g8" => DragModelV1::G8,
+            "gi" => DragModelV1::GI,
+            "gs" => DragModelV1::GS,
+            "ra4" => DragModelV1::RA4,
+            _ => {
+                return Err(format!(
+                    "unknown variant `{name}`, expected one of `g1`, `g7`, `g2`, `g5`, `g6`, \
+                     `g8`, `gi`, `gs`, `ra4` (in any case)"
+                ))
+            }
+        })
+    }
 }
 
 impl From<DragModelV1> for DragModel {

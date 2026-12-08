@@ -6,6 +6,7 @@
 //! bytes. Each surface resolves the arguments its own way (the CLI may read a saved profile)
 //! and hands the resolved values in.
 
+use super::boxes::fixed;
 use super::{CommandFormat, CommandOutput, FlownStation, UnitConverter};
 use crate::adjustment::{
     adjustment_display, adjustment_unit_label, windage_adjustment_display, AdjustmentUnit,
@@ -13,15 +14,13 @@ use crate::adjustment::{
 };
 use crate::card::CardRow;
 use crate::cli_api::UnitSystem;
-use crate::drag::DragTable;
 use crate::hold_curve::{
-    card_sample_max_range_m, range_not_sampled_message, run_sampled_flight_with_station_presence,
-    sample_at_range, CardTruncation, CARD_SAMPLE_INTERVAL_M,
+    card_sample_max_range_m, range_not_sampled_message, run_sampled_flight_with_drag,
+    sample_at_range, CardTruncation, LoadDrag, CARD_SAMPLE_INTERVAL_M,
 };
 use crate::trajectory_sampling::TrajectorySample;
 use crate::truing::fallback_bullet_length_m;
-use crate::truing_dsf::DsfTable;
-use crate::{BCSegmentData, BallisticInputs, DragModel, WindConditions};
+use crate::{BallisticInputs, DragModel, WindConditions};
 use std::error::Error;
 use std::fmt::Write as _;
 
@@ -104,18 +103,41 @@ fn card_truncated_warning(truncation: &CardTruncation, units: UnitSystem) -> Str
     format!("warning: {}", truncation.message(card_distance_unit(units)))
 }
 
-/// MBA-1410 fold-in of an MBA-1355 backlog minor: `come-ups` has no windage column (it is a
-/// pure elevation table), so `--windage-click-value` can never do anything there — unlike
-/// `trajectory`, which resolves it into the Wind/Lead PDF columns. Previously this was silently
-/// accepted and discarded; now it gets the same MBA-1414 "inert flag" stderr treatment as the
-/// `--adjustment-unit` no-op warning, so a shooter who typos `--elevation-click-value` as
-/// `--windage-click-value` finds out instead of silently getting no clicks output.
-pub fn windage_click_value_noop_warning(windage_click_value: Option<&str>) -> Option<String> {
-    windage_click_value.map(|_| {
-        "warning: --windage-click-value has no effect on come-ups (it has no windage \
-         column); did you mean --elevation-click-value?"
+/// MBA-1410 fold-in of an MBA-1355 backlog minor: `--windage-click-value` dials only the
+/// come-ups Wind column, so on a table without one ([`come_ups_wind_column`] false) it does
+/// nothing, and gets the same MBA-1414 "inert flag" stderr treatment as the `--adjustment-unit`
+/// no-op warning: a shooter who typos `--elevation-click-value` as `--windage-click-value`
+/// finds out instead of silently getting no clicks output.
+pub fn windage_click_value_noop_warning(
+    windage_click_value: Option<&str>,
+    wind_column: bool,
+) -> Option<String> {
+    windage_click_value.filter(|_| !wind_column).map(|_| {
+        "warning: --windage-click-value has no effect on these come-ups (they print no Wind \
+         column: nothing moves the bullet sideways); did you mean --elevation-click-value?"
             .to_string()
     })
+}
+
+/// Whether `come-ups` prints a Wind column: when anything moves the bullet sideways, a wind
+/// (`wind_speed`), a deliberate POI offset to the side at the zero (`zero_poi_horizontal_m`),
+/// a lateral sight offset (`sight_offset_lateral_m`) or a zero set's windage correction
+/// (`zero_set_windage_bias_mil`). Through 0.52.0 come-ups took those flags and printed no
+/// windage at all; a table with none of them prints as it always did.
+pub fn come_ups_wind_column(
+    wind_speed: f64,
+    zero_poi_horizontal_m: f64,
+    sight_offset_lateral_m: f64,
+    zero_set_windage_bias_mil: f64,
+) -> bool {
+    [
+        wind_speed,
+        zero_poi_horizontal_m,
+        sight_offset_lateral_m,
+        zero_set_windage_bias_mil,
+    ]
+    .iter()
+    .any(|v| *v != 0.0)
 }
 
 /// `"{n} points, Mach {lo:.2}-{hi:.2}"`: a DSF table's points, for the "DSF table active"
@@ -153,12 +175,21 @@ pub struct ComeUpsRequest {
     /// Turret elevation click graduation (MBA-1355): `Some` iff `adjustment_unit` is
     /// [`AdjustmentUnit::Clicks`].
     pub elevation_click: Option<ClickValue>,
+    /// Turret windage click graduation for the Wind column: `Some` iff `adjustment_unit` is
+    /// [`AdjustmentUnit::Clicks`].
+    pub windage_click: Option<ClickValue>,
     /// Elevation-axis tracking correction factor (MBA-1358); the dial values are divided by it
     /// once, at the shared adjustment boundary. 1.0 = none.
     pub elevation_cf: f64,
+    /// Windage-axis tracking correction factor; the Wind column's dial values are divided by
+    /// it. 1.0 = none.
+    pub windage_cf: f64,
     /// A selected zero set's elevation dial correction, mil (MBA-1360), added to the true
     /// angular need before the CF division. 0.0 = no set.
     pub zero_set_elevation_bias_mil: f64,
+    /// A selected zero set's windage dial correction, mil (positive = dial RIGHT more), as
+    /// [`windage_adjustment_display`] takes it. 0.0 = no set.
+    pub zero_set_windage_bias_mil: f64,
     /// Sight height above bore, inches / mm.
     pub sight_height: f64,
     /// Deliberate POI offset at the zero range, metres (MBA-1359), vertical (positive = high).
@@ -172,16 +203,16 @@ pub struct ComeUpsRequest {
     pub wind_speed: f64,
     /// Wind direction, degrees (wind-FROM: 0 = headwind, 90 = from the right).
     pub wind_direction: f64,
-    /// A saved profile's velocity-BC segments (MBA-1323 Phase 2), already in engine shape.
-    pub bc_segments_data: Option<Vec<BCSegmentData>>,
-    /// A saved profile's Mach-Cd drag curve.
-    pub custom_drag_table: Option<DragTable>,
-    /// A saved profile's DSF table (MBA-1357), already validated.
-    pub dsf_table: Option<DsfTable>,
+    /// What the load flies beyond its scalar BC: a saved profile's velocity-BC segments
+    /// (MBA-1323 Phase 2), drag curve, BC reference (0.53.0) and DSF table (MBA-1357).
+    pub drag: LoadDrag,
 }
 
 /// `come-ups`: solve the zero and the flight on `station`'s air, and print the come-up table
-/// (each row's dial value and its change from the row before) in `format`.
+/// (each row's dial value and its change from the row before) in `format`. When anything moves
+/// the bullet sideways ([`come_ups_wind_column`]) each row also carries its windage, in the same
+/// unit, from the same flight: a Wind column (table), a `wind_<unit>` column (CSV), a `wind`
+/// member (JSON).
 ///
 /// The air is refused up front, in the terminal's words, before any solve. A flight that
 /// reaches none of the rows is an error; one that reaches some of them prints those and adds a
@@ -204,18 +235,25 @@ pub fn come_ups(
         step,
         adjustment_unit,
         elevation_click,
+        windage_click,
         elevation_cf,
+        windage_cf,
         zero_set_elevation_bias_mil,
+        zero_set_windage_bias_mil,
         sight_height,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
         wind_speed,
         wind_direction,
-        bc_segments_data,
-        custom_drag_table,
-        dsf_table,
+        drag,
     } = request;
+    let wind_column = come_ups_wind_column(
+        wind_speed,
+        zero_poi_horizontal_m,
+        sight_offset_lateral_m,
+        zero_set_windage_bias_mil,
+    );
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
         station.pressure,
@@ -238,7 +276,7 @@ pub fn come_ups(
     // The zero-angle solve must use the SAME velocity-keyed BC / drag curve as the flight
     // below it (otherwise a segment or curve that changes early-flight drag would mis-zero
     // the shot) — same reasoning as the `trajectory` command's shared resolution.
-    let zero_inputs = BallisticInputs {
+    let mut zero_inputs = BallisticInputs {
         bc_value: bc,
         bc_type: drag_model,
         bullet_mass: mass_kg,
@@ -247,14 +285,12 @@ pub fn come_ups(
         bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
         sight_height: sight_height_m,
         use_rk4: true,
-        use_bc_segments: bc_segments_data.is_some(),
-        bc_segments_data: bc_segments_data.clone(),
-        custom_drag_table: custom_drag_table.clone(),
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
         ..Default::default()
     };
+    drag.apply_to(&mut zero_inputs);
 
     let atmosphere = crate::AtmosphericConditions {
         temperature: temperature_c,
@@ -276,7 +312,7 @@ pub fn come_ups(
     .map_err(|e| station.flight_error(e, units))?;
 
     // Run trajectory with sampling
-    let flight = run_sampled_flight_with_station_presence(
+    let flight = run_sampled_flight_with_drag(
         velocity_m,
         bc,
         mass_kg,
@@ -295,9 +331,7 @@ pub fn come_ups(
         // MBA-1476: the engine's own card grid, never the requested row spacing.
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
-        bc_segments_data,
-        custom_drag_table,
-        dsf_table.as_ref(),
+        &drag,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -348,6 +382,19 @@ pub fn come_ups(
         )
         .value;
         let come_up = drop_adj - prev_drop_adj;
+        // The row's windage, from the same flight and at the row's own range, on the windage
+        // axis's graduation, correction factor and zero-set correction.
+        let wind_adj = wind_column.then(|| {
+            windage_adjustment_display(
+                UnitConverter::distance_from_metric(sample.wind_drift_m, units),
+                current_range,
+                adjustment_unit,
+                windage_click,
+                zero_set_windage_bias_mil,
+                windage_cf,
+            )
+            .value
+        });
 
         rows.push(CardRow {
             range: current_range,
@@ -355,7 +402,7 @@ pub fn come_ups(
             drop_adj: Some(drop_adj),
             come_up: Some(come_up),
             wind_linear: None,
-            wind_adj: None,
+            wind_adj,
             velocity: Some(UnitConverter::velocity_from_metric(
                 sample.velocity_mps,
                 units,
@@ -376,14 +423,18 @@ pub fn come_ups(
             let json_rows: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|r| {
-                    serde_json::json!({
+                    let mut row = serde_json::json!({
                         "range": r.range,
                         "drop": r.drop_adj,
                         "come_up": r.come_up,
                         "velocity": r.velocity,
                         "energy": r.energy,
                         "time": r.time,
-                    })
+                    });
+                    if let Some(wind) = r.wind_adj {
+                        row["wind"] = serde_json::json!(wind);
+                    }
+                    row
                 })
                 .collect();
             let mut json = serde_json::json!({
@@ -400,40 +451,53 @@ pub fn come_ups(
             writeln!(out, "{}", serde_json::to_string_pretty(&json)?)?;
         }
         CommandFormat::Csv => {
+            let wind_header = if wind_column {
+                format!(",wind_{}", adj_label.to_lowercase())
+            } else {
+                String::new()
+            };
             writeln!(
                 out,
-                "range_{},drop_{},come_up_{},velocity_{},energy_{},time_s",
+                "range_{},drop_{},come_up_{},velocity_{},energy_{},time_s{}",
                 dist_unit,
                 adj_label.to_lowercase(),
                 adj_label.to_lowercase(),
                 vel_unit,
-                energy_unit
+                energy_unit,
+                wind_header
             )?;
             // MBA-1355: clicks are whole numbers — drop the 3-decimal formatting used by
             // every angular unit so a clicks CSV doesn't print "10.000".
             let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
             for r in &rows {
+                let wind_cell = match r.wind_adj {
+                    Some(wind) if is_clicks => format!(",{wind:.0}"),
+                    Some(wind) => format!(",{wind:.3}"),
+                    None => String::new(),
+                };
                 if is_clicks {
                     writeln!(
                         out,
-                        "{:.0},{:.0},{:.0},{:.0},{:.0},{:.3}",
+                        "{:.0},{:.0},{:.0},{:.0},{:.0},{:.3}{}",
                         r.range,
                         r.drop_adj.unwrap(),
                         r.come_up.unwrap(),
                         r.velocity.unwrap(),
                         r.energy.unwrap(),
-                        r.time.unwrap()
+                        r.time.unwrap(),
+                        wind_cell
                     )?;
                 } else {
                     writeln!(
                         out,
-                        "{:.0},{:.3},{:.3},{:.0},{:.0},{:.3}",
+                        "{:.0},{:.3},{:.3},{:.0},{:.0},{:.3}{}",
                         r.range,
                         r.drop_adj.unwrap(),
                         r.come_up.unwrap(),
                         r.velocity.unwrap(),
                         r.energy.unwrap(),
-                        r.time.unwrap()
+                        r.time.unwrap(),
+                        wind_cell
                     )?;
                 }
             }
@@ -454,28 +518,59 @@ pub fn come_ups(
             let drop_label_w = come_up_drop_label_width(adj_label);
             let drop_dashes = "─".repeat(drop_label_w + 7);
             let ten = "─".repeat(10);
-            writeln!(out, "┌{ten}┬{drop_dashes}┬{ten}┬{ten}┬{ten}┬{ten}┐")?;
+            // The Wind column, when there is one, is as wide as the Drop column, in the same
+            // unit, after the others so every other column keeps its place.
+            let (wind_top, wind_mid, wind_bottom) = if wind_column {
+                (
+                    format!("┬{drop_dashes}"),
+                    format!("┼{drop_dashes}"),
+                    format!("┴{drop_dashes}"),
+                )
+            } else {
+                (String::new(), String::new(), String::new())
+            };
             writeln!(
                 out,
-                "{}",
-                come_up_header_line(dist_unit, adj_label, vel_unit)
+                "┌{ten}┬{drop_dashes}┬{ten}┬{ten}┬{ten}┬{ten}{wind_top}┐"
             )?;
-            writeln!(out, "├{ten}┼{drop_dashes}┼{ten}┼{ten}┼{ten}┼{ten}┤")?;
+            let mut header = come_up_header_line(dist_unit, adj_label, vel_unit);
+            if wind_column {
+                header.push_str(&format!("Wind ({adj_label:>drop_label_w$})│"));
+            }
+            writeln!(out, "{header}")?;
+            writeln!(
+                out,
+                "├{ten}┼{drop_dashes}┼{ten}┼{ten}┼{ten}┼{ten}{wind_mid}┤"
+            )?;
             // MBA-1355: clicks are whole numbers — the Drop/Come-Up columns drop the
             // 3-decimal formatting used by every angular unit so the table shows clean
             // integer click counts instead of e.g. "10.000".
             let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
             let drop_field_w = drop_label_w + 6;
             for (i, r) in rows.iter().enumerate() {
-                writeln!(out, "{}", come_up_row_line(r, i, is_clicks, drop_field_w))?;
+                let mut line = come_up_row_line(r, i, is_clicks, drop_field_w);
+                if let Some(wind) = r.wind_adj {
+                    let cell = fixed(wind, if is_clicks { 0 } else { 3 });
+                    line.push_str(&format!("{cell:>drop_field_w$} │"));
+                }
+                writeln!(out, "{line}")?;
             }
-            writeln!(out, "└{ten}┴{drop_dashes}┴{ten}┴{ten}┴{ten}┴{ten}┘")?;
+            writeln!(
+                out,
+                "└{ten}┴{drop_dashes}┴{ten}┴{ten}┴{ten}┴{ten}{wind_bottom}┘"
+            )?;
+            if wind_column {
+                writeln!(
+                    out,
+                    "Wind ({adj_label}): + = the bullet drifts RIGHT (hold or dial LEFT)."
+                )?;
+            }
 
             // MBA-1357: table-output-only note that a saved profile's DSF table was
             // applied — the Drop/Come-Up columns above already reflect it (scaled inside
             // run_sampled_trajectory, for every output format). JSON/CSV get no
             // equivalent text or top-level field (purity rule).
-            if let Some(table) = dsf_table.as_ref() {
+            if let Some(table) = drag.dsf.as_ref() {
                 writeln!(
                     out,
                     "DSF table active ({})",
@@ -524,10 +619,11 @@ pub fn come_up_header_line(dist_unit: &str, adj_label: &str, vel_unit: &str) -> 
 /// column (there is no prior row to compute a come-up from).
 pub fn come_up_row_line(r: &CardRow, i: usize, is_clicks: bool, drop_field_w: usize) -> String {
     let drop_adj = r.drop_adj.unwrap();
+    // `fixed`: the zero row reads 0.000, never -0.000.
     let drop_str = if is_clicks {
-        format!("{:>drop_field_w$.0}", drop_adj)
+        format!("{:>drop_field_w$}", fixed(drop_adj, 0))
     } else {
-        format!("{:>drop_field_w$.3}", drop_adj)
+        format!("{:>drop_field_w$}", fixed(drop_adj, 3))
     };
     // `come_up` is only unwrapped in the branches that actually read it: the i == 0 row has
     // no prior row to compute a come-up from and never touches the value, so a `None` there
@@ -536,9 +632,9 @@ pub fn come_up_row_line(r: &CardRow, i: usize, is_clicks: bool, drop_field_w: us
     let come_up_str = if i == 0 {
         "    —     ".to_string()
     } else if is_clicks {
-        format!("{:>9.0} ", r.come_up.unwrap())
+        format!("{:>9} ", fixed(r.come_up.unwrap(), 0))
     } else {
-        format!("{:>9.3} ", r.come_up.unwrap())
+        format!("{:>9} ", fixed(r.come_up.unwrap(), 3))
     };
     format!(
         "│{:>9.0} │{} │{}│{:>9.0} │{:>9.0} │{:>9.3} │",
@@ -601,6 +697,9 @@ pub struct RangeTableRequest {
     pub zero_poi_horizontal_m: f64,
     /// Lateral sight-mount offset, metres (positive = sight right of bore).
     pub sight_offset_lateral_m: f64,
+    /// What the load flies beyond its scalar BC: a saved profile's BC segments, drag curve and
+    /// BC reference (0.53.0; through 0.52.0 range-table flew a profile's scalar BC alone).
+    pub drag: LoadDrag,
 }
 
 /// `range-table`: solve the zero, fly the wind, and print each row's drop, wind, velocity,
@@ -640,6 +739,7 @@ pub fn range_table(
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
+        drag,
     } = request;
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
@@ -661,7 +761,7 @@ pub fn range_table(
     let end_m = UnitConverter::distance_to_metric(end, units);
 
     // Calculate zero angle (no wind for clean zero)
-    let zero_inputs = BallisticInputs {
+    let mut zero_inputs = BallisticInputs {
         bc_value: bc,
         bc_type: drag_model,
         bullet_mass: mass_kg,
@@ -675,6 +775,7 @@ pub fn range_table(
         sight_offset_lateral_m,
         ..Default::default()
     };
+    drag.apply_to(&mut zero_inputs);
 
     let atmosphere = crate::AtmosphericConditions {
         temperature: temperature_c,
@@ -696,10 +797,9 @@ pub fn range_table(
     .map_err(|e| station.flight_error(e, units))?;
 
     // The flight every column reads: the wind's drift, and the drop, velocity, energy and time
-    // its head or tail component moves.
-    // range-table does not yet consume saved-profile bc_segments/drag_curve (MBA-1323
-    // Phase 2 follow-up) — see CLI_USAGE.md's a7p import section.
-    let wind_flight = run_sampled_flight_with_station_presence(
+    // its head or tail component moves. It and the zero fly a saved profile's drag model, BC
+    // segments, drag curve and DSF table (0.53.0), as come-ups does.
+    let wind_flight = run_sampled_flight_with_drag(
         velocity_m,
         bc,
         mass_kg,
@@ -718,9 +818,7 @@ pub fn range_table(
         // MBA-1476: the engine's own card grid, never the requested row spacing.
         CARD_SAMPLE_INTERVAL_M,
         zero_angle,
-        None,
-        None,
-        None,
+        &drag,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -979,13 +1077,14 @@ pub fn range_table_unit_line(
 /// must fail the CLI's `card_row_sentinel_tests`, since the two columns sit right next to
 /// each other).
 pub fn range_table_row_line(r: &CardRow) -> String {
+    // `fixed`: a drop or wind that rounds to zero reads unsigned, never -0.0.
     format!(
-        "│{:>6.0} │{:>8.1} │{:>8.3} │{:>8.1} │{:>8.2} │{:>8.0} │{:>8.0} │{:>6.2} │",
+        "│{:>6.0} │{:>8} │{:>8} │{:>8} │{:>8} │{:>8.0} │{:>8.0} │{:>6.2} │",
         r.range,
-        r.drop_linear.unwrap(),
-        r.drop_adj.unwrap(),
-        r.wind_linear.unwrap(),
-        r.wind_adj.unwrap(),
+        fixed(r.drop_linear.unwrap(), 1),
+        fixed(r.drop_adj.unwrap(), 3),
+        fixed(r.wind_linear.unwrap(), 1),
+        fixed(r.wind_adj.unwrap(), 2),
         r.velocity.unwrap(),
         r.energy.unwrap(),
         r.time.unwrap()
@@ -993,9 +1092,9 @@ pub fn range_table_row_line(r: &CardRow) -> String {
 }
 
 /// One load in a `compare` run, in DISPLAY units per the run's `--units`.
-/// `bc_segments_data`/`custom_drag_table` come only from saved profiles (inline `--load` specs
-/// are scalar-BC by design) and are threaded into BOTH the zero solve and the sampled runs so
-/// the zero uses the same drag physics (MBA-735).
+/// `drag` comes only from saved profiles (inline `--load` specs are scalar-BC by design) and is
+/// threaded into BOTH the zero solve and the sampled runs so the zero uses the same drag
+/// physics (MBA-735).
 #[derive(Debug, Clone)]
 pub struct CompareLoad {
     /// The load's name as printed.
@@ -1010,10 +1109,9 @@ pub struct CompareLoad {
     pub velocity: f64,
     /// Bullet diameter, inches / mm.
     pub diameter: f64,
-    /// A saved profile's velocity-BC segments.
-    pub bc_segments_data: Option<Vec<BCSegmentData>>,
-    /// A saved profile's Mach-Cd drag curve.
-    pub custom_drag_table: Option<DragTable>,
+    /// What the load flies beyond its scalar BC: a saved profile's velocity-BC segments,
+    /// Mach-Cd drag curve and BC reference (0.53.0).
+    pub drag: LoadDrag,
     /// The air a load from a saved profile flies (its stored weather, each typed flag winning);
     /// `None` for a `--load` spec, which flies the shared typed-or-default air.
     pub air: Option<FlownStation>,
@@ -1074,8 +1172,7 @@ pub fn parse_compare_load_spec(
         mass,
         velocity,
         diameter,
-        bc_segments_data: None,
-        custom_drag_table: None,
+        drag: LoadDrag::default(),
         air: None,
     })
 }
@@ -1255,7 +1352,7 @@ pub fn compare(
         let mass_kg = UnitConverter::mass_to_metric(load.mass, units);
         let diameter_m = UnitConverter::diameter_to_metric(load.diameter, units);
 
-        let zero_inputs = BallisticInputs {
+        let mut zero_inputs = BallisticInputs {
             bc_value: load.bc,
             bc_type: load.drag_model,
             bullet_mass: mass_kg,
@@ -1264,15 +1361,13 @@ pub fn compare(
             bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
             sight_height: sight_height_m,
             use_rk4: true,
-            // The zero must use the same drag physics as the trajectory runs below.
-            use_bc_segments: load.bc_segments_data.is_some(),
-            bc_segments_data: load.bc_segments_data.clone(),
-            custom_drag_table: load.custom_drag_table.clone(),
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
             ..Default::default()
         };
+        // The zero must use the same drag physics as the trajectory runs below.
+        load.drag.apply_to(&mut zero_inputs);
         let zero_angle = crate::calculate_zero_angle_with_station_presence(
             zero_inputs,
             zero_distance_m,
@@ -1284,7 +1379,7 @@ pub fn compare(
         .map_err(|e| air.flight_error(e, units))
         .map_err(|e| format!("load '{}': zeroing failed: {e}", load.name))?;
 
-        let wind_flight = run_sampled_flight_with_station_presence(
+        let wind_flight = run_sampled_flight_with_drag(
             velocity_m,
             load.bc,
             mass_kg,
@@ -1303,9 +1398,7 @@ pub fn compare(
             // MBA-1476: the engine's own card grid, never the requested row spacing.
             CARD_SAMPLE_INTERVAL_M,
             zero_angle,
-            load.bc_segments_data.clone(),
-            load.custom_drag_table.clone(),
-            None,
+            &load.drag,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
@@ -1427,8 +1520,8 @@ pub fn compare(
                             "velocity": l.velocity,
                             "diameter": l.diameter,
                             "zero_angle_deg": zero_angle_deg,
-                            "bc_segments": l.bc_segments_data.is_some(),
-                            "custom_drag_curve": l.custom_drag_table.is_some(),
+                            "bc_segments": l.drag.bc_segments.is_some() || l.drag.use_bc_segments,
+                            "custom_drag_curve": l.drag.drag_table.is_some(),
                         });
                         // Only a load that flies other air than `conditions` (the first
                         // load's) carries its own, so a run whose loads share one air is
@@ -1562,11 +1655,15 @@ pub fn compare(
             )?;
             writeln!(out)?;
             for (i, l) in loads.iter().enumerate() {
-                let physics_tag = match (&l.bc_segments_data, &l.custom_drag_table) {
-                    (_, Some(_)) => " [custom drag curve]",
-                    (Some(_), None) => " [BC segments]",
-                    (None, None) => "",
+                let drag_tag = if l.drag.drag_table.is_some() {
+                    " [custom drag curve]"
+                } else if l.drag.bc_segments.is_some() || l.drag.use_bc_segments {
+                    " [BC segments]"
+                } else {
+                    ""
                 };
+                let dsf_tag = if l.drag.dsf.is_some() { " [DSF]" } else { "" };
+                let physics_tag = format!("{drag_tag}{dsf_tag}");
                 writeln!(
                     out,
                     "  #{num} {name}: {dm} BC {bc}, {mass} @ {vel} {vel_unit} (dia {dia}){physics_tag}",
@@ -1605,10 +1702,11 @@ pub fn compare(
                 let mut line = format!("{range:>8.0} ");
                 for res in &results {
                     let row = &res.rows[ri];
+                    // `fixed`: the zero range's drop reads 0.00, never -0.00.
                     line.push_str(&format!(
-                        "| {:>8.2} {:>8.2} {:>8.0} ",
-                        row.drop_adj.unwrap(),
-                        row.wind_adj.unwrap(),
+                        "| {:>8} {:>8} {:>8.0} ",
+                        fixed(row.drop_adj.unwrap(), 2),
+                        fixed(row.wind_adj.unwrap(), 2),
                         row.velocity.unwrap()
                     ));
                 }

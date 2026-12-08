@@ -305,26 +305,6 @@ pub fn load_drag_table(
     DragTable::new(mach_values, cd_values)
 }
 
-/// Find the drag tables directory relative to the current location
-fn find_drag_tables_dir() -> Option<std::path::PathBuf> {
-    // Try common relative paths from the Rust crate location
-    let candidates = [
-        "../drag_tables",
-        "../../drag_tables",
-        "../../../drag_tables",
-        "drag_tables",
-    ];
-
-    for candidate in &candidates {
-        let path = Path::new(candidate);
-        if path.exists() && path.is_dir() {
-            return Some(path.to_path_buf());
-        }
-    }
-
-    None
-}
-
 /// Parse an embedded CSV drag table (`mach,cd` per line, header tolerated). Used to bake the
 /// high-resolution G1/G7 tables (data/*.csv) into the binary so the engine never depends on a
 /// runtime `drag_tables/` directory existing. Falls back to the supplied coarse table only if
@@ -421,7 +401,7 @@ static G7_DRAG_TABLE: LazyLock<DragTable> = LazyLock::new(|| {
 /// G6 drag table - flat-base with 6 caliber secant ogive (military FMJ bullets)
 /// MBA-156: Added for completeness with ballistics_rust
 static G6_DRAG_TABLE: LazyLock<DragTable> = LazyLock::new(|| {
-    let fallback_data = [
+    let points = [
         (0.0, 0.2617),
         (0.05, 0.2553),
         (0.10, 0.2491),
@@ -503,20 +483,19 @@ static G6_DRAG_TABLE: LazyLock<DragTable> = LazyLock::new(|| {
         (5.0, 0.1574),
     ];
 
-    if let Some(drag_dir) = find_drag_tables_dir() {
-        load_drag_table(&drag_dir, "g6", &fallback_data)
-    } else {
-        // Use fallback data if directory not found
-        let mach_values: Vec<f64> = fallback_data.iter().map(|(m, _)| *m).collect();
-        let cd_values: Vec<f64> = fallback_data.iter().map(|(_, cd)| *cd).collect();
-        DragTable::new(mach_values, cd_values)
-    }
+    // These points ARE the table, compiled in like every other model's. Through 0.52.0 a
+    // `drag_tables/` folder in the working directory or up to three parents above it replaced
+    // them silently, so a stray folder changed every G6/G8 solve run from near it. A different
+    // curve is flown only when asked for, with `--drag-table`.
+    let mach_values: Vec<f64> = points.iter().map(|(m, _)| *m).collect();
+    let cd_values: Vec<f64> = points.iter().map(|(_, cd)| *cd).collect();
+    DragTable::new(mach_values, cd_values)
 });
 
 /// G8 drag table - flat-base with 10 caliber secant ogive
 /// MBA-156: Added for completeness with ballistics_rust
 static G8_DRAG_TABLE: LazyLock<DragTable> = LazyLock::new(|| {
-    let fallback_data = [
+    let points = [
         (0.0, 0.2105),
         (0.05, 0.2105),
         (0.10, 0.2104),
@@ -597,14 +576,13 @@ static G8_DRAG_TABLE: LazyLock<DragTable> = LazyLock::new(|| {
         (5.0, 0.1713),
     ];
 
-    if let Some(drag_dir) = find_drag_tables_dir() {
-        load_drag_table(&drag_dir, "g8", &fallback_data)
-    } else {
-        // Use fallback data if directory not found
-        let mach_values: Vec<f64> = fallback_data.iter().map(|(m, _)| *m).collect();
-        let cd_values: Vec<f64> = fallback_data.iter().map(|(_, cd)| *cd).collect();
-        DragTable::new(mach_values, cd_values)
-    }
+    // These points ARE the table, compiled in like every other model's. Through 0.52.0 a
+    // `drag_tables/` folder in the working directory or up to three parents above it replaced
+    // them silently, so a stray folder changed every G6/G8 solve run from near it. A different
+    // curve is flown only when asked for, with `--drag-table`.
+    let mach_values: Vec<f64> = points.iter().map(|(m, _)| *m).collect();
+    let cd_values: Vec<f64> = points.iter().map(|(_, cd)| *cd).collect();
+    DragTable::new(mach_values, cd_values)
 });
 
 /// G2 drag table — banded-based projectile (Aberdeen/BRL standard, as tabulated in McCoy,
@@ -1115,14 +1093,6 @@ mod tests {
             (left_slope - right_slope).abs() < 1e-5,
             "non-uniform cubic has a derivative kink: left={left_slope}, right={right_slope}"
         );
-    }
-
-    #[test]
-    fn test_find_drag_tables_dir() {
-        // This test may pass or fail depending on the environment
-        // but should not panic
-        let _dir = find_drag_tables_dir();
-        // Just ensure the function doesn't panic
     }
 
     #[test]

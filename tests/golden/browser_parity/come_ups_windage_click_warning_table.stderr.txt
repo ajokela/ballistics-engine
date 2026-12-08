@@ -1,1 +1,1 @@
-warning: --windage-click-value has no effect on come-ups (it has no windage column); did you mean --elevation-click-value?
+warning: --windage-click-value has no effect on these come-ups (they print no Wind column: nothing moves the bullet sideways); did you mean --elevation-click-value?
