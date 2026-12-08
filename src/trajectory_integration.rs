@@ -32,6 +32,32 @@ pub enum KernelInputError {
     /// layers with another model (0.52.0).
     #[error(transparent)]
     WindShear(#[from] WindShearError),
+    /// An integration method the kernel does not have (0.53.0). It flies `"RK4"` and `"RK45"`,
+    /// in any ASCII case; up to 0.52.0 any other name, `"Euler"` and a typo included, silently
+    /// flew RK45.
+    #[error("unknown integration method {0:?}: the kernel flies \"RK4\" or \"RK45\"")]
+    UnknownMethod(String),
+}
+
+/// The integration method a kernel caller names: `"RK4"` (fixed 1 ms steps) or `"RK45"`
+/// (adaptive Dormand-Prince), in any ASCII case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelMethod {
+    Rk4,
+    Rk45,
+}
+
+impl KernelMethod {
+    /// `method` as a kernel method, or [`KernelInputError::UnknownMethod`].
+    fn parse(method: &str) -> Result<Self, KernelInputError> {
+        if method.eq_ignore_ascii_case("RK4") {
+            Ok(Self::Rk4)
+        } else if method.eq_ignore_ascii_case("RK45") {
+            Ok(Self::Rk45)
+        } else {
+            Err(KernelInputError::UnknownMethod(method.to_string()))
+        }
+    }
 }
 
 const RK45_MIN_STEP: f64 = 1e-6;
@@ -665,6 +691,13 @@ fn interpolate_target_crossing(
 /// there: [`KernelInputError::Atmosphere`] with
 /// [`crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero`] on the temperature. A flight that
 /// stays below that height is [`integrate_trajectory`]'s, bit for bit.
+///
+/// `method` is `"RK4"` or `"RK45"`, in any ASCII case; any other name is refused
+/// ([`KernelInputError::UnknownMethod`], 0.53.0), where up to 0.52.0 it silently flew RK45.
+/// Either method's trajectory ends with the state its flight ended at: the target crossing, the
+/// end of `t_span`, the first state below the ground threshold, or the last state before a
+/// failed step (RK45 returned none of the last three before 0.53.0, only its last range-spaced
+/// save before them).
 pub fn try_integrate_trajectory(
     initial_state: [f64; 6],
     t_span: (f64, f64),
@@ -673,6 +706,7 @@ pub fn try_integrate_trajectory(
     tolerance: f64,
     max_step: f64,
 ) -> Result<Vec<(f64, Vector6<f64>)>, KernelInputError> {
+    KernelMethod::parse(method)?;
     crate::wind::validate_wind_segments(&params.wind_segments)?;
     resolve_params_shear(&params)?;
     if let Some(sock) = &params.atmo_sock {
@@ -707,7 +741,9 @@ pub fn try_integrate_trajectory(
 /// is air that cannot exist aloft, [`try_integrate_trajectory`] says so.
 ///
 /// Wind shear that cannot be flown (see [`try_integrate_trajectory`], which says why) is never
-/// flown as some other shear or as none: the trajectory is the launch state alone.
+/// flown as some other shear or as none: the trajectory is the launch state alone. So is a
+/// `method` other than `"RK4"` or `"RK45"` (in any ASCII case) since 0.53.0, which up to 0.52.0
+/// silently flew RK45.
 pub fn integrate_trajectory(
     initial_state: [f64; 6],
     t_span: (f64, f64),
@@ -838,8 +874,16 @@ pub(crate) fn integrate_trajectory_flight(
 
     let mut trajectory = Vec::with_capacity(10000);
     trajectory.push((t, state));
-    // Shear that cannot be flown is never flown as other shear or as none: the flight ends at
-    // its launch state. try_integrate_trajectory refused it before getting here.
+    // A method the kernel does not have, like shear that cannot be flown, is never flown as
+    // another: the flight ends at its launch state. try_integrate_trajectory refused both
+    // before getting here.
+    let Ok(method) = KernelMethod::parse(method) else {
+        return Flight {
+            trajectory,
+            failed_step: true,
+            refusal: None,
+        };
+    };
     let Ok(shear) = resolve_params_shear(&params) else {
         return Flight {
             trajectory,
@@ -888,7 +932,7 @@ pub(crate) fn integrate_trajectory_flight(
     let mut failed_step = false;
 
     match method {
-        "RK4" => {
+        KernelMethod::Rk4 => {
             // Fixed step RK4 with target detection
             dt = dt.min(max_step).min(0.001); // Use smaller steps for accuracy
 
@@ -936,9 +980,10 @@ pub(crate) fn integrate_trajectory_flight(
                 }
             }
         }
-        _ => {
+        KernelMethod::Rk45 => {
             // Adaptive RK45 with better sampling
             let mut last_save_x = 0.0; // X is downrange (McCoy)
+            let mut crossed_target = false;
             let save_interval_m = params.target_distance_m / 50.0; // Save ~50 points minimum
             let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
                 tolerance
@@ -1017,6 +1062,7 @@ pub(crate) fn integrate_trajectory_flight(
                         &accepted.state,
                         params.target_distance_m,
                     ));
+                    crossed_target = true;
                     break;
                 }
 
@@ -1047,6 +1093,15 @@ pub(crate) fn integrate_trajectory_flight(
                 }
             }
 
+            // The flight's last state is its last row, however it ended: at the end of the time
+            // span, below the ground threshold, before a failed step or at the iteration limit.
+            // Up to 0.52.0 only the range-spaced saves were rows, so such a flight's last row
+            // could be up to a fiftieth of the target distance short of where it ended. The
+            // target crossing is a row already.
+            if !crossed_target && trajectory.last().is_some_and(|(saved_t, _)| *saved_t != t) {
+                trajectory.push((t, state));
+            }
+
             // Warn if we hit the iteration limit
             if iteration_count >= max_iterations
                 && t < t_end
@@ -1074,9 +1129,14 @@ pub(crate) fn integrate_trajectory_flight(
 }
 
 /// Checked sibling of [`solve_trajectory_rust`] (MBA-1338): rejects malformed wind
-/// segments with a typed [`WindSegmentError`] before any integration work or trajectory
-/// points are produced. Bindings should migrate to this entry point so malformed
-/// segments surface as a structured error instead of a silently poisoned trajectory.
+/// segments ([`KernelInputError::Wind`]) and, since 0.53.0, a `method` other than `"RK4"` or
+/// `"RK45"` in any ASCII case ([`KernelInputError::UnknownMethod`]; it silently flew RK45)
+/// before any integration work or trajectory points are produced. Bindings should migrate to
+/// this entry point so malformed input surfaces as a structured error instead of a silently
+/// poisoned trajectory.
+///
+/// Its error was [`WindSegmentError`] up to 0.52.0; that error is now
+/// [`KernelInputError::Wind`], whose message is the same.
 #[allow(clippy::too_many_arguments)] // Mirrors the binding-compatibility signature below.
 pub fn try_solve_trajectory_rust(
     initial_state: [f64; 6],
@@ -1094,8 +1154,9 @@ pub fn try_solve_trajectory_rust(
     tolerance: f64,
     max_step: f64,
     target_distance_m: f64,
-) -> Result<Vec<HashMap<String, f64>>, WindSegmentError> {
+) -> Result<Vec<HashMap<String, f64>>, KernelInputError> {
     crate::wind::validate_wind_segments(&wind_segments)?;
+    KernelMethod::parse(&method)?;
     Ok(solve_trajectory_rust(
         initial_state,
         t_span,
@@ -1118,7 +1179,8 @@ pub fn try_solve_trajectory_rust(
 /// Python-exposed function for complete trajectory integration
 ///
 /// **Legacy/unchecked entry point** (MBA-1338): consumes wind segments without
-/// validation. Prefer [`try_solve_trajectory_rust`].
+/// validation, and flies a `method` other than `"RK4"` or `"RK45"` (any ASCII case) as the
+/// launch state alone (0.53.0; it flew RK45). Prefer [`try_solve_trajectory_rust`].
 #[allow(clippy::too_many_arguments)] // Binding compatibility API; grouping would be breaking.
 pub fn solve_trajectory_rust(
     initial_state: [f64; 6],
@@ -1230,6 +1292,116 @@ mod tests {
                 assert!((state[4] - (2.0 - magnitude * time)).abs() < 1e-8);
             }
         }
+    }
+
+    /// A flat 800 m/s launch from the kernel's origin.
+    const FLAT_800: [f64; 6] = [0.0, 0.0, 0.0, 800.0, 0.0, 0.0];
+
+    /// A method the kernel does not have is refused by the checked entries and flown as the
+    /// launch state alone by the unchecked one; up to 0.52.0 every such name, `"Euler"` and a
+    /// typo included, silently flew RK45.
+    #[test]
+    fn an_unknown_method_is_refused_not_flown_as_rk45() {
+        for method in ["Euler", "euler", "RK44", "RK45 ", ""] {
+            let checked = try_integrate_trajectory(
+                FLAT_800,
+                (0.0, 1.0),
+                create_test_params(500.0),
+                method,
+                1e-6,
+                0.01,
+            );
+            assert_eq!(
+                checked,
+                Err(KernelInputError::UnknownMethod(method.to_string()))
+            );
+            assert_eq!(
+                checked.unwrap_err().to_string(),
+                format!(
+                    "unknown integration method {method:?}: the kernel flies \"RK4\" or \"RK45\""
+                )
+            );
+            let unchecked = integrate_trajectory(
+                FLAT_800,
+                (0.0, 1.0),
+                create_test_params(500.0),
+                method,
+                1e-6,
+                0.01,
+            );
+            assert_eq!(unchecked.len(), 1, "{method:?}");
+            assert_eq!(unchecked[0], (0.0, Vector6::from_row_slice(&FLAT_800)));
+            let solved = try_solve_trajectory_rust(
+                FLAT_800,
+                (0.0, 1.0),
+                0.01134,
+                0.442,
+                DragModel::G7,
+                Vec::new(),
+                legacy((0.0, 15.0, 1013.25, 1.0)),
+                None,
+                false,
+                false,
+                false,
+                method.to_string(),
+                1e-6,
+                0.01,
+                500.0,
+            );
+            assert_eq!(
+                solved.unwrap_err(),
+                KernelInputError::UnknownMethod(method.to_string())
+            );
+        }
+    }
+
+    /// A method name is read in any ASCII case: `"rk4"` flies RK4 (up to 0.52.0 it flew RK45).
+    #[test]
+    fn method_names_are_read_in_any_case() {
+        let fly = |method: &str| {
+            try_integrate_trajectory(
+                FLAT_800,
+                (0.0, 1.0),
+                create_test_params(500.0),
+                method,
+                1e-6,
+                0.01,
+            )
+            .unwrap()
+        };
+        for (spelled, canonical) in [("rk4", "RK4"), ("Rk4", "RK4"), ("rk45", "RK45")] {
+            assert_eq!(fly(spelled), fly(canonical), "{spelled}");
+        }
+        assert_ne!(fly("RK4"), fly("RK45"));
+    }
+
+    /// RK45's trajectory ends with the state its flight ended at, as RK4's always did: at the end
+    /// of the time span short of the target, and at the first state below the ground threshold.
+    /// Up to 0.52.0 its last row was its last range-spaced save, a fiftieth of the target
+    /// distance apart, so here the launch state.
+    #[test]
+    fn rk45_ends_with_the_state_its_flight_ended_at() {
+        let fly = |method: &str, t_end: f64, ground_threshold: f64| {
+            let mut params = create_test_params(100_000.0);
+            params.ground_threshold = ground_threshold;
+            try_integrate_trajectory(FLAT_800, (0.0, t_end), params, method, 1e-6, 0.001).unwrap()
+        };
+        // The end of the time span, about 380 m downrange of a 100 km target.
+        let rk45 = fly("RK45", 0.5, -1000.0);
+        let rk4 = fly("RK4", 0.5, -1000.0);
+        let ((t45, end45), (t4, end4)) = (rk45.last().unwrap(), rk4.last().unwrap());
+        assert!(
+            (t45 - 0.5).abs() < 1e-12 && (t4 - 0.5).abs() < 1e-12,
+            "{t45} {t4}"
+        );
+        assert!(end45[0] > 300.0, "{end45:?}");
+        assert!((end45 - end4).norm() < 1e-3, "{end45:?} {end4:?}");
+        // The ground, 1 m below the launch.
+        let rk45 = fly("RK45", 5.0, -1.0);
+        let (t, end) = rk45.last().unwrap();
+        assert!(*t < 5.0 && end[1] < -1.0 && end[0] > 100.0, "{t} {end:?}");
+        let rk4 = fly("RK4", 5.0, -1.0);
+        assert!((rk4.last().unwrap().0 - t).abs() < 0.01, "{t}");
     }
 
     fn create_test_params(target_distance_m: f64) -> TrajectoryParams {
@@ -1526,12 +1698,17 @@ mod tests {
             300.0,
         )
         .unwrap_err();
-        assert_eq!(err.index, 0);
-        assert_eq!(err.field, crate::wind::WindSegmentField::SpeedKmh);
+        // A `KernelInputError` since 0.53.0 (it was the `WindSegmentError` itself), with the same
+        // message.
         assert_eq!(
             err.to_string(),
             "wind.segments[0].speed_kmh must be finite and non-negative"
         );
+        let KernelInputError::Wind(err) = err else {
+            panic!("not a wind error: {err:?}");
+        };
+        assert_eq!(err.index, 0);
+        assert_eq!(err.field, crate::wind::WindSegmentField::SpeedKmh);
     }
 
     #[test]

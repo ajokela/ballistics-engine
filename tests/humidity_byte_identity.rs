@@ -755,7 +755,8 @@ mod current {
             initial_state: [f64; 6],
             wind_segments: Vec<WindSegment>,
             atmos_params: (f64, f64, f64, f64),
-        ) -> Result<Vec<HashMap<String, f64>>, engine::wind::WindSegmentError> {
+        ) -> Result<Vec<HashMap<String, f64>>, engine::trajectory_integration::KernelInputError>
+        {
             engine::trajectory_integration::try_solve_trajectory_rust(
                 initial_state,
                 (0.0, 3.0),
