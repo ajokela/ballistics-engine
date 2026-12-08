@@ -11791,10 +11791,12 @@ impl Calculator {
 /// is a single entry point onto every command the build actually contains, and it
 /// costs nothing but serde, which is already a core dependency.
 ///
-/// It is the ONLY route from JavaScript to `corrections.bc5d_table_path` and
-/// `atmosphere.pressure_reference`, and the only one that validates
-/// `effects.wind_shear_model` against a typed enum rather than silently resolving
-/// an unrecognised name to the power law.
+/// It validates what the terminal validates, in its own envelope: an unknown
+/// `effects.wind_shear_model` is an `invalid_value` here, as `--wind-shear-model bogus`
+/// is refused there, and `atmosphere.pressure_reference` is the terminal's
+/// `--pressure-type`. `corrections.bc5d_table_path` names a file, which this build
+/// cannot read, so it is refused as `invalid_value`; a BC5D table reaches a solve
+/// through the terminal's `loadBc5dTable` and `trajectory --use-bc-segments`.
 ///
 /// Failures arrive INSIDE the returned JSON — this never throws. Ask
 /// `meta.capabilities` for the command list, which depends on what this build
