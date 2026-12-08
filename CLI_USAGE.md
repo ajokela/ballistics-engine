@@ -5236,6 +5236,26 @@ When using `--online`, calculations are routed through the Flask API for ML-enha
 Flask API, a separate HTTP service that is **G1/G7 only** — a wider drag model warns and
 is treated as G1 for that remote request, same as `true-velocity`/`plan-truing`.
 
+The request describes the rifle the local solve flies: its `--sight-height` (omitted from the
+request, the service would use a default of its own), the ground `--bore-height` below the
+muzzle (or no ground with `--ignore-ground-impact`), and a typed `--bullet-length`. `--compare` lists every point
+the service returns, at `--sample-interval` (meters), and shows the service's BC confidence
+when it reports one.
+
+An HTTP error from the service is reported as its status with the reason the service gave
+(`Error: API request failed: Server error 400: ...`); a 401 adds the `ballistics login` hint
+and a 402 the subscription hint. The online reverse solvers and `true-velocity` report them the
+same way.
+
+**Terms of Service.** Every run that uses the service (`trajectory --online` or `--compare`,
+`true-velocity` without `--offline`) first fetches the terms in force from
+`https://ballistics.rs/terms.txt` and compares them, by their text, with the terms accepted in
+`~/.ballistics/tos.json`. Terms not yet accepted, or changed since they were accepted, are shown
+and asked for; any answer but `y`, or no answer at all (standard input closed or not a terminal),
+refuses them, and the run stops before anything is sent. If the terms cannot be fetched, a run
+that has accepted this release's terms goes on with a warning that they could not be checked;
+any other run is refused before anything is sent.
+
 ### BC5D Table Parameters
 
 BC5D (5-Dimensional BC Correction) tables provide ML-derived corrections for improved accuracy:
@@ -5273,7 +5293,7 @@ BC5D (5-Dimensional BC Correction) tables provide ML-derived corrections for imp
 | --bc-table-dir | Directory with BC5D tables | None | - | - |
 | --bc-table-auto | Auto-download BC5D tables | false | - | - |
 
-**Note:** The true-velocity command works in both online and offline modes. Use `--offline` for fully local calculation, or omit for API-based calculation (requires `online` feature).
+**Note:** The true-velocity command works in both online and offline modes. A single observation is calculated by the online service unless `--offline` is given (the first run asks for the service's Terms of Service; see [Online Mode Parameters](#online-mode-parameters---online)); `--observed` and the uncertainty options always calculate locally.
 
 
 ## Practical Examples

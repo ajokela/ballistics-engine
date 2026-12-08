@@ -547,7 +547,7 @@ The CLI can query a remote ballistics API server instead of calculating locally.
 ./ballistics trajectory \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --online \
-  --api-url https://your-api.example.com/v1/calculate \
+  --api-url https://your-api.example.com \
   --max-range 1000
 ```
 

@@ -216,6 +216,53 @@ const TOS_URL: &str = "https://ballistics.rs/terms.txt";
 #[cfg(feature = "online")]
 const TOS_VERSION: &str = "2026-01-26";
 
+/// Where the terms in force are fetched from: [`TOS_URL`]; under this package's test harness
+/// only, the loopback stand-in `BALLISTICS_TEST_TERMS_URL` names, so a test can serve terms of
+/// its own (the harness refuses every other host anyway).
+#[cfg(feature = "online")]
+fn tos_url() -> String {
+    if ballistics_engine::harness_guard::under_test_harness() {
+        if let Ok(url) = std::env::var("BALLISTICS_TEST_TERMS_URL") {
+            return url;
+        }
+    }
+    TOS_URL.to_string()
+}
+
+/// The run that wants the online service, in the words the user typed: the flag that sent it
+/// online (`--online`, `--compare`) or the command that is online by default
+/// (`true-velocity`), and how to get the result without the service. Every terms message
+/// names these, never a flag the user did not type.
+#[cfg(feature = "online")]
+struct OnlineUse {
+    what: String,
+    local: String,
+}
+
+#[cfg(feature = "online")]
+impl OnlineUse {
+    /// `trajectory` with `--online`, `--compare` or both.
+    fn trajectory(online: bool, compare: bool) -> Self {
+        let what = match (online, compare) {
+            (true, true) => "--online and --compare",
+            (false, true) => "--compare",
+            _ => "--online",
+        };
+        OnlineUse {
+            what: what.to_string(),
+            local: format!("omit {what} to calculate locally"),
+        }
+    }
+
+    /// `true-velocity`, whose single observation is calculated online unless `--offline`.
+    fn true_velocity() -> Self {
+        OnlineUse {
+            what: "true-velocity".to_string(),
+            local: "add --offline to calculate locally".to_string(),
+        }
+    }
+}
+
 /// Structure to store TOS acceptance status
 #[cfg(feature = "online")]
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,46 +280,84 @@ fn get_tos_file_path() -> Option<PathBuf> {
         .map(|home| home.join(".ballistics").join("tos.json"))
 }
 
-/// Check if the user has already accepted the current TOS
+/// The acceptance record on file, if there is one that reads.
 #[cfg(feature = "online")]
-fn check_tos_accepted() -> bool {
-    let Some(tos_path) = get_tos_file_path() else {
-        return false;
-    };
-
-    if !tos_path.exists() {
-        return false;
-    }
-
-    match fs::read_to_string(&tos_path) {
-        Ok(content) => {
-            match serde_json::from_str::<TosAcceptance>(&content) {
-                Ok(acceptance) => {
-                    // Check if accepted and version matches
-                    acceptance.accepted && acceptance.accepted_version == TOS_VERSION
-                }
-                Err(_) => false,
-            }
-        }
-        Err(_) => false,
-    }
+fn read_tos_acceptance() -> Option<TosAcceptance> {
+    let content = fs::read_to_string(get_tos_file_path()?).ok()?;
+    serde_json::from_str(&content).ok()
 }
 
-/// Fetch the TOS text from the server
+/// Fetch the terms in force. A status other than success (ureq's default
+/// `http_status_as_error`) and an empty body are failures, never terms.
 #[cfg(feature = "online")]
-fn fetch_tos_text() -> Result<String, String> {
-    ballistics_engine::harness_guard::check_url(TOS_URL)?;
-    let mut response = ureq::get(TOS_URL)
+fn fetch_tos_text(url: &str) -> Result<String, String> {
+    ballistics_engine::harness_guard::check_url(url)?;
+    let mut response = ureq::get(url)
         .config()
         .timeout_global(Some(std::time::Duration::from_secs(10)))
         .build()
         .call()
         .map_err(|e| format!("Failed to fetch Terms of Service: {}", e))?;
 
-    response
+    let text = response
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Failed to read Terms of Service: {}", e))
+        .map_err(|e| format!("Failed to read Terms of Service: {}", e))?;
+    if text.trim().is_empty() {
+        return Err("Failed to fetch Terms of Service: the response was empty".to_string());
+    }
+    Ok(text)
+}
+
+/// Whether the online service may be used, from the acceptance on file and the terms in force
+/// (fetched, or why they could not be).
+#[cfg(feature = "online")]
+#[derive(Debug, PartialEq)]
+enum TermsVerdict {
+    /// The acceptance on file is of exactly the terms in force (their hash).
+    Accepted,
+    /// The terms in force must be shown and accepted. `changed`: an acceptance of other terms
+    /// is on file.
+    Ask {
+        text: String,
+        hash: String,
+        changed: bool,
+    },
+    /// The terms in force could not be fetched, and an acceptance of this release's terms
+    /// ([`TOS_VERSION`]) is on file: the run goes on under it, saying so.
+    Unchecked { reason: String },
+    /// The terms in force could not be fetched, and no acceptance of this release's terms is
+    /// on file: the run cannot go on.
+    Unavailable { reason: String },
+}
+
+/// [`TermsVerdict`] for the record on file and the fetched terms. Acceptance is of the terms'
+/// text, by its hash: terms changed on the server since they were accepted are asked again,
+/// whatever version the record names.
+#[cfg(feature = "online")]
+fn terms_verdict(stored: Option<&TosAcceptance>, fetched: Result<String, String>) -> TermsVerdict {
+    let accepted = stored.filter(|record| record.accepted);
+    match fetched {
+        Ok(text) => {
+            let hash = hash_tos(&text);
+            if accepted.is_some_and(|record| record.terms_hash == hash) {
+                TermsVerdict::Accepted
+            } else {
+                TermsVerdict::Ask {
+                    text,
+                    hash,
+                    changed: accepted.is_some(),
+                }
+            }
+        }
+        Err(reason) => {
+            if accepted.is_some_and(|record| record.accepted_version == TOS_VERSION) {
+                TermsVerdict::Unchecked { reason }
+            } else {
+                TermsVerdict::Unavailable { reason }
+            }
+        }
+    }
 }
 
 /// Stable FNV-1a hash (not affected by Rust version changes unlike DefaultHasher)
@@ -333,56 +418,60 @@ fn chrono_lite_timestamp() -> String {
     format!("{}", duration.as_secs())
 }
 
-/// Display TOS and prompt for acceptance
+/// Show the terms in force and ask for them to be accepted; records the answer, so a refusal
+/// also withdraws an acceptance of earlier terms. No answer (standard input closed, or not a
+/// terminal) is a refusal.
 #[cfg(feature = "online")]
-fn prompt_tos_acceptance() -> Result<bool, String> {
+fn prompt_tos_acceptance(
+    online_use: &OnlineUse,
+    text: &str,
+    hash: &str,
+    changed: bool,
+) -> Result<bool, String> {
     eprintln!("\n");
     eprintln!("================================================================================");
-    eprintln!("                    TERMS OF SERVICE ACCEPTANCE REQUIRED");
+    if changed {
+        eprintln!("              THE TERMS OF SERVICE HAVE CHANGED: ACCEPTANCE REQUIRED");
+    } else {
+        eprintln!("                    TERMS OF SERVICE ACCEPTANCE REQUIRED");
+    }
     eprintln!("================================================================================");
     eprintln!();
-    eprintln!("The --online feature sends data to a proprietary cloud service.");
-    eprintln!("Before using this feature, you must accept the Terms of Service.");
+    eprintln!(
+        "{} sends data to the online service, a proprietary cloud service.",
+        online_use.what
+    );
+    if changed {
+        eprintln!("The terms have changed since you accepted them; accept these to go on.");
+    } else {
+        eprintln!("Before it does, you must accept the Terms of Service.");
+    }
     eprintln!();
-    eprintln!("Fetching Terms of Service from {}...", TOS_URL);
-    eprintln!();
-
-    // Fetch TOS
-    let tos_text = fetch_tos_text()?;
-    let terms_hash = hash_tos(&tos_text);
-
-    // Display TOS
-    eprintln!("{}", tos_text);
+    eprintln!("{}", text);
     eprintln!();
     eprintln!("================================================================================");
     eprintln!();
 
-    // Prompt for acceptance
     eprint!("Do you accept the Terms of Service? [y/N]: ");
     io::stderr().flush().ok();
 
     let mut input = String::new();
-    io::stdin()
+    let read = io::stdin()
         .read_line(&mut input)
         .map_err(|e| format!("Failed to read input: {}", e))?;
-
     let accepted = matches!(input.trim().to_lowercase().as_str(), "y" | "yes");
 
-    // Save acceptance status
-    save_tos_acceptance(accepted, &terms_hash)?;
+    save_tos_acceptance(accepted, hash)?;
 
+    eprintln!();
     if accepted {
-        eprintln!();
         eprintln!(
             "Terms of Service accepted. This will not be shown again unless the terms change."
         );
-        eprintln!();
-    } else {
-        eprintln!();
-        eprintln!("Terms of Service not accepted. The --online feature cannot be used.");
-        eprintln!("You can still use local calculations by omitting the --online flag.");
-        eprintln!();
+    } else if read == 0 {
+        eprintln!("No answer was read (standard input is closed or not a terminal).");
     }
+    eprintln!();
 
     Ok(accepted)
 }
@@ -404,14 +493,45 @@ fn pdf_not_supported(what: &str) -> Box<dyn Error> {
     .into()
 }
 
-/// Check TOS acceptance and prompt if needed. Returns true if online mode can proceed.
+/// The online service may be used only under an acceptance of the terms in force: the terms
+/// are fetched on every run that uses it and compared, by hash, with the ones accepted; new or
+/// changed terms are shown and asked for. When they cannot be fetched, a run with an acceptance
+/// of this release's terms on file goes on with a warning that says so, and any other run is
+/// refused. `Err` is the refusal, in the words `online_use` gives.
 #[cfg(feature = "online")]
-fn ensure_tos_accepted() -> Result<bool, String> {
-    if check_tos_accepted() {
-        return Ok(true);
+fn ensure_tos_accepted(online_use: &OnlineUse) -> Result<(), String> {
+    let url = tos_url();
+    let verdict = terms_verdict(read_tos_acceptance().as_ref(), fetch_tos_text(&url));
+    match verdict {
+        TermsVerdict::Accepted => Ok(()),
+        TermsVerdict::Unchecked { reason } => {
+            eprintln!(
+                "Warning: the Terms of Service could not be checked for changes ({reason}); \
+                 {} goes on under the terms you accepted.",
+                online_use.what
+            );
+            Ok(())
+        }
+        TermsVerdict::Unavailable { reason } => Err(format!(
+            "{} uses the online service, whose Terms of Service must be accepted first, and \
+             they could not be fetched from {url}: {reason}\nHint: {}",
+            online_use.what, online_use.local
+        )),
+        TermsVerdict::Ask {
+            text,
+            hash,
+            changed,
+        } => {
+            if prompt_tos_acceptance(online_use, &text, &hash, changed)? {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Terms of Service not accepted: {} cannot use the online service.\nHint: {}",
+                    online_use.what, online_use.local
+                ))
+            }
+        }
     }
-
-    prompt_tos_acceptance()
 }
 
 // ============================================================================
@@ -2141,7 +2261,14 @@ enum Commands {
         output: OutputFormat,
     },
 
-    /// Calculate effective muzzle velocity from observed drop
+    /// Calculate effective muzzle velocity from observed drop (one observation: via the online service unless --offline)
+    ///
+    /// A single observation (--measured-drop and --range alone) is calculated by the online
+    /// service: it sends the load and the observation over the network, and the first run asks
+    /// for the service's Terms of Service to be accepted. --offline calculates it locally, and
+    /// --offline-fallback falls back to the local calculation when the service fails. With
+    /// --observed or the uncertainty options (--observation-sigma, --mv-prior, --bc-prior,
+    /// --predict-range, --prediction-sigma) the calculation is always local.
     TrueVelocity {
         /// Measured drop at the target range. Unit is MIL by default; in
         /// multi-observation mode (see --observed) it follows --drop-unit and
@@ -2306,7 +2433,10 @@ enum Commands {
         bc_table_url: String,
 
         /// Force offline mode (use local calculation, skip API)
-        #[arg(long, help = "Force offline mode using local calculation")]
+        #[arg(
+            long,
+            help = "Calculate locally; without it a single observation is calculated by the online service"
+        )]
         offline: bool,
 
         /// Fall back to local calculation if API fails
@@ -8244,12 +8374,10 @@ fn online_render(result: Result<serde_json::Value, ballistics_engine::api_client
     match result {
         Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
         Err(e) => {
-            eprintln!(
-                "{}",
-                e.cli_hint()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("Online request failed: {}", e))
-            );
+            eprintln!("Online request failed: {}", e);
+            if let Some(hint) = e.cli_hint() {
+                eprintln!("Hint: {hint}");
+            }
             std::process::exit(1);
         }
     }
@@ -10302,12 +10430,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             #[cfg(feature = "online")]
             {
                 if online || compare {
+                    let online_use = OnlineUse::trajectory(online, compare);
                     // The online service takes no wind layers, and a layered wind sent as calm
                     // air would be a different shot.
                     if !wind_layers.is_empty() {
-                        return Err("--wind-layer is not sent to the online API: solve it \
-                                    without --online and --compare"
-                            .into());
+                        return Err(format!(
+                            "--wind-layer is not sent to the online API: solve it without {}",
+                            online_use.what
+                        )
+                        .into());
                     }
                     // An API result has no PDF form, so the line is refused here, before the
                     // terms prompt and any request (it printed the refusal after a successful
@@ -10315,22 +10446,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     if online && !compare && matches!(output, OutputFormat::Pdf) {
                         return Err(API_TRAJECTORY_PDF_REFUSAL.into());
                     }
-                    // Check TOS acceptance before proceeding with online mode
-                    match ensure_tos_accepted() {
-                        Ok(true) => {
-                            // TOS accepted, continue with online mode
-                        }
-                        Ok(false) => {
-                            // TOS not accepted, exit
-                            return Err(
-                                "Cannot use --online without accepting Terms of Service.".into()
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: Could not verify TOS acceptance: {}", e);
-                            eprintln!("Proceeding with online mode...");
-                        }
-                    }
+                    // Only under an acceptance of the terms in force; a run that cannot
+                    // check them without one on file is refused, never sent.
+                    ensure_tos_accepted(&online_use)?;
 
                     // Build API request
                     // With no --auto-zero, use 100 in the active CLI distance units.
@@ -10345,7 +10463,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         // The online Flask bridge is a separate HTTP service that only
                         // understands G1/G7; MBA-1386 widens the native/local family only,
                         // so any other model still degrades to G1 for this remote request.
-                        .bc_type(warn_aux_g1_coercion("--online mode", drag_model))
+                        .bc_type(warn_aux_g1_coercion(&online_use.what, drag_model))
                         .bullet_mass(mass_metric * 1000.0) // kg to grams
                         .muzzle_velocity(velocity_metric)
                         .target_distance(max_range_metric)
@@ -10381,10 +10499,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         .altitude(altitude_metric)
                         .shooting_angle(shooting_angle)
                         .bullet_diameter(diameter_metric)
+                        // The rifle the local solve flies: its sight height (omitted, the API
+                        // uses a default of its own), and the ground --bore-height below the
+                        // muzzle. The API measures the ground from the muzzle, so a ground at
+                        // 0 is at the muzzle: no zero can be found there, and every run
+                        // without --ignore-ground-impact failed (HTTP 400).
+                        .sight_height(sight_height_metric)
                         .ground_threshold(if ignore_ground_impact {
                             f64::NEG_INFINITY
                         } else {
-                            0.0
+                            -bore_height_metric
                         })
                         .enable_weather_zones(enable_weather_zones)
                         .enable_3d_weather(enable_3d_weather)
@@ -10413,6 +10537,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     if let Some(twist) = twist_rate {
                         request.twist_rate = Some(twist);
                     }
+                    // A typed bullet length is sent (inches imperial, mm metric, as the local
+                    // leg reads it); an omitted one leaves the service its own estimate.
+                    request.bullet_length = bullet_length.map(|length| match cli.units {
+                        UnitSystem::Imperial => length * 0.0254,
+                        UnitSystem::Metric => length * 0.001,
+                    });
 
                     let api_client = ApiClient::new(&api_url, api_timeout)
                         .with_token(ballistics_engine::credentials::load_token());
@@ -10664,7 +10794,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             );
                             println!("╠══════════╪══════════╪══════════╪══════════╣");
 
-                            for point in api_response.trajectory.iter().take(10) {
+                            // Every point the API returned, at the --sample-interval asked
+                            // for, so the comparison covers the whole range (it stopped after
+                            // the first ten, about 100 yd at the default 10 m).
+                            for point in &api_response.trajectory {
                                 let range_display =
                                     UnitConverter::distance_from_metric(point.range, cli.units);
                                 let api_drop_display = if cli.units == UnitSystem::Imperial {
@@ -10718,12 +10851,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         (Err(e), _) => {
                             if offline_fallback {
                                 eprintln!("Warning: API request failed: {}", e);
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Falling back to local calculation...\n");
 
                                 run_trajectory(&traj_config)
                                     .map_err(|error| shot_air_context.error(error, cli.units))?;
                             } else {
                                 eprintln!("Error: API request failed: {}", e);
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Hint: Use --offline-fallback to use local calculation on API failure");
                                 std::process::exit(1);
                             }
@@ -11935,11 +12074,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 // Online mode
                 #[cfg(feature = "online")]
                 {
-                    // Check TOS acceptance first
-                    if !check_tos_accepted() && !prompt_tos_acceptance()? {
-                        eprintln!("Cannot use online features without accepting Terms of Service.");
-                        std::process::exit(1);
-                    }
+                    // Only under an acceptance of the terms in force, in this command's words
+                    // (the user typed no --online).
+                    ensure_tos_accepted(&OnlineUse::true_velocity())?;
 
                     let request = TrueVelocityRequest {
                         measured_drop_mil: measured_drop,
@@ -11998,6 +12135,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         Err(e) => {
                             if offline_fallback {
                                 eprintln!("Warning: API request failed: {}", e);
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Falling back to local calculation...\n");
 
                                 match calculate_true_velocity_local_with_station_presence(
@@ -12061,23 +12201,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 }
                             } else {
                                 eprintln!("API Error: {}", e);
-                                // This endpoint is moving behind auth, and "go
-                                // offline" was the only advice here — which reads
-                                // as an outage when the real cause is a missing or
-                                // expired token, and talks the user out of the
-                                // online path permanently over a fixable problem.
-                                //
-                                // Printed unconditionally rather than through
-                                // `ApiError::cli_hint()`, which would be the
-                                // obvious way to show it only on a 401/402: that
-                                // matches on `ServerError`, and nothing builds one
-                                // here. ureq 3.x's `http_status_as_error` defaults
-                                // on, so an HTTP 401 comes back from `send` as
-                                // `Error::StatusCode` and `map_ureq_error` files it
-                                // under `NetworkError("http status: 401")` — the
-                                // one case this hint exists for is exactly the case
-                                // a conditional hint would stay silent on.
-                                eprintln!("Hint: If the service rejected your credentials, run `ballistics login` (create a token at https://ballisticsinsight.com/account)");
+                                // A 401 or 402 comes back as that status (the client reads a
+                                // status as a status), so its login or subscription hint is
+                                // printed for it alone.
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Hint: Use --offline for local calculation or --offline-fallback for automatic fallback");
                                 std::process::exit(1);
                             }
@@ -28841,5 +28970,113 @@ mod shared_default_tests {
             .expect("spawn")
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+}
+
+/// Acceptance of the terms in force: by their hash, never only by the version compiled in, and
+/// never silently without a check.
+#[cfg(all(test, feature = "online"))]
+mod terms_acceptance_tests {
+    use super::*;
+
+    fn record(accepted: bool, version: &str, text: &str) -> TosAcceptance {
+        TosAcceptance {
+            accepted,
+            accepted_version: version.to_string(),
+            accepted_at: "0".to_string(),
+            terms_hash: hash_tos(text),
+        }
+    }
+
+    /// The terms accepted are the terms in force: go on, without asking.
+    #[test]
+    fn the_accepted_terms_still_in_force_are_enough() {
+        let accepted = record(true, TOS_VERSION, "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&accepted), Ok("terms v1".to_string())),
+            TermsVerdict::Accepted
+        );
+        // The hash decides, not the version: the same text accepted under another label.
+        let relabelled = record(true, "2025-01-01", "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&relabelled), Ok("terms v1".to_string())),
+            TermsVerdict::Accepted
+        );
+    }
+
+    /// Terms changed on the server since they were accepted are asked again, though the
+    /// record names this release's version. Up to 0.52.0 only the version was compared, so
+    /// the record was enough.
+    #[test]
+    fn changed_terms_are_asked_again() {
+        let accepted = record(true, TOS_VERSION, "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&accepted), Ok("terms v2".to_string())),
+            TermsVerdict::Ask {
+                text: "terms v2".to_string(),
+                hash: hash_tos("terms v2"),
+                changed: true,
+            }
+        );
+        for stored in [None, Some(record(false, TOS_VERSION, "terms v2"))] {
+            assert_eq!(
+                terms_verdict(stored.as_ref(), Ok("terms v2".to_string())),
+                TermsVerdict::Ask {
+                    text: "terms v2".to_string(),
+                    hash: hash_tos("terms v2"),
+                    changed: false,
+                }
+            );
+        }
+    }
+
+    /// Terms that cannot be fetched: an acceptance of this release's terms goes on with a
+    /// warning; anything else is refused. Up to 0.52.0 a run with no acceptance at all went on
+    /// ("Proceeding with online mode...") and sent its request.
+    #[test]
+    fn terms_that_cannot_be_fetched_are_never_passed_silently() {
+        let unreachable = || Err("Failed to fetch Terms of Service: refused".to_string());
+        let reason = "Failed to fetch Terms of Service: refused".to_string();
+        let accepted = record(true, TOS_VERSION, "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&accepted), unreachable()),
+            TermsVerdict::Unchecked {
+                reason: reason.clone()
+            }
+        );
+        for stored in [
+            None,
+            Some(record(false, TOS_VERSION, "terms v1")),
+            Some(record(true, "2025-01-01", "terms v1")),
+        ] {
+            assert_eq!(
+                terms_verdict(stored.as_ref(), unreachable()),
+                TermsVerdict::Unavailable {
+                    reason: reason.clone()
+                }
+            );
+        }
+    }
+
+    /// Every terms message names what the user typed: `true-velocity` is online by default and
+    /// has no `--online` flag to name.
+    #[test]
+    fn the_messages_name_only_what_was_typed() {
+        let uses = [
+            (OnlineUse::trajectory(true, false), "--online"),
+            (OnlineUse::trajectory(false, true), "--compare"),
+            (OnlineUse::trajectory(true, true), "--online and --compare"),
+            (OnlineUse::true_velocity(), "true-velocity"),
+        ];
+        for (online_use, what) in uses {
+            assert_eq!(online_use.what, what);
+        }
+        let true_velocity = OnlineUse::true_velocity();
+        assert!(!true_velocity.local.contains("--online"));
+        assert!(true_velocity.local.contains("--offline"));
+        assert_eq!(
+            OnlineUse::trajectory(false, true).local,
+            "omit --compare to calculate locally"
+        );
     }
 }
