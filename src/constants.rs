@@ -99,7 +99,9 @@ pub const AIR_DENSITY_SEA_LEVEL: f64 = 1.225;
 pub const SPEED_OF_SOUND_MPS: f64 = 340.29;
 
 // Numerical stability constants
-/// General numerical tolerance for floating point comparisons
+/// General numerical tolerance for floating point comparisons.
+///
+/// No code in this crate reads it; it stays for API compatibility.
 pub const NUMERICAL_TOLERANCE: f64 = 1e-9;
 
 /// Minimum threshold for velocity magnitude to avoid division by zero
@@ -108,10 +110,16 @@ pub const MIN_VELOCITY_THRESHOLD: f64 = 1e-6;
 /// Minimum threshold for preventing division by zero in general calculations
 pub const MIN_DIVISION_THRESHOLD: f64 = 1e-12;
 
-/// Tolerance for root finding algorithms
+/// Tolerance for root finding algorithms.
+///
+/// No code in this crate reads it (each solver states its own tolerance); it stays for API
+/// compatibility.
 pub const ROOT_FINDING_TOLERANCE: f64 = 1e-6;
 
-/// Minimum threshold for Mach number calculations near unity
+/// Minimum threshold for Mach number calculations near unity.
+///
+/// No code in this crate reads it: nothing clamps the Mach number with it. It stays for API
+/// compatibility.
 pub const MIN_MACH_THRESHOLD: f64 = 1e-3;
 
 // Ballistic Coefficient (BC) fallback constants
@@ -131,6 +139,10 @@ pub const BC_FALLBACK_CONSERVATIVE: f64 = 0.31;
 // BC fallback values by projectile weight category (grains).
 // Values are based on statistical analysis of ballistic coefficient vs mass relationships.
 // Each constant represents the 25th-percentile BC for that weight category.
+//
+// No code in this crate reads the weight or caliber constants below: only
+// `BC_FALLBACK_CONSERVATIVE` is used (for an empty BC segment table). They stay for API
+// compatibility.
 
 /// Ultra-light projectiles (0-50 grains)
 /// Typical: .17 caliber varmint bullets, .22 caliber target bullets

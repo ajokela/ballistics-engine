@@ -25,33 +25,6 @@ impl ProjectileShape {
     }
 }
 
-/// Calculate Prandtl-Glauert correction factor for compressibility effects
-///
-/// This factor accounts for air compressibility effects in subsonic flow approaching Mach 1.
-/// Formula: 1/sqrt(1-M²) where M is Mach number
-///
-/// Physical basis: As flow approaches sonic speeds, local acceleration over the projectile
-/// surface causes compressibility effects that increase the effective angle of attack and drag.
-///
-/// Note: This correction is only valid for subsonic flow (Mach < 1.0)
-#[allow(dead_code)]
-fn prandtl_glauert_correction(mach: f64) -> f64 {
-    const MAX_CORRECTION: f64 = 10.0;
-    const MIN_BETA_SQUARED: f64 = 1.0 / (MAX_CORRECTION * MAX_CORRECTION);
-
-    // Classic Prandtl-Glauert compressibility correction factor
-    // Accounts for increased pressure coefficients due to compressibility. Follow the
-    // theoretical curve until it reaches the practical cap instead of jumping to the cap at an
-    // arbitrary Mach threshold.
-    let beta_squared = 1.0 - mach * mach;
-    if beta_squared <= MIN_BETA_SQUARED {
-        return MAX_CORRECTION;
-    }
-
-    let beta = beta_squared.sqrt();
-    1.0 / beta
-}
-
 /// Get the critical Mach number where transonic drag rise begins
 ///
 /// The critical Mach number is where local flow acceleration first reaches Mach 1,
@@ -340,27 +313,6 @@ mod tests {
             resolve_projectile_shape(Some("unknown"), c, w, "G7"),
             heuristic
         );
-    }
-
-    #[test]
-    fn test_prandtl_glauert() {
-        // Test subsonic values
-        assert!((prandtl_glauert_correction(0.5) - 1.1547).abs() < 0.001);
-        assert!((prandtl_glauert_correction(0.8) - 1.6667).abs() < 0.001);
-        assert!((prandtl_glauert_correction(0.95) - 3.2026).abs() < 0.001);
-    }
-
-    #[test]
-    fn prandtl_glauert_follows_the_curve_until_the_cap() {
-        for mach in [0.99_f64, 0.994] {
-            let expected = 1.0 / (1.0 - mach * mach).sqrt();
-            let actual = prandtl_glauert_correction(mach);
-
-            assert!((actual - expected).abs() < 1e-12);
-            assert!(actual < 10.0);
-        }
-        assert_eq!(prandtl_glauert_correction(0.995), 10.0);
-        assert!(prandtl_glauert_correction(f64::NAN).is_nan());
     }
 
     #[test]
