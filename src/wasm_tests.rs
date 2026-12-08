@@ -6598,7 +6598,7 @@ mod station_presence_tests {
     fn true_wind_flies_a_typed_reading() {
         let crosswind = |x: &str| {
             json(&format!(
-                "true-wind --units metric --miss 500:15 --twist-rate 254 {LOAD} -o json {x}"
+                "true-wind --miss 500:15 --twist-rate 254 {LOAD} -o json {x}"
             ))["effective_crosswind"]
                 .as_f64()
                 .unwrap()
