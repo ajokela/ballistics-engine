@@ -1093,10 +1093,10 @@ pub struct EffectsV1 {
 /// Wire values for [`EffectsV1::wind_shear_model`] (0.36.0).
 ///
 /// These are the engine's own model names (see [`crate::wind_shear`]), so a v1 request and the
-/// CLI's `--wind-shear-model` name the same physics with the same spelling.
-/// [`crate::wind_shear::WindShearModel::CustomLayers`] has no variant: it needs a caller-supplied
-/// layer table that this contract has no field for, so `"custom_layers"` and `"custom"` are
-/// refused at the decoder with the reason every surface gives.
+/// CLI's `--wind-shear-model` name the same physics with the same spelling. Every model the
+/// engine flies has a variant: `"custom_layers"` (alias `"custom"`) flies the layer table in
+/// [`WindV1::layers`], which it requires (0.52.0; through 0.51.0 it was refused here because
+/// the contract had no field for the layers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindShearModelV1 {
