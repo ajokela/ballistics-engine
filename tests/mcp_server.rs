@@ -220,10 +220,10 @@ fn full_session_initialize_list_call_and_clean_eof() {
             "solve inputSchema.required is missing {field:?}"
         );
     }
-    assert_eq!(
-        solve_schema["properties"]["projectile"]["properties"]["drag_model"]["enum"],
-        json!(DRAG_MODEL_WIRE_NAMES_V1)
-    );
+    // The names are the schema's examples, read in any case (no case-sensitive enum).
+    let drag_model = &solve_schema["properties"]["projectile"]["properties"]["drag_model"];
+    assert_eq!(drag_model["examples"], json!(DRAG_MODEL_WIRE_NAMES_V1));
+    assert!(drag_model.get("enum").is_none(), "{drag_model}");
 
     // 4. tools/call "solve" with a valid solve-json v1 request: a real trajectory comes back.
     session.send(&json!({
