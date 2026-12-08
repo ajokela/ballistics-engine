@@ -505,7 +505,6 @@ fn unexpected_argument(argument: &str) -> JsValue {
 #[cfg(any(
     feature = "wasm-come-ups",
     feature = "wasm-range-table",
-    feature = "wasm-compare",
     feature = "wasm-stability",
     feature = "wasm-lead"
 ))]
