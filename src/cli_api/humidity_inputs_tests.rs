@@ -358,6 +358,8 @@ fn trajectory_params(atmosphere: KernelAtmosphere) -> TrajectoryParams {
         enable_wind_shear: false,
         wind_shear_model: "none".to_string(),
         shooter_altitude_m: 1_500.0,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true,
         shooting_angle: 0.0,
         bullet_diameter: 0.00782,

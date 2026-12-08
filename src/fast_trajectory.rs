@@ -287,7 +287,33 @@ fn launch_state_with_aerodynamic_jump(
     initial_state
 }
 
-/// Fast fixed-step integration for longer trajectories
+/// The wind shear `inputs` ask for, resolved once per flight ([`crate::wind_shear::KernelShear`]),
+/// or why it cannot be flown: custom layers are refused beside a nonzero `wind_speed` or any
+/// wind segment with a nonzero speed (the layers are the wind).
+fn resolve_fast_shear(
+    inputs: &BallisticInputs,
+    wind_segments: &[crate::wind::WindSegment],
+) -> Result<Option<crate::wind_shear::KernelShear>, crate::wind_shear::WindShearError> {
+    crate::wind_shear::validate_wind_shear_inputs(inputs)?;
+    let shear = crate::wind_shear::KernelShear::resolve(
+        inputs.enable_wind_shear,
+        &inputs.wind_shear_model,
+        inputs.latitude,
+        &inputs.wind_layers,
+    )?;
+    if matches!(shear, Some(crate::wind_shear::KernelShear::Layers(_)))
+        && wind_segments.iter().any(|segment| segment.speed_kmh != 0.0)
+    {
+        return Err(crate::wind_shear::WindShearError::LayersWithEnteredWind);
+    }
+    Ok(shear)
+}
+
+/// Fast fixed-step integration for longer trajectories.
+///
+/// Wind shear that cannot be flown ([`crate::wind_shear::validate_wind_shear_inputs`] refuses
+/// it, and custom layers beside a wind segment with a nonzero speed) is never flown as other
+/// shear or as none: the solution is the degenerate one, as for malformed wind segments.
 pub fn fast_integrate(
     inputs: &BallisticInputs,
     wind_sock: &WindSock,
@@ -318,10 +344,14 @@ pub(crate) fn fast_integrate_flight(
     gravity: Gravity,
 ) -> (FastSolution, Option<crate::atmosphere::AtmosphereError>) {
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
-    // station is valid by construction (KernelAtmosphere).
+    // station is valid by construction (KernelAtmosphere). Shear that cannot be flown is never
+    // flown as other shear or as none.
     if wind_sock.validate_segments().is_err() || !atmo_sock_is_valid(params.atmo_sock.as_ref()) {
         return (FastSolution::degenerate(&params.initial_state), None);
     }
+    let Ok(wind_shear) = resolve_fast_shear(inputs, wind_sock.segments()) else {
+        return (FastSolution::degenerate(&params.initial_state), None);
+    };
     let mut effective_inputs = inputs.clone();
     // MBA-1415: this is a public entry point that external bindings call directly, bypassing
     // TrajectorySolver::new. It must therefore carry every input-conditioning step itself, or a
@@ -457,13 +487,8 @@ pub(crate) fn fast_integrate_flight(
         }
         _ => None,
     };
-    // Parse the string model once; the derivative kernel is called four times per RK4 step.
-    let wind_shear_model = if inputs.enable_wind_shear {
-        let model = crate::wind_shear::boundary_layer_model_from_name(&inputs.wind_shear_model);
-        (model != crate::wind_shear::WindShearModel::None).then_some(model)
-    } else {
-        None
-    };
+    // The shear, resolved once above; the derivative kernel is called four times per RK4 step.
+    let wind_shear_model = wind_shear.as_ref();
 
     // Integration loop
     let mut hit_target = false;
@@ -840,7 +865,7 @@ pub(crate) fn compute_derivatives_with_gravity(
     has_bc_segments: bool,
     has_bc_segments_data: bool,
     omega: Option<Vector3<f64>>,
-    wind_shear_model: Option<crate::wind_shear::WindShearModel>,
+    wind_shear_model: Option<&crate::wind_shear::KernelShear>,
     // MBA-1137: optional downrange-segmented atmosphere (zone base swapped by pos.x before lapse).
     atmo_sock: Option<&AtmoSock>,
     gravity: Gravity,
@@ -855,9 +880,9 @@ pub(crate) fn compute_derivatives_with_gravity(
     // line of sight, so the shooting angle does not enter. Site elevation is MSL and
     // intentionally does not enter shear.
     let level_wind = wind_sock.vector_for_range_stateless(pos.x);
-    let level_wind = if let Some(model) = wind_shear_model {
+    let level_wind = if let Some(shear) = wind_shear_model {
         let height_agl = crate::wind_shear::shear_height_agl_m(pos.y, inputs.muzzle_height);
-        crate::wind_shear::apply_boundary_layer_shear_agl(level_wind, height_agl, model)
+        shear.apply(level_wind, height_agl)
     } else {
         level_wind
     };
@@ -980,6 +1005,9 @@ pub(crate) fn compute_derivatives_with_gravity(
 /// Fast integration with explicit wind segments using RK45
 /// MBA-155: Upstreamed from ballistics_rust
 ///
+/// Shear is applied to each segment's wind, an Ekman spiral for each segment's own speed; shear
+/// that cannot be flown gives the degenerate solution, as for [`fast_integrate`].
+///
 /// A velocity-keyed `bc_segments_data` ladder is flown when `use_bc_segments` is on
 /// (MBA-1602). With the flag on and no ladder (None or empty) and no Mach `bc_segments`, this
 /// RK45 path auto-estimates a ladder from diameter, mass and BC, unlike `TrajectorySolver` and
@@ -1002,9 +1030,11 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
     use crate::trajectory_integration::{integrate_trajectory_flight, TrajectoryParams};
 
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
-    // station is valid by construction (KernelAtmosphere).
+    // station is valid by construction (KernelAtmosphere). So would shear that cannot be
+    // flown (fast_integrate's rule).
     if crate::wind::validate_wind_segments(&wind_segments).is_err()
         || !atmo_sock_is_valid(params.atmo_sock.as_ref())
+        || resolve_fast_shear(inputs, &wind_segments).is_err()
     {
         return FastSolution::degenerate(&params.initial_state);
     }
@@ -1073,6 +1103,8 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
         enable_wind_shear: inputs.enable_wind_shear,
         wind_shear_model: inputs.wind_shear_model.clone(),
         shooter_altitude_m: inputs.altitude,
+        latitude_deg: inputs.latitude,
+        wind_layers: inputs.wind_layers.clone(),
         is_twist_right: inputs.is_twist_right,
         shooting_angle: inputs.shooting_angle,
         // MBA-717: carry the real bullet geometry so spin-drift / Magnus use it.
@@ -1627,9 +1659,10 @@ mod tests {
                 wind_shear_model: model.to_string(),
                 ..BallisticInputs::default()
             };
-            let wind_shear_model = enable_wind_shear
-                .then(|| crate::wind_shear::boundary_layer_model_from_name(model))
-                .filter(|model| *model != crate::wind_shear::WindShearModel::None);
+            let wind_shear =
+                crate::wind_shear::KernelShear::resolve(enable_wind_shear, model, None, &[])
+                    .unwrap();
+            let wind_shear_model = wind_shear.as_ref();
             compute_derivatives_with_gravity(
                 &state,
                 &inputs,
@@ -1755,9 +1788,10 @@ mod tests {
                 wind_shear_model: model.to_string(),
                 ..BallisticInputs::default()
             };
-            let wind_shear_model = enable_wind_shear
-                .then(|| crate::wind_shear::boundary_layer_model_from_name(model))
-                .filter(|model| *model != crate::wind_shear::WindShearModel::None);
+            let wind_shear =
+                crate::wind_shear::KernelShear::resolve(enable_wind_shear, model, None, &[])
+                    .unwrap();
+            let wind_shear_model = wind_shear.as_ref();
             compute_derivatives_with_gravity(
                 &state,
                 &inputs,

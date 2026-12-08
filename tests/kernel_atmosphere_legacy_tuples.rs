@@ -329,6 +329,8 @@ fn a_vacuum_flight_is_the_closed_form() {
         enable_wind_shear: false,
         wind_shear_model: "none".into(),
         shooter_altitude_m: 0.0,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true,
         shooting_angle: 0.0,
         bullet_diameter: 0.007_823_2,

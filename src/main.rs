@@ -1012,6 +1012,17 @@ enum Commands {
         #[arg(long = "wind-segment", value_name = "SPEED:ANGLE:DIST[:VERTICAL]", action = clap::ArgAction::Append)]
         wind_segment: Vec<String>,
 
+        /// Wind layer "SPEED:ANGLE:HEIGHT" for --wind-shear-model custom_layers (repeatable):
+        /// the wind at HEIGHT above the ground, SPEED from ANGLE. SPEED and HEIGHT follow
+        /// --units (mph & ft imperial, m/s & m metric); ANGLE is degrees or a clock position
+        /// like 3oc, in --wind-ref's frame as --wind-direction is. The layers are the wind:
+        /// between two layers it is interpolated linearly in vector components, and below the
+        /// lowest and above the highest those layers hold. Layers may come in any order, at
+        /// different heights. Needs --enable-wind-shear --wind-shear-model custom_layers; not
+        /// with --wind-speed, --wind-direction, --wind-vertical or --wind-segment.
+        #[arg(long = "wind-layer", value_name = "SPEED:ANGLE:HEIGHT", action = clap::ArgAction::Append)]
+        wind_layer: Vec<String>,
+
         /// Manual velocity-dependent BC segment(s): "VMIN:VMAX:BC" (repeatable). VMIN/VMAX are
         /// velocities in --units (fps imperial, m/s metric); the given BC applies while the
         /// bullet's speed is in [VMIN, VMAX). Segments are keyed to VELOCITY (independent of
@@ -1209,7 +1220,7 @@ enum Commands {
         #[arg(long)]
         enable_aerodynamic_jump: bool,
 
-        /// Enable wind shear (altitude-dependent wind)
+        /// Enable wind shear (altitude-dependent wind), with --wind-shear-model's profile
         #[arg(long)]
         enable_wind_shear: bool,
 
@@ -1296,7 +1307,8 @@ enum Commands {
         )]
         twist_right: bool,
 
-        /// Latitude for Coriolis effect and weather zones (degrees, -90 to 90)
+        /// Latitude for the Coriolis effect, the ekman_spiral wind shear model and weather zones
+        /// (degrees, -90 to 90)
         #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_negative_numbers = true)]
         latitude: Option<f64>,
 
@@ -1447,8 +1459,8 @@ enum Commands {
             long,
             value_enum,
             default_value = "power_law",
-            help = "Wind shear model used with --enable-wind-shear: power_law, logarithmic or none \
-                    (ekman_spiral and custom_layers are refused: no solver applies them)"
+            help = "Wind shear model used with --enable-wind-shear: power_law, logarithmic, \
+                    ekman_spiral (needs --latitude), custom_layers (needs --wind-layer) or none"
         )]
         wind_shear_model: WindShearModelArg,
 
@@ -5145,21 +5157,9 @@ enum WindShearModelArg {
         alias = "exponential"
     )]
     PowerLaw,
-    // Read so they can be refused with the reason, not as a misspelling; hidden from the
-    // possible values because no solver applies them.
-    #[value(
-        name = "ekman_spiral",
-        alias = "ekman-spiral",
-        alias = "ekman",
-        hide = true
-    )]
+    #[value(name = "ekman_spiral", alias = "ekman-spiral", alias = "ekman")]
     EkmanSpiral,
-    #[value(
-        name = "custom_layers",
-        alias = "custom-layers",
-        alias = "custom",
-        hide = true
-    )]
+    #[value(name = "custom_layers", alias = "custom-layers", alias = "custom")]
     CustomLayers,
 }
 
@@ -5214,6 +5214,26 @@ fn resolve_wind_reference(
         reference,
         direction_deg,
         entered_as_clock,
+        shot_direction,
+    )
+}
+
+/// `--wind-layer`s as engine layers (shared with the browser terminal), in `units`, each angle
+/// resolved as [`resolve_wind_reference`] resolves `--wind-direction`.
+fn parse_wind_layer_flags(
+    values: &[String],
+    units: UnitSystem,
+    wind_ref: WindReferenceArg,
+    shot_direction: Option<f64>,
+) -> Result<Vec<ballistics_engine::wind_shear::WindLayer>, String> {
+    let reference = match wind_ref {
+        WindReferenceArg::Shooter => ballistics_engine::wind::WindReference::Shooter,
+        WindReferenceArg::Compass => ballistics_engine::wind::WindReference::Compass,
+    };
+    ballistics_engine::terminal_commands::parse_wind_layer_flags(
+        values,
+        matches!(units, UnitSystem::Imperial),
+        reference,
         shot_direction,
     )
 }
@@ -5453,6 +5473,9 @@ struct TrajectoryConfig {
     // Downrange-segmented wind (engine units: speed km/h, angle deg, distance m).
     // When non-empty, overrides the scalar wind above.
     wind_segments: Vec<ballistics_engine::wind::WindSegment>,
+    /// `--wind-layer`s, for `custom_layers` shear: heights above the ground, m/s, and
+    /// shooter-relative degrees.
+    wind_layers: Vec<ballistics_engine::wind_shear::WindLayer>,
 
     // Output
     output: OutputFormat,
@@ -8472,6 +8495,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             wind_ref,
             wind_vertical,
             wind_segment,
+            wind_layer,
             bc_segment,
             temperature,
             pressure,
@@ -8574,13 +8598,20 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let _ = longitude;
             #[cfg(not(feature = "pdf"))]
             let _ = &font_preset;
-            // A shear model no solver applies is refused before anything is read or sent, with
-            // or without --enable-wind-shear, as every other surface refuses it.
-            if let Some(reason) = ballistics_engine::wind_shear::unapplied_wind_shear_model_reason(
-                wind_shear_model.as_engine_str(),
-            ) {
-                return Err(reason.into());
-            }
+            // Wind shear the solver cannot fly is refused before anything is read or sent, in
+            // the words the browser terminal uses.
+            ballistics_engine::terminal_commands::check_trajectory_wind_shear(
+                ballistics_engine::terminal_commands::TrajectoryWindShearFlags {
+                    enable_wind_shear,
+                    model: wind_shear_model.as_engine_str(),
+                    latitude_deg: latitude,
+                    layer_count: wind_layer.len(),
+                    entered_wind: wind_speed != 0.0
+                        || wind_direction.is_some()
+                        || wind_vertical != 0.0,
+                    wind_segments: !wind_segment.is_empty(),
+                },
+            )?;
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =
                 if let (Some(path), Some(row)) = (&profile, &profile_row) {
@@ -8756,7 +8787,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     std::process::exit(1);
                 });
             let final_max_range = max_range;
-            let final_wind_speed = if wind_speed != 0.0 {
+            // --wind-layer is the wind, so a saved profile's wind speed does not blow beside it
+            // (an explicit one was refused above).
+            let final_wind_speed = if wind_speed != 0.0 || !wind_layer.is_empty() {
                 wind_speed
             } else {
                 saved_profile_data
@@ -8785,6 +8818,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 wind_direction.map(|d| d.was_clock).unwrap_or(false),
                 shot_direction,
             )?;
+            // --wind-layer (display units -> engine units), each angle through the same
+            // reference resolver as --wind-direction and --wind-segment.
+            let wind_layers =
+                parse_wind_layer_flags(&wind_layer, cli.units, wind_ref, shot_direction)?;
 
             // MBA-1417 and 0.50.0: the station the run flies, field by field, through the one
             // resolver every command that takes a saved profile uses. Precedence per value: an
@@ -10086,6 +10123,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     // unaffected). The windage convergence is likewise re-derived for the
                     // flight inputs in run_trajectory.
                     sight_offset_lateral_m: sight_offset_lateral_metric,
+                    // --wind-layer is the wind, the zero's as much as the shot's: the zero
+                    // flies the layers as it flies an entered wind (zero_wind below).
+                    enable_wind_shear: !wind_layers.is_empty(),
+                    wind_shear_model: if wind_layers.is_empty() {
+                        "none"
+                    } else {
+                        "custom_layers"
+                    }
+                    .to_string(),
+                    wind_layers: wind_layers.clone(),
                     ..Default::default()
                 };
 
@@ -10184,6 +10231,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 wind_direction: final_wind_direction,
                 wind_vertical: wind_vertical_metric,
                 wind_segments,
+                wind_layers: wind_layers.clone(),
                 output,
                 full,
                 plot,
@@ -10254,6 +10302,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             #[cfg(feature = "online")]
             {
                 if online || compare {
+                    // The online service takes no wind layers, and a layered wind sent as calm
+                    // air would be a different shot.
+                    if !wind_layers.is_empty() {
+                        return Err("--wind-layer is not sent to the online API: solve it \
+                                    without --online and --compare"
+                            .into());
+                    }
                     // An API result has no PDF form, so the line is refused here, before the
                     // terms prompt and any request (it printed the refusal after a successful
                     // request and exited 0).
@@ -10466,6 +10521,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                     } else {
                                         "none".to_string()
                                     },
+                                    wind_layers: wind_layers.clone(),
                                     enable_trajectory_sampling: sample_trajectory,
                                     sample_interval,
                                     // MBA-1403: mirror the main solve so the local
@@ -15131,6 +15187,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         wind_direction,
         wind_vertical,
         ref wind_segments,
+        ref wind_layers,
         output,
         full,
         plot,
@@ -15335,6 +15392,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         } else {
             "none".to_string()
         },
+        wind_layers: wind_layers.clone(),
         enable_trajectory_sampling: sample_trajectory,
         sample_interval,
         drops_reference: drops_reference.to_engine(),

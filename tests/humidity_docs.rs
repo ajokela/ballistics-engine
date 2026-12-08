@@ -532,7 +532,12 @@ macro_rules! kernel_params {
 }
 
 fn params(atmosphere: KernelAtmosphere) -> TrajectoryParams {
-    kernel_params!(ballistics_engine, atmosphere)
+    kernel_params!(
+        ballistics_engine,
+        atmosphere,
+        latitude_deg: None,
+        wind_layers: Vec::new()
+    )
 }
 
 /// 0.49.0's kernel air at a humid station: the humid density ratio with a 0 % sound speed.

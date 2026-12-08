@@ -284,6 +284,8 @@ fn trajectory_params(atmos_params: (f64, f64, f64, f64)) -> TrajectoryParams {
         enable_wind_shear: false,
         wind_shear_model: "none".to_string(),
         shooter_altitude_m: 0.0,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true,
         shooting_angle: 0.0,
         bullet_diameter: DIAMETER_M,

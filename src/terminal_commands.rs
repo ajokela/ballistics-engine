@@ -843,6 +843,112 @@ pub fn resolve_wind_reference(
     }
 }
 
+/// `trajectory`'s `--wind-layer` values as engine layers: each parsed by
+/// [`crate::wind_shear::parse_wind_layer_str_detailed`] (`imperial`: mph and feet) and its
+/// angle resolved by [`resolve_wind_reference`], as `--wind-segment`'s are. Two layers at one
+/// height are refused, naming both as typed. Shared by the CLI and the browser terminal.
+pub fn parse_wind_layer_flags(
+    values: &[String],
+    imperial: bool,
+    reference: crate::wind::WindReference,
+    shot_direction_deg: Option<f64>,
+) -> Result<Vec<crate::wind_shear::WindLayer>, String> {
+    let mut layers: Vec<crate::wind_shear::WindLayer> = Vec::with_capacity(values.len());
+    for value in values {
+        let (mut layer, was_clock) =
+            crate::wind_shear::parse_wind_layer_str_detailed(value, imperial)?;
+        layer.direction_deg = resolve_wind_reference(
+            reference,
+            layer.direction_deg,
+            was_clock,
+            shot_direction_deg,
+        )?;
+        if let Some(first) = layers.iter().position(|l| l.altitude_m == layer.altitude_m) {
+            return Err(format!(
+                "--wind-layer {} and --wind-layer {value} are at one height: each height can \
+                 carry one layer",
+                values[first]
+            ));
+        }
+        layers.push(layer);
+    }
+    Ok(layers)
+}
+
+/// What `trajectory` was given for wind shear, as the CLI and the browser terminal check it
+/// ([`check_trajectory_wind_shear`]).
+#[derive(Debug, Clone, Copy)]
+pub struct TrajectoryWindShearFlags<'a> {
+    /// `--enable-wind-shear`.
+    pub enable_wind_shear: bool,
+    /// `--wind-shear-model`, canonical.
+    pub model: &'a str,
+    /// `--latitude`, degrees.
+    pub latitude_deg: Option<f64>,
+    /// How many `--wind-layer`s.
+    pub layer_count: usize,
+    /// A nonzero `--wind-speed`, a `--wind-direction` or a nonzero `--wind-vertical`.
+    pub entered_wind: bool,
+    /// Any `--wind-segment`.
+    pub wind_segments: bool,
+}
+
+/// Whether `trajectory`'s wind shear flags can be flown, in the flags' words. Shared by the
+/// CLI and the browser terminal, so they refuse alike:
+///
+/// * `--wind-layer` needs `--enable-wind-shear --wind-shear-model custom_layers`, which needs
+///   at least one `--wind-layer`; the layers are the wind, so they refuse `--wind-speed`,
+///   `--wind-direction`, `--wind-vertical` and `--wind-segment` beside them;
+/// * `--wind-shear-model ekman_spiral` needs `--latitude`, at least 5 degrees from the equator.
+///
+/// The model is read only with `--enable-wind-shear`.
+pub fn check_trajectory_wind_shear(flags: TrajectoryWindShearFlags<'_>) -> Result<(), String> {
+    let model = if flags.enable_wind_shear {
+        flags.model
+    } else {
+        "none"
+    };
+    if flags.layer_count > 0 && model != "custom_layers" {
+        return Err(
+            "--wind-layer is flown only by --enable-wind-shear --wind-shear-model custom_layers; \
+             add them, or leave the layers out"
+                .to_string(),
+        );
+    }
+    match model {
+        "custom_layers" => {
+            if flags.layer_count == 0 {
+                return Err(
+                    "--wind-shear-model custom_layers needs at least one --wind-layer \
+                     SPEED:ANGLE:HEIGHT: the layers are the wind"
+                        .to_string(),
+                );
+            }
+            if flags.entered_wind || flags.wind_segments {
+                return Err(
+                    "--wind-layer is the wind: give the layers, or --wind-speed, \
+                     --wind-direction, --wind-vertical and --wind-segment, not both"
+                        .to_string(),
+                );
+            }
+        }
+        "ekman_spiral" => {
+            let Some(latitude_deg) = flags.latitude_deg else {
+                return Err(
+                    "--wind-shear-model ekman_spiral needs --latitude: the Ekman layer's depth, \
+                     its geostrophic wind and which way it turns all follow from the Coriolis \
+                     parameter f = 2 Omega sin(latitude)"
+                        .to_string(),
+                );
+            };
+            crate::wind_shear::check_ekman_latitude(latitude_deg)
+                .map_err(|error| format!("--latitude: {error}"))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// What the browser terminal says for a CLI subcommand it does not run: a
 /// [`CommandAvailability::CliOnly`] command, or a browser command this build of the terminal
 /// was built without (its `wasm-*` feature off). Ends in a newline.

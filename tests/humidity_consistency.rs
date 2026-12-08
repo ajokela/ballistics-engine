@@ -160,6 +160,8 @@ fn trajectory_params(
         enable_wind_shear: false,
         wind_shear_model: "none".to_string(),
         shooter_altitude_m: station.altitude_m,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true,
         shooting_angle: 0.0,
         bullet_diameter: DIAMETER_M,

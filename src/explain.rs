@@ -2164,7 +2164,8 @@ mod tests {
                 Some(crate::solve_json::WindReferenceV1::Compass),
                 "fixture assumption: a's wind must be compass-referenced"
             ),
-            crate::solve_json::ResolvedWindV1::Segmented(_) => panic!("constant wind expected"),
+            crate::solve_json::ResolvedWindV1::Segmented(_)
+            | crate::solve_json::ResolvedWindV1::Layered(_) => panic!("constant wind expected"),
         }
 
         let shooter_json = serde_json::json!({

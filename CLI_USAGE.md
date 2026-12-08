@@ -46,8 +46,8 @@ was supplied`), a `--units` or `trajectory -o` value outside its set (`invalid v
 arguments a line leaves out (`the following required arguments were not provided:`, then each
 one, `  --mass <MASS>`), and an option given twice (`the argument '--bc <BC>' cannot be used
 multiple times`, under any of its spellings, `-b` and `--bc` alike) except the lists the CLI
-takes again (`--load`, `--miss`, `--observed`, `--bc-segment`, `--wind-segment`, and
-`reticle generate bdc --drop`). `--units` is taken once before the command word and once
+takes again (`--load`, `--miss`, `--observed`, `--bc-segment`, `--wind-segment`,
+`--wind-layer`, and `reticle generate bdc --drop`). `--units` is taken once before the command word and once
 after it, and the later one is the run's. Both read an option's value in any case
 (`--drag-model G7`, `--adjustment-unit MIL`, `-o JSON`). The browser never flies a default for
 an argument the CLI requires:
@@ -2155,15 +2155,16 @@ ballistics trajectory -v 2700 -m 168 -d 0.308 --bc 0.5 --max-range 1000 \
   Every existing 3-field `--wind-segment SPEED:ANGLE:UNTIL_DISTANCE` string keeps working
   exactly as it did.
 
-**Shear pass-through.** `--enable-wind-shear`'s boundary-layer models (logarithmic /
-power-law) scale **horizontal** wind speed with altitude only. Vertical wind
+**Shear pass-through.** `--enable-wind-shear`'s boundary-layer models scale (logarithmic,
+power-law) and turn (Ekman spiral) the **horizontal** wind only, and custom layers replace only
+the horizontal wind. Vertical wind
 passes through unscaled wherever shear is layered on top of it — a 5 m/s updraft is a
 5 m/s updraft at every altitude the shot climbs through, shear on or off. (`--wind-segment`
 itself is not compatible with `--enable-wind-shear` — see below — so in practice this rule
 matters for the scalar `--wind-speed`/`--wind-vertical` + `--enable-wind-shear`
 combination.)
 
-**Shear height.** The logarithmic and power-law models key off the bullet's height above the
+**Shear height.** Every model keys off the bullet's height above the
 ground `--bore-height` is measured from (with `--bore-height 0` the bore is taken to be 1.5 m
 up). The multiplier is 1.0 below the 10 m reference height, so flat fire is unaffected. On an
 inclined shot (`--shooting-angle`) the ground is taken to run along the line of sight, as it
@@ -2171,20 +2172,8 @@ does between a shooter and a target both standing on a slope, and as ground-impa
 already assumes: the height is measured perpendicular to the line of sight, so a flat shot up
 or down a hill keeps the wind you entered and only the arc above the line of sight sees more.
 
-`--wind-shear-model none` applies no shear even with `--enable-wind-shear`.
-
-**Refused models.** `--wind-shear-model ekman_spiral` and `custom_layers` (and their aliases)
-are refused, with or without `--enable-wind-shear`, on the CLI and in the browser terminal, as
-`effects.wind_shear_model` is in solve-json; they used to be accepted and fly exactly as `none`.
-An Ekman spiral is the wind above the surface layer, turned toward a geostrophic wind no flag
-supplies: scaled from the wind you enter it gives 1.0008 of it at 1.5 m and 1.05 at 100 m, where
-`logarithmic` and `power_law` give 0.67 to 0.76 and 1.39 to 1.40. Custom layers need a layer
-table, and no flag carries one.
-
-```text
-$ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model ekman_spiral
-Error: wind shear model 'ekman_spiral' is not applied to a trajectory: an Ekman spiral is the wind above the surface layer and needs a geostrophic wind that no input supplies. The models applied are logarithmic and power_law; none applies no shear
-```
+`--wind-shear-model none` applies no shear even with `--enable-wind-shear`. The Ekman spiral
+and custom layers are described under [Wind Shear Models](#wind-shear-models).
 
 **Precedence.** `--wind-segment`, when given, overrides the scalar wind entirely —
 including `--wind-vertical`. Once segments are set, each segment's own 4th field is the
@@ -2247,6 +2236,77 @@ distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s
 500.00,-0.00,0.00,676.82,2496.56,0.6701
 600.00,0.49,0.00,649.57,2299.55,0.8209
 ```
+
+### Wind Shear Models
+
+`--enable-wind-shear` applies `--wind-shear-model`: `power_law` (the default) or `logarithmic`,
+which scale the wind you enter with the bullet's height above the ground (see Shear height
+under [Vertical Wind](#vertical-wind)), `ekman_spiral`, which also turns it, `custom_layers`,
+which replaces it with a table of winds by height, or `none`. Without `--enable-wind-shear`
+the model is not read. The `--auto-zero` solve flies the wind you enter without shear, as it
+always has; custom layers, which are the wind, it flies as the shot does.
+
+**Ekman spiral.** `--wind-shear-model ekman_spiral` (alias `ekman`) is the neutral atmospheric
+boundary layer of the textbooks (Stull 1988, *An Introduction to Boundary Layer Meteorology*,
+ch. 1; Garratt 1992, *The Atmospheric Boundary Layer*, ch. 3; Holton & Hakim 2013, *An
+Introduction to Dynamic Meteorology*, ch. 8), in two layers. The wind you enter is the 10 m wind.
+
+- Up to the top of the surface layer, `h_s`, it **is** `logarithmic`, digit for digit: the same
+  speed, no turn.
+- From `h_s` to the top of the boundary layer, `h`, the wind turns and strengthens along a
+  modified Ekman spiral until it reaches the geostrophic wind `G` at the angle `alpha0` to the
+  surface wind, and holds that above `h`. North of the equator it **veers** (turns clockwise
+  with height: a wind from 0° aloft comes from the right of it); south of the equator it
+  **backs**, by the same angle.
+- The layer follows from the 10 m wind and `--latitude`: the friction velocity `u* = 0.4 U10 /
+  ln(10 m / 0.03 m)`, the Coriolis parameter `f = 2 Omega sin(latitude)`, the depth `h = 0.35
+  u* / |f|` and `h_s = 0.1 h`, and `G` and `alpha0` from the neutral geostrophic drag law with
+  A = 1.3, B = 4.4 (Hess & Garratt 2002). For 10 mph at 45°: `h` = 1045 m, `h_s` = 104.5 m,
+  `G` = 8.55 m/s (1.91 times the entered wind) and `alpha0` = 23.3°. `h_s` grows with the wind,
+  so a flat shot in any wind over about 0.5 m/s never leaves the surface layer and flies
+  exactly as `logarithmic`.
+- It needs `--latitude`, at least 5° from the equator, where the Coriolis force that makes the
+  spiral vanishes. `--enable-coriolis` is not needed. Each `--wind-segment`'s wind would be its
+  own 10 m wind, but segments are not compatible with `--enable-wind-shear`.
+
+```text
+$ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 10 --max-range 2500 --ignore-ground-impact --wind-speed 10 --wind-direction 0 --enable-wind-shear --wind-shear-model ekman_spiral --latitude 45 --full -o json
+```
+
+The last point's lateral `x` is -1.2951 yd (left: the headwind veers to come from the right
+aloft); with `--latitude -45` it is +1.2951 yd, and with `logarithmic` 0. The 2-degree 1200 yd
+shot in the same 10 mph wind from 90°, whose apex is about 22 m, reads -4.6824 yd under
+`ekman_spiral` at either latitude, as under `logarithmic`.
+
+```text
+$ ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model ekman_spiral
+Error: --wind-shear-model ekman_spiral needs --latitude: the Ekman layer's depth, its geostrophic wind and which way it turns all follow from the Coriolis parameter f = 2 Omega sin(latitude)
+```
+
+**Custom layers.** `--wind-shear-model custom_layers` (alias `custom`) flies a table of winds by
+height that you give with `--wind-layer SPEED:ANGLE:HEIGHT` (repeatable): the wind at HEIGHT
+above the ground, SPEED from ANGLE. SPEED and HEIGHT follow `--units` (mph and feet imperial,
+m/s and metres metric); ANGLE is degrees or a clock position (`3oc`), in `--wind-ref`'s frame as
+`--wind-direction` is. The layers **are** the wind:
+
+- between two layers the wind is interpolated linearly in its components (so a wind that turns
+  from one layer to the next passes through the directions between), and below the lowest layer
+  and above the highest one those layers hold; one layer is a constant wind at every height;
+- layers may be given in any order, at different heights; two at one height are refused;
+- the layers take the place of `--wind-speed`, `--wind-direction`, `--wind-vertical` and
+  `--wind-segment`, which are refused beside them, and `--wind-layer` is refused without
+  `--enable-wind-shear --wind-shear-model custom_layers`;
+- the height is the bullet's height above the ground, as for every model (see Shear height).
+
+```bash
+# 10 mph from the right at the ground, 20 mph at 100 ft
+ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 2 --max-range 1200 \
+  --enable-wind-shear --wind-shear-model custom_layers \
+  --wind-layer 10:90:0 --wind-layer 20:90:100
+```
+
+That shot reads -6.4038 yd at 1200 yd, where a constant 10 mph reads -4.4077. `--online` and
+`--compare` refuse `--wind-layer`: the online request carries no layers.
 
 ### Zero Calculation
 
@@ -5045,6 +5105,7 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --wind-direction | Wind direction (0=headwind, 90=from right, 180=tailwind, 270=from left) | 0° | degrees | degrees |
 | --wind-vertical | Vertical wind; positive = updraft (raises POI), negative = downdraft. Also on `monte-carlo` | 0 | mph | m/s |
 | --wind-segment | Downrange wind segment `SPEED:ANGLE:UNTIL_DISTANCE[:VERTICAL]` (repeatable); VERTICAL is always m/s regardless of `--units` | — | mph & yd | m/s & m |
+| --wind-layer | Wind layer `SPEED:ANGLE:HEIGHT` for `--wind-shear-model custom_layers` (repeatable); see [Wind Shear Models](#wind-shear-models) | — | mph & ft | m/s & m |
 | --temperature | Temperature | omitted: ICAO standard at --altitude (59 °F / 15 °C at sea level) | °F | °C |
 | --pressure | Station pressure (or a QNH with --pressure-type qnh) | omitted: ICAO standard at --altitude (29.92 inHg / 1013.25 hPa at sea level) | inHg | hPa |
 | --pressure-type | Whether `--pressure` is absolute station pressure or a QNH altimeter setting; see [Pressure Reference](#pressure-reference-absolute-vs-qnh---pressure-type). Also on `zero`, `profile save` | absolute | - | - |
@@ -5066,6 +5127,7 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --shooting-angle | Incline angle (up/down) | 0 | degrees | degrees |
 | --cant | Rifle cant about the line of sight (alias `--cant-angle`); positive = clockwise, POI right and low. Also on `monte-carlo`, not `zero` | 0 | degrees | degrees |
 | --enable-wind-shear | Wind shear with altitude | false | - | - |
+| --wind-shear-model | With `--enable-wind-shear`: `power_law`, `logarithmic`, `ekman_spiral` (needs `--latitude`), `custom_layers` (needs `--wind-layer`) or `none` | power_law | - | - |
 | --sample-trajectory | Sample at regular intervals | false | - | - |
 | --sample-interval | Sampling interval (always meters, not unit-system dependent) | 10 | meters | meters |
 | --enable-pitch-damping | Transonic stability analysis | false | - | - |
@@ -5157,7 +5219,7 @@ When using `--online`, calculations are routed through the Flask API for ML-enha
 | --compare | Compare local vs API results | false |
 | --enable-weather-zones | Enable weather zone generation | false |
 | --enable-3d-weather | Enable altitude weather corrections | false |
-| --wind-shear-model | Wind shear model (power_law/logarithmic/none) | power_law |
+| --wind-shear-model | Wind shear model (power_law/logarithmic/ekman_spiral/custom_layers/none) | power_law |
 | --weather-zone-interpolation | Zone interpolation (linear/cubic/step) | linear |
 
 **Note:** Weather features require `--latitude`, `--longitude`, and `--shot-direction`. A negative value works either way, `--longitude -115.2` or `--longitude=-115.2`.

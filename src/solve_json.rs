@@ -838,10 +838,12 @@ pub enum PressureReferenceV1 {
     Qnh,
 }
 
-/// Constant or downrange-segmented wind.
+/// Constant, downrange-segmented or layered wind.
 ///
 /// Omit all fields for still air. A constant wind supplies both `speed_mps` and
 /// `direction_from_rad`. Segmented wind supplies `segments` and no constant-wind fields.
+/// Layered wind (0.52.0) supplies `layers` and nothing else but `wind_reference`; it is the
+/// wind of `effects.wind_shear_model` `"custom_layers"`, which requires it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindV1 {
@@ -869,6 +871,15 @@ pub struct WindV1 {
         deserialize_with = "deserialize_present"
     )]
     pub segments: Option<Vec<WindSegmentV1>>,
+    /// Wind by height above the ground (0.52.0), for `effects.wind_shear_model`
+    /// `"custom_layers"`: the layers are the wind, interpolated linearly in vector components
+    /// between them and held beyond them. Any order; heights must differ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub layers: Option<Vec<WindLayerV1>>,
     /// Which frame every wind direction in this request is entered in (MBA-1368).
     /// Omitted (or `"shooter"`) = shooter-relative wind-FROM radians, byte-identical to
     /// pre-1368 behavior. `"compass"` = earth-fixed bearings (0 = north) — the constant
@@ -898,6 +909,16 @@ pub enum WindReferenceV1 {
     Shooter,
     /// Earth-fixed compass bearings, re-referenced against `shot.shot_azimuth_rad`.
     Compass,
+}
+
+/// One wind layer of [`WindV1::layers`] (0.52.0): the wind at `height_m` above the ground,
+/// `speed_mps` from `direction_from_rad` (wind-FROM, in [`WindV1::wind_reference`]'s frame).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindLayerV1 {
+    pub height_m: f64,
+    pub speed_mps: f64,
+    pub direction_from_rad: f64,
 }
 
 /// One wind segment, active through `until_distance_m`.
@@ -1049,13 +1070,17 @@ pub enum WindShearModelV1 {
     Logarithmic,
     /// 1/7 power-law boundary-layer profile, `(z / z_ref)^(1/7)`.
     PowerLaw,
-    /// Ekman spiral. Refused: the wire decoder answers `"ekman_spiral"` and `"ekman"` with an
-    /// `invalid_value` at `$.effects.wind_shear_model`, and a request built in Rust with this
-    /// variant fails the same way in [`crate::solve_v1()`], with the reason every surface gives
-    /// ([`crate::wind_shear::unapplied_wind_shear_model_reason`]). Through 0.51.0 it was
-    /// accepted, flown unsheared and flagged with a `wind_shear_model_not_modeled` warning.
+    /// Ekman spiral: the neutral two-layer boundary layer
+    /// ([`crate::wind_shear::EkmanBoundaryLayer`]), logarithmic up to 0.1 of the boundary-layer
+    /// depth and then turning (veering north of the equator, backing south of it) toward the
+    /// geostrophic wind. Needs `atmosphere.latitude_rad`, at least 5 degrees from the equator.
+    /// Through 0.51.0 it was accepted, flown unsheared and flagged with a
+    /// `wind_shear_model_not_modeled` warning.
     #[serde(alias = "ekman")]
     EkmanSpiral,
+    /// The wind given by height in `wind.layers`, which it requires (0.52.0).
+    #[serde(alias = "custom")]
+    CustomLayers,
 }
 
 impl WindShearModelV1 {
@@ -1069,15 +1094,14 @@ impl WindShearModelV1 {
             WindShearModelV1::Logarithmic => "logarithmic",
             WindShearModelV1::PowerLaw => "power_law",
             WindShearModelV1::EkmanSpiral => "ekman_spiral",
+            WindShearModelV1::CustomLayers => "custom_layers",
         }
     }
 
     /// Whether this model asks the solver for altitude-dependent wind at all.
     ///
-    /// `"none"` must map to `enable_wind_shear: false` rather than to an enabled solver
-    /// holding the string `"none"`: [`crate::cli_api`]'s shear branch maps any unrecognized
-    /// model name — `"none"` included — to the power law, so an enabled-but-`"none"` solve
-    /// would quietly run power-law shear.
+    /// `"none"` maps to `enable_wind_shear: false` rather than to an enabled solver holding
+    /// the string `"none"`, which through 0.48 the solver flew as the power law.
     pub fn is_enabled(self) -> bool {
         !matches!(self, WindShearModelV1::None)
     }
@@ -1234,6 +1258,8 @@ pub struct ResolvedAtmosphereV1 {
 pub enum ResolvedWindV1 {
     Constant(ResolvedConstantWindV1),
     Segmented(ResolvedSegmentedWindV1),
+    /// Wind by height (0.52.0), for `custom_layers` shear.
+    Layered(ResolvedLayeredWindV1),
 }
 
 /// Resolved still-air or constant-wind values.
@@ -1258,6 +1284,18 @@ pub struct ResolvedSegmentedWindV1 {
     /// Echo of the requested wind-direction reference frame (MBA-1368). Present only when
     /// the raw request supplied it. Each segment's `direction_from_rad` above is always
     /// already converted to shooter-relative, regardless of this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_reference: Option<WindReferenceV1>,
+}
+
+/// Resolved wind layers (0.52.0): the request's layers sorted by height, each direction
+/// already shooter-relative.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedLayeredWindV1 {
+    pub layers: Vec<WindLayerV1>,
+    /// Echo of the requested wind-direction reference frame, as for
+    /// [`ResolvedSegmentedWindV1::wind_reference`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_reference: Option<WindReferenceV1>,
 }
@@ -2325,6 +2363,7 @@ fn validate_wind(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
             "direction_from_rad",
             "vertical_speed_mps",
             "segments",
+            "layers",
             "wind_reference",
         ],
         &[],
@@ -2365,6 +2404,22 @@ fn validate_wind(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
                 &["until_distance_m", "speed_mps", "direction_from_rad"],
             )?;
             validate_optional_number(segment, &segment_path, "vertical_speed_mps")?;
+        }
+    }
+    if let Some(layers) = object.get("layers") {
+        let Some(layers) = layers.as_array() else {
+            return Err(protocol_error(
+                SolveErrorCodeV1::InvalidValue,
+                "layers must be an array",
+                "$.wind.layers",
+            ));
+        };
+        for (index, layer) in layers.iter().enumerate() {
+            let layer_path = format!("$.wind.layers[{index}]");
+            let layer = require_object(layer, &layer_path)?;
+            let fields = ["height_m", "speed_mps", "direction_from_rad"];
+            validate_members(layer, &layer_path, &fields, &fields)?;
+            validate_required_numbers(layer, &layer_path, &fields)?;
         }
     }
     Ok(())
@@ -2416,22 +2471,18 @@ fn validate_effects(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
     // rather than deserializing to the `none` default. Silently unsheared numbers are
     // indistinguishable from sheared ones downstream.
     if let Some(model) = object.get("wind_shear_model") {
-        // `ekman_spiral` and `custom_layers` (and their aliases) are refused with the reason the
-        // trajectory solvers give on every surface, not as a misspelling.
-        if let Some(reason) = model
-            .as_str()
-            .and_then(crate::wind_shear::unapplied_wind_shear_model_reason)
-        {
-            return Err(protocol_error(
-                SolveErrorCodeV1::InvalidValue,
-                reason,
-                "$.effects.wind_shear_model",
-            ));
-        }
         validate_string_enum(
             model,
             "$.effects.wind_shear_model",
-            &["none", "logarithmic", "power_law"],
+            &[
+                "none",
+                "logarithmic",
+                "power_law",
+                "ekman_spiral",
+                "ekman",
+                "custom_layers",
+                "custom",
+            ],
         )?;
     }
 

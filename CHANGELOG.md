@@ -95,33 +95,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   code that builds either with a struct literal must add `zero_frame: None` (or fill the rest
   from an existing value with `..`). `None` is the old behaviour except for the inclined zero
   under Changed. JSON requests are unaffected: the field is optional on the wire.
+- **Wind shear: new public fields and variants** for the models under Fixed.
+  `BallisticInputs::wind_layers: Vec<wind_shear::WindLayer>`, `TrajectoryParams::latitude_deg:
+  Option<f64>` and `TrajectoryParams::wind_layers`, `wind_shear::WindShearProfile::latitude_deg:
+  Option<f64>` and `solve_json::WindV1::layers: Option<Vec<WindLayerV1>>` are new fields, and
+  `solve_json::ResolvedWindV1::Layered` and `solve_json::WindShearModelV1::CustomLayers` new
+  variants of exhaustive enums. Struct literals must add the fields (`..Default::default()`
+  covers `BallisticInputs` and `WindShearProfile`; `latitude_deg: None, wind_layers: Vec::new()`
+  and `layers: None` keep the old behaviour), and exhaustive matches the variants.
+- **Wind shear: what the Rust API does with a model.**
+  - `TrajectorySolver` reads `wind_shear_model` as the CLI does, in any case and with its aliases
+    (`"Logarithmic"` flew as `power_law`), and with `enable_wind_shear` refuses an unknown name,
+    which it flew as `power_law`, with `wind_shear::WindShearError::UnknownModel` listing the
+    accepted names. Given wind segments (`set_wind_segments`) and shear, it applies the shear to
+    each segment's wind, where it dropped the shear; the CLI and solve-json still refuse the pair.
+  - `try_integrate_trajectory` refuses shear it cannot fly (an unknown name, `ekman_spiral`
+    without a usable `latitude_deg`, `custom_layers` without layers or beside an entered wind or
+    a segment with wind, layers without the model) with the new
+    `KernelInputError::WindShear`. The unchecked `integrate_trajectory`, `fast_integrate` and
+    `fast_integrate_with_segments` return only the launch point for the same inputs, where they
+    flew an unknown name unsheared.
+  - `WindShearProfile`'s `EkmanSpiral` is the boundary layer above, and needs `latitude_deg`;
+    `geostrophic_wind`, when set, overrides the drag law (G is its speed, the turn its direction,
+    `h` its height). It was a fixed profile, the geostrophic wind assumed 1.5 times the surface
+    speed and veered 30 degrees. The new `try_wind_at_altitude` refuses what the model cannot
+    fly; `get_wind_at_altitude` gives the logarithmic profile, unturned, for an Ekman profile
+    without a latitude, and interpolates `custom_layers` in height order whatever their order.
+  - `wind_shear::get_wind_at_position` takes no latitude, so for `ekman_spiral` it gives the
+    model's surface layer, the `logarithmic` profile, where it gave the unsheared wind.
 
 ### Breaking (CLI)
 
-- **A wind shear model is applied or refused, never accepted and left out.** `--wind-shear-model
-  ekman_spiral` and `custom_layers` (and their aliases `ekman` and `custom`) were accepted by the
-  CLI, `effects.wind_shear_model: "ekman_spiral"` by solve-json, and both names by
-  `BallisticInputs::wind_shear_model`, and every solver then flew the wind exactly as entered: for
-  a .308 168 gr G1 0.475 at 2700 ft/s launched at 2 degrees in a 10 mph full-value crosswind, the
-  lateral at 1200 yd was -4.4077 yd under both, bit-identical to `none`, where `power_law` gives
-  -4.6462 and `logarithmic` -4.6824. No solver applies either model, so every surface now refuses
-  them with one reason: the CLI (exit 1, with or without `--enable-wind-shear`, before any
-  `--online` request), the browser terminal, solve-json (an `invalid_value` at
-  `$.effects.wind_shear_model`, on the wire and for a request built in Rust, and so through the
-  bridge's `solve`, the WASM `bridge_call` and MCP), `TrajectorySolver::solve` when
-  `enable_wind_shear` is set, and the checked `try_integrate_trajectory`
-  (`KernelInputError::UnappliedWindShearModel`). The message is "wind shear model 'ekman_spiral'
-  is not applied to a trajectory: an Ekman spiral is the wind above the surface layer and needs a
-  geostrophic wind that no input supplies. The models applied are logarithmic and power_law; none
-  applies no shear" (for `custom_layers`: "no input supplies the wind layers it needs"). Refused
-  rather than implemented: the engine's Ekman profile, scaled from the entered wind, gives 1.0008
-  of it at 1.5 m and 1.05 at 100 m, where `logarithmic` and `power_law` give 0.67 to 0.76 and 1.39
-  to 1.40, so at the heights a bullet flies it describes the wind above the surface layer rather
-  than the wind the bullet meets, and its geostrophic wind (1.5 times the entered speed, veered 30
-  degrees) is a fixed guess. solve-json's `wind_shear_model_not_modeled` warning is no longer
-  emitted, and MCP's schema lists `none`, `logarithmic` and `power_law`. The C ABI cannot name a
-  model and is unchanged. The unchecked kernels `fast_integrate`, `fast_integrate_with_segments`
-  and `integrate_trajectory` have no way to refuse and still fly the two names unsheared.
 - **`lead` refuses `--sight-height`, on the CLI and in the browser terminal.** Lead flies the
   bore level and solves no zero, so the flag never changed its answer: `lead --target-speed 5
   -v 2700 -b 0.475 -m 168 -d 0.308` printed the same bytes with any `--sight-height`. A typed
@@ -131,10 +135,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The `ekman_spiral` and `custom_layers` wind shear models are flown.** Every surface accepted
+  them (`--wind-shear-model ekman_spiral|custom_layers` and the aliases `ekman` and `custom` on
+  the CLI, `effects.wind_shear_model: "ekman_spiral"` in solve-json, either name in
+  `BallisticInputs::wind_shear_model`) and then flew the wind exactly as entered, bit-identical
+  to `none`; solve-json refused `custom_layers` as an unknown model, and no input could carry a
+  layer. Both are now applied wherever shear is: the CLI's `trajectory`, the browser terminal,
+  `TrajectorySolver`, solve-json (and so the bridge's `solve`, the WASM `bridge_call` and MCP),
+  Monte Carlo and the integration kernels.
+  - `ekman_spiral` is the neutral two-layer atmospheric boundary layer (Stull 1988, *An
+    Introduction to Boundary Layer Meteorology*, ch. 1; Garratt 1992, *The Atmospheric Boundary
+    Layer*, ch. 3; Holton & Hakim 2013, *An Introduction to Dynamic Meteorology*, ch. 8). The
+    entered wind (each segment's, for a solver given segments) is the 10 m wind U10. The friction
+    velocity is `u* = 0.4 U10 / ln(10 / 0.03)`, the Coriolis parameter `f = 2 Omega sin(latitude)`,
+    the depth `h = 0.35 u* / |f|` (Hess 2004, Boundary-Layer Meteorol. 110) and the surface layer's
+    top `h_s = 0.1 h`; the geostrophic wind G and its angle alpha0 to the surface wind come from the
+    neutral geostrophic drag law with A = 1.3 and B = 4.4 (Hess & Garratt 2002, Boundary-Layer
+    Meteorol. 104): with `m = ln(u* / (|f| 0.03)) - A`, `G = (u* / 0.4) sqrt(m^2 + B^2)` and
+    `alpha0 = atan2(B, m)`. Up to `h_s` the wind is `logarithmic`, bit for bit; from `h_s` to `h`
+    it follows the constant-eddy-viscosity (modified) Ekman spiral that meets the surface layer at
+    `h_s` and reaches G at alpha0 at `h`, and above `h` it is G. North of the equator it veers
+    with height, south of it it backs. For 10 mph at 45 degrees, `h` = 1045 m, `h_s` = 104.5 m,
+    G = 8.55 m/s (1.91 U10) and alpha0 = 23.3 degrees. It needs a latitude (`--latitude`,
+    `atmosphere.latitude_rad`, `BallisticInputs::latitude`) at least 5 degrees from the equator,
+    and is refused without one: the CLI and the browser terminal exit with "--wind-shear-model
+    ekman_spiral needs --latitude: ...", solve-json gives an `invalid_value` at
+    `$.atmosphere.latitude_rad`, and `TrajectorySolver::solve` an error. Coriolis need not be
+    enabled.
+  - `custom_layers` flies a table of winds by height, given with the new `--wind-layer
+    SPEED:ANGLE:HEIGHT` (repeatable; mph and feet imperial, m/s and metres metric; the angle in
+    `--wind-ref`'s frame) on the CLI and in the browser terminal, `wind.layers` in solve-json and
+    `BallisticInputs::wind_layers`. The layers are the wind: interpolated linearly in components
+    between their heights above the ground and held beyond them. They are refused with an entered
+    wind or segments, without the model, and the model without them, as are two layers at one
+    height and a negative or non-finite height or speed.
+  - Lateral at 1200 yd for a .308 168 gr G1 0.475 at 2700 ft/s launched at 2 degrees in a 10 mph
+    full-value crosswind (`trajectory ... --angle 2 --max-range 1200 --wind-speed 10
+    --wind-direction 90 --ignore-ground-impact --enable-wind-shear --wind-shear-model ...`;
+    apex 22 m):
+
+    | Model | 0.51.0 | 0.52.0 |
+    | --- | --- | --- |
+    | `none` | -4.4077 yd | -4.4077 yd |
+    | `power_law` | -4.6462 yd | -4.6462 yd |
+    | `logarithmic` | -4.6824 yd | -4.6824 yd |
+    | `ekman_spiral --latitude 45` (or `-45`) | -4.4077 yd | -4.6824 yd |
+    | `custom_layers --wind-layer 10:90:0 --wind-layer 20:90:100` | not expressible (the model alone: -4.4077 yd) | -6.4038 yd |
+
+    The shot never leaves the 104.5 m surface layer, so `ekman_spiral` is `logarithmic` there at
+    either latitude; one layer, `--wind-layer 10:90:33`, flies as the 10 mph crosswind exactly
+    (-4.4077 yd). Launched at 10 degrees to 2500 yd (apex 260 m) into a 10 mph headwind
+    (`--wind-direction 0`), the lateral is 0 under every model in 0.51.0 and under `logarithmic`
+    in 0.52.0; `ekman_spiral --latitude 45` reads -1.2951 yd (left: the wind aloft veers to
+    come from the right) and `--latitude -45` +1.2951 yd. In the 10 mph crosswind from 90 degrees
+    the same shot reads -20.5197 yd unsheared (0.51.0's `ekman_spiral`), -28.6143 under
+    `logarithmic`, and -29.9140 and -30.0967 under `ekman_spiral` at 45 and -45 degrees.
+  - `none`, `logarithmic` and `power_law` are unchanged: CLI output under each, in JSON, CSV and
+    table form, flat, lofted, with a vertical wind, an auto zero, an inclined shot and metric
+    units, is byte-identical to 0.51.0's.
+
 - **The browser terminal's `--enable-wind-shear` applies shear.** It set the flag and left the
   model at `none`, so it changed nothing; it now applies the CLI's default, `power_law`, and
-  takes `--wind-shear-model power_law|logarithmic|none` as the CLI does, in any case and with the
-  CLI's aliases. The 1200 yd shot above moves from -158.678 in (-4.4077 yd) to -167.264 in
+  takes `--wind-shear-model` as the CLI does, every model, in any case and with the CLI's
+  aliases. The 1200 yd shot above moves from -158.678 in (-4.4077 yd) to -167.264 in
   (-4.6462 yd) with `--enable-wind-shear`, and to -168.567 in (-4.6824 yd) with `logarithmic`,
   each within 2e-7 yd of the CLI.
 - **The browser terminal's `zero` and `estimate-bc` take `-o`**, which they refused as an
@@ -418,6 +481,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`--wind-layer SPEED:ANGLE:HEIGHT`**, on the CLI's `trajectory` and in the browser terminal,
+  and **`wind.layers`** in solve-json v1 (with MCP's schema), for the `custom_layers` wind shear
+  model under Fixed. `--wind-shear-model` lists every model in both terminals' help.
+- `ballistics_engine::wind_shear`: `EkmanBoundaryLayer` (the Ekman model's parameters and its
+  wind at a height), `WindShearError`, `WindShearModel::from_name` and `canonical_name`,
+  `WIND_SHEAR_MODEL_NAMES`, `check_ekman_latitude`, `validate_wind_layers`, `wind_from_layers`,
+  `parse_wind_layer_str_detailed`, `validate_wind_shear_inputs` and
+  `WindShearProfile::try_wind_at_altitude`; `terminal_commands::parse_wind_layer_flags` and
+  `check_trajectory_wind_shear`, which the CLI and the browser terminal share; and
+  `solve_json::WindLayerV1` and `ResolvedLayeredWindV1`.
 - **`shot.zero_frame` in solve-json v1** (`"level"` or `"world"`): the frame the elevation search
   reads `target_height_m` in. It defaults to `"level"` for an inclined zero that omits
   `target_height_m`, with a `default_applied` assumption, and to `"world"` otherwise.

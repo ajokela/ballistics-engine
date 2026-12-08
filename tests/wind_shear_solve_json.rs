@@ -12,9 +12,10 @@
 //!       unrecognized model name (including `"none"`) to the power law, so deriving
 //!       `enable_wind_shear` from the model rather than carrying a separate flag is what
 //!       keeps that state unreachable;
-//!   (c) every accepted model is applied and echoed back in its canonical spelling, and
-//!       `"ekman_spiral"` and `"custom_layers"` (and their aliases), which no solver applies,
-//!       are refused with the reason every surface gives instead of flying unsheared;
+//!   (c) every model is applied and echoed back in its canonical spelling: `"ekman_spiral"`
+//!       (0.52.0: needs `atmosphere.latitude_rad`) is `"logarithmic"` inside the surface layer
+//!       and turns the wind above it, and `"custom_layers"` (0.52.0) flies `wind.layers` as
+//!       the wind; until 0.52.0 the first flew unsheared and the second was refused;
 //!   (d) the shear actually MOVES the numbers: on a lofted shot the terminal windage shifts
 //!       by tens of percent, and the logarithmic and power-law profiles differ from each
 //!       other, so this cannot pass on a field that merely parses;
@@ -26,9 +27,11 @@
 //!       accepting the pair would drop the shear while still echoing a model as applied.
 
 use ballistics_engine::solve_json::{
-    decode_solve_request_v1, SolveRequestV1, SolveSuccessV1, WindShearModelV1,
+    decode_solve_request_v1, ResolvedWindV1, SolveRequestV1, SolveSuccessV1, WindLayerV1,
+    WindShearModelV1,
 };
 use ballistics_engine::solve_v1;
+use std::f64::consts::FRAC_PI_2;
 
 /// A flat 900 m shot: the boundary-layer ratio is floored at 1.0 below the 10 m
 /// meteorological reference height, so this trajectory is deliberately one where shear is
@@ -115,15 +118,85 @@ fn omitted_field_is_byte_identical_and_explicit_none_solves_the_same() {
     );
 }
 
+/// A request with `atmosphere`'s and `wind`'s members as given, otherwise
+/// [`lofted_request_json`]'s (`max_range_m` and `muzzle_angle_rad` as given).
+fn request_json(
+    max_range_m: f64,
+    muzzle_angle_rad: f64,
+    atmosphere: &str,
+    wind: &str,
+    effects: &str,
+) -> String {
+    format!(
+        r#"{{
+            "schema_version": 1,
+            "projectile": {{"mass_kg": 0.01134, "diameter_m": 0.00782, "length_m": 0.0338,
+                            "drag_model": "G7", "ballistic_coefficient": 0.243}},
+            "rifle": {{"muzzle_velocity_mps": 823.0, "sight_height_m": 0.0381}},
+            "shot": {{"max_range_m": {max_range_m}, "muzzle_angle_rad": {muzzle_angle_rad},
+                      "ground_threshold_m": -2000.0}},
+            "atmosphere": {{"altitude_m": 0.0, "temperature_k": 288.15, "pressure_pa": 101325.0,
+                            "relative_humidity": 0.5{atmosphere}}},
+            "wind": {{{wind}}},
+            "solver": {{}},
+            "effects": {{{effects}}},
+            "sampling": {{"interval_m": 100.0}}
+        }}"#
+    )
+}
+
+const CROSSWIND: &str = r#""speed_mps": 4.4704, "direction_from_rad": 1.5707963267948966"#;
+const HEADWIND: &str = r#""speed_mps": 4.4704, "direction_from_rad": 0.0"#;
+const NORTH: &str = r#", "latitude_rad": 0.7853981633974483"#;
+const SOUTH: &str = r#", "latitude_rad": -0.7853981633974483"#;
+
+/// A flat 900 m shot at 0.2 degrees: inside the surface layer all the way.
+fn flat(atmosphere: &str, wind: &str, effects: &str) -> String {
+    request_json(900.0, 0.0035, atmosphere, wind, effects)
+}
+
+/// A 0.15 rad 2500 m shot: apex about 186 m, above the 104.5 m surface layer of a 10 mph wind
+/// at 45 degrees.
+fn lofted(atmosphere: &str, wind: &str, effects: &str) -> String {
+    request_json(2500.0, 0.15, atmosphere, wind, effects)
+}
+
+fn error_of(json: &str) -> serde_json::Value {
+    let error = match decode_solve_request_v1(json) {
+        Err(error) => error,
+        Ok(request) => solve_v1(request).expect_err("the request must be refused"),
+    };
+    serde_json::to_value(&error).unwrap()["error"].clone()
+}
+
 // (c)
 #[test]
 fn every_accepted_model_is_applied_and_echoed_canonically() {
-    for (requested, expected) in [
-        ("none", WindShearModelV1::None),
-        ("logarithmic", WindShearModelV1::Logarithmic),
-        ("power_law", WindShearModelV1::PowerLaw),
+    for (requested, expected, atmosphere, wind) in [
+        ("none", WindShearModelV1::None, "", CROSSWIND),
+        ("logarithmic", WindShearModelV1::Logarithmic, "", CROSSWIND),
+        ("power_law", WindShearModelV1::PowerLaw, "", CROSSWIND),
+        (
+            "ekman_spiral",
+            WindShearModelV1::EkmanSpiral,
+            NORTH,
+            CROSSWIND,
+        ),
+        ("ekman", WindShearModelV1::EkmanSpiral, SOUTH, CROSSWIND),
+        (
+            "custom_layers",
+            WindShearModelV1::CustomLayers,
+            "",
+            r#""layers": [{"height_m": 0.0, "speed_mps": 4.4704, "direction_from_rad": 1.57}]"#,
+        ),
+        (
+            "custom",
+            WindShearModelV1::CustomLayers,
+            "",
+            r#""layers": [{"height_m": 0.0, "speed_mps": 4.4704, "direction_from_rad": 1.57}]"#,
+        ),
     ] {
-        let success = solve(&flat_request_json(&model_clause(requested)));
+        let success = solve(&flat(atmosphere, wind, &model_clause(requested)));
         assert_eq!(
             success.resolved_request.effects.wind_shear_model,
             Some(expected),
@@ -138,66 +211,214 @@ fn every_accepted_model_is_applied_and_echoed_canonically() {
             serde_json::Value::from(expected.as_engine_str()),
             "`{requested}` must serialize as its canonical spelling"
         );
-    }
-}
-
-/// No solver applies an Ekman spiral or custom layers: until this release `"ekman_spiral"` was
-/// accepted, flown exactly as `"none"` and flagged with a `wind_shear_model_not_modeled`
-/// warning, and `"custom_layers"` was refused as a misspelling. Both are now refused at the
-/// model's path, with the reason the CLI, the browser terminal and the solver give.
-#[test]
-fn ekman_spiral_and_custom_layers_are_refused_with_the_reason() {
-    for (requested, canonical) in [
-        ("ekman_spiral", "ekman_spiral"),
-        ("ekman", "ekman_spiral"),
-        ("custom_layers", "custom_layers"),
-        ("custom", "custom_layers"),
-    ] {
-        let error = decode_solve_request_v1(&lofted_request_json(&model_clause(requested)))
-            .expect_err("a model no solver applies must be refused");
-        let wire = serde_json::to_value(&error).unwrap();
-        assert_eq!(
-            wire["error"]["code"], "invalid_value",
-            "{requested}: {wire}"
-        );
-        assert_eq!(
-            wire["error"]["path"], "$.effects.wind_shear_model",
-            "{requested}: {wire}"
-        );
-        assert_eq!(
-            wire["error"]["message"].as_str(),
-            ballistics_engine::wind_shear::unapplied_wind_shear_model_reason(canonical).as_deref(),
-            "{requested}: {wire}"
-        );
-    }
-
-    // A request built in Rust, which never meets the wire decoder, is refused the same way.
-    let mut request = decode_solve_request_v1(&lofted_request_json("")).expect("decode");
-    request.effects.wind_shear_model = Some(WindShearModelV1::EkmanSpiral);
-    let error = solve_v1(request).expect_err("ekman_spiral must be refused");
-    let wire = serde_json::to_value(&error).unwrap();
-    assert_eq!(wire["error"]["code"], "invalid_value", "{wire}");
-    assert_eq!(
-        wire["error"]["path"], "$.effects.wind_shear_model",
-        "{wire}"
-    );
-    assert!(
-        wire["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("wind shear model 'ekman_spiral' is not applied to a trajectory"),
-        "{wire}"
-    );
-
-    // The applied models carry no warning about it.
-    for model in ["none", "logarithmic", "power_law"] {
-        let success = solve(&lofted_request_json(&model_clause(model)));
         assert!(
             !success
                 .warnings
                 .iter()
                 .any(|w| w.code == "wind_shear_model_not_modeled"),
-            "`{model}` must not carry the retired not-modeled warning"
+            "`{requested}` must not carry the retired not-modeled warning"
+        );
+    }
+}
+
+/// The Ekman spiral is the logarithmic profile inside the surface layer, bit for bit: a flat
+/// shot flies identically. Above it the wind turns: veering north of the equator, so a
+/// headwind aloft comes from the right and pushes the bullet left (negative windage), and
+/// backing south of it, pushing it right by the same amount. Until 0.52.0 it flew unsheared.
+#[test]
+fn the_ekman_spiral_is_logarithmic_flat_and_turns_aloft() {
+    let logarithmic = solve(&flat("", CROSSWIND, &model_clause("logarithmic"))).samples;
+    for latitude in [NORTH, SOUTH] {
+        let ekman = solve(&flat(latitude, CROSSWIND, &model_clause("ekman_spiral"))).samples;
+        assert_eq!(ekman, logarithmic, "{latitude}");
+    }
+
+    let windage = |atmosphere: &str, model: &str| {
+        solve(&lofted(atmosphere, HEADWIND, &model_clause(model)))
+            .samples
+            .last()
+            .unwrap()
+            .windage_m
+    };
+    let unsheared = windage(NORTH, "none");
+    let log = windage(NORTH, "logarithmic");
+    let north = windage(NORTH, "ekman_spiral");
+    let south = windage(SOUTH, "ekman_spiral");
+    assert!(
+        north < unsheared - 0.5 && south > unsheared + 0.5,
+        "north {north}, south {south}, unsheared {unsheared}, logarithmic {log}"
+    );
+    assert!(
+        ((north - unsheared) + (south - unsheared)).abs() < 1e-6,
+        "north {north}, south {south}"
+    );
+}
+
+fn layer(height_m: f64, speed_mps: f64, direction_from_rad: f64) -> String {
+    format!(
+        r#"{{"height_m": {height_m}, "speed_mps": {speed_mps}, "direction_from_rad": {direction_from_rad}}}"#
+    )
+}
+
+/// `wind.layers` are the wind: one layer flies as the same constant wind entered as a speed and
+/// a direction; two are interpolated between their heights and held beyond them, in either
+/// order, and echoed sorted by height.
+#[test]
+fn custom_layers_are_the_wind() {
+    let custom = model_clause("custom_layers");
+    let constant = solve(&lofted("", CROSSWIND, "")).samples;
+    let one = solve(&lofted(
+        "",
+        &format!(r#""layers": [{}]"#, layer(40.0, 4.4704, FRAC_PI_2)),
+        &custom,
+    ));
+    assert_eq!(one.samples, constant);
+
+    let (low, high) = (layer(0.0, 2.0, FRAC_PI_2), layer(150.0, 8.0, FRAC_PI_2));
+    let ascending = solve(&lofted(
+        "",
+        &format!(r#""layers": [{low}, {high}]"#),
+        &custom,
+    ));
+    let descending = solve(&lofted(
+        "",
+        &format!(r#""layers": [{high}, {low}]"#),
+        &custom,
+    ));
+    assert_eq!(ascending.samples, descending.samples);
+    let ResolvedWindV1::Layered(echo) = &descending.resolved_request.wind else {
+        panic!(
+            "layered echo expected: {:?}",
+            descending.resolved_request.wind
+        );
+    };
+    assert_eq!(
+        echo.layers,
+        vec![
+            WindLayerV1 {
+                height_m: 0.0,
+                speed_mps: 2.0,
+                direction_from_rad: FRAC_PI_2
+            },
+            WindLayerV1 {
+                height_m: 150.0,
+                speed_mps: 8.0,
+                direction_from_rad: FRAC_PI_2
+            },
+        ]
+    );
+    // Held at 2 m/s near the ground and rising to 8 m/s aloft: more than 2 m/s throughout.
+    let calm_low = solve(&lofted(
+        "",
+        &format!(r#""layers": [{}]"#, layer(0.0, 2.0, FRAC_PI_2)),
+        &custom,
+    ));
+    let windage = |s: &SolveSuccessV1| s.samples.last().unwrap().windage_m;
+    assert!(windage(&ascending) < windage(&calm_low) - 1.0);
+}
+
+#[test]
+fn what_the_models_need_is_refused_at_its_path() {
+    let custom = model_clause("custom_layers");
+    let one_layer = format!(r#""layers": [{}]"#, layer(0.0, 4.0, 1.0));
+    for (json, code, path, says) in [
+        (
+            lofted("", CROSSWIND, &model_clause("ekman_spiral")),
+            "invalid_value",
+            "$.atmosphere.latitude_rad".to_string(),
+            "needs atmosphere.latitude_rad",
+        ),
+        (
+            lofted(
+                r#", "latitude_rad": 0.05"#,
+                CROSSWIND,
+                &model_clause("ekman"),
+            ),
+            "invalid_value",
+            "$.atmosphere.latitude_rad".to_string(),
+            "at least 5 degrees from the equator",
+        ),
+        (
+            lofted("", CROSSWIND, &custom),
+            "invalid_value",
+            "$.wind.layers".to_string(),
+            "custom_layers",
+        ),
+        (
+            lofted("", &one_layer, &model_clause("logarithmic")),
+            "conflicting_fields",
+            "$.wind.layers".to_string(),
+            "custom_layers",
+        ),
+        (
+            lofted("", &one_layer, ""),
+            "conflicting_fields",
+            "$.wind.layers".to_string(),
+            "custom_layers",
+        ),
+        (
+            lofted("", &format!(r#"{CROSSWIND}, {one_layer}"#), &custom),
+            "conflicting_fields",
+            "$.wind".to_string(),
+            "layers",
+        ),
+        (
+            lofted("", r#""layers": []"#, &custom),
+            "invalid_value",
+            "$.wind.layers".to_string(),
+            "",
+        ),
+        (
+            lofted(
+                "",
+                &format!(
+                    r#""layers": [{}, {}]"#,
+                    layer(20.0, 1.0, 0.0),
+                    layer(20.0, 2.0, 0.0)
+                ),
+                &custom,
+            ),
+            "invalid_value",
+            "$.wind.layers[1].height_m".to_string(),
+            "",
+        ),
+        (
+            lofted(
+                "",
+                &format!(r#""layers": [{}]"#, layer(-1.0, 1.0, 0.0)),
+                &custom,
+            ),
+            "invalid_value",
+            "$.wind.layers[0].height_m".to_string(),
+            "",
+        ),
+        (
+            lofted(
+                "",
+                &format!(r#""layers": [{}]"#, layer(1.0, -1.0, 0.0)),
+                &custom,
+            ),
+            "invalid_value",
+            "$.wind.layers[0].speed_mps".to_string(),
+            "",
+        ),
+    ] {
+        let error = error_of(&json);
+        assert_eq!(error["code"], code, "{error}");
+        let path_found = error["path"].as_str().map(str::to_string).or_else(|| {
+            error["paths"]
+                .as_array()
+                .and_then(|paths| paths.first())
+                .and_then(|p| p.as_str())
+                .map(str::to_string)
+        });
+        assert!(
+            path_found.as_deref().is_some_and(|p| p.starts_with(&path)),
+            "{path}: {error}"
+        );
+        assert!(
+            error["message"].as_str().unwrap_or_default().contains(says),
+            "{says}: {error}"
         );
     }
 }
@@ -266,7 +487,15 @@ fn unknown_models_are_structured_errors_not_silent_fallbacks() {
             "`{bogus}` must be reported at the exact request path: {rendered}"
         );
         assert!(
-            rendered.contains("power_law") && rendered.contains("logarithmic"),
+            [
+                "none",
+                "logarithmic",
+                "power_law",
+                "ekman_spiral",
+                "custom_layers"
+            ]
+            .iter()
+            .all(|name| rendered.contains(name)),
             "the error must list the accepted spellings so a typo is self-correcting: \
              {rendered}"
         );
@@ -283,8 +512,19 @@ fn unknown_models_are_structured_errors_not_silent_fallbacks() {
 // (f)
 #[test]
 fn the_model_survives_a_resolved_request_round_trip() {
-    for model in ["none", "logarithmic", "power_law"] {
-        let first = solve(&lofted_request_json(&model_clause(model)));
+    for (model, atmosphere, wind) in [
+        ("none", "", CROSSWIND),
+        ("logarithmic", "", CROSSWIND),
+        ("power_law", "", CROSSWIND),
+        ("ekman_spiral", NORTH, HEADWIND),
+        (
+            "custom_layers",
+            "",
+            r#""layers": [{"height_m": 90.0, "speed_mps": 6.0, "direction_from_rad": 1.2},
+                          {"height_m": 3.0, "speed_mps": 2.0, "direction_from_rad": 1.5}]"#,
+        ),
+    ] {
+        let first = solve(&lofted(atmosphere, wind, &model_clause(model)));
         let rebuilt: SolveRequestV1 = (&first.resolved_request).into();
         assert_eq!(
             rebuilt.effects.wind_shear_model, first.resolved_request.effects.wind_shear_model,

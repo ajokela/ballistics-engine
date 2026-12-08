@@ -131,6 +131,7 @@ fn wind_from_resolved(w: &ResolvedWindV1) -> WindV1 {
             direction_from_rad: Some(c.direction_from_rad),
             vertical_speed_mps: Some(c.vertical_speed_mps),
             segments: None,
+            layers: None,
             // See the module doc: direction_from_rad above is already shooter-relative;
             // echoing a "compass" reference back would re-reference it a second time.
             wind_reference: None,
@@ -150,6 +151,16 @@ fn wind_from_resolved(w: &ResolvedWindV1) -> WindV1 {
                     })
                     .collect(),
             ),
+            layers: None,
+            // See the module doc and the constant-wind arm above.
+            wind_reference: None,
+        },
+        ResolvedWindV1::Layered(l) => WindV1 {
+            speed_mps: None,
+            direction_from_rad: None,
+            vertical_speed_mps: None,
+            segments: None,
+            layers: Some(l.layers.clone()),
             // See the module doc and the constant-wind arm above.
             wind_reference: None,
         },

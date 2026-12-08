@@ -833,6 +833,7 @@ pub(crate) fn dsf_flight(inputs: &DsfSolveInputs, max_range_m: f64) -> DsfFlight
         use_form_factor: false,
         enable_wind_shear: false,
         wind_shear_model: "none".to_string(),
+        wind_layers: Vec::new(),
         enable_trajectory_sampling: false,
         sample_interval: 0.0,
         drops_reference: DropsReference::Los,

@@ -2970,31 +2970,135 @@ Impact Velocity: 2510 fps\n";
         assert_eq!(lateral_in("--wind-shear-model logarithmic"), unsheared);
     }
 
-    /// The models no solver applies are refused in the CLI's words, with or without
-    /// --enable-wind-shear, before anything else is read.
+    /// The Ekman spiral and custom layers fly as on the CLI. Lateral, as the CLI's `--full -o
+    /// json` reports it: the 2-degree 1200 yd crosswind shot stays inside the surface layer, so
+    /// `ekman_spiral` is `logarithmic` there (-4.6824 yd); a 10-degree 2500 yd shot into a
+    /// 10 mph headwind climbs through it, and the wind veering with height north of the equator
+    /// pushes it 1.2951 yd left, backing south of it 1.2951 yd right; two layers, 10 mph at the
+    /// ground and 20 mph at 100 ft, push the 1200 yd shot -6.4038 yd.
     #[wasm_bindgen_test]
-    fn wind_shear_refuses_the_models_no_solver_applies() {
+    fn wind_shear_flies_ekman_and_custom_layers() {
         let wasm = WasmBallistics::new();
-        for (typed, canonical) in [
-            ("ekman_spiral", "ekman_spiral"),
-            ("EKMAN", "ekman_spiral"),
-            ("custom-layers", "custom_layers"),
+        let lateral_yd = |shot: &str, extra: &str| {
+            let out = wasm
+                .run_command(&format!(
+                    "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g1 {shot} \
+                     --ignore-ground-impact -o json {extra}"
+                ))
+                .unwrap_or_else(|e| panic!("{extra}: {:?}", e.as_string()));
+            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+            json["trajectory"].as_array().unwrap().last().unwrap()["drift_inches"]
+                .as_f64()
+                .unwrap()
+                / 36.0
+        };
+        let crosswind = "--angle 2 --max-range 1200 --wind-speed 10 --wind-direction 90";
+        let lofted = "--angle 10 --max-range 2500 --wind-speed 10 --wind-direction 0";
+        let layered = "--angle 2 --max-range 1200";
+        for (shot, extra, cli_yd) in [
+            (
+                crosswind,
+                "--enable-wind-shear --wind-shear-model ekman_spiral --latitude 45",
+                -4.682414983281403,
+            ),
+            (
+                lofted,
+                "--enable-wind-shear --wind-shear-model ekman_spiral --latitude 45",
+                -1.2950905523823837,
+            ),
+            (
+                lofted,
+                "--enable-wind-shear --wind-shear-model ekman --latitude -45",
+                1.2950905523823837,
+            ),
+            (lofted, "", 0.0),
+            (
+                layered,
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-layer 20:90:100",
+                -6.4037558475856295,
+            ),
+            (
+                layered,
+                "--enable-wind-shear --wind-shear-model custom --wind-layer 10:3oc:33",
+                -4.407711517266123,
+            ),
         ] {
-            for enable in ["", "--enable-wind-shear"] {
-                let refused = wasm
-                    .run_command(&format!(
-                        "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 {enable} \
-                         --wind-shear-model {typed}"
-                    ))
-                    .expect_err(typed)
-                    .as_string()
-                    .unwrap();
-                assert_eq!(
-                    Some(refused),
-                    crate::wind_shear::unapplied_wind_shear_model_reason(canonical),
-                    "{typed} {enable}"
-                );
-            }
+            let lateral = lateral_yd(shot, extra);
+            assert!(
+                (lateral - cli_yd).abs() < 1e-6,
+                "{shot} {extra}: {lateral} yd, the CLI's {cli_yd}"
+            );
+        }
+        // Inside the surface layer the Ekman spiral is logarithmic exactly, and one layer is
+        // the same constant wind entered as a speed and a direction.
+        assert_eq!(
+            lateral_yd(
+                crosswind,
+                "--enable-wind-shear --wind-shear-model ekman_spiral --latitude -30"
+            ),
+            lateral_yd(
+                crosswind,
+                "--enable-wind-shear --wind-shear-model logarithmic"
+            )
+        );
+        assert_eq!(
+            lateral_yd(
+                layered,
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:50"
+            ),
+            lateral_yd(crosswind, "")
+        );
+    }
+
+    /// What the Ekman spiral and custom layers need is refused in the CLI's words.
+    #[wasm_bindgen_test]
+    fn wind_shear_refuses_what_the_models_cannot_fly() {
+        let wasm = WasmBallistics::new();
+        for (extra, message) in [
+            (
+                "--enable-wind-shear --wind-shear-model ekman_spiral",
+                "--wind-shear-model ekman_spiral needs --latitude: the Ekman layer's depth, its \
+                 geostrophic wind and which way it turns all follow from the Coriolis parameter \
+                 f = 2 Omega sin(latitude)",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model ekman --latitude 3",
+                "--latitude: wind shear model ekman_spiral needs a latitude at least 5 degrees \
+                 from the equator, not 3 degrees: near the equator the Coriolis force vanishes \
+                 and the geostrophic balance the Ekman layer rests on does not hold",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers",
+                "--wind-shear-model custom_layers needs at least one --wind-layer \
+                 SPEED:ANGLE:HEIGHT: the layers are the wind",
+            ),
+            (
+                "--wind-layer 10:90:0",
+                "--wind-layer is flown only by --enable-wind-shear --wind-shear-model \
+                 custom_layers; add them, or leave the layers out",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-speed 5",
+                "--wind-layer is the wind: give the layers, or --wind-speed, --wind-direction, \
+                 --wind-vertical and --wind-segment, not both",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-layer 5:90:0",
+                "--wind-layer 10:90:0 and --wind-layer 5:90:0 are at one height: each height \
+                 can carry one layer",
+            ),
+        ] {
+            let refused = wasm
+                .run_command(&format!(
+                    "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1200 {extra}"
+                ))
+                .expect_err(extra)
+                .as_string()
+                .unwrap();
+            assert_eq!(refused, message, "{extra}");
         }
     }
 

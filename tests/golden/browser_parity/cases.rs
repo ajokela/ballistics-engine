@@ -351,12 +351,37 @@ pub const PARITY_CASES: &[ParityCase] = &[
 pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
         command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model ekman_spiral",
-        message: "wind shear model 'ekman_spiral' is not applied to a trajectory: an Ekman spiral is the wind above the surface layer and needs a geostrophic wind that no input supplies. The models applied are logarithmic and power_law; none applies no shear",
+        message: "--wind-shear-model ekman_spiral needs --latitude: the Ekman layer's depth, its geostrophic wind and which way it turns all follow from the Coriolis parameter f = 2 Omega sin(latitude)",
         browser_message: None,
     },
     RefusalCase {
-        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --wind-shear-model Custom",
-        message: "wind shear model 'custom_layers' is not applied to a trajectory: no input supplies the wind layers it needs. The models applied are logarithmic and power_law; none applies no shear",
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model Ekman --latitude -4",
+        message: "--latitude: wind shear model ekman_spiral needs a latitude at least 5 degrees from the equator, not -4 degrees: near the equator the Coriolis force vanishes and the geostrophic balance the Ekman layer rests on does not hold",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model Custom",
+        message: "--wind-shear-model custom_layers needs at least one --wind-layer SPEED:ANGLE:HEIGHT: the layers are the wind",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --wind-shear-model custom_layers --wind-layer 10:90:0",
+        message: "--wind-layer is flown only by --enable-wind-shear --wind-shear-model custom_layers; add them, or leave the layers out",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 --wind-direction 90",
+        message: "--wind-layer is the wind: give the layers, or --wind-speed, --wind-direction, --wind-vertical and --wind-segment, not both",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:30 --wind-layer 4:3oc:30",
+        message: "--wind-layer 10:90:30 and --wind-layer 4:3oc:30 are at one height: each height can carry one layer",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90",
+        message: "invalid wind layer '10:90': expected SPEED:ANGLE:HEIGHT (three colon-separated values: the speed, the direction it blows from, and the height above the ground)",
         browser_message: None,
     },
     RefusalCase {
@@ -852,7 +877,7 @@ pub const USAGE_CASES: &[UsageCase] = &[
 pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     (
         "trajectory",
-        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-ref --wind-segment --wind-shear-model --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
+        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-layer --wind-ref --wind-segment --wind-shear-model --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
     ),
     (
         "zero",
@@ -978,6 +1003,7 @@ pub fn sample_value(option: &str) -> &'static str {
         "--units" | "-u" => "imperial",
         "--bc-segment" => "1500:2500:0.4",
         "--wind-segment" => "10:90:100",
+        "--wind-layer" => "10:90:100",
         "--observed" => "600:5.1",
         "--miss" => "500:12.4",
         "--load" => "a:g7:0.243:175:2650",
@@ -1030,9 +1056,9 @@ pub const CASE_CASES: &[CaseCase] = &[
         values: "los target",
     },
     CaseCase {
-        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 2 --max-range 600 --wind-speed 10 --wind-direction 90 --enable-wind-shear",
+        line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 2 --max-range 600 --wind-speed 10 --wind-direction 90 --enable-wind-shear --latitude 45",
         option: "--wind-shear-model",
-        values: "logarithmic none power_law",
+        values: "custom_layers ekman_spiral logarithmic none power_law",
     },
     CaseCase {
         line: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300",

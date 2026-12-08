@@ -60,7 +60,7 @@ pub fn repeatable(command: &str, option: &str) -> bool {
         (command, long_flag(command, option)),
         (
             "trajectory",
-            "--bc-segment" | "--wind-segment" | "--dsf-point"
+            "--bc-segment" | "--wind-segment" | "--wind-layer" | "--dsf-point"
         ) | ("true-velocity", "--observed")
             | ("true-wind", "--miss")
             | ("bc-convert", "--bc-segment")
@@ -133,6 +133,7 @@ fn placeholder(command: &str, long: &str) -> String {
         }
         (_, "--bc-table-dir") => Some("DIR"),
         (_, "--wind-segment") => Some("SPEED:ANGLE:DIST[:VERTICAL]"),
+        (_, "--wind-layer") => Some("SPEED:ANGLE:HEIGHT"),
         (_, "--bc-segment") => Some("VMIN:VMAX:BC"),
         (_, "--zero-poi-up" | "--zero-poi-right" | "--sight-offset") => Some("OFFSET"),
         (_, "--cd-scale" | "--elevation-cf" | "--windage-cf") => Some("FACTOR"),

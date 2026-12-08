@@ -2048,6 +2048,10 @@ impl WasmBallistics {
         // Raw "SPEED:ANGLE:UNTIL" strings; every --wind-segment occurrence is collected
         // (the parse loop visits all args, so repeats accumulate here).
         let mut wind_segment_strs: Vec<String> = Vec::new();
+        // --wind-layer SPEED:ANGLE:HEIGHT, for --wind-shear-model custom_layers.
+        let mut wind_layer_strs: Vec<String> = Vec::new();
+        // Whether --wind-direction was given, which a layered wind refuses as the CLI does.
+        let mut wind_direction_supplied = false;
         // Raw "VMIN:VMAX:BC" strings from every --bc-segment occurrence (manual
         // velocity-keyed BC segments; take precedence over a loaded BC5D table).
         let mut bc_segment_strs: Vec<String> = Vec::new();
@@ -2291,6 +2295,7 @@ impl WasmBallistics {
                         .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
                     wind_direction = parsed.degrees;
                     wind_direction_was_clock = parsed.was_clock;
+                    wind_direction_supplied = true;
                     i += 1;
                 }
                 "--wind-ref" => {
@@ -2311,6 +2316,11 @@ impl WasmBallistics {
                 "--wind-segment" => {
                     require_value("trajectory", args, i)?;
                     wind_segment_strs.push(args[i + 1].to_string());
+                    i += 1;
+                }
+                "--wind-layer" => {
+                    let value = require_value("trajectory", args, i)?;
+                    wind_layer_strs.push(value.to_string());
                     i += 1;
                 }
                 "--bc-segment" => {
@@ -2469,8 +2479,7 @@ impl WasmBallistics {
                 "--use-rk4-fixed" => use_rk4_fixed = true,
                 "--enable-spin-drift" => enable_spin_drift = true,
                 "--enable-wind-shear" => enable_wind_shear = true,
-                // The CLI's values and aliases, in any case. ekman_spiral and custom_layers are
-                // read so they can be refused below with the reason, as the CLI refuses them.
+                // The CLI's values and aliases, in any case.
                 "--wind-shear-model" => {
                     let value = require_value("trajectory", args, i)?;
                     wind_shear_model = match value.to_ascii_lowercase().as_str() {
@@ -2756,12 +2765,19 @@ impl WasmBallistics {
             i += 1;
         }
 
-        // A shear model no solver applies is refused with or without --enable-wind-shear, in
-        // the CLI's words, before anything else is checked.
-        if let Some(reason) = crate::wind_shear::unapplied_wind_shear_model_reason(wind_shear_model)
-        {
-            return Err(JsValue::from_str(&reason));
-        }
+        // Wind shear the solver cannot fly is refused in the CLI's words, before anything else
+        // is checked.
+        crate::terminal_commands::check_trajectory_wind_shear(
+            crate::terminal_commands::TrajectoryWindShearFlags {
+                enable_wind_shear,
+                model: wind_shear_model,
+                latitude_deg: latitude,
+                layer_count: wind_layer_strs.len(),
+                entered_wind: wind_speed != 0.0 || wind_direction_supplied || wind_vertical != 0.0,
+                wind_segments: !wind_segment_strs.is_empty(),
+            },
+        )
+        .map_err(|error| JsValue::from_str(&error))?;
 
         // MBA-1433: --csv-summary changes the shape of a CSV document and has no meaning for
         // the other two formats. Refuse it rather than accept-and-ignore, which is how the
@@ -2928,6 +2944,15 @@ impl WasmBallistics {
             "none"
         }
         .to_string();
+        // --wind-layer, each angle in --wind-ref's frame as --wind-direction's (the CLI's
+        // parser and resolver).
+        inputs.wind_layers = crate::terminal_commands::parse_wind_layer_flags(
+            &wind_layer_strs,
+            matches!(units, UnitSystem::Imperial),
+            wind_ref,
+            shot_direction,
+        )
+        .map_err(|error| JsValue::from_str(&error))?;
         inputs.enable_trajectory_sampling = sample_trajectory;
         inputs.sample_interval = sample_interval;
         // MBA-1403: sampled-drop reference. Los (the default) is byte-identical to the
@@ -10282,6 +10307,9 @@ Trajectory Command:
                                  ANGLE also takes colon-free clock forms (10:3oc:400).
                                  Optional 4th field is ALWAYS m/s updraft-positive, unlike
                                  speed which follows --units
+    --wind-layer <S:A:H>         Wind layer speed:angle:height above ground (mph & ft /
+                                 m/s & m; repeatable) for --wind-shear-model custom_layers:
+                                 the layers are the wind, interpolated between heights
     --temperature <TEMP>         Temperature (F/C)
     --pressure <PRESSURE>        Pressure (inHg/hPa)
     --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
@@ -10316,7 +10344,9 @@ Trajectory Command:
     --enable-spin-drift          Enable empirical Litz spin drift
     --enable-wind-shear          Enable altitude-dependent wind
     --wind-shear-model <MODEL>   Shear model with --enable-wind-shear: power_law,
-                                 logarithmic or none [default: power_law]
+                                 logarithmic, ekman_spiral (needs --latitude),
+                                 custom_layers (needs --wind-layer) or none
+                                 [default: power_law]
     --enable-pitch-damping       Enable transonic stability
     --enable-precession          Enable angular motion physics
     --use-euler                  Use Euler integration (less accurate)
@@ -10339,7 +10369,7 @@ Trajectory Command:
   Additional Parameters:
     --twist-rate <RATE>          Barrel twist (inches/turn imperial, mm/turn metric)
     --twist-right <BOOL>         Right-hand twist (true/false)
-    --latitude <LAT>             Latitude for Coriolis (degrees)
+    --latitude <LAT>             Latitude for Coriolis and ekman_spiral (degrees)
     --shot-direction <DEG>       Compass bearing of the shot for Coriolis (0=N, 90=E)
     --shooting-angle <ANGLE>     Uphill/downhill angle (degrees)
     --cant <DEGREES>             Rifle cant angle (degrees; --cant-angle also

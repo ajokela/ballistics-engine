@@ -7,13 +7,13 @@
 use crate::solve_json::{
     AtmosphereV1, DragModelV1, DragTableKindV1, DragTableV1, EffectsV1, PressureReferenceV1,
     ProjectileV1, ResolvedAtmosphereV1, ResolvedConstantWindV1, ResolvedEffectsV1,
-    ResolvedProjectileV1, ResolvedRifleV1, ResolvedSamplingV1, ResolvedSegmentedWindV1,
-    ResolvedShotV1, ResolvedSolveRequestV1, ResolvedSolverV1, ResolvedWindSegmentV1,
-    ResolvedWindV1, RifleV1, SampleFlagV1, SamplingV1, SchemaVersionV1, ShotV1, SolveErrorCodeV1,
-    SolveErrorEnvelopeV1, SolveErrorV1, SolveNoticeV1, SolveRequestV1, SolveSuccessV1,
-    SolveSummaryV1, SolverMethodV1, SolverV1, SuccessStatusV1, TerminationReasonV1,
-    TrajectorySampleV1, TwistDirectionV1, WindReferenceV1, WindShearModelV1, WindV1, ZeroFrameV1,
-    MAX_SOLVE_JSON_SAMPLES_V1,
+    ResolvedLayeredWindV1, ResolvedProjectileV1, ResolvedRifleV1, ResolvedSamplingV1,
+    ResolvedSegmentedWindV1, ResolvedShotV1, ResolvedSolveRequestV1, ResolvedSolverV1,
+    ResolvedWindSegmentV1, ResolvedWindV1, RifleV1, SampleFlagV1, SamplingV1, SchemaVersionV1,
+    ShotV1, SolveErrorCodeV1, SolveErrorEnvelopeV1, SolveErrorV1, SolveNoticeV1, SolveRequestV1,
+    SolveSuccessV1, SolveSummaryV1, SolverMethodV1, SolverV1, SuccessStatusV1, TerminationReasonV1,
+    TrajectorySampleV1, TwistDirectionV1, WindLayerV1, WindReferenceV1, WindShearModelV1, WindV1,
+    ZeroFrameV1, MAX_SOLVE_JSON_SAMPLES_V1,
 };
 use crate::trajectory_observation::{
     bracket_param, Bracket, TrajectoryObservation, TrajectoryObservationError,
@@ -73,9 +73,8 @@ pub const WARNING_ZERO_DISTANCE_ELEVATION_NOT_RESOLVED: &str =
 pub const WARNING_BC5D_DRAG_MODEL_COERCED: &str = "bc5d_drag_model_coerced";
 /// Stable warning code that 0.36.0 to 0.51.0 emitted when `effects.wind_shear_model` was
 /// `"ekman_spiral"`, which the solver accepted and flew unsheared. It is no longer emitted:
-/// the model is refused with an `invalid_value` at `$.effects.wind_shear_model` (see
-/// [`crate::wind_shear::unapplied_wind_shear_model_reason`]). Kept so code that matches on it
-/// still compiles.
+/// from 0.52.0 the model is applied ([`crate::wind_shear::EkmanBoundaryLayer`]). Kept so code
+/// that matches on it still compiles.
 pub const WARNING_WIND_SHEAR_MODEL_NOT_MODELED: &str = "wind_shear_model_not_modeled";
 
 /// `effects.aerodynamic_jump` was enabled while the request left the geometry the estimator
@@ -524,6 +523,24 @@ pub(crate) fn prepare_request(
     // The CLI (`--wind-segment` + `--enable-wind-shear`) and the WASM front end already refuse
     // this pairing; refuse it here too rather than inventing the third front end that solves it
     // silently.
+    // Custom layers and the layered wind come together or not at all.
+    let layered_wind = matches!(resolved_wind, ResolvedWindV1::Layered(_));
+    let custom_layers = effects.wind_shear_model == Some(WindShearModelV1::CustomLayers);
+    if custom_layers && !layered_wind {
+        return Err(invalid_value(
+            "$.wind.layers",
+            "effects.wind_shear_model \"custom_layers\" needs wind.layers: the layers are the \
+             wind, each a height_m, speed_mps and direction_from_rad",
+        ));
+    }
+    if layered_wind && !custom_layers {
+        return Err(conflicting_fields(
+            "$.wind.layers",
+            "wind.layers are flown only by effects.wind_shear_model \"custom_layers\"; set it, \
+             or leave the layers out",
+        ));
+    }
+
     if matches!(resolved_wind, ResolvedWindV1::Segmented(_))
         && effects
             .wind_shear_model
@@ -651,7 +668,11 @@ pub(crate) fn prepare_request(
 
     let (wind_speed, wind_direction) = match &resolved_request.wind {
         ResolvedWindV1::Constant(constant) => (constant.speed_mps, constant.direction_from_rad),
-        ResolvedWindV1::Segmented(_) => (0.0, 0.0),
+        ResolvedWindV1::Segmented(_) | ResolvedWindV1::Layered(_) => (0.0, 0.0),
+    };
+    let wind_layers = match &resolved_request.wind {
+        ResolvedWindV1::Layered(layered) => wind_layers_for_engine(&layered.layers),
+        _ => Vec::new(),
     };
 
     let mut inputs = BallisticInputs {
@@ -747,6 +768,7 @@ pub(crate) fn prepare_request(
             .unwrap_or_default()
             .as_engine_str()
             .to_owned(),
+        wind_layers,
         enable_trajectory_sampling: false,
         sample_interval: resolved_request.sampling.interval_m,
         // MBA-1403: consumed straight from the request for the engine inputs here.
@@ -1761,6 +1783,67 @@ fn resolve_wind(
         }
     };
 
+    if let Some(layers) = &wind.layers {
+        if wind.segments.is_some()
+            || wind.speed_mps.is_some()
+            || wind.direction_from_rad.is_some()
+            || wind.vertical_speed_mps.is_some()
+        {
+            return Err(conflicting_fields(
+                "$.wind",
+                "custom wind layers are the wind: give layers or a wind (speed_mps, \
+                 direction_from_rad, vertical_speed_mps, segments), not both",
+            ));
+        }
+        if layers.is_empty() {
+            return Err(invalid_value(
+                "$.wind.layers",
+                "layered wind must contain at least one layer",
+            ));
+        }
+        let mut resolved_layers = Vec::with_capacity(layers.len());
+        for (index, layer) in layers.iter().enumerate() {
+            let base = format!("$.wind.layers[{index}]");
+            require_non_negative(&format!("{base}.height_m"), layer.height_m)?;
+            require_non_negative(&format!("{base}.speed_mps"), layer.speed_mps)?;
+            require_finite(
+                &format!("{base}.direction_from_rad"),
+                layer.direction_from_rad,
+            )?;
+            resolved_layers.push(WindLayerV1 {
+                height_m: layer.height_m,
+                speed_mps: layer.speed_mps,
+                direction_from_rad: to_relative(layer.direction_from_rad),
+            });
+        }
+        // Two layers at one height are refused at the later one; the rest are sorted by height,
+        // the order the engine interpolates them in.
+        let engine_layers = wind_layers_for_engine(&resolved_layers);
+        if let Err(crate::wind_shear::WindShearError::DuplicateLayerHeight {
+            first,
+            second,
+            height_m,
+        }) = crate::wind_shear::validate_wind_layers(&engine_layers)
+        {
+            return Err(invalid_value(
+                format!("$.wind.layers[{second}].height_m"),
+                format!(
+                    "wind layers {first} and {second} are both at {height_m} m: each height can \
+                     carry one layer"
+                ),
+            ));
+        }
+        resolved_layers.sort_by(|a, b| a.height_m.total_cmp(&b.height_m));
+        return Ok((
+            ResolvedWindV1::Layered(ResolvedLayeredWindV1 {
+                layers: resolved_layers,
+                wind_reference: wind.wind_reference,
+            }),
+            WindConditions::default(),
+            Vec::new(),
+        ));
+    }
+
     if let Some(segments) = &wind.segments {
         if wind.speed_mps.is_some()
             || wind.direction_from_rad.is_some()
@@ -1937,6 +2020,19 @@ fn resolve_wind(
     }
 }
 
+/// The engine's wind layers for solve-json layers: heights and speeds as given, shooter-relative
+/// directions in degrees.
+pub(crate) fn wind_layers_for_engine(layers: &[WindLayerV1]) -> Vec<crate::wind_shear::WindLayer> {
+    layers
+        .iter()
+        .map(|layer| crate::wind_shear::WindLayer {
+            altitude_m: layer.height_m,
+            speed_mps: layer.speed_mps,
+            direction_deg: layer.direction_from_rad.to_degrees(),
+        })
+        .collect()
+}
+
 fn resolve_solver(
     solver: &SolverV1,
     assumptions: &mut Vec<SolveNoticeV1>,
@@ -2094,13 +2190,23 @@ fn resolve_effects(
     // `$.effects.wind_shear_model`, and the typed enum makes them unrepresentable for a
     // caller that builds the DTO in Rust.
     let wind_shear_model = effects.wind_shear_model;
-    // The trajectory solver applies no Ekman spiral, so a request that names one is refused
-    // with the reason every surface gives, never flown unsheared under the model's name. The
-    // wire decoder refuses it first; this catches a request built in Rust.
-    if let Some(reason) = wind_shear_model.and_then(|model| {
-        crate::wind_shear::unapplied_wind_shear_model_reason(model.as_engine_str())
-    }) {
-        return Err(invalid_value("$.effects.wind_shear_model", reason));
+    // The Ekman layer's depth, geostrophic wind and turn all follow from the latitude, so
+    // `ekman_spiral` needs one, and one far enough from the equator for geostrophic balance.
+    if wind_shear_model == Some(WindShearModelV1::EkmanSpiral) {
+        let Some(latitude_rad) = latitude_rad else {
+            return Err(invalid_value(
+                "$.atmosphere.latitude_rad",
+                "effects.wind_shear_model \"ekman_spiral\" needs atmosphere.latitude_rad: the \
+                 Ekman layer's depth, its geostrophic wind and which way it turns all follow \
+                 from the Coriolis parameter f = 2 Omega sin(latitude)",
+            ));
+        };
+        if let Err(error) = crate::wind_shear::check_ekman_latitude(latitude_rad.to_degrees()) {
+            return Err(invalid_value(
+                "$.atmosphere.latitude_rad",
+                error.to_string(),
+            ));
+        }
     }
 
     // The jump is a function of stability and bullet length, so a defaulted barrel does not

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use crate::atmosphere::{AtmosphereError, KernelAtmosphere};
 use crate::derivatives::compute_derivatives_with_gravity;
 use crate::wind::{WindSegment, WindSegmentError};
+use crate::wind_shear::{KernelShear, WindLayer, WindShearError};
 use crate::BallisticInputs;
 use crate::DragModel;
 
@@ -26,10 +27,11 @@ pub enum KernelInputError {
     /// A downrange atmosphere zone that [`crate::AtmoSock::validate`] refuses.
     #[error(transparent)]
     Atmosphere(#[from] AtmosphereError),
-    /// Wind shear switched on with a model the kernels do not apply, `ekman_spiral` or
-    /// `custom_layers`; the reason is [`crate::wind_shear::unapplied_wind_shear_model_reason`]'s.
-    #[error("{0}")]
-    UnappliedWindShearModel(String),
+    /// Wind shear that cannot be flown: an unknown model name, `ekman_spiral` without a usable
+    /// latitude, `custom_layers` without valid layers or beside a nonzero wind segment, or
+    /// layers with another model (0.52.0).
+    #[error(transparent)]
+    WindShear(#[from] WindShearError),
 }
 
 const RK45_MIN_STEP: f64 = 1e-6;
@@ -77,26 +79,35 @@ fn rk4_step_with_gravity(
     dt: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     gravity: Gravity,
 ) -> Vector6<f64> {
     // RK4 integration
-    let k1 = compute_derivatives_vec_with_gravity(state, t, params, inputs, gravity);
-    let k2 = compute_derivatives_vec_with_gravity(
+    let k1 = compute_derivatives_vec_with_shear(state, t, params, inputs, shear, gravity);
+    let k2 = compute_derivatives_vec_with_shear(
         &(state + dt * 0.5 * k1),
         t + dt * 0.5,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k3 = compute_derivatives_vec_with_gravity(
+    let k3 = compute_derivatives_vec_with_shear(
         &(state + dt * 0.5 * k2),
         t + dt * 0.5,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k4 =
-        compute_derivatives_vec_with_gravity(&(state + dt * k3), t + dt, params, inputs, gravity);
+    let k4 = compute_derivatives_vec_with_shear(
+        &(state + dt * k3),
+        t + dt,
+        params,
+        inputs,
+        shear,
+        gravity,
+    );
 
     state + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 }
@@ -129,6 +140,7 @@ fn rk45_step_with_gravity(
     dt: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     tol: f64,
     gravity: Gravity,
 ) -> (Vector6<f64>, f64, f64) {
@@ -170,47 +182,53 @@ fn rk45_step_with_gravity(
     const B7_ERR: f64 = 1.0 / 40.0;
 
     // Compute stages
-    let k1 = compute_derivatives_vec_with_gravity(state, t, params, inputs, gravity);
-    let k2 = compute_derivatives_vec_with_gravity(
+    let k1 = compute_derivatives_vec_with_shear(state, t, params, inputs, shear, gravity);
+    let k2 = compute_derivatives_vec_with_shear(
         &(state + dt * A21 * k1),
         t + dt * 0.2,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k3 = compute_derivatives_vec_with_gravity(
+    let k3 = compute_derivatives_vec_with_shear(
         &(state + dt * (A31 * k1 + A32 * k2)),
         t + dt * 0.3,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k4 = compute_derivatives_vec_with_gravity(
+    let k4 = compute_derivatives_vec_with_shear(
         &(state + dt * (A41 * k1 + A42 * k2 + A43 * k3)),
         t + dt * 0.8,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k5 = compute_derivatives_vec_with_gravity(
+    let k5 = compute_derivatives_vec_with_shear(
         &(state + dt * (A51 * k1 + A52 * k2 + A53 * k3 + A54 * k4)),
         t + dt * 8.0 / 9.0,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k6 = compute_derivatives_vec_with_gravity(
+    let k6 = compute_derivatives_vec_with_shear(
         &(state + dt * (A61 * k1 + A62 * k2 + A63 * k3 + A64 * k4 + A65 * k5)),
         t + dt,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k7 = compute_derivatives_vec_with_gravity(
+    let k7 = compute_derivatives_vec_with_shear(
         &(state + dt * (A71 * k1 + A73 * k3 + A74 * k4 + A75 * k5 + A76 * k6)),
         t + dt,
         params,
         inputs,
+        shear,
         gravity,
     );
 
@@ -247,6 +265,7 @@ fn adaptive_rk45_step_with_gravity(
     initial_dt: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     control: Rk45Control,
     gravity: Gravity,
 ) -> Result<Rk45AcceptedStep, usize> {
@@ -259,6 +278,7 @@ fn adaptive_rk45_step_with_gravity(
             trial_dt,
             params,
             inputs,
+            shear,
             control.tolerance,
             gravity,
         );
@@ -311,10 +331,20 @@ pub struct TrajectoryParams {
     /// point, taken as 1.5 m above the ground. `fast_integrate_with_segments` instead measures y
     /// from its inputs' `muzzle_height` datum.
     pub enable_wind_shear: bool,
+    /// The shear model's name ([`crate::wind_shear::WindShearModel::from_name`]), read only
+    /// with `enable_wind_shear` set. `ekman_spiral` turns and scales each wind segment's wind
+    /// by [`crate::wind_shear::EkmanBoundaryLayer`] for that segment's speed at `latitude_deg`;
+    /// `custom_layers` replaces the horizontal wind with `wind_layers`.
     pub wind_shear_model: String,
     /// Site elevation above sea level, kept for API compatibility: nothing in this kernel reads
     /// it, and boundary-layer shear is relative to the local ground.
     pub shooter_altitude_m: f64,
+    /// The latitude, degrees north positive, that `ekman_spiral` shear needs (0.52.0). Coriolis
+    /// is `omega_vector`'s, not this.
+    pub latitude_deg: Option<f64>,
+    /// The wind layers `custom_layers` shear flies (0.52.0): heights above the ground, in any
+    /// order. They are the wind, so every wind segment must be calm.
+    pub wind_layers: Vec<WindLayer>,
     pub is_twist_right: bool, // True for right-hand twist, false for left-hand
     pub shooting_angle: f64,  // uphill/downhill angle in radians
     // MBA-717: real bullet geometry so spin-drift / Magnus / stability on this fast/MC
@@ -449,6 +479,7 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         bullet_model: None,
         enable_wind_shear: false,
         wind_shear_model: "none".to_string(),
+        wind_layers: Vec::new(),
         use_cluster_bc: false,
         bullet_cluster: None,
         custom_drag_table: params.custom_drag_table.clone(),
@@ -497,12 +528,51 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
     inputs
 }
 
-/// Convert state to Vector6 and call compute_derivatives
+/// The wind shear `params` asks for, resolved once per flight, or why it cannot be flown:
+/// [`KernelShear::resolve`] on its model, latitude and layers, and custom layers refused beside
+/// any wind segment with a nonzero speed (the layers are the wind).
+pub(crate) fn resolve_params_shear(
+    params: &TrajectoryParams,
+) -> Result<Option<KernelShear>, WindShearError> {
+    let shear = KernelShear::resolve(
+        params.enable_wind_shear,
+        &params.wind_shear_model,
+        params.latitude_deg,
+        &params.wind_layers,
+    )?;
+    if matches!(shear, Some(KernelShear::Layers(_)))
+        && params
+            .wind_segments
+            .iter()
+            .any(|segment| segment.speed_kmh != 0.0)
+    {
+        return Err(WindShearError::LayersWithEnteredWind);
+    }
+    Ok(shear)
+}
+
+/// Convert state to Vector6 and call compute_derivatives, resolving `params`' shear for this
+/// one call (an unflyable shear as none). The integrators resolve it once per flight and call
+/// [`compute_derivatives_vec_with_shear`]; the tests call this.
+#[cfg(test)]
 pub(crate) fn compute_derivatives_vec_with_gravity(
     state: &Vector6<f64>,
     t: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    gravity: Gravity,
+) -> Vector6<f64> {
+    let shear = resolve_params_shear(params).ok().flatten();
+    compute_derivatives_vec_with_shear(state, t, params, inputs, shear.as_ref(), gravity)
+}
+
+/// [`compute_derivatives_vec_with_gravity`] with the flight's resolved shear.
+pub(crate) fn compute_derivatives_vec_with_shear(
+    state: &Vector6<f64>,
+    t: f64,
+    params: &TrajectoryParams,
+    inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     gravity: Gravity,
 ) -> Vector6<f64> {
     let pos = Vector3::new(state[0], state[1], state[2]);
@@ -514,19 +584,20 @@ pub(crate) fn compute_derivatives_vec_with_gravity(
     // launch point (`inputs.muzzle_height` 0, which every direct TrajectoryParams caller gets;
     // see integrate_trajectory_with_gravity). The ground is the one the ground_threshold check
     // uses, parallel to the line of sight, so the shooting angle does not enter. Site elevation
-    // (`shooter_altitude_m`) is MSL and does not enter shear.
-    let wind_vector = if !params.wind_segments.is_empty() {
-        if params.enable_wind_shear && params.wind_shear_model != "none" {
-            crate::wind_shear::apply_boundary_layer_shear_agl(
-                wind_vector_for_range(pos.x, &params.wind_segments),
-                crate::wind_shear::shear_height_agl_m(pos.y, inputs.muzzle_height),
-                crate::wind_shear::boundary_layer_model_from_name(&params.wind_shear_model),
-            )
-        } else {
-            wind_vector_for_range(pos.x, &params.wind_segments)
-        }
-    } else {
-        Vector3::zeros()
+    // (`shooter_altitude_m`) is MSL and does not enter shear. Custom layers are the wind, so
+    // they apply with or without (calm) segments.
+    let height_agl = || crate::wind_shear::shear_height_agl_m(pos.y, inputs.muzzle_height);
+    let wind_vector = match shear {
+        Some(layers @ KernelShear::Layers(_)) => layers.apply(
+            wind_vector_for_range(pos.x, &params.wind_segments),
+            height_agl(),
+        ),
+        _ if params.wind_segments.is_empty() => Vector3::zeros(),
+        Some(shear) => shear.apply(
+            wind_vector_for_range(pos.x, &params.wind_segments),
+            height_agl(),
+        ),
+        None => wind_vector_for_range(pos.x, &params.wind_segments),
     };
 
     // Call compute_derivatives - returns [f64; 6] directly. `inputs` is built once per
@@ -581,10 +652,11 @@ fn interpolate_target_crossing(
 /// ([`KernelInputError::Atmosphere`], from [`crate::AtmoSock::validate`]) **before** sorting,
 /// vector precomputation, or producing any trajectory points, so a caller can never receive a
 /// poisoned trajectory. A wind error's `index` refers to the caller's own segment ordering.
-/// The station itself is valid by construction ([`KernelAtmosphere`]). Wind shear switched on
-/// with `ekman_spiral` or `custom_layers`, which no kernel applies, is refused too
-/// ([`KernelInputError::UnappliedWindShearModel`]); [`integrate_trajectory`], unchecked, flies it
-/// unsheared.
+/// The station itself is valid by construction ([`KernelAtmosphere`]). Wind shear that cannot
+/// be flown is refused too ([`KernelInputError::WindShear`]): an unknown model name,
+/// `ekman_spiral` without a latitude at least 5 degrees from the equator, `custom_layers`
+/// without valid layers or beside a wind segment with a nonzero speed, or layers with another
+/// model. [`integrate_trajectory`], unchecked, returns only the launch state for such shear.
 ///
 /// A flight that reaches air that cannot exist aloft (the station's, or a zone's, lapse takes
 /// it to absolute zero at a height the flight gets to) is refused too, at the step that gets
@@ -599,14 +671,8 @@ pub fn try_integrate_trajectory(
     tolerance: f64,
     max_step: f64,
 ) -> Result<Vec<(f64, Vector6<f64>)>, KernelInputError> {
-    if params.enable_wind_shear {
-        if let Some(reason) =
-            crate::wind_shear::unapplied_wind_shear_model_reason(&params.wind_shear_model)
-        {
-            return Err(KernelInputError::UnappliedWindShearModel(reason));
-        }
-    }
     crate::wind::validate_wind_segments(&params.wind_segments)?;
+    resolve_params_shear(&params)?;
     if let Some(sock) = &params.atmo_sock {
         sock.validate()?;
     }
@@ -637,6 +703,9 @@ pub fn try_integrate_trajectory(
 /// A step that fails to a non-finite state (the RK4 method's; RK45 never accepts one) ends the
 /// trajectory at the state before it, as RK45 always did, so no NaN state is returned; when that
 /// is air that cannot exist aloft, [`try_integrate_trajectory`] says so.
+///
+/// Wind shear that cannot be flown (see [`try_integrate_trajectory`], which says why) is never
+/// flown as some other shear or as none: the trajectory is the launch state alone.
 pub fn integrate_trajectory(
     initial_state: [f64; 6],
     t_span: (f64, f64),
@@ -757,6 +826,16 @@ pub(crate) fn integrate_trajectory_flight(
 
     let mut trajectory = Vec::with_capacity(10000);
     trajectory.push((t, state));
+    // Shear that cannot be flown is never flown as other shear or as none: the flight ends at
+    // its launch state. try_integrate_trajectory refused it before getting here.
+    let Ok(shear) = resolve_params_shear(&params) else {
+        return Flight {
+            trajectory,
+            failed_step: true,
+            refusal: None,
+        };
+    };
+    let shear = shear.as_ref();
     if state[0] >= params.target_distance_m {
         return Flight {
             trajectory,
@@ -806,7 +885,8 @@ pub(crate) fn integrate_trajectory_flight(
                     dt = t_end - t;
                 }
 
-                let new_state = rk4_step_with_gravity(&state, t, dt, &params, &inputs, gravity);
+                let new_state =
+                    rk4_step_with_gravity(&state, t, dt, &params, &inputs, shear, gravity);
 
                 // A step that failed to a non-finite state ends the trajectory before it, as
                 // RK45's does; never a NaN state.
@@ -900,7 +980,7 @@ pub(crate) fn integrate_trajectory_flight(
                     max_trials: max_iterations - iteration_count,
                 };
                 let accepted = match adaptive_rk45_step_with_gravity(
-                    &state, t, dt, &params, &inputs, control, gravity,
+                    &state, t, dt, &params, &inputs, shear, control, gravity,
                 ) {
                     Ok(accepted) => accepted,
                     Err(trials) => {
@@ -1067,6 +1147,8 @@ pub fn solve_trajectory_rust(
         enable_wind_shear: false, // Default for test function
         wind_shear_model: "none".to_string(),
         shooter_altitude_m: 0.0,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true, // Default for test function
         shooting_angle: 0.0,  // This legacy entry takes no inclined-fire arg; flat fire only
         // This legacy entry takes no geometry args; keep the historical placeholders so its
@@ -1162,6 +1244,8 @@ mod tests {
             enable_wind_shear: false,
             wind_shear_model: "none".to_string(),
             shooter_altitude_m: 0.0,
+            latitude_deg: None,
+            wind_layers: Vec::new(),
             is_twist_right: true,
             shooting_angle: 0.0,
             custom_drag_table: None,
@@ -1196,40 +1280,96 @@ mod tests {
         }
     }
 
-    /// Shear switched on with a model no kernel applies is refused, not flown unsheared;
-    /// switched off, the model is not read, as for every model.
+    /// Shear that cannot be flown is refused by the checked kernel, with why, and never flown
+    /// by the unchecked one as other shear or as none: its trajectory is the launch state
+    /// alone. Switched off, the model is not read, as for every model.
     #[test]
-    fn try_integrate_trajectory_refuses_a_shear_model_it_does_not_apply() {
-        for (model, canonical) in [
-            ("ekman_spiral", "ekman_spiral"),
-            ("ekman", "ekman_spiral"),
-            ("custom_layers", "custom_layers"),
-            ("custom", "custom_layers"),
+    fn try_integrate_trajectory_refuses_shear_it_cannot_fly() {
+        let crosswind = vec![WindSegment::new(16.0, 90.0, 1_000.0)];
+        for (model, latitude_deg, layers, segments, expected) in [
+            (
+                "ekman_spiral",
+                None,
+                vec![],
+                crosswind.clone(),
+                WindShearError::MissingLatitude,
+            ),
+            (
+                "ekman",
+                Some(3.0),
+                vec![],
+                crosswind.clone(),
+                WindShearError::LatitudeNearEquator(3.0),
+            ),
+            (
+                "custom_layers",
+                None,
+                vec![],
+                vec![],
+                WindShearError::MissingLayers,
+            ),
+            (
+                "custom",
+                None,
+                vec![WindLayer {
+                    altitude_m: 10.0,
+                    speed_mps: 4.0,
+                    direction_deg: 90.0,
+                }],
+                crosswind.clone(),
+                WindShearError::LayersWithEnteredWind,
+            ),
+            (
+                "power_law",
+                None,
+                vec![WindLayer {
+                    altitude_m: 10.0,
+                    speed_mps: 4.0,
+                    direction_deg: 90.0,
+                }],
+                vec![],
+                WindShearError::LayersWithoutModel,
+            ),
+            (
+                "exponentiall",
+                None,
+                vec![],
+                crosswind.clone(),
+                WindShearError::UnknownModel("exponentiall".to_string()),
+            ),
         ] {
-            let run = |enable_wind_shear| {
-                let params = TrajectoryParams {
-                    enable_wind_shear,
-                    wind_shear_model: model.to_string(),
-                    ..create_test_params(300.0)
-                };
-                try_integrate_trajectory(
-                    [0.0, 0.0, 0.0, 800.0, 0.0, 0.0],
-                    (0.0, 2.0),
-                    params,
-                    "RK4",
-                    1e-6,
-                    0.001,
-                )
+            let params = |enable_wind_shear| TrajectoryParams {
+                enable_wind_shear,
+                wind_shear_model: model.to_string(),
+                latitude_deg,
+                wind_layers: if enable_wind_shear {
+                    layers.clone()
+                } else {
+                    vec![]
+                },
+                wind_segments: segments.clone(),
+                ..create_test_params(300.0)
             };
-            let err = run(true).unwrap_err();
+            let launch = [0.0, 0.0, 0.0, 800.0, 0.0, 0.0];
+            let checked =
+                try_integrate_trajectory(launch, (0.0, 2.0), params(true), "RK4", 1e-6, 0.001);
             assert_eq!(
-                err,
-                KernelInputError::UnappliedWindShearModel(
-                    crate::wind_shear::unapplied_wind_shear_model_reason(canonical).unwrap()
-                ),
+                checked.unwrap_err(),
+                KernelInputError::WindShear(expected.clone()),
                 "{model}"
             );
-            assert!(run(false).is_ok(), "{model} with shear off");
+            let unchecked =
+                integrate_trajectory(launch, (0.0, 2.0), params(true), "RK45", 1e-6, 0.01);
+            assert_eq!(
+                unchecked.len(),
+                1,
+                "{model}: the unchecked flight is the launch state"
+            );
+            assert!(
+                try_integrate_trajectory(launch, (0.0, 2.0), params(false), "RK4", 1e-6, 0.001)
+                    .is_ok(),
+                "{model} with shear off"
+            );
         }
     }
 
@@ -1472,6 +1612,7 @@ mod tests {
             initial_dt,
             &params,
             &inputs,
+            None,
             tolerance,
             Gravity::EARTH,
         );
@@ -1487,6 +1628,7 @@ mod tests {
             initial_dt,
             &params,
             &inputs,
+            None,
             Rk45Control {
                 tolerance,
                 min_step: RK45_MIN_STEP,
@@ -1512,6 +1654,7 @@ mod tests {
             accepted.used_dt,
             &params,
             &inputs,
+            None,
             tolerance,
             Gravity::EARTH,
         );
@@ -1584,6 +1727,7 @@ mod tests {
             full_step_dt,
             &reference_params,
             &inputs,
+            None,
             Gravity::EARTH,
         );
         assert!(previous_state[0] < target_distance_m);
@@ -1618,6 +1762,7 @@ mod tests {
             initial_dt,
             &reference_params,
             &inputs,
+            None,
             Rk45Control {
                 tolerance: 1e-6,
                 min_step: RK45_MIN_STEP,
@@ -1760,6 +1905,8 @@ mod tests {
             enable_wind_shear: false,
             wind_shear_model: "none".to_string(),
             shooter_altitude_m: 0.0,
+            latitude_deg: None,
+            wind_layers: Vec::new(),
             is_twist_right: true,
             shooting_angle: 0.0,
             custom_drag_table: None,

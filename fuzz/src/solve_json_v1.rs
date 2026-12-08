@@ -5,8 +5,8 @@ use ballistics_engine::solve_json::{
     AtmosphereV1, BcSegmentV1, DragModelV1, DragPointV1, DragTableKindV1, DragTableV1,
     DropsReferenceV1, EffectsV1, PressureReferenceV1, ProjectileV1, ResolvedWindV1, RifleV1,
     SamplingV1, SchemaVersionV1, ShotV1, SolveRequestV1, SolveSuccessV1, SolverMethodV1, SolverV1,
-    TwistDirectionV1, WindReferenceV1, WindSegmentV1, WindShearModelV1, WindV1, MAX_BC_SEGMENTS_V1,
-    MAX_DRAG_TABLE_NAME_CHARS_V1, MAX_SOLVE_JSON_SAMPLES_V1,
+    TwistDirectionV1, WindLayerV1, WindReferenceV1, WindSegmentV1, WindShearModelV1, WindV1,
+    MAX_BC_SEGMENTS_V1, MAX_DRAG_TABLE_NAME_CHARS_V1, MAX_SOLVE_JSON_SAMPLES_V1,
 };
 
 use crate::domain::{ranged, wild};
@@ -16,6 +16,9 @@ pub const MAX_FUZZ_RANGE_M: f64 = 250.0;
 
 /// Upper bound for a generated segmented-wind vector.
 pub const MAX_FUZZ_WIND_SEGMENTS: usize = 8;
+
+/// Upper bound for a generated layered wind (`custom_layers`).
+pub const MAX_FUZZ_WIND_LAYERS: usize = 6;
 
 fn drag_model(u: &mut Unstructured<'_>) -> Result<DragModelV1> {
     Ok(match u.int_in_range(0u8..=8)? {
@@ -359,6 +362,7 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
             direction_from_rad: Some(ranged(u, -std::f64::consts::TAU, std::f64::consts::TAU)?),
             vertical_speed_mps: maybe_ranged(u, -10.0, 10.0)?,
             segments: None,
+            layers: None,
             wind_reference: maybe_wind_reference(u)?,
         },
         _ => {
@@ -378,6 +382,7 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
                 direction_from_rad: None,
                 vertical_speed_mps: None,
                 segments: Some(segments),
+                layers: None,
                 wind_reference: maybe_wind_reference(u)?,
             }
         }
@@ -390,18 +395,20 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
 
     // 0.36.0: generate the wind-shear model rather than pinning it, so the boundary-layer
     // path is fuzzed instead of only its disabled default. Segmented wind combined with a
-    // shear model is a documented `conflicting_fields` refusal (the solver's segment lookup
-    // takes precedence over its shear branch), and this generator's contract is that every
-    // request it produces solves, so the model stays absent whenever segments were generated.
-    // `EkmanSpiral` is never drawn: the service refuses it, as no solver applies it.
+    // shear model is a documented `conflicting_fields` refusal, and this generator's contract
+    // is that every request it produces solves, so the model stays absent whenever segments
+    // were generated. 0.52.0: `EkmanSpiral` and `CustomLayers` are drawn too; the latitude
+    // the first needs and the layered wind the second needs are drawn last, below.
     let wind_shear_model = if wind.segments.is_some() {
         None
     } else {
-        match u.int_in_range(0u8..=3)? {
+        match u.int_in_range(0u8..=5)? {
             0 => None,
             1 => Some(WindShearModelV1::None),
             2 => Some(WindShearModelV1::Logarithmic),
-            _ => Some(WindShearModelV1::PowerLaw),
+            3 => Some(WindShearModelV1::PowerLaw),
+            4 => Some(WindShearModelV1::EkmanSpiral),
+            _ => Some(WindShearModelV1::CustomLayers),
         }
     };
 
@@ -518,6 +525,40 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
         request.projectile.bc_segments =
             maybe_bc_segments(u, request.projectile.ballistic_coefficient)?;
     }
+    // 0.52.0, drawn last so every earlier draw stayed where it was: `ekman_spiral` needs a
+    // latitude at least 5 degrees from the equator, and `custom_layers` a layered wind in place
+    // of any other.
+    match request.effects.wind_shear_model {
+        Some(WindShearModelV1::EkmanSpiral) => {
+            let magnitude = ranged(u, 5.0_f64.to_radians(), std::f64::consts::FRAC_PI_2)?;
+            request.atmosphere.latitude_rad = Some(if u.arbitrary()? {
+                magnitude
+            } else {
+                -magnitude
+            });
+        }
+        Some(WindShearModelV1::CustomLayers) => {
+            let count = usize::from(u.int_in_range(1u8..=MAX_FUZZ_WIND_LAYERS as u8)?);
+            let mut layers = Vec::with_capacity(count);
+            for index in 0..count {
+                // Distinct heights: the service refuses two layers at one height.
+                layers.push(WindLayerV1 {
+                    height_m: index as f64 * 40.0 + ranged(u, 0.0, 39.0)?,
+                    speed_mps: ranged(u, 0.0, 30.0)?,
+                    direction_from_rad: ranged(u, -std::f64::consts::TAU, std::f64::consts::TAU)?,
+                });
+            }
+            if u.arbitrary()? {
+                layers.reverse();
+            }
+            request.wind = WindV1 {
+                layers: Some(layers),
+                wind_reference: maybe_wind_reference(u)?,
+                ..WindV1::default()
+            };
+        }
+        _ => {}
+    }
     Ok(request)
 }
 
@@ -534,13 +575,14 @@ fn beside_a_projectile_table(request: &SolveRequestV1) -> bool {
 }
 
 fn hostile_wind(u: &mut Unstructured<'_>) -> Result<WindV1> {
-    Ok(match u.int_in_range(0u8..=4)? {
+    Ok(match u.int_in_range(0u8..=5)? {
         0 => WindV1::default(),
         1 => WindV1 {
             speed_mps: maybe_bounded_or_invalid(u, 0.0, 100.0)?,
             direction_from_rad: maybe_wild(u)?,
             vertical_speed_mps: maybe_wild(u)?,
             segments: None,
+            layers: None,
             wind_reference: maybe_wind_reference(u)?,
         },
         2 => WindV1 {
@@ -549,8 +591,28 @@ fn hostile_wind(u: &mut Unstructured<'_>) -> Result<WindV1> {
             direction_from_rad: maybe_wild(u)?,
             vertical_speed_mps: maybe_wild(u)?,
             segments: Some(Vec::new()),
+            layers: None,
             wind_reference: maybe_wind_reference(u)?,
         },
+        5 => {
+            // Layers with wild values, duplicate heights or none at all, sometimes beside a
+            // constant wind, with or without the model that flies them.
+            let count = usize::from(u.int_in_range(0u8..=MAX_FUZZ_WIND_LAYERS as u8)?);
+            let mut layers = Vec::with_capacity(count);
+            for _ in 0..count {
+                layers.push(WindLayerV1 {
+                    height_m: bounded_or_invalid(u, -10.0, 500.0)?,
+                    speed_mps: bounded_or_invalid(u, -5.0, 100.0)?,
+                    direction_from_rad: wild(u)?,
+                });
+            }
+            WindV1 {
+                speed_mps: if u.arbitrary()? { maybe_wild(u)? } else { None },
+                layers: Some(layers),
+                wind_reference: maybe_wind_reference(u)?,
+                ..WindV1::default()
+            }
+        }
         _ => {
             let count =
                 usize::from(u.int_in_range(1u8..=u8::try_from(MAX_FUZZ_WIND_SEGMENTS).unwrap())?);
@@ -568,6 +630,7 @@ fn hostile_wind(u: &mut Unstructured<'_>) -> Result<WindV1> {
                 direction_from_rad: None,
                 vertical_speed_mps: None,
                 segments: Some(segments),
+                layers: None,
                 wind_reference: maybe_wind_reference(u)?,
             }
         }
@@ -745,6 +808,24 @@ pub fn assert_finite_success(success: &SolveSuccessV1) {
                 "resolved_request.wind.vertical_speed_mps",
                 wind.vertical_speed_mps,
             );
+        }
+        ResolvedWindV1::Layered(wind) => {
+            assert!(
+                wind.layers.len() <= MAX_FUZZ_WIND_LAYERS,
+                "successful layered wind escaped the generator bound"
+            );
+            for (index, layer) in wind.layers.iter().enumerate() {
+                for (path, value) in [
+                    ("height_m", layer.height_m),
+                    ("speed_mps", layer.speed_mps),
+                    ("direction_from_rad", layer.direction_from_rad),
+                ] {
+                    assert_finite(
+                        &format!("resolved_request.wind.layers[{index}].{path}"),
+                        value,
+                    );
+                }
+            }
         }
         ResolvedWindV1::Segmented(wind) => {
             assert!(

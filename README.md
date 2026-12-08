@@ -578,13 +578,28 @@ The engine supports two numerical integration methods:
 
 ### Wind Shear Modeling
 
-Model altitude-dependent wind variations:
+Model altitude-dependent wind variations. `--wind-shear-model` picks the profile: `power_law`
+(the default) or `logarithmic`, which scale the wind with the bullet's height above the ground;
+`ekman_spiral`, the neutral atmospheric boundary layer, which is `logarithmic` in the surface
+layer and turns the wind above it (veering north of the equator, backing south of it; needs
+`--latitude`); or `custom_layers`, a table of winds by height given with `--wind-layer
+SPEED:ANGLE:HEIGHT`. See [CLI_USAGE.md](CLI_USAGE.md#wind-shear-models).
 
 ```bash
 ./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 \
   --wind-speed 10 --wind-direction 90 \
   --enable-wind-shear \
   --max-range 1000
+
+# Ekman spiral at 45 degrees north
+./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 10 --max-range 2500 \
+  --wind-speed 10 --wind-direction 0 \
+  --enable-wind-shear --wind-shear-model ekman_spiral --latitude 45
+
+# 10 mph from the right at the ground, 20 mph at 100 ft
+./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1200 \
+  --enable-wind-shear --wind-shear-model custom_layers \
+  --wind-layer 10:90:0 --wind-layer 20:90:100
 ```
 
 ### Transonic Stability Analysis
@@ -661,7 +676,8 @@ The ballistics engine implements comprehensive physics modeling for accurate tra
 ### Environmental Effects
 - **Coriolis Effect** - Earth's rotation influence on long-range trajectories
 - **Magnus Effect** - Force from spinning projectile in crossflow
-- **Wind Shear** - Altitude-dependent wind variations
+- **Wind Shear** - Altitude-dependent wind variations: power-law and logarithmic profiles, the
+  Ekman spiral, and custom wind layers by height
 - **Atmospheric Stratification** - Density and sound speed variations with altitude
 
 ### Stability Modeling

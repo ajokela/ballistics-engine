@@ -717,8 +717,9 @@ offset is reported as `summary.aerodynamic_jump_moa`.
 **`effects.coriolis` is excluded from the search too.** A rifle is zeroed once and carried to
 every shot, so the Earth's rotation on this shot belongs to the shot, not to the zero: the trials
 fly without Coriolis (and without `latitude_rad` and `shot_azimuth_rad`, which only Coriolis
-reads), as `ballistics trajectory --auto-zero` and the browser terminal always have, and the
-solved trajectory carries it. Wind is not carved out; it reaches the search and moves the solved
+reads, except that the `ekman_spiral` wind shear model keeps `latitude_rad`, which it needs), as
+`ballistics trajectory --auto-zero` and the browser terminal always have, and the solved
+trajectory carries it. Wind is not carved out; it reaches the search and moves the solved
 elevation.
 
 `drops_reference` is an output-mode toggle only: it rescales each sample's `drop_m` and changes
@@ -748,7 +749,8 @@ two `solve` requests instead:
    range usually is: omit `shooting_angle_rad` and `cant_angle_rad`. If the muzzle velocity on the
    sight-in day differed, for example at another powder temperature, send that velocity here.
    The search leaves Coriolis out, so `effects.coriolis`, `atmosphere.latitude_rad` and
-   `shot.shot_azimuth_rad` do not change the zero. Read the solved angle from
+   `shot.shot_azimuth_rad` do not change the zero (beyond the `ekman_spiral` wind shear model's
+   reading of the latitude). Read the solved angle from
    `result.resolved_request.shot.muzzle_angle_rad`.
 2. **The shot request** sends the shot-day atmosphere, wind, geometry and effects, with that angle
    in `shot.muzzle_angle_rad`. Leave `zero_distance_m` out unless the request relies on the
@@ -780,7 +782,7 @@ is the right model only when the rifle was zeroed in the air it is being shot in
 | `pressure_pa` | no | ICAO at `altitude_m` | Station or sea-level pressure when present; see `pressure_reference`. |
 | `pressure_reference` | no | `"absolute"` | Whether `pressure_pa` is absolute station pressure or a QNH altimeter setting. |
 | `relative_humidity` | no | `0.5` | Relative-humidity fraction, `0` to `1`; a reading up to `0.05` outside is read as `0` or `1`. |
-| `latitude_rad` | no | absent | Geodetic latitude; needed when Coriolis is enabled. |
+| `latitude_rad` | no | absent | Geodetic latitude; needed when Coriolis is enabled, and by `effects.wind_shear_model: "ekman_spiral"`. |
 
 An empty atmosphere object selects ICAO standard conditions at the resolved altitude (sea level
 when `altitude_m` is also omitted). The same object, sent to the bridge's
@@ -914,6 +916,31 @@ Downrange wind uses `segments` instead:
 }
 ```
 
+Wind that varies with height uses `layers` (0.52.0), with `effects.wind_shear_model:
+"custom_layers"`:
+
+```json
+{
+  "layers": [
+    {"height_m": 0.0, "speed_mps": 4.4704, "direction_from_rad": 1.5707963267948966},
+    {"height_m": 30.48, "speed_mps": 8.9408, "direction_from_rad": 1.5707963267948966}
+  ]
+}
+```
+
+Each layer is the wind at `height_m` above the ground (the height every wind shear model reads;
+see [`effects.wind_shear_model`](#effectswind_shear_model)), `speed_mps` from
+`direction_from_rad` in `wind_reference`'s frame. The layers are the wind: between two layers it
+is interpolated linearly in its components, and below the lowest and above the highest those
+layers hold; one layer is a constant wind at every height. Heights must be finite, at least 0 and
+distinct (two at one height are an `invalid_value` at the second's `height_m`), speeds finite and
+at least 0, directions finite; they may come in any order and resolve sorted by height. An empty
+list is an `invalid_value` at `$.wind.layers`. `layers` conflicts with the constant-wind fields
+and with `segments` (`conflicting_fields`), needs `effects.wind_shear_model: "custom_layers"` (a
+`conflicting_fields` error at `$.wind.layers` otherwise), and `"custom_layers"` needs `layers`
+(an `invalid_value` at `$.wind.layers` otherwise). The zero search flies the layers as it flies
+any wind.
+
 Segment boundaries must increase strictly. `segments` conflicts with all three constant-wind
 fields. A partial constant wind or overlapping segment boundaries are reported as
 `conflicting_fields` or `invalid_value` by the service. Segments may end before the requested
@@ -923,15 +950,16 @@ applicable `zero_distance_m`, because the zero trial uses the same segmented win
 
 Input presence is preserved for wind too: an omitted `segments` member is distinct from an
 explicit array, and an omitted segment `vertical_speed_mps` remains absent until resolution.
-Resolved wind is exactly one of two object shapes: a constant object with concrete `speed_mps`,
-`direction_from_rad`, and `vertical_speed_mps`, or a segmented object whose segments each have a
-concrete vertical speed. Still air resolves to the constant shape with all three values set to
+Resolved wind is exactly one of three object shapes: a constant object with concrete `speed_mps`,
+`direction_from_rad`, and `vertical_speed_mps`, a segmented object whose segments each have a
+concrete vertical speed, or a layered object whose `layers` are sorted by height, each direction
+shooter-relative. Still air resolves to the constant shape with all three values set to
 zero.
 
 Optional `wind_reference` (MBA-1368) selects the frame every wind direction in the request is
 entered in: omitted means shooter-relative wind-FROM radians, byte-identical to requests that
 predate the field, with no assumption notice for its absence; `"compass"` means earth-fixed
-bearings (0 = north) — the constant `direction_from_rad` AND every segment's — which the service
+bearings (0 = north) — the constant `direction_from_rad` AND every segment's and layer's — which the service
 re-references against the shot azimuth at resolve time as `bearing - shot.shot_azimuth_rad`,
 normalized to `[0, 2π)`. The RESOLVED wind echo always reports the converted shooter-relative
 direction (the same fold-into-the-resolved-value convention QNH pressure uses); the mode itself is
@@ -952,7 +980,7 @@ explicit `shot.shot_azimuth_rad` — omitting it is a `conflicting_fields` error
 | `effects.magnus` | `false` | Enable the engine's Magnus-force model. |
 | `effects.coriolis` | `false` | Enable Earth-rotation deflection. |
 | `effects.enhanced_spin_drift` | `false` | Enable enhanced spin-drift modeling. |
-| `effects.wind_shear_model` | omitted (`"none"`) | Altitude-dependent wind shear: `none`, `logarithmic` or `power_law`. `ekman_spiral` and `custom_layers` are refused. |
+| `effects.wind_shear_model` | omitted (`"none"`) | Altitude-dependent wind shear: `none`, `logarithmic`, `power_law`, `ekman_spiral` (needs `atmosphere.latitude_rad`) or `custom_layers` (needs `wind.layers`). |
 | `effects.aerodynamic_jump` | omitted (`false`) | Enable crosswind aerodynamic (gyroscopic) jump as a muzzle launch-angle perturbation. |
 | `sampling.interval_m` | `10` | Regular downrange result interval. |
 
@@ -1025,11 +1053,13 @@ that silently came out at zero.
 ### `effects.wind_shear_model`
 
 Additive and optional: omitting it is byte-identical to requests from before it existed, echo
-included, and solves exactly as an explicit `"none"` does. Wind shear scales the request's wind by
-a boundary-layer profile keyed off the projectile's height above the ground — the operative wind
-is a floor, so the profile only ever increases it. Below the 10 m meteorological reference height
-the ratio is exactly 1.0, which means an ordinary flat-fire solve is unaffected by any model; the
-shear becomes visible on lofted, high-angle, and ELR trajectories that climb well clear of it.
+included, and solves exactly as an explicit `"none"` does. Wind shear makes the request's wind
+depend on the projectile's height above the ground. `logarithmic` and `power_law` scale it by a
+boundary-layer profile, and the operative wind is a floor, so the profile only ever increases it:
+below the 10 m meteorological reference height the ratio is exactly 1.0, which means an ordinary
+flat-fire solve is unaffected; the shear becomes visible on lofted, high-angle, and ELR
+trajectories that climb well clear of it. `ekman_spiral` also turns the wind above the surface
+layer, and `custom_layers` replaces it with `wind.layers`.
 
 The height driving the profile is height above the *ground*, not above sea level: the projectile's
 height above the ground reference `rifle.muzzle_height_m` is measured from. When
@@ -1047,16 +1077,36 @@ already carries.
 | omitted / `none` | No altitude dependence. The request's wind applies at every height. |
 | `logarithmic` | `ln(z / z0) / ln(z_ref / z0)`, with `z0 = 0.03 m` (short grass) and `z_ref = 10 m`. |
 | `power_law` | `(z / z_ref)^(1/7)`, the neutral-stability power law. |
+| `ekman_spiral` (alias `ekman`) | `logarithmic` in the surface layer; above it, a modified Ekman spiral that turns and strengthens the wind up to the geostrophic wind. Needs `atmosphere.latitude_rad`. |
+| `custom_layers` (alias `custom`) | `wind.layers` are the wind, interpolated between their heights. |
 
-`ekman_spiral` (alias `ekman`) and `custom_layers` (alias `custom`) are refused with an
-`invalid_value` at `$.effects.wind_shear_model` whose message gives the reason, the same words the
-CLI's `--wind-shear-model` and every other surface use. An Ekman spiral is the wind above the
-surface layer, turned toward a geostrophic wind that no request field supplies; scaled from the
-request's wind it gives 1.0008 of it at 1.5 m and 1.05 at 100 m, where `logarithmic` and
-`power_law` give 0.67 to 0.76 and 1.39 to 1.40, so it says almost nothing about the wind at the
-heights a bullet flies. Custom layers need a layer table, and no request field carries one. Until
-0.51.0 `ekman_spiral` was accepted, flown exactly as `none` and flagged with a
+**`ekman_spiral`** is the two-layer neutral atmospheric boundary layer of Stull (1988, *An
+Introduction to Boundary Layer Meteorology*, ch. 1), Garratt (1992, *The Atmospheric Boundary
+Layer*, ch. 3) and Holton & Hakim (2013, *An Introduction to Dynamic Meteorology*, ch. 8). The
+request's wind is the 10 m wind `U10`. With the friction velocity `u* = 0.4 U10 / ln(10 / 0.03)`
+and the Coriolis parameter `f = 2 Omega sin(latitude)` (`Omega = 7.2921159e-5 rad/s`):
+
+- the boundary layer is `h = 0.35 u* / |f|` deep (the neutral depth constant over land of Hess
+  2004), and its surface layer `h_s = 0.1 h`;
+- the geostrophic wind above it follows from the neutral geostrophic drag law with `A = 1.3`,
+  `B = 4.4` (Hess & Garratt 2002): with `m = ln(u* / (|f| z0)) - A`, its speed is
+  `G = (u* / 0.4) sqrt(m^2 + B^2)` and its angle to the surface wind `alpha0 = atan2(B, m)`;
+- up to `h_s` the wind **is** the `logarithmic` profile, bit for bit; from `h_s` to `h` it
+  follows `W(z) = Wg + (S(h_s) - Wg) sinh(lambda (h - z)) / sinh(lambda (h - h_s))`, with
+  `lambda = (1 + i sign(f)) pi / (h - h_s)`, written as a complex number in the horizontal plane
+  in units of the 10 m wind (`S(h_s)` is the logarithmic ratio at `h_s`), the constant-eddy-
+  viscosity Ekman solution that meets the surface layer at `h_s` and reaches the geostrophic wind
+  `Wg` (speed `G`, turned `alpha0`) at `h`; above `h` the wind is `Wg`. North of the equator the
+  wind veers (turns clockwise with height); south of it, it backs.
+
+For 4.4704 m/s (10 mph) at 45°: `h` = 1045 m, `h_s` = 104.5 m, `G` = 8.55 m/s and `alpha0` =
+23.3°. A shot that stays inside `h_s` flies exactly as `logarithmic`. `atmosphere.latitude_rad`
+is required (an `invalid_value` at `$.atmosphere.latitude_rad` without it) and must be at least
+5° from the equator, where the Coriolis force vanishes; `effects.coriolis` is not. Until 0.51.0
+`ekman_spiral` was accepted, flown exactly as `none` and flagged with a
 `wind_shear_model_not_modeled` warning, which is no longer emitted.
+
+**`custom_layers`** flies [`wind.layers`](#wind); it was refused as an unknown model until 0.52.0.
 
 An unrecognized model is an `invalid_value` error at `$.effects.wind_shear_model` listing the
 accepted spellings — never a silent fall back to `"none"`, which would return unsheared numbers
@@ -1068,10 +1118,8 @@ longer byte-identical at the envelope level, since the echo then appears where a
 response leaves it absent.
 
 Wind shear cannot be combined with `wind.segments`: downrange segments plus altitude shear is not
-a defined model, and the solver's segment lookup takes precedence over its shear branch, so the
-pair would drop the shear while the resolved request still named a model. The combination is a
-`conflicting_fields` error at `$.effects.wind_shear_model`, matching the CLI's and WASM front
-end's refusal of `--wind-segment` with `--enable-wind-shear`.
+a defined model. The combination is a `conflicting_fields` error at `$.effects.wind_shear_model`,
+matching the CLI's and WASM front end's refusal of `--wind-segment` with `--enable-wind-shear`.
 
 ### Optional `corrections` block
 
@@ -1144,7 +1192,7 @@ an altimeter setting sent as station pressure, or a wrong `altitude_m`; see
 [`atmosphere`](#atmosphere) above). More than one of these can be
 present at once: they are keyed to the consumer, not to the missing field. Messages are descriptive
 text rather than a compatibility surface. `wind_shear_model_not_modeled`, which 0.36.0 to 0.51.0 emitted for
-`effects.wind_shear_model: "ekman_spiral"`, is retired: that model is now refused.
+`effects.wind_shear_model: "ekman_spiral"`, is retired: that model is now flown.
 
 ```json
 {
@@ -1455,9 +1503,8 @@ V1 does not read drag files (a drag curve is sent inline as
 [`projectile.drag_table`](#projectiledrag_table-mba-1597)) or Mach-keyed BC tables (a
 velocity-keyed BC ladder is sent inline as
 [`projectile.bc_segments`](#projectilebc_segments-mba-1598)). It has
-no field for powder temperature curves, atmosphere zones, cluster-BC degradation, custom wind-shear
-layer tables (the built-in profiles are
-[`effects.wind_shear_model`](#effectswind_shear_model)), pitch damping, precession/nutation, or
+no field for powder temperature curves, atmosphere zones, cluster-BC degradation, pitch damping,
+precession/nutation, or
 angular diagnostics. (The optional [`corrections`](#optional-corrections-block) block is the one
 place the engine builds a BC ladder itself, from a verified BC5D table, instead of reading one
 from the request.) It also does not expose network access or filesystem access beyond reading the

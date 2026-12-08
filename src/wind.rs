@@ -288,6 +288,11 @@ impl WindSock {
         }
     }
 
+    /// The segments, sorted by distance.
+    pub(crate) fn segments(&self) -> &[WindSegment] {
+        &self.winds
+    }
+
     /// Return any malformed-segment error captured before normalization.
     pub(crate) fn validate_segments(&self) -> Result<(), String> {
         self.validation_error

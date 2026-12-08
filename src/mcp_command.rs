@@ -604,6 +604,19 @@ fn solve_input_schema() -> Value {
                             }
                         }
                     },
+                    "layers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["height_m", "speed_mps", "direction_from_rad"],
+                            "properties": {
+                                "height_m": {"type": "number"},
+                                "speed_mps": {"type": "number"},
+                                "direction_from_rad": {"type": "number"}
+                            }
+                        }
+                    },
                     "wind_reference": {"type": "string", "enum": ["shooter", "compass"]}
                 }
             },
@@ -624,7 +637,10 @@ fn solve_input_schema() -> Value {
                     "enhanced_spin_drift": {"type": "boolean"},
                     "wind_shear_model": {
                         "type": "string",
-                        "enum": ["none", "logarithmic", "power_law"]
+                        "enum": [
+                            "none", "logarithmic", "power_law", "ekman_spiral", "ekman",
+                            "custom_layers", "custom"
+                        ]
                     },
                     "aerodynamic_jump": {"type": "boolean"}
                 }

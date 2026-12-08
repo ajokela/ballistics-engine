@@ -68,6 +68,9 @@ pub fn solve_trajectory_for_monte_carlo_with_station_presence(
     if !(target_distance_m.is_finite() && target_distance_m > 0.0) {
         return Err("target_distance must be a positive, finite distance".to_string());
     }
+    // Shear that cannot be flown is refused here, with why, rather than flown as a degenerate
+    // solution.
+    crate::wind_shear::validate_wind_shear_inputs(inputs).map_err(|error| error.to_string())?;
 
     // Resolve the station. A supplied value is authoritative (no altitude double-count); an
     // omitted one left at the sea-level default is replaced by the ICAO standard at the

@@ -340,7 +340,18 @@ pub struct BallisticInputs {
     /// into reference Cd when `bc_value` is already the retardation denominator (MBA-1184).
     pub use_form_factor: bool,
     pub enable_wind_shear: bool,
+    /// The wind shear model, read only with `enable_wind_shear` set: `none`, `logarithmic`,
+    /// `power_law`, `ekman_spiral` or `custom_layers`, or an alias
+    /// ([`crate::wind_shear::WindShearModel::from_name`]). `ekman_spiral` needs `latitude`;
+    /// `custom_layers` needs `wind_layers`. A solver refuses a name it does not know.
     pub wind_shear_model: String,
+    /// The wind layers the `custom_layers` shear model flies (0.52.0): each a height above the
+    /// ground, a speed and the direction the wind comes from (shot-relative, 0 = headwind, 90 =
+    /// from the right), in any order. They are the wind, so `wind_speed` must be 0 and no range
+    /// wind segments may be given; between layers the wind is interpolated linearly in vector
+    /// components, and beyond them the end layers hold. Empty unless the model is
+    /// `custom_layers`.
+    pub wind_layers: Vec<crate::wind_shear::WindLayer>,
     pub enable_trajectory_sampling: bool,
     pub sample_interval: f64, // meters
     /// Which plane sampled drop values are referenced to (MBA-1403). The default
@@ -446,9 +457,17 @@ impl BallisticInputs {
     }
 
     /// Leaves out the shot's Coriolis in place: [`Self::rifle_zero_inputs`] without the copy.
+    ///
+    /// The latitude stays when `ekman_spiral` wind shear reads it (0.52.0): there it is the
+    /// wind's, and Coriolis is off with `enable_coriolis` alone.
     pub fn clear_shot_coriolis(&mut self) {
         self.enable_coriolis = false;
-        self.latitude = None;
+        let ekman_reads_latitude = self.enable_wind_shear
+            && crate::wind_shear::WindShearModel::from_name(&self.wind_shear_model)
+                == Some(WindShearModel::EkmanSpiral);
+        if !ekman_reads_latitude {
+            self.latitude = None;
+        }
         self.shot_azimuth = 0.0;
     }
 
@@ -719,6 +738,7 @@ impl Default for BallisticInputs {
             use_form_factor: false,
             enable_wind_shear: false,
             wind_shear_model: "none".to_string(),
+            wind_layers: Vec::new(),
             enable_trajectory_sampling: false,
             sample_interval: 10.0,                // Default 10 meter intervals
             drops_reference: DropsReference::Los, // historical LOS-perpendicular drops
@@ -1413,6 +1433,9 @@ pub struct TrajectorySolver {
     /// compose without double-counting. When `None` (default), the resolved single-station
     /// conditions are used.
     atmo_sock: Option<crate::atmosphere::AtmoSock>,
+    /// The inputs' wind shear, resolved once at construction (0.52.0): what every step
+    /// applies, or why [`Self::solve`] refuses it.
+    wind_shear: Result<Option<crate::wind_shear::KernelShear>, crate::wind_shear::WindShearError>,
 }
 
 /// Which frame a zero solve's `target_height_m` lives in (MBA-1412).
@@ -1547,6 +1570,12 @@ impl TrajectorySolver {
             inputs.bullet_diameter,
             inputs.bullet_length,
         );
+        let wind_shear = crate::wind_shear::KernelShear::resolve(
+            inputs.enable_wind_shear,
+            &inputs.wind_shear_model,
+            inputs.latitude,
+            &inputs.wind_layers,
+        );
 
         Self {
             gravity,
@@ -1561,6 +1590,7 @@ impl TrajectorySolver {
             precession_nutation_inertias,
             wind_sock: None,
             atmo_sock: None,
+            wind_shear,
         }
     }
 
@@ -2041,14 +2071,20 @@ impl TrajectorySolver {
     /// fields, so validation belongs here: it sees the effective muzzle velocity, covers values
     /// changed through solver setters, and applies uniformly to Euler, RK4, and RK45.
     fn validate_for_solve(&self) -> Result<(), BallisticsError> {
-        // A shear model the solver would leave as the entered wind is refused, never flown as
-        // if it were applied.
-        if self.inputs.enable_wind_shear {
-            if let Some(reason) =
-                crate::wind_shear::unapplied_wind_shear_model_reason(&self.inputs.wind_shear_model)
+        // Shear that cannot be flown is refused, never flown as other shear or as none: an
+        // unknown model, ekman_spiral without a usable latitude, custom_layers without valid
+        // layers, or layers with another model. Custom layers are the wind, so an entered wind
+        // (a speed or range segments) beside them is refused too.
+        match &self.wind_shear {
+            Err(error) => return Err(BallisticsError::from(error.to_string())),
+            Ok(Some(crate::wind_shear::KernelShear::Layers(_)))
+                if self.wind.speed != 0.0 || self.wind_sock.is_some() =>
             {
-                return Err(BallisticsError::from(reason));
+                return Err(BallisticsError::from(
+                    crate::wind_shear::WindShearError::LayersWithEnteredWind.to_string(),
+                ));
             }
+            Ok(_) => {}
         }
         let require_finite = |name: &str, value: f64| {
             if value.is_finite() {
@@ -2843,27 +2879,14 @@ impl TrajectorySolver {
         self.gravity.in_frame(self.inputs.shooting_angle)
     }
 
-    /// The boundary-layer model this solver applies, or `None` when shear is off: the flag is
-    /// clear, or the model name is `"none"`, which every kernel and front-end reads as no shear.
+    /// The wind shear this solver applies, or `None` when shear is off: the flag is clear, or
+    /// the model is `none`. Shear that cannot be flown is `None` here and refused by
+    /// [`Self::validate_for_solve`] before any step.
     ///
-    /// Names match wind_shear::get_wind_at_position (MBA-965). An unrecognized name falls back
-    /// to the power law, the historical "exponential" behaviour that the Python and Ruby
-    /// bindings document for their dict and hash inputs; the CLI, WASM and solve-json front-ends
-    /// parse an enum, so none of them can send one. `"none"` used to fall into that fallback
-    /// too, so asking for no model applied the power law, while `fast_integrate` and the RK45
-    /// kernel applied nothing.
-    fn boundary_layer_shear_model(&self) -> Option<WindShearModel> {
-        if !self.inputs.enable_wind_shear {
-            return None;
-        }
-        match self.inputs.wind_shear_model.as_str() {
-            "none" => None,
-            "logarithmic" => Some(WindShearModel::Logarithmic),
-            "power_law" | "powerlaw" | "exponential" => Some(WindShearModel::PowerLaw),
-            "ekman_spiral" | "ekman" => Some(WindShearModel::EkmanSpiral),
-            "custom_layers" | "custom" => Some(WindShearModel::CustomLayers),
-            _ => Some(WindShearModel::PowerLaw),
-        }
+    /// Names are read by [`crate::wind_shear::WindShearModel::from_name`]. Through 0.51 an
+    /// unrecognized name fell back to the power law; from 0.52.0 it is refused.
+    fn kernel_wind_shear(&self) -> Option<&crate::wind_shear::KernelShear> {
+        self.wind_shear.as_ref().ok().and_then(Option::as_ref)
     }
 
     fn get_wind_at_altitude(&self, height_agl_m: f64, model: WindShearModel) -> Vector3<f64> {
@@ -4018,20 +4041,32 @@ impl TrajectorySolver {
         wind_vector: &Vector3<f64>,
         station: &StationAir,
     ) -> Vector3<f64> {
-        // Resolve the wind at this point. Downrange-segmented wind (when supplied)
-        // takes precedence and is sampled by downrange distance (position.x) per
-        // step; otherwise altitude-dependent shear (if enabled); otherwise the
-        // constant `wind_vector`. Segmented wind is not combined with shear (the
-        // CLI/WASM front-ends reject that combination), so the order is safe.
-        let actual_wind = if let Some(ref sock) = self.wind_sock {
-            sock.vector_for_range_stateless(position.x)
-        } else if let Some(model) = self.boundary_layer_shear_model() {
-            self.get_wind_at_altitude(
-                crate::wind_shear::shear_height_agl_m(position.y, self.inputs.muzzle_height),
-                model,
-            )
-        } else {
-            *wind_vector
+        // Resolve the wind at this point: the downrange-segmented wind (when supplied), sampled
+        // by downrange distance (position.x) per step, or the constant wind; then the shear (if
+        // enabled) at the height above the ground, applied to that local wind as the RK45 and
+        // fast kernels apply it to theirs. The CLI, WASM and solve-json front ends refuse
+        // segments with shear; through 0.51 this solver dropped the shear when given both.
+        // Custom layers are the wind (validate_for_solve refuses an entered wind beside them).
+        let shear_height_agl =
+            || crate::wind_shear::shear_height_agl_m(position.y, self.inputs.muzzle_height);
+        let actual_wind = match (self.kernel_wind_shear(), &self.wind_sock) {
+            (None, Some(sock)) => sock.vector_for_range_stateless(position.x),
+            (None, None) => *wind_vector,
+            (Some(shear), Some(sock)) => shear.apply(
+                sock.vector_for_range_stateless(position.x),
+                shear_height_agl(),
+            ),
+            (Some(crate::wind_shear::KernelShear::Scale(model)), None) => {
+                self.get_wind_at_altitude(shear_height_agl(), *model)
+            }
+            (Some(shear), None) => shear.apply(
+                crate::wind::wind_vector(
+                    self.wind.speed,
+                    self.wind.direction,
+                    self.wind.vertical_speed,
+                ),
+                shear_height_agl(),
+            ),
         };
         let actual_wind =
             crate::derivatives::level_vector_to_shot_frame(actual_wind, self.inputs.shooting_angle);
@@ -4732,6 +4767,18 @@ impl MonteCarloTrialSampler {
             humidity: base_inputs.humidity_percent,
             altitude: base_inputs.altitude,
         };
+        // Custom layers are the wind, so there is no entered wind for the trials to vary.
+        let custom_layers = base_inputs.enable_wind_shear
+            && crate::wind_shear::WindShearModel::from_name(&base_inputs.wind_shear_model)
+                == Some(WindShearModel::CustomLayers);
+        if custom_layers && (params.wind_speed_std_dev != 0.0 || wind_direction_std_dev != 0.0) {
+            return Err(BallisticsError::from(
+                "custom wind layers are the wind: Monte Carlo varies the entered wind's speed \
+                 and direction, which the layers replace; set the wind speed and direction \
+                 spreads to 0"
+                    .to_string(),
+            ));
+        }
         let target_hint = params
             .target_distance
             .unwrap_or(base_inputs.target_distance);
