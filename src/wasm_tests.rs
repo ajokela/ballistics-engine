@@ -3511,8 +3511,9 @@ Impact Velocity: 2510 fps\n";
 
     /// Single-observation smoke: recovers an effective velocity via the shared
     /// binary-search core and prints the native table's headline strings. The
-    /// pinned 2355.5 fps matches the native binary's `--offline` output for these
-    /// exact args (deterministic solve, native parity pin).
+    /// pinned 2346.7 fps matches the native binary's `--offline` output for these
+    /// exact args (deterministic solve, native parity pin; 2355.5 before 0.53.0, when
+    /// the search stopped 0.0095 MIL short of the measured drop).
     #[wasm_bindgen_test]
     fn true_velocity_single_observation_recovers_a_velocity() {
         let out = WasmBallistics::new()
@@ -3523,7 +3524,7 @@ Impact Velocity: 2510 fps\n";
             .unwrap();
         assert!(out.contains("VELOCITY TRUING RESULTS"), "{}", out);
         assert!(out.contains("Effective Muzzle Velocity:"), "{}", out);
-        assert!(out.contains("2355.5"), "{}", out);
+        assert!(out.contains("2346.7"), "{}", out);
         assert!(out.contains("Adjustment from Chrono:"), "{}", out);
     }
 
@@ -6631,11 +6632,13 @@ mod station_presence_tests {
                 .unwrap()
         };
         // Captured from ab4eb0c with the sentinels compiled out: 586.68046875 m/s (was
-        // 585.7875, the ICAO air).
+        // 585.7875, the ICAO air). Re-captured in 0.53.0 from the native CLI, when the search
+        // began reading the drop exactly at the range and running until it reproduces the
+        // measurement: 586.68046875 -> 586.4397857666016.
         assert_eq!(
             effective("--temperature 20 --altitude 150 --pressure 1031 --pressure-type qnh")
                 .to_bits(),
-            586.68046875_f64.to_bits()
+            586.4397857666016_f64.to_bits()
         );
         check(
             "true-velocity pressure",
@@ -6675,14 +6678,15 @@ mod station_presence_tests {
         // Re-captured once, in 0.50.0, from a headless-Chrome run of the unified aloft vapour
         // model (this solve flies the default 50 %): -28.989396602165147 ->
         // -28.98939660215317 (+4.1e-13 relative). The native CLI gives the same bits, before
-        // and after.
+        // and after. Re-captured in 0.53.0 from the native CLI, when the drop search began
+        // reading the drop exactly at the range: -28.98939660215317 -> -29.01641737970182.
         assert_eq!(
             field(
                 &chrono("--temperature 20 --altitude 150 --pressure 1013"),
                 "adjustment_percent"
             )
             .to_bits(),
-            (-28.98939660215317_f64).to_bits()
+            (-29.01641737970182_f64).to_bits()
         );
         check(
             "true-velocity --observed pressure",

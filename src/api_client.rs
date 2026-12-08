@@ -76,7 +76,13 @@ pub struct TrajectoryRequest {
     /// Bullet length in meters (optional)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bullet_length: Option<f64>,
-    /// Ground threshold in meters (optional, negative = ignore ground impact)
+    /// Sight height above the bore in meters (optional). Omitted, the API uses a default of its
+    /// own, so a caller that means a particular rifle sends it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sight_height: Option<f64>,
+    /// Where the ground is, in meters, measured from the muzzle: the ground under a bore 60 in
+    /// up is `-1.524`. `f64::NEG_INFINITY` ignores ground impact. A value at or above 0 puts
+    /// the ground at the muzzle, where no zero can be found.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ground_threshold: Option<f64>,
     /// Enable weather zones (optional)
@@ -106,7 +112,8 @@ pub struct TrajectoryResponse {
     pub zero_angle: f64,
     /// Total time of flight in seconds
     pub time_of_flight: f64,
-    /// BC confidence score (0-1) if available
+    /// BC confidence score (0-1) if available: the response's `bc_confidence`, a number or an
+    /// object carrying it as `confidence`.
     #[serde(default)]
     pub bc_confidence: Option<f64>,
     /// List of ML corrections applied
@@ -288,6 +295,9 @@ impl std::fmt::Display for ApiError {
             ApiError::NetworkError(msg) => write!(f, "Network error: {}", msg),
             ApiError::Timeout => write!(f, "Request timed out"),
             ApiError::InvalidResponse(msg) => write!(f, "Invalid response: {}", msg),
+            ApiError::ServerError(code, msg) if msg.is_empty() => {
+                write!(f, "Server error {}", code)
+            }
             ApiError::ServerError(code, msg) => write!(f, "Server error {}: {}", code, msg),
             ApiError::RequestError(msg) => write!(f, "Request error: {}", msg),
         }
@@ -295,6 +305,33 @@ impl std::fmt::Display for ApiError {
 }
 
 impl ApiError {
+    /// The error for an HTTP status the API answered with instead of a result: the status, and
+    /// the reason the API gave in its body. A JSON body's `error`, `message` or `detail` text is
+    /// the reason; any other body is its text on one line, cut at 300 characters (an HTML error
+    /// page from a proxy is not a reason worth printing whole).
+    pub fn from_status(status: u16, body: &str) -> Self {
+        const LIMIT: usize = 300;
+        let reason = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|json| {
+                ["error", "message", "detail"].iter().find_map(|key| {
+                    let value = json.get(key)?;
+                    value
+                        .as_str()
+                        .or_else(|| value.get("message").and_then(|m| m.as_str()))
+                        .map(str::to_string)
+                })
+            })
+            .unwrap_or_else(|| body.split_whitespace().collect::<Vec<_>>().join(" "));
+        let reason = if reason.chars().count() > LIMIT {
+            let cut: String = reason.chars().take(LIMIT).collect();
+            format!("{cut}...")
+        } else {
+            reason
+        };
+        ApiError::ServerError(status, reason)
+    }
+
     /// A CLI-friendly hint for auth/subscription failures, if applicable.
     pub fn cli_hint(&self) -> Option<&'static str> {
         match self {
@@ -384,6 +421,7 @@ impl ApiClient {
         let mut req = ureq::get(&url)
             .config()
             .timeout_global(Some(self.timeout))
+            .http_status_as_error(false)
             .build()
             .header("Accept", "application/json")
             .header(
@@ -456,15 +494,24 @@ impl ApiClient {
             let diameter_in = diameter / 0.0254; // meters to inches
             req = req.query("bullet_diameter", format!("{:.3}", diameter_in));
         }
+        if let Some(length) = request.bullet_length {
+            let length_in = length / 0.0254; // meters to inches
+            req = req.query("bullet_length", format!("{:.3}", length_in));
+        }
+        if let Some(sight_height) = request.sight_height {
+            let sight_height_in = sight_height / 0.0254; // meters to inches
+            req = req.query("sight_height", format!("{:.3}", sight_height_in));
+        }
         if let Some(threshold) = request.ground_threshold {
-            // Ground threshold is in meters. --ignore-ground-impact sets f64::NEG_INFINITY, which
-            // format!("{:.1}") would render as the literal "-inf" (rejected by most server-side
-            // numeric validators, silently dropping the ignore-ground intent); send a large finite
-            // negative sentinel for THAT case only. Finite values pass through. Any other
-            // non-finite value (NaN or +Inf) is invalid input, not an ignore-ground request, so
-            // omit the parameter rather than silently mapping it to the sentinel.
+            // A distance on an imperial request, so yards, as `target_distance` is: the API reads
+            // it in the request's units. --ignore-ground-impact sets f64::NEG_INFINITY, which
+            // format! would render as the literal "-inf" (rejected by most server-side numeric
+            // validators, silently dropping the ignore-ground intent); send a large finite
+            // negative sentinel for THAT case only. Any other non-finite value (NaN or +Inf) is
+            // invalid input, not an ignore-ground request, so the parameter is omitted rather
+            // than silently mapped to the sentinel.
             if threshold.is_finite() {
-                req = req.query("ground_threshold", format!("{:.1}", threshold));
+                req = req.query("ground_threshold", format!("{:.4}", threshold / 0.9144));
             } else if threshold == f64::NEG_INFINITY {
                 req = req.query("ground_threshold", "-1000000000.0");
             }
@@ -492,13 +539,12 @@ impl ApiClient {
 
         let mut response = req.call().map_err(map_ureq_error)?;
 
-        // In ureq 3.x, 4xx/5xx responses are no longer returned as Err by default;
-        // .call() yields Ok(response) for any status. Inspect the status ourselves and
-        // map non-2xx to ServerError(code, body) to preserve the previous behavior.
+        // The request is configured with `http_status_as_error(false)`, so a 4xx/5xx answer
+        // arrives here as a response and is read as the status it is.
         let status = response.status();
         if !status.is_success() {
             let body = response.body_mut().read_to_string().unwrap_or_default();
-            return Err(ApiError::ServerError(status.as_u16(), body));
+            return Err(ApiError::from_status(status.as_u16(), &body));
         }
 
         let body = response
@@ -584,7 +630,11 @@ impl ApiClient {
             .and_then(Self::extract_value)
             .unwrap_or_else(|| trajectory.last().map(|p| p.time).unwrap_or(0.0));
 
-        let bc_confidence = api_response.get("bc_confidence").and_then(|v| v.as_f64());
+        // A bare number, or an object carrying it as `confidence` (with its bounds and source).
+        let bc_confidence = api_response.get("bc_confidence").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.get("confidence").and_then(|c| c.as_f64()))
+        });
 
         let ml_corrections = api_response
             .get("ml_corrections_applied")
@@ -633,6 +683,7 @@ impl ApiClient {
         let response = ureq::get(&url)
             .config()
             .timeout_global(Some(Duration::from_secs(5)))
+            .http_status_as_error(false)
             .build()
             .call()
             .map_err(map_ureq_error)?;
@@ -678,6 +729,7 @@ impl ApiClient {
         let mut req = ureq::post(&url)
             .config()
             .timeout_global(Some(self.timeout))
+            .http_status_as_error(false)
             .build()
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -690,11 +742,11 @@ impl ApiClient {
         }
         let mut response = req.send(&body).map_err(map_ureq_error)?;
 
-        // In ureq 3.x, 4xx/5xx responses are returned as Ok; check status explicitly.
+        // A 4xx/5xx answer arrives as a response (`http_status_as_error(false)`).
         let status = response.status();
         if !status.is_success() {
             let body = response.body_mut().read_to_string().unwrap_or_default();
-            return Err(ApiError::ServerError(status.as_u16(), body));
+            return Err(ApiError::from_status(status.as_u16(), &body));
         }
 
         let response_body = response
@@ -721,6 +773,7 @@ impl ApiClient {
         let mut req = ureq::post(&url)
             .config()
             .timeout_global(Some(self.timeout))
+            .http_status_as_error(false)
             .build()
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -733,13 +786,14 @@ impl ApiClient {
         }
         let mut response = req.send(&body_str).map_err(map_ureq_error)?;
         let status = response.status();
+        if !status.is_success() {
+            let text = response.body_mut().read_to_string().unwrap_or_default();
+            return Err(ApiError::from_status(status.as_u16(), &text));
+        }
         let text = response
             .body_mut()
             .read_to_string()
             .map_err(|e| ApiError::InvalidResponse(format!("Failed to read response: {}", e)))?;
-        if !status.is_success() {
-            return Err(ApiError::ServerError(status.as_u16(), text));
-        }
         serde_json::from_str(&text)
             .map_err(|e| ApiError::InvalidResponse(format!("JSON parse error: {}", e)))
     }
@@ -757,6 +811,7 @@ impl ApiClient {
         let mut req = ureq::get(&url)
             .config()
             .timeout_global(Some(self.timeout))
+            .http_status_as_error(false)
             .build()
             .header("Accept", "application/json")
             .header(
@@ -771,27 +826,29 @@ impl ApiClient {
         }
         let mut response = req.call().map_err(map_ureq_error)?;
         let status = response.status();
+        if !status.is_success() {
+            let text = response.body_mut().read_to_string().unwrap_or_default();
+            return Err(ApiError::from_status(status.as_u16(), &text));
+        }
         let text = response
             .body_mut()
             .read_to_string()
             .map_err(|e| ApiError::InvalidResponse(format!("Failed to read response: {}", e)))?;
-        if !status.is_success() {
-            return Err(ApiError::ServerError(status.as_u16(), text));
-        }
         serde_json::from_str(&text)
             .map_err(|e| ApiError::InvalidResponse(format!("JSON parse error: {}", e)))
     }
 }
 
-/// Map a ureq 3.x transport/protocol error to an `ApiError`.
+/// Map a ureq 3.x error to an `ApiError`.
 ///
-/// Note: in ureq 3.x, HTTP 4xx/5xx responses are NOT returned as errors by default
-/// (`.call()`/`.send()` yield `Ok(response)` for any status), so the status is checked
-/// on the returned response rather than here. This helper only sees genuine
-/// transport-level failures.
+/// ureq 3.x turns a 4xx/5xx answer into `Error::StatusCode` unless the request is configured
+/// with `http_status_as_error(false)`, which every request in this module is, so the status is
+/// read from the returned response with its body. A `StatusCode` that still arrives here is the
+/// status it names, never a network error: a 401 must reach `ApiError::cli_hint` as a 401.
 #[cfg(feature = "online")]
 fn map_ureq_error(e: ureq::Error) -> ApiError {
     match e {
+        ureq::Error::StatusCode(code) => ApiError::ServerError(code, String::new()),
         // Any configured timeout (global/connect/etc.) maps to Timeout.
         ureq::Error::Timeout(_) => ApiError::Timeout,
         // Socket/IO errors: distinguish timeouts surfaced as IO errors, otherwise network.
@@ -831,6 +888,7 @@ pub struct TrajectoryRequestBuilder {
     twist_rate: Option<f64>,
     bullet_diameter: Option<f64>,
     bullet_length: Option<f64>,
+    sight_height: Option<f64>,
     ground_threshold: Option<f64>,
     enable_weather_zones: Option<bool>,
     enable_3d_weather: Option<bool>,
@@ -952,6 +1010,13 @@ impl TrajectoryRequestBuilder {
         self
     }
 
+    /// Sight height above the bore, meters.
+    pub fn sight_height(mut self, value: f64) -> Self {
+        self.sight_height = Some(value);
+        self
+    }
+
+    /// Ground plane, meters from the muzzle (see [`TrajectoryRequest::ground_threshold`]).
     pub fn ground_threshold(mut self, value: f64) -> Self {
         self.ground_threshold = Some(value);
         self
@@ -1016,6 +1081,7 @@ impl TrajectoryRequestBuilder {
             twist_rate: self.twist_rate,
             bullet_diameter: self.bullet_diameter,
             bullet_length: self.bullet_length,
+            sight_height: self.sight_height,
             ground_threshold: self.ground_threshold,
             enable_weather_zones: self.enable_weather_zones,
             enable_3d_weather: self.enable_3d_weather,
@@ -1196,6 +1262,206 @@ mod tests {
     fn auth_header_absent_without_token() {
         let c = ApiClient::new("https://x", 5);
         assert!(c.auth_header().is_none());
+    }
+
+    /// A loopback stand-in for the API that answers every request it gets with `status` and
+    /// `body`, and hands back each request's head (request line and headers), one per request.
+    #[cfg(feature = "online")]
+    fn answering(
+        status: u16,
+        body: &'static str,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 4096];
+                let head_end = loop {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0, "the request ended before its headers did");
+                    request.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while request.len() < head_end + length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    assert!(read > 0, "the request ended before its body did");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                heads.push(head);
+            }
+            heads
+        });
+        (url, server)
+    }
+
+    /// Every client call reads a 4xx/5xx answer as the status it is, with the reason the API
+    /// gave, so a 401 and a 402 carry their hints. ureq 3's default (`http_status_as_error`)
+    /// had turned each into `Network error: http status: 401` with the body lost.
+    #[cfg(feature = "online")]
+    #[test]
+    fn every_call_reports_an_api_status_as_that_status_with_its_reason() {
+        for status in [400_u16, 401, 402, 500] {
+            let (url, server) = answering(status, r#"{"error": "the reason the API gave"}"#, 4);
+            let client = ApiClient::new(&url, 5);
+            let trajectory = TrajectoryRequestBuilder::new()
+                .bc_value(0.462)
+                .bc_type("G1")
+                .bullet_mass(10.886)
+                .muzzle_velocity(822.96)
+                .target_distance(914.4)
+                .build()
+                .unwrap();
+            let true_velocity = TrueVelocityRequest {
+                measured_drop_mil: 3.6,
+                range_yd: 500.0,
+                bc: 0.462,
+                drag_model: "G1".to_string(),
+                weight_gr: 168.0,
+                caliber: 0.308,
+                zero_range_yd: Some(100.0),
+                chrono_velocity_fps: None,
+                altitude_ft: None,
+                temperature_f: None,
+                pressure_inhg: None,
+                temperature_supplied: None,
+                pressure_supplied: None,
+                humidity: None,
+                sight_height_in: Some(2.0),
+                use_bc_enhancement: Some(true),
+            };
+            let errors = [
+                client.calculate_trajectory(&trajectory).map(|_| ()),
+                client.true_velocity(&true_velocity).map(|_| ()),
+                client
+                    .post_json("/v1/recommend_twist", &serde_json::json!({}))
+                    .map(|_| ()),
+                client.get_json("/v1/recommend_col", &[]).map(|_| ()),
+            ];
+            server.join().unwrap();
+            for error in errors {
+                match error {
+                    Err(ApiError::ServerError(code, reason)) => {
+                        assert_eq!(code, status);
+                        assert_eq!(reason, "the reason the API gave");
+                    }
+                    other => panic!("HTTP {status} came back as {other:?}"),
+                }
+            }
+        }
+        let hint = |status| ApiError::from_status(status, "").cli_hint();
+        assert!(hint(401).unwrap().contains("ballistics login"));
+        assert!(hint(402).unwrap().contains("subscription"));
+        assert!(hint(400).is_none() && hint(500).is_none());
+    }
+
+    /// The reason an error status carries: a JSON body's own words, else the body's text on
+    /// one line and cut short.
+    #[test]
+    fn a_status_carries_the_reason_the_api_gave() {
+        let reason = |body: &str| match ApiError::from_status(400, body) {
+            ApiError::ServerError(400, reason) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            reason(r#"{"error": "Unable to find zero angle"}"#),
+            "Unable to find zero angle"
+        );
+        assert_eq!(reason(r#"{"message": "Unauthorized"}"#), "Unauthorized");
+        assert_eq!(reason(r#"{"error": {"message": "nested"}}"#), "nested");
+        assert_eq!(reason("  Bad\n  Gateway \n"), "Bad Gateway");
+        assert_eq!(reason(""), "");
+        let long = reason(&"x".repeat(400));
+        assert_eq!(long.chars().count(), 303, "{long}");
+        assert!(long.ends_with("..."));
+        assert_eq!(
+            ApiError::from_status(401, "").to_string(),
+            "Server error 401"
+        );
+        assert_eq!(
+            ApiError::from_status(402, r#"{"error": "subscription required"}"#).to_string(),
+            "Server error 402: subscription required"
+        );
+    }
+
+    /// The request describes the rifle the CLI flies: its sight height, the ground below the
+    /// muzzle in the request's yards, and the bullet length, which the client used to drop.
+    #[cfg(feature = "online")]
+    #[test]
+    fn the_trajectory_request_carries_sight_height_ground_and_length() {
+        let (url, server) = answering(400, "{}", 2);
+        let client = ApiClient::new(&url, 5);
+        let base = || {
+            TrajectoryRequestBuilder::new()
+                .bc_value(0.462)
+                .bc_type("G1")
+                .bullet_mass(10.886)
+                .muzzle_velocity(822.96)
+                .target_distance(914.4)
+                .sight_height(2.0 * 0.0254)
+                .bullet_length(1.215 * 0.0254)
+        };
+        let ground = base().ground_threshold(-60.0 * 0.0254).build().unwrap();
+        let ignored = base().ground_threshold(f64::NEG_INFINITY).build().unwrap();
+        let _ = client.calculate_trajectory(&ground);
+        let _ = client.calculate_trajectory(&ignored);
+        let heads = server.join().unwrap();
+        let line = |head: &String| head.lines().next().unwrap().to_string();
+        let first = line(&heads[0]);
+        assert!(first.contains("&sight_height=2.000&"), "{first}");
+        assert!(first.contains("&bullet_length=1.215&"), "{first}");
+        // 60 in is 1.6667 yd below the muzzle.
+        assert!(first.contains("&ground_threshold=-1.6667"), "{first}");
+        let second = line(&heads[1]);
+        assert!(
+            second.contains("&ground_threshold=-1000000000.0"),
+            "{second}"
+        );
+    }
+
+    /// `bc_confidence` arrives as an object carrying the score as `confidence` (with its bounds
+    /// and source), or as a bare number; both are read.
+    #[cfg(feature = "online")]
+    #[test]
+    fn bc_confidence_is_read_from_an_object_or_a_number() {
+        let client = ApiClient::new("http://127.0.0.1:9", 1);
+        let response = |confidence: serde_json::Value| {
+            client
+                .convert_api_response(&serde_json::json!({
+                    "trajectory": [],
+                    "bc_confidence": confidence,
+                }))
+                .unwrap()
+                .bc_confidence
+        };
+        assert_eq!(
+            response(serde_json::json!({"confidence": 0.66, "lower_bound": 0.93, "source": "x"})),
+            Some(0.66)
+        );
+        assert_eq!(response(serde_json::json!(0.87)), Some(0.87));
+        assert_eq!(response(serde_json::json!({"source": "x"})), None);
     }
 
     #[test]

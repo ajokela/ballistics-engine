@@ -407,11 +407,15 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
         .stdout,
     )
     .expect("json");
+    // Re-captured in 0.53.0 (the single-observation search reads the drop exactly at the
+    // range and runs until it reproduces the measurement), old -> new: effective_velocity
+    // 2355.46875 -> 2346.6796875, iterations 8 -> 10, calculated_drop_mil 1.7904747300277135
+    // (0.0095 mil short of the 1.8 measured) -> 1.7999290453718415.
     assert_eq!(
         single["effective_velocity"].as_f64().expect("f64"),
-        2355.46875
+        2346.6796875
     );
-    assert_eq!(single["iterations"].as_i64().expect("i64"), 8);
+    assert_eq!(single["iterations"].as_i64().expect("i64"), 10);
     // Re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // calculated_drop_mil 1.790474723938981 -> 1.7904747300277135 (+3.4e-9); the multi-observation
@@ -421,7 +425,7 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
     // (+1.8e-8). The quantized effective velocity and the iteration count did not move.
     assert_eq!(
         single["calculated_drop_mil"].as_f64().expect("f64"),
-        1.7904747300277135
+        1.7999290453718415
     );
 
     let multi: Value = serde_json::from_slice(

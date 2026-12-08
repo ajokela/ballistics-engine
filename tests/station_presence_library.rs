@@ -472,11 +472,15 @@ fn true_velocity_twin() {
         // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
         // the drop 3.5794611667070355 -> 3.579461212563624 mil (+1.3e-8); the quantized velocity
         // did not move
-        assert_eq!(r.effective_velocity_fps.to_bits(), 0x40a43efbc0000000);
-        assert_eq!(r.calculated_drop_mil.to_bits(), 0x400ca2bc8f6a1714);
+        // re-captured in 0.53.0 (the drop is read exactly at the range, and the search runs
+        // until it reproduces the measurement), old -> new: 2591.49169921875 fps, whose drop
+        // was 3.579461212563624 mil (0.0205 mil short of the 3.6 measured) ->
+        // 2585.44921875 fps, 3.5999629678089664 mil
+        assert_eq!(r.effective_velocity_fps.to_bits(), 0x40a432e600000000);
+        assert_eq!(r.calculated_drop_mil.to_bits(), 0x400cccb9626c67a7);
     }
-    // The bisection stops at the first midpoint within 0.01 mil, so the fitted velocity is
-    // quantized; the supplied air must still move it off the ICAO-air answer.
+    // The bisection stops at a midpoint, so the fitted velocity is quantized; the supplied
+    // air must still move it off the ICAO-air answer.
     let both = true_velocity(68.0, inhg(1013.0), ALT150_FT, BOTH);
     assert_ne!(
         both.effective_velocity_fps.to_bits(),
