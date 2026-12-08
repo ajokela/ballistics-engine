@@ -146,10 +146,11 @@ fn the_cli_refuses_every_usage_case_in_its_words() {
         assert_eq!(out.status.code(), Some(2), "{}", case.command);
         assert!(out.stdout.is_empty(), "{}", case.command);
         let stderr = String::from_utf8(out.stderr).expect("utf8");
-        assert_eq!(
-            stderr.lines().next(),
-            Some(format!("error: {}", case.message).as_str()),
-            "{}",
+        // The message is the refusal's first line, or the lines naming the required arguments
+        // left out: either way the whole of it, then a line break.
+        assert!(
+            stderr.starts_with(&format!("error: {}\n", case.message)),
+            "{}: {stderr}",
             case.command
         );
     }

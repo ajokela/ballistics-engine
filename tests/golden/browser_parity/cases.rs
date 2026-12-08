@@ -475,6 +475,16 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         browser_message: Some("--mass is required"),
     },
     RefusalCase {
+        command: "lead --target-speed 5",
+        message: "--velocity is required (or use --profile)",
+        browser_message: Some("--velocity is required"),
+    },
+    RefusalCase {
+        command: "lead --target-speed 5 -v 2700 -b 0.475 -m 168",
+        message: "--diameter is required (or use --profile)",
+        browser_message: Some("--diameter is required"),
+    },
+    RefusalCase {
         command: "lead --target-speed 5 -v 2700 -b 0.475 -m 168 -d 0.308 --sight-height 2",
         message: "lead solves no zero, so a sight height cannot change its answer; leave --sight-height off",
         browser_message: None,
@@ -492,15 +502,16 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
 pub struct UsageCase {
     /// The command line, without the program name.
     pub command: &'static str,
-    /// The refusal's first line.
+    /// The refusal's first line, or, for required arguments left out, the lines that name
+    /// them (everything before the CLI's blank line and usage hint).
     pub message: &'static str,
 }
 
 /// Every command line both surfaces refuse as a usage error: an argument the command does not
 /// take (every browser command, a flag and a word), a reticle layout's flag given to another,
 /// the browser's former aliases the CLI never had (`-z`, `--wind-speed-std`, `true-wind
-/// --offline`), a `--units` or `-o` value outside its set, and an option given twice or with no
-/// value.
+/// --offline`), a `--units` or `-o` value outside its set, an option given twice or with no
+/// value, and required arguments left out (every browser command that has any).
 pub const USAGE_CASES: &[UsageCase] = &[
     UsageCase {
         command: "trajectory bogus",
@@ -705,6 +716,78 @@ pub const USAGE_CASES: &[UsageCase] = &[
     UsageCase {
         command: "zero --target-distance 300 --velocity",
         message: "a value is required for '--velocity <VELOCITY>' but none was supplied",
+    },
+    UsageCase {
+        command: "zero",
+        message: "the following required arguments were not provided:\n  --velocity <VELOCITY>\n  --bc <BC>\n  --mass <MASS>\n  --diameter <DIAMETER>\n  --target-distance <TARGET_DISTANCE>\n  --from-angle <DEGREES>",
+    },
+    UsageCase {
+        command: "zero -v 2700 -b 0.475 -m 168 -d 0.308",
+        message: "the following required arguments were not provided:\n  --target-distance <TARGET_DISTANCE>\n  --from-angle <DEGREES>",
+    },
+    UsageCase {
+        command: "zero -b 0.475 -m 168 -d 0.308 --target-distance 100",
+        message: "the following required arguments were not provided:\n  --velocity <VELOCITY>",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168",
+        message: "the following required arguments were not provided:\n  --diameter <DIAMETER>",
+    },
+    UsageCase {
+        command: "true-velocity --range 300 --measured-drop 1.8 --bc 0.475",
+        message: "the following required arguments were not provided:\n  --mass <MASS>\n  --diameter <DIAMETER>",
+    },
+    UsageCase {
+        command: "true-wind",
+        message: "the following required arguments were not provided:\n  --miss <RANGE:RIGHT[:SIGMA]>\n  --velocity <VELOCITY>\n  --bc <BC>\n  --mass <MASS>\n  --diameter <DIAMETER>\n  --twist-rate <TWIST_RATE>",
+    },
+    UsageCase {
+        command: "true-wind --miss 600:1 -v 2700 -b 0.475 -m 168 -d 0.308",
+        message: "the following required arguments were not provided:\n  --twist-rate <TWIST_RATE>",
+    },
+    UsageCase {
+        command: "bc-convert --source-model g1 --target-model g7",
+        message: "the following required arguments were not provided:\n  --bc <BC>\n  --bc-segment <VMIN:VMAX:BC>",
+    },
+    UsageCase {
+        command: "bc-convert --bc 0.475 --target-model g7",
+        message: "the following required arguments were not provided:\n  --source-model <SOURCE_MODEL>",
+    },
+    UsageCase {
+        command: "estimate-bc -v 2700 -m 168 --data 100,2.5;200,10.2;300,23.5",
+        message: "the following required arguments were not provided:\n  --diameter <DIAMETER>",
+    },
+    UsageCase {
+        command: "lead",
+        message: "the following required arguments were not provided:\n  --target-speed <TARGET_SPEED>",
+    },
+    UsageCase {
+        command: "recoil -b 168 -c 44 -v 2700",
+        message: "the following required arguments were not provided:\n  --firearm-weight <FIREARM_WEIGHT>",
+    },
+    UsageCase {
+        command: "power-factor -w 168",
+        message: "the following required arguments were not provided:\n  --velocity <VELOCITY>",
+    },
+    UsageCase {
+        command: "stability -m 168 -d 0.308",
+        message: "the following required arguments were not provided:\n  --length <LENGTH>\n  --twist-rate <TWIST_RATE>",
+    },
+    UsageCase {
+        command: "come-ups -v 2700 -b 0.475 -m 168 -d 0.308",
+        message: "the following required arguments were not provided:\n  --zero-distance <ZERO_DISTANCE>",
+    },
+    UsageCase {
+        command: "range-table -v 2700 -b 0.475 -m 168 -d 0.308",
+        message: "the following required arguments were not provided:\n  --zero-distance <ZERO_DISTANCE>",
+    },
+    UsageCase {
+        command: "compare",
+        message: "the following required arguments were not provided:\n  --zero-distance <ZERO_DISTANCE>",
+    },
+    UsageCase {
+        command: "reticle generate bdc",
+        message: "the following required arguments were not provided:\n  --drop <RANGE:DROP_MIL>",
     },
 ];
 

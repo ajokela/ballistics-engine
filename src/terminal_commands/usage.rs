@@ -1,6 +1,6 @@
 //! The CLI's words for a command line it refuses before running anything: an argument the
-//! command does not take, an option given without its value or given twice, or a value outside
-//! an option's fixed set.
+//! command does not take, an option given without its value or given twice, a value outside
+//! an option's fixed set, or a required argument left out.
 //!
 //! The CLI's parser (clap) writes these; the browser terminal parses its own argv and throws the
 //! same words through these functions, so both surfaces refuse the same command line alike.
@@ -41,6 +41,21 @@ pub fn used_multiple_times(command: &str, option: &str) -> String {
         "the argument '{long} <{}>' cannot be used multiple times",
         placeholder(command, long)
     )
+}
+
+/// The refusal of a command line that leaves out arguments the command requires, as the CLI
+/// lists them: each missing argument's long flag and value placeholder on a line of its own, in
+/// the order given (the CLI's: `missing` holds the options as typed or as long flags). A group
+/// of which one argument is required (`zero`'s `--target-distance` or `--from-angle`) is listed
+/// whole when none of it is given. This is the one refusal reproduced past its first line, since
+/// the first line alone names nothing.
+pub fn required_arguments_missing(command: &str, missing: &[&str]) -> String {
+    let mut message = String::from("the following required arguments were not provided:");
+    for option in missing {
+        let long = long_flag(command, option);
+        message.push_str(&format!("\n  {long} <{}>", placeholder(command, long)));
+    }
+    message
 }
 
 /// The refusal of `value` for `option` where the option takes one of a fixed set, as
@@ -146,6 +161,11 @@ mod tests {
         assert_eq!(
             unexpected_argument("--bogus"),
             "unexpected argument '--bogus' found"
+        );
+        assert_eq!(
+            required_arguments_missing("true-wind", &["-m", "--miss"]),
+            "the following required arguments were not provided:\n  --mass <MASS>\n  \
+             --miss <RANGE:RIGHT[:SIGMA]>"
         );
     }
 }

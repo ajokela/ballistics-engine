@@ -67,6 +67,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The browser terminal refuses a line that leaves out an argument the CLI requires**, in the
+  CLI's words (`the following required arguments were not provided:` and a line per argument,
+  as the CLI lists them), where it flew a default the CLI never would. `zero` ran with no load and
+  no `--target-distance` (2700 fps, 0.475, 168 gr, 0.308 in, 100 yd), `monte-carlo` with no load,
+  `estimate-bc` with no `-v -m -d`, `true-velocity` with no `-b -m -d`, `true-wind` with no
+  `-v -b -m -d`, and `lead` with no `-v -b -m -d` (refused now as the CLI does, `--velocity is
+  required`, without the CLI's "or use --profile" since the browser has no saved profiles). A
+  loaded drag table no longer excuses `-b` on `zero`, `lead` and `monte-carlo`; the CLI requires
+  it there too, though the table replaces it for drag. The
+  commands that already refused a missing argument (`true-wind --miss` and `--twist-rate`,
+  `bc-convert`, `recoil`, `power-factor`, `stability`, `come-ups`, `range-table`, `compare`,
+  `reticle generate bdc --drop`) now refuse it in the CLI's words too. The browser help marks
+  them required and its examples supply them. Shared usage cases hold both terminals to the
+  same words for every command.
+
 - **A zero set's windage correction is dialed the way it says.** `profile zero-set add
   --poi-right` is a dial correction, positive = dial RIGHT more, so a load that impacts 0.1 mil
   right of the master zero stores `-0.1`, as the help says. It was added to the windage

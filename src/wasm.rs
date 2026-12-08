@@ -506,11 +506,108 @@ fn unexpected_argument(argument: &str) -> JsValue {
     feature = "wasm-come-ups",
     feature = "wasm-range-table",
     feature = "wasm-compare",
-    feature = "wasm-stability"
+    feature = "wasm-stability",
+    feature = "wasm-lead"
 ))]
 fn required(flag: &str) -> JsValue {
     JsValue::from_str(&format!("{flag} is required"))
 }
+
+/// Whether a parsed command line gave the option spelled any of `spellings`. Read once the line
+/// has parsed, where every value has been taken by its flag (a value is never a long flag, and a
+/// short flag's spelling as a value would not have parsed).
+#[cfg(any(
+    feature = "wasm-zero",
+    feature = "wasm-lead",
+    feature = "wasm-monte-carlo",
+    feature = "wasm-truing",
+    feature = "wasm-estimate-bc",
+    feature = "wasm-bc-convert",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn typed(args: &[&str], spellings: &[&str]) -> bool {
+    args.iter().any(|arg| spellings.contains(arg))
+}
+
+/// Refuses, in the CLI's words, the arguments a parsed line of `command` left out that the CLI
+/// requires: `required` in the order the CLI names them, each as its spellings (long flag first),
+/// then `group`, of which one is required and which is listed whole when none is given. Called
+/// right after the parse, where the CLI's parser refuses them, so this terminal never flies a
+/// default for an argument the CLI will not run without.
+#[cfg(any(
+    feature = "wasm-zero",
+    feature = "wasm-lead",
+    feature = "wasm-monte-carlo",
+    feature = "wasm-truing",
+    feature = "wasm-estimate-bc",
+    feature = "wasm-bc-convert",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn refuse_missing(
+    command: &str,
+    args: &[&str],
+    required: &[&[&str]],
+    group: &[&[&str]],
+) -> Result<(), JsValue> {
+    let mut missing: Vec<&str> = required
+        .iter()
+        .filter(|spellings| !typed(args, spellings))
+        .map(|spellings| spellings[0])
+        .collect();
+    if !group.is_empty() && !group.iter().any(|spellings| typed(args, spellings)) {
+        missing.extend(group.iter().map(|spellings| spellings[0]));
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(JsValue::from_str(
+            &crate::terminal_commands::usage::required_arguments_missing(command, &missing),
+        ))
+    }
+}
+
+/// One required argument left out, in the CLI's words (see [`refuse_missing`], which lists every
+/// one a line left out and runs first).
+#[cfg(any(
+    feature = "wasm-lead",
+    feature = "wasm-truing",
+    feature = "wasm-bc-convert",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn missing_argument(command: &str, flag: &str) -> JsValue {
+    JsValue::from_str(
+        &crate::terminal_commands::usage::required_arguments_missing(command, &[flag]),
+    )
+}
+
+/// The CLI's `-v -b -m -d` spellings, in its order, for the commands that require all four.
+#[cfg(any(
+    feature = "wasm-zero",
+    feature = "wasm-lead",
+    feature = "wasm-monte-carlo",
+    feature = "wasm-truing"
+))]
+const LOAD_FLAGS: [&[&str]; 4] = [
+    &["--velocity", "-v"],
+    &["--bc", "-b"],
+    &["--mass", "-m"],
+    &["--diameter", "-d"],
+];
 
 /// The refusal of a flag that reads a saved profile from disk: the browser terminal has no
 /// disk, and saved profiles are in the installed CLI. `instead` says what to type.
@@ -3921,6 +4018,12 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "zero",
+            args,
+            &LOAD_FLAGS,
+            &[&["--target-distance"], &["--from-angle"]],
+        )?;
 
         // Build inputs
         let mut inputs = InternalBallisticInputs::default();
@@ -4525,9 +4628,15 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing("lead", args, &[&["--target-speed"]], &[])?;
+        // The load the CLI requires unless a saved profile gives it (which this terminal
+        // refuses), in its order and words.
+        if let Some(spellings) = LOAD_FLAGS.iter().find(|spellings| !typed(args, spellings)) {
+            return Err(required(spellings[0]));
+        }
 
         let target_speed =
-            target_speed.ok_or_else(|| JsValue::from_str("--target-speed is required"))?;
+            target_speed.ok_or_else(|| missing_argument("lead", "--target-speed"))?;
 
         // MBA-1355: smoa/iphy join mil/moa as real display units (mirrors native
         // handle_lead's Smoa|Iphy match arm — sol.lead_mil * smoa_per_mil()). MBA-1410:
@@ -5027,6 +5136,7 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing("monte-carlo", args, &LOAD_FLAGS, &[])?;
 
         // MBA-1356: --cd-scale requires a loaded drag table, mirroring the native CLI's
         // --cd-scale/--drag-table pairing requirement. Validate before any solve — shared by
@@ -5737,10 +5847,22 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "true-velocity",
+            args,
+            &[
+                &["--measured-drop"],
+                &["--range"],
+                &["--bc", "-b"],
+                &["--mass", "-m"],
+                &["--diameter", "-d"],
+            ],
+            &[],
+        )?;
 
         let measured_drop =
-            measured_drop.ok_or_else(|| JsValue::from_str("--measured-drop is required"))?;
-        let range = range.ok_or_else(|| JsValue::from_str("--range is required"))?;
+            measured_drop.ok_or_else(|| missing_argument("true-velocity", "--measured-drop"))?;
+        let range = range.ok_or_else(|| missing_argument("true-velocity", "--range"))?;
 
         let drag_model_arg = match drag_model.to_lowercase().as_str() {
             "g1" => DragModelArg::G1,
@@ -6211,19 +6333,24 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "true-wind",
+            args,
+            &[
+                &["--miss"],
+                LOAD_FLAGS[0],
+                LOAD_FLAGS[1],
+                LOAD_FLAGS[2],
+                LOAD_FLAGS[3],
+                &["--twist-rate", "-t"],
+            ],
+            &[],
+        )?;
 
         if miss.is_empty() {
-            return Err(JsValue::from_str(
-                "--miss RANGE:RIGHT[:SIGMA] is required (repeatable)",
-            ));
+            return Err(missing_argument("true-wind", "--miss"));
         }
-        let twist_rate = twist_rate.ok_or_else(|| {
-            JsValue::from_str(
-                "--twist-rate is required: spin drift is a lateral effect of the same order \
-                 as a light wind at long range, so without it the fit would report spin \
-                 drift as wind",
-            )
-        })?;
+        let twist_rate = twist_rate.ok_or_else(|| missing_argument("true-wind", "--twist-rate"))?;
 
         let drag_model_arg = match drag_model.to_lowercase().as_str() {
             "g1" => DragModelArg::G1,
@@ -6583,6 +6710,16 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "estimate-bc",
+            args,
+            &[
+                &["--velocity", "-v"],
+                &["--mass", "-m"],
+                &["--diameter", "-d"],
+            ],
+            &[],
+        )?;
 
         if data_points.is_empty() && vel_points.is_empty() {
             return Ok("Error: No data provided. Use --data \"dist,drop;...\" and/or \
@@ -7213,11 +7350,17 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "bc-convert",
+            args,
+            &[&["--source-model"], &["--target-model"]],
+            &[&["--bc", "-b"], &["--bc-segment"]],
+        )?;
 
-        let source_model = source_model
-            .ok_or_else(|| JsValue::from_str("--source-model is required for bc-convert"))?;
-        let target_model = target_model
-            .ok_or_else(|| JsValue::from_str("--target-model is required for bc-convert"))?;
+        let source_model =
+            source_model.ok_or_else(|| missing_argument("bc-convert", "--source-model"))?;
+        let target_model =
+            target_model.ok_or_else(|| missing_argument("bc-convert", "--target-model"))?;
         let velocity_to_fps = match units {
             UnitSystem::Imperial => 1.0,
             UnitSystem::Metric => 3.280_839_895,
@@ -7563,7 +7706,10 @@ impl WasmBallistics {
                     &"bdc" => {
                         if drops.is_empty() {
                             return Err(JsValue::from_str(
-                                "reticle generate bdc requires at least one --drop RANGE:DROP_MIL",
+                                &crate::terminal_commands::usage::required_arguments_missing(
+                                    command,
+                                    &["--drop"],
+                                ),
                             ));
                         }
                         ReticleDescription::bdc_from_drops(&drops)
@@ -8536,6 +8682,17 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "recoil",
+            args,
+            &[
+                &["--bullet-weight", "-b"],
+                &["--charge-weight", "-c"],
+                &["--velocity", "-v"],
+                &["--firearm-weight", "-f"],
+            ],
+            &[],
+        )?;
         if !matches!(out_fmt, "table" | "json" | "csv") {
             return Err(JsValue::from_str(
                 "Invalid output format for recoil (expected table, json, or csv)",
@@ -8543,12 +8700,12 @@ impl WasmBallistics {
         }
 
         let bullet_weight =
-            bullet_weight.ok_or_else(|| JsValue::from_str("--bullet-weight is required"))?;
+            bullet_weight.ok_or_else(|| missing_argument("recoil", "--bullet-weight"))?;
         let charge_weight =
-            charge_weight.ok_or_else(|| JsValue::from_str("--charge-weight is required"))?;
-        let velocity = velocity.ok_or_else(|| JsValue::from_str("--velocity is required"))?;
+            charge_weight.ok_or_else(|| missing_argument("recoil", "--charge-weight"))?;
+        let velocity = velocity.ok_or_else(|| missing_argument("recoil", "--velocity"))?;
         let firearm_weight =
-            firearm_weight.ok_or_else(|| JsValue::from_str("--firearm-weight is required"))?;
+            firearm_weight.ok_or_else(|| missing_argument("recoil", "--firearm-weight"))?;
 
         // Same numeric ranges the native clap definition enforces (f64_range).
         if !(0.1..=2000.0).contains(&bullet_weight) {
@@ -8818,14 +8975,20 @@ impl WasmBallistics {
             }
             i += 1;
         }
+        refuse_missing(
+            "power-factor",
+            args,
+            &[&["--weight", "-w"], &["--velocity", "-v"]],
+            &[],
+        )?;
         if !matches!(out_fmt, "table" | "json" | "csv") {
             return Err(JsValue::from_str(
                 "Invalid output format for power-factor (expected table, json, or csv)",
             ));
         }
 
-        let weight = weight.ok_or_else(|| JsValue::from_str("--weight is required"))?;
-        let velocity = velocity.ok_or_else(|| JsValue::from_str("--velocity is required"))?;
+        let weight = weight.ok_or_else(|| missing_argument("power-factor", "--weight"))?;
+        let velocity = velocity.ok_or_else(|| missing_argument("power-factor", "--velocity"))?;
         if !(0.1..=2000.0).contains(&weight) {
             return Err(JsValue::from_str("Weight must be between 0.1 and 2000"));
         }
@@ -9117,7 +9280,9 @@ impl WasmBallistics {
             }
             i += 1;
         }
-        let zero_distance = zero_distance.ok_or_else(|| required("--zero-distance"))?;
+        refuse_missing("come-ups", args, &[&["--zero-distance"]], &[])?;
+        let zero_distance =
+            zero_distance.ok_or_else(|| missing_argument("come-ups", "--zero-distance"))?;
         let station = air.station(units)?;
 
         let mut before = String::new();
@@ -9354,7 +9519,9 @@ impl WasmBallistics {
             }
             i += 1;
         }
-        let zero_distance = zero_distance.ok_or_else(|| required("--zero-distance"))?;
+        refuse_missing("range-table", args, &[&["--zero-distance"]], &[])?;
+        let zero_distance =
+            zero_distance.ok_or_else(|| missing_argument("range-table", "--zero-distance"))?;
         let station = air.station(units)?;
 
         let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
@@ -9571,7 +9738,9 @@ impl WasmBallistics {
             }
             i += 1;
         }
-        let zero_distance = zero_distance.ok_or_else(|| required("--zero-distance"))?;
+        refuse_missing("compare", args, &[&["--zero-distance"]], &[])?;
+        let zero_distance =
+            zero_distance.ok_or_else(|| missing_argument("compare", "--zero-distance"))?;
         let shared_air = air.station(units)?;
         let engine_units = units.engine();
 
@@ -9717,8 +9886,14 @@ impl WasmBallistics {
             }
             i += 1;
         }
-        let length = length.ok_or_else(|| required("--length"))?;
-        let twist_rate = twist_rate.ok_or_else(|| required("--twist-rate"))?;
+        refuse_missing(
+            "stability",
+            args,
+            &[&["--length", "-l"], &["--twist-rate", "-t"]],
+            &[],
+        )?;
+        let length = length.ok_or_else(|| missing_argument("stability", "--length"))?;
+        let twist_rate = twist_rate.ok_or_else(|| missing_argument("stability", "--twist-rate"))?;
         let engine_units = units.engine();
         // The Miller correction is dry, so no humidity is read and the air is checked dry.
         let station = air.station(units)?;
@@ -10034,21 +10209,23 @@ Trajectory Command:
             r#"
 
 Zero Command:
-  ballistics zero [OPTIONS]
+  ballistics zero -v <VEL> -b <BC> -m <MASS> -d <DIA>
+                  (--target-distance <DIST> | --from-angle <DEGREES>) [OPTIONS]
 
   Options:
-    -v, --velocity <VEL>         Muzzle velocity
-    -b, --bc <BC>                Ballistic coefficient
+    -v, --velocity <VEL>         Muzzle velocity [required]
+    -b, --bc <BC>                Ballistic coefficient [required]
     --bc-reference <REF>         BC reference standard: icao (default) or
                                  army-standard-metro (an Army Standard Metro BC,
                                  converted to ICAO before the solve)
-    -m, --mass <MASS>            Mass
-    -d, --diameter <DIA>         Diameter
+    -m, --mass <MASS>            Mass [required]
+    -d, --diameter <DIA>         Diameter [required]
     --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
     --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
                                  drag table (loadDragTable)
-    --target-distance <DIST>     Target distance for zero
+    --target-distance <DIST>     Target distance for zero (this or --from-angle
+                                 is required)
     --from-angle <DEGREES>       Inverse: solve the zero RANGE(S) a stored bore
                                  angle produces. Reports BOTH line-of-sight
                                  crossings (near, ascending; far, descending)
@@ -10141,16 +10318,16 @@ Reticle Command:
             r#"
 
 Monte Carlo Command:
-  ballistics monte-carlo [OPTIONS]
+  ballistics monte-carlo -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
 
   Options:
-    -v, --velocity <VEL>         Base velocity
-    -b, --bc <BC>                Base BC
+    -v, --velocity <VEL>         Base velocity [required]
+    -b, --bc <BC>                Base BC [required]
     --bc-reference <REF>         BC reference standard: icao (default) or
                                  army-standard-metro (an Army Standard Metro BC,
                                  converted to ICAO before the solve)
-    -m, --mass <MASS>            Mass
-    -d, --diameter <DIA>         Diameter
+    -m, --mass <MASS>            Mass [required]
+    -d, --diameter <DIA>         Diameter [required]
     --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
     --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
@@ -10200,7 +10377,8 @@ Monte Carlo Command:
             r#"
 
 True Velocity Command:
-  ballistics true-velocity --range <DIST> --measured-drop <DROP> [OPTIONS]
+  ballistics true-velocity --range <DIST> --measured-drop <DROP> -b <BC> -m <MASS>
+                           -d <DIA> [OPTIONS]
 
   Calculates the effective muzzle velocity that reproduces an observed drop.
   With one or more --observed impacts it fits muzzle velocity and (when the
@@ -10225,10 +10403,10 @@ True Velocity Command:
                                  values are shown back in scope units (/CF). 'in'
                                  drops never scale. Strictly between 0.5 and 1.5
     -b, --bc <BC>                Ballistic coefficient (starting value; fitted
-                                 when the observations allow)
+                                 when the observations allow). Required
     --drag-model <MODEL>         Drag model (G1/G7) [default: g1]
-    -m, --mass <MASS>            Bullet weight (grains/grams)
-    -d, --diameter <DIA>         Bullet diameter (inches/mm)
+    -m, --mass <MASS>            Bullet weight (grains/grams). Required
+    -d, --diameter <DIA>         Bullet diameter (inches/mm). Required
     --chrono-velocity <VEL>      Chronograph velocity for comparison (fps/m/s)
     --chrono-distance <DIST>     Distance --chrono-velocity was measured at,
                                  downrange of the muzzle (ft/m). Nonzero
@@ -10255,7 +10433,8 @@ True Velocity Command:
             r#"
 
 True Wind Command:
-  ballistics true-wind --miss <RANGE:RIGHT> --twist-rate <TWIST> [OPTIONS]
+  ballistics true-wind --miss <RANGE:RIGHT> -v <VEL> -b <BC> -m <MASS> -d <DIA>
+                       --twist-rate <TWIST> [OPTIONS]
 
   Back-solves the effective crosswind from an observed horizontal miss, so wind
   CALLS can be calibrated instead of guessed at. Spin drift is always modelled
@@ -10274,12 +10453,11 @@ True Wind Command:
                                  600:8.5 or 600:8.5:0.75). RANGE follows --units,
                                  RIGHT/SIGMA are inches in BOTH unit systems.
                                  Required. Supply SIGMA on every --miss or none
-    -v, --velocity <VEL>         Known muzzle velocity (fps/m/s) [default:
-                                 2700/823]
-    -b, --bc <BC>                Ballistic coefficient [default: 0.475]
+    -v, --velocity <VEL>         Known muzzle velocity (fps/m/s). Required
+    -b, --bc <BC>                Ballistic coefficient. Required
     --drag-model <MODEL>         Drag model (G1/G7) [default: g1]
-    -m, --mass <MASS>            Bullet weight (grains/grams)
-    -d, --diameter <DIA>         Bullet diameter (inches/mm)
+    -m, --mass <MASS>            Bullet weight (grains/grams). Required
+    -d, --diameter <DIA>         Bullet diameter (inches/mm). Required
     --twist-rate <TWIST>         Barrel twist (in/turn imperial, mm/turn metric).
                                  Required: without it spin drift would be read
                                  as wind
@@ -10333,12 +10511,12 @@ BC Convert Command:
         help.push_str(r#"
 
 Estimate BC Command:
-  ballistics estimate-bc [OPTIONS]
+  ballistics estimate-bc -v <VEL> -m <MASS> -d <DIA> [OPTIONS]
 
   Options:
-    -v, --velocity <VEL>         Muzzle velocity (fps/m/s)
-    -m, --mass <MASS>            Mass (grains/grams)
-    -d, --diameter <DIA>         Diameter (inches/mm)
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
+    -m, --mass <MASS>            Mass (grains/grams) [required]
+    -d, --diameter <DIA>         Diameter (inches/mm) [required]
     --data <PAIRS>               Drop data: "dist,drop;..." (yd,in / m,m)
     --velocity-data <PAIRS>      Velocity data: "dist,vel;..." (yd,fps / m,m/s)
     --drag-model <MODEL>         g1, g7, both, or any single family (g2/g5/g6/g8/gi/gs/ra4) [default: both]
@@ -10362,13 +10540,13 @@ Estimate BC Command:
             r#"
 
 Lead Command:
-  ballistics lead --target-speed <SPEED> [OPTIONS]
+  ballistics lead --target-speed <SPEED> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
 
   Options:
-    -v, --velocity <VEL>          Muzzle velocity (fps/m/s)
-    -b, --bc <BC>                 Ballistic coefficient
-    -m, --mass <MASS>             Mass (grains/grams)
-    -d, --diameter <DIA>          Diameter (inches/mm)
+    -v, --velocity <VEL>          Muzzle velocity (fps/m/s) [required]
+    -b, --bc <BC>                 Ballistic coefficient [required]
+    -m, --mass <MASS>             Mass (grains/grams) [required]
+    -d, --diameter <DIA>          Diameter (inches/mm) [required]
     --drag-model <MODEL>          Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
     --cd-scale <FACTOR>            Whole-curve drag scale for a loaded drag table
                                   (1.0 = neutral, typical 0.90-1.10). Requires a
@@ -10444,7 +10622,7 @@ Powder Command:
             r#"
 
 Recoil Command:
-  ballistics recoil [OPTIONS]
+  ballistics recoil -b <WEIGHT> -c <CHARGE> -v <VEL> -f <FIREARM> [OPTIONS]
 
   Free recoil energy, velocity, and impulse from a SAAMI momentum balance: ejecta
   (bullet) + propellant gas recoiling against the firearm. Gas velocity defaults to
@@ -10469,7 +10647,7 @@ Recoil Command:
             r#"
 
 Power Factor Command:
-  ballistics power-factor [OPTIONS]
+  ballistics power-factor -w <WEIGHT> -v <VEL> [OPTIONS]
 
   Power factor (weight x velocity / 1000) with per-organization pass/fail against a
   DATA TABLE of published rulebook minimums (USPSA, IDPA, SASS). A load exactly ON a
@@ -10699,7 +10877,7 @@ Examples:
         #[cfg(feature = "wasm-zero")]
         help.push_str(
             r#"
-  ballistics zero --target-distance 300"#,
+  ballistics zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 300"#,
         );
         #[cfg(feature = "wasm-come-ups")]
         help.push_str(
@@ -10739,7 +10917,7 @@ Examples:
         #[cfg(feature = "wasm-monte-carlo")]
         help.push_str(
             r#"
-  ballistics monte-carlo -n 1000 --velocity-std 10
+  ballistics monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 1000 --velocity-std 10
   ballistics monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez \
     --target-size 18x30 -n 300 --wez-start 200 --wez-end 500 --wez-step 100"#,
         );

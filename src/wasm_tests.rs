@@ -1278,7 +1278,7 @@ mod tests {
     fn lead_output_json_parses_with_sane_intercept_range() {
         let wasm = WasmBallistics::new();
         let output = wasm
-            .run_command("lead --target-speed 10 --target-angle 0 --range 500 -o json")
+            .run_command("lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --target-angle 0 --range 500 -o json")
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&output).unwrap();
         let range = json["range"].as_f64().unwrap();
@@ -2235,13 +2235,13 @@ Impact Velocity: 2510 fps\n";
         assert!(!wasm.has_drag_table());
     }
 
-    /// Deliverable #4: the WASM surface never hard-requires `-b`/`--bc` (every handler
-    /// defaults it, e.g. `let mut bc = 0.475;` in handle_trajectory_command) — unlike native
-    /// `zero`/`monte-carlo`, which clap-require it even though it's ignored once a table is
-    /// active (CLI_USAGE.md). Confirms the solve path actually succeeds end-to-end with a
-    /// loaded table and the default bc, omitting `-b` entirely, across all four commands.
+    /// Deliverable #4, as the CLI has it: with a loaded table, `trajectory` runs without
+    /// `-b`/`--bc` (the CLI's is optional), while `zero`, `lead` and `monte-carlo` require it,
+    /// as the CLI's do, though the table replaces the BC for drag (CLI_USAGE.md). The browser
+    /// used to fly 0.475 for a missing `-b` on every command; it refuses now, in the CLI's
+    /// words, and the same lines with `-b` solve end-to-end against the table.
     #[wasm_bindgen_test]
-    fn drag_table_solve_succeeds_without_explicit_bc_flag() {
+    fn drag_table_solve_requires_bc_where_the_cli_does() {
         let wasm = WasmBallistics::new();
         wasm.load_drag_table(FLAT_CD_CSV.as_bytes()).unwrap();
 
@@ -2250,18 +2250,37 @@ Impact Velocity: 2510 fps\n";
             .unwrap();
         assert!(trajectory.contains("Trajectory Calculation Results"));
 
+        let refusal = |line: &str| {
+            wasm.run_command(line)
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            refusal("zero -v 2700 -m 168 -d 0.308 --target-distance 300"),
+            "the following required arguments were not provided:\n  --bc <BC>"
+        );
+        assert_eq!(
+            refusal("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300"),
+            "--bc is required"
+        );
+        assert_eq!(
+            refusal("monte-carlo -v 2700 -m 168 -d 0.308 -n 50"),
+            "the following required arguments were not provided:\n  --bc <BC>"
+        );
+
         let zero = wasm
-            .run_command("zero -v 2700 -m 168 -d 0.308 --target-distance 300")
+            .run_command("zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 300")
             .unwrap();
         assert!(zero.contains("Zero Calculation Results"));
 
         let lead = wasm
-            .run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300")
+            .run_command("lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300")
             .unwrap();
         assert!(lead.contains("Moving-Target Lead"));
 
         let monte_carlo = wasm
-            .run_command("monte-carlo -v 2700 -m 168 -d 0.308 -n 50")
+            .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50")
             .unwrap();
         assert!(monte_carlo.contains("Monte Carlo Simulation Results"));
     }
@@ -2779,12 +2798,16 @@ Impact Velocity: 2510 fps\n";
     fn test_lead_invalid_output_rejected() {
         let wasm = WasmBallistics::new();
         assert!(
-            wasm.run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 -o json")
-                .is_ok(),
+            wasm.run_command(
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 -o json"
+            )
+            .is_ok(),
             "lead -o json should be accepted"
         );
         let err = wasm
-            .run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 -o bogus")
+            .run_command(
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 -o bogus",
+            )
             .expect_err("lead must reject an invalid -o value");
         assert!(
             format!("{err:?}").contains("Invalid --output"),
@@ -4018,7 +4041,7 @@ Impact Velocity: 2510 fps\n";
     fn lead_cd_scale_without_a_loaded_drag_table_errors() {
         let err = WasmBallistics::new()
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1",
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1",
             )
             .unwrap_err();
         let msg = err.as_string().unwrap_or_default();
@@ -4035,13 +4058,13 @@ Impact Velocity: 2510 fps\n";
 
         let neutral = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.0 \
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.0 \
                  -o json",
             )
             .unwrap();
         let scaled = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1 \
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1 \
                  -o json",
             )
             .unwrap();
@@ -4051,7 +4074,9 @@ Impact Velocity: 2510 fps\n";
         );
 
         let omitted = wasm
-            .run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 -o json")
+            .run_command(
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 -o json",
+            )
             .unwrap();
         assert_eq!(
             omitted, neutral,
@@ -4068,7 +4093,7 @@ Impact Velocity: 2510 fps\n";
 
         let table_output = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0",
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0",
             )
             .unwrap();
         assert!(
@@ -4079,7 +4104,7 @@ Impact Velocity: 2510 fps\n";
 
         let json_output = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0 \
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0 \
                  -o json",
             )
             .unwrap();

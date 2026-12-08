@@ -42,8 +42,14 @@ Every browser command refuses, in the CLI's words, the arguments the CLI's parse
 argument the command does not take (`unexpected argument '--bogus' found`, for a stray word too),
 an option given last with no value (`a value is required for '--velocity <VELOCITY>' but none
 was supplied`), a `--units` or `trajectory -o` value outside its set (`invalid value 'bogus' for
-'--units <UNITS>'`), and one `reticle generate` layout's flag given to another. The browser shows
-the refusal's first line; the CLI follows it with a usage hint. Where the two still differ:
+'--units <UNITS>'`), one `reticle generate` layout's flag given to another, and the required
+arguments a line leaves out (`the following required arguments were not provided:`, then each
+one, `  --mass <MASS>`). The browser never flies a default for an argument the CLI requires:
+`zero` needs `-v -b -m -d` and `--target-distance` or `--from-angle`, `monte-carlo` and `lead`
+`-v -b -m -d`, `estimate-bc` `-v -m -d`, `true-velocity` `-b -m -d`, `true-wind` `-v -b -m -d`
+and `--twist-rate`, as on the CLI. The browser shows the refusal's first line (for required
+arguments, the lines naming them); the CLI follows it with a usage hint. Where the two still
+differ:
 
 - A few options are the browser's own, for what it does differently: `trajectory --dsf-point`
   (in place of a saved profile's DSF table), `trajectory --csv-summary` (the CLI's summary CSV,
@@ -352,7 +358,7 @@ Warning: shot Mach range [1.47, 2.42] extends beyond the drag table domain [0.80
 
 **Monte Carlo caveat:** when a custom drag table is active, `--bc-std` dispersion is a no-op — the table fixes Cd directly, so perturbing the (ignored) BC value has no effect on drag. Velocity, angle, and wind dispersion still vary normally.
 
-**WASM:** the browser/Node build has no filesystem, so `--drag-table <FILE>` isn't a CLI flag there. Instead, call `wasm.loadDragTable(bytes)` with the raw bytes of the same `mach,cd` CSV (parsed by the identical `DragTable::from_csv_str`) before running a command; `wasm.hasDragTable()` reports whether one is loaded. With no file extension available to dispatch on, `loadDragTable` tries CSV first exactly as before, and only on CSV failure — if the text looks like a `.drg` deck — retries it through the same `.drg` parser the native CLI uses; if neither format parses, the error names both. Once loaded, the table is applied automatically to every `trajectory`, `zero`, `lead`, and `monte-carlo` run — including `lead`, which has no native `--drag-table` flag of its own — until a new table replaces it. See `loadDragTable`'s doc comment in `src/wasm.rs` for the exact contract.
+**WASM:** the browser/Node build has no filesystem, so `--drag-table <FILE>` isn't a CLI flag there. Instead, call `wasm.loadDragTable(bytes)` with the raw bytes of the same `mach,cd` CSV (parsed by the identical `DragTable::from_csv_str`) before running a command; `wasm.hasDragTable()` reports whether one is loaded. With no file extension available to dispatch on, `loadDragTable` tries CSV first exactly as before, and only on CSV failure — if the text looks like a `.drg` deck — retries it through the same `.drg` parser the native CLI uses; if neither format parses, the error names both. Once loaded, the table is applied automatically to every `trajectory`, `zero`, `lead`, and `monte-carlo` run — including `lead`, which has no native `--drag-table` flag of its own — until a new table replaces it. As on the CLI, `zero`, `lead` and `monte-carlo` still require `-b`/`--bc` with a table loaded (its value is ignored for drag), and `trajectory` does not. See `loadDragTable`'s doc comment in `src/wasm.rs` for the exact contract.
 
 #### Whole-Curve Drag Scale (`--cd-scale`)
 
