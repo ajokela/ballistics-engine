@@ -4851,6 +4851,8 @@ impl WasmBallistics {
         let mut cd_scale: Option<f64> = None;
         // Relative humidity, PERCENT (validated at parse); native `monte-carlo --humidity`.
         let mut humidity = crate::atmosphere::DEFAULT_HUMIDITY_PERCENT;
+        // Sight height above bore (in/mm); every command's 2 in / 50 mm when omitted.
+        let mut sight_height: Option<f64> = None;
         // MBA-1343 Phase C: WEZ (Weapon Employment Zone) sweep mode, mirroring the
         // native `monte-carlo --wez` flag set (MBA-1317). The wez-only flags are kept
         // as Options so using one without --wez can be rejected (native clap's
@@ -4962,6 +4964,14 @@ impl WasmBallistics {
                     humidity = humidity_value(args[i], require_value("monte-carlo", args, i)?)?;
                     i += 1;
                 }
+                "--sight-height" => {
+                    sight_height = Some(
+                        require_value("monte-carlo", args, i)?
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid sight height"))?,
+                    );
+                    i += 1;
+                }
                 "--wez" => {
                     wez = true;
                 }
@@ -5025,10 +5035,21 @@ impl WasmBallistics {
             return Err(JsValue::from_str(CD_SCALE_REQUIRES_DRAG_TABLE));
         }
 
+        // The native conversion (UnitConverter::sight_height_to_metric) of the typed or default
+        // sight height.
+        let sight_height_m = sight_height
+            .unwrap_or_else(|| crate::terminal_commands::default_sight_height(units.engine()))
+            * match units {
+                UnitSystem::Imperial => 0.0254,
+                UnitSystem::Metric => 0.001,
+            };
+        if !sight_height_m.is_finite() {
+            return Err(JsValue::from_str("--sight-height must be a finite number"));
+        }
         // MBA-1343 Phase C: WEZ sweep mode. Mirrors the native dispatch
         // (Commands::MonteCarlo with `wez: true` in main.rs): convert to metric, run
-        // the shared seeded compute (ballistics_engine::wez::compute_wez_with_humidity), and render
-        // summary / statistics / full exactly as the native printers do.
+        // the shared seeded compute (ballistics_engine::wez::compute_wez_with_sight_height), and
+        // render summary / statistics / full exactly as the native printers do.
         if wez {
             return self.run_monte_carlo_wez(
                 units,
@@ -5052,6 +5073,7 @@ impl WasmBallistics {
                 drag_model,
                 cd_scale,
                 humidity,
+                sight_height_m,
                 output,
             );
         }
@@ -5118,6 +5140,16 @@ impl WasmBallistics {
         if inputs.bullet_length <= 0.0 {
             inputs.bullet_length = inputs.bullet_diameter * 4.5;
         }
+
+        inputs.sight_height = sight_height_m;
+        // This terminal has no --cant, so outside --wez a typed sight height never moves the
+        // answer: disclosed in the native note's words, never silently taken.
+        let sight_height_note = sight_height.map(|_| {
+            format!(
+                "{}\n\n",
+                crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE
+            )
+        });
 
         inputs.bc_value = bc;
         inputs.bc_reference_standard = bc_reference_standard;
@@ -5311,7 +5343,8 @@ impl WasmBallistics {
         // MBA-1356: table-only prepend, same pattern as the trajectory handler — this
         // command has no JSON/CSV output mode to protect from contamination.
         Ok(format!(
-            "{}{}{}",
+            "{}{}{}{}",
+            sight_height_note.as_deref().unwrap_or(""),
             cd_scale_warning.as_deref().unwrap_or(""),
             bc_reference_warning.as_deref().unwrap_or(""),
             body
@@ -5320,7 +5353,7 @@ impl WasmBallistics {
 
     /// Native `monte-carlo --wez` parity path (MBA-1343 Phase C): unit conversions
     /// mirror the native dispatch factor-for-factor, the compute is the shared
-    /// per-step-seeded [`crate::wez::compute_wez_with_humidity`] core (deterministic, so outputs
+    /// per-step-seeded [`crate::wez::compute_wez_with_sight_height`] core (deterministic, so outputs
     /// are directly comparable to the native binary), and the three renderers replicate the native
     /// printers byte-for-byte.
     #[allow(
@@ -5351,6 +5384,7 @@ impl WasmBallistics {
         drag_model: &str,
         cd_scale: Option<f64>,
         humidity: f64,
+        sight_height_m: f64,
         output: &str,
     ) -> Result<String, JsValue> {
         // Native clap defaults: --velocity-std 1.0, --wind-std 1.0, --wind-call-error
@@ -5422,7 +5456,7 @@ impl WasmBallistics {
         let cd_scale_warning = cd_scale.and_then(cd_scale_range_warning);
         let cd_scale = cd_scale.unwrap_or(1.0);
         // MBA-1365: table-only, same rationale as handle_trajectory_command.
-        // `compute_wez_with_humidity` has no `BallisticInputs` to ask, so check the same two
+        // `compute_wez_with_sight_height` has no `BallisticInputs` to ask, so check the same two
         // primitives directly.
         let bc_reference_warning = if custom_drag_table.is_some()
             && matches!(
@@ -5434,7 +5468,7 @@ impl WasmBallistics {
             None
         };
 
-        // MBA-1365: `compute_wez_with_humidity` owns its own solve plumbing (no
+        // MBA-1365: `compute_wez_with_sight_height` owns its own solve plumbing (no
         // `BcReferenceStandard` field), so apply the one ASM->ICAO multiply here instead — to both
         // the mean and its std dev, linear-equivalent to converting every sampled BC downstream.
         let bc_metric = match bc_reference_standard {
@@ -5449,7 +5483,7 @@ impl WasmBallistics {
         // Flags the WASM monte-carlo surface does not (yet) expose keep the native
         // defaults: base wind (--wind-speed / --wind-direction / --wind-vertical) and
         // --cant are all 0.
-        let result = crate::wez::compute_wez_with_humidity(
+        let result = crate::wez::compute_wez_with_sight_height(
             velocity_metric,
             angle,
             bc_metric,
@@ -5477,6 +5511,7 @@ impl WasmBallistics {
             // Validated when --humidity was parsed; this cannot fail.
             crate::atmosphere::RelativeHumidity::try_percent(humidity)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?,
+            sight_height_m,
         )
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -10130,6 +10165,10 @@ Monte Carlo Command:
     --humidity <H>               Relative humidity (0-100%), flown by every
                                  simulation and the WEZ sweep [default: 50]; a
                                  sensor reading up to 5 outside is read as 0 or 100
+    --sight-height <H>           Sight height above bore (in/mm) [default: 2/50].
+                                 No zero is solved, so it moves only the --wez
+                                 target box, centered on the line of sight (this
+                                 terminal has no --cant)
 
   WEZ (Weapon Employment Zone) sweep:
     --wez                        WEZ sweep mode: hit probability vs range for a

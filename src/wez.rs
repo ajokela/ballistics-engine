@@ -650,6 +650,70 @@ pub fn compute_wez(
     )
 }
 
+/// 0.50.0's WEZ sweep: [`compute_wez_with_sight_height`] at the 0.05 m sight height
+/// [`BallisticInputs`] defaults to, which every sweep up to 0.51.0 flew. A caller with a
+/// rifle's own sight height passes it to [`compute_wez_with_sight_height`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
+)]
+pub fn compute_wez_with_humidity(
+    velocity: f64,
+    angle: f64,
+    bc: f64,
+    mass: f64,
+    diameter: f64,
+    num_sims: usize,
+    velocity_std: f64,
+    angle_std: f64,
+    bc_std: f64,
+    wind_std: f64,
+    wind_direction_std: f64,
+    wind_speed: f64,
+    wind_direction: f64,
+    wind_vertical: f64,
+    wind_call_error: f64,
+    target_size: TargetSizeMetric,
+    wez_start: f64,
+    wez_end: f64,
+    wez_step: f64,
+    drag_model: DragModel,
+    custom_drag_table: Option<DragTable>,
+    cd_scale: f64,
+    cant: f64,
+    sight_offset_lateral_m: f64,
+    humidity: RelativeHumidity,
+) -> Result<WezResult, Box<dyn Error>> {
+    compute_wez_with_sight_height(
+        velocity,
+        angle,
+        bc,
+        mass,
+        diameter,
+        num_sims,
+        velocity_std,
+        angle_std,
+        bc_std,
+        wind_std,
+        wind_direction_std,
+        wind_speed,
+        wind_direction,
+        wind_vertical,
+        wind_call_error,
+        target_size,
+        wez_start,
+        wez_end,
+        wez_step,
+        drag_model,
+        custom_drag_table,
+        cd_scale,
+        cant,
+        sight_offset_lateral_m,
+        humidity,
+        BallisticInputs::default().sight_height,
+    )
+}
+
 /// Run a WEZ sweep and return its per-range rows plus the sweep-level parameters as a
 /// [`WezResult`], leaving all rendering (summary table / statistics CSV / full JSON) to the
 /// caller. All inputs are metric (the CLI converts from user units before calling).
@@ -701,14 +765,22 @@ pub fn compute_wez(
 /// A fixed, distinct seed per range step (`0x57_45_5A_00 ^ step_index`) keeps a sweep
 /// reproducible run-to-run while still drawing independent samples at each range.
 ///
+/// * `sight_height_m` — the sight's height above the bore, METERS. The target box is centered
+///   on the line of sight, `sight_height_m` above the bore the shot leaves from, so it moves
+///   every row, canted or not; under `cant` it also moves the bore's start (see
+///   [`BallisticInputs::sight_height`]). Must be finite.
+///
 /// New in 0.50.0: 0.49.0's [`compute_wez`] took no humidity and always flew 50 %. That
 /// 24-argument form is kept for one release, deprecated, and is this function at
-/// [`RelativeHumidity::DEFAULT`].
+/// [`RelativeHumidity::DEFAULT`] and the 0.05 m default sight height.
+///
+/// New in 0.52.0: [`compute_wez_with_humidity`], the 0.50.0 form, is this function at the
+/// 0.05 m sight height [`BallisticInputs`] defaults to.
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
 )]
-pub fn compute_wez_with_humidity(
+pub fn compute_wez_with_sight_height(
     velocity: f64,
     angle: f64,
     bc: f64,
@@ -734,7 +806,11 @@ pub fn compute_wez_with_humidity(
     cant: f64,
     sight_offset_lateral_m: f64,
     humidity: RelativeHumidity,
+    sight_height_m: f64,
 ) -> Result<WezResult, Box<dyn Error>> {
+    if !sight_height_m.is_finite() {
+        return Err(format!("sight height must be finite, got {sight_height_m}").into());
+    }
     if !(wez_step > 0.0 && wez_step.is_finite()) {
         return Err("--wez-step must be a positive, finite distance".into());
     }
@@ -757,6 +833,8 @@ pub fn compute_wez_with_humidity(
         cd_scale,
         cant_angle: cant.to_radians(),
         sight_offset_lateral_m,
+        // The line of sight the target box is centered on sits this far above the bore.
+        sight_height: sight_height_m,
         // Validated by its type; the baseline, every sample and the attribution read it here.
         humidity_percent: humidity.percent(),
         ..Default::default()

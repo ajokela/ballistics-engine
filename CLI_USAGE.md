@@ -2646,6 +2646,30 @@ standard. Before 0.50.0 `monte-carlo` had no `--humidity` and always flew 50 %. 
 command, a sensor reading up to 5 points outside 0 to 100 (101.7 in fog, -2 in very dry air) is
 read as 100 or 0 and flies exactly as that end; a value farther out is refused, never clamped.
 
+`--sight-height` (0.52.0) is the sight's height above the bore, in inches (imperial) or mm
+(metric), default 2 in / 50 mm as on every other command. Up to 0.51.0 `monte-carlo` had no
+such flag and always flew 0.05 m, so a metric run is byte-identical and an imperial one now flies
+0.0508 m (`--sight-height 1.968503937007874` flies the old 0.05 m exactly). It reaches the fixed-count run, `--adaptive` and `--wez`, but monte-carlo solves no
+zero and reports each shot's departure from the unperturbed one, so the sight height cancels on a
+level shot. It acts in two places:
+
+- **Under `--cant`**, the rifle turns about the line of sight and carries the bore around it.
+  With `-n 500 --seed 7 --target-distance 500 --cant 5` and the load above, the mean range is
+  408.4124 m at 0 in, 408.4348 m at 2 in and 408.5247 m at 10 in, and the hit probability 5.6,
+  5.6 and 5.4 %. The 0.05 m flown before gave 408.4345 m, the same printed summary as 2 in.
+- **Under `--wez`**, the target box is centered on the line of sight, the sight height above the
+  bore the shot leaves from, so it moves every row. With `-n 300 -a 0.1 --target-size 18x30`,
+  P(hit) at 200 to 600 yd is 64.3 / 35.3 / 16.7 / 7.0 / 1.7 % at 0 in, 65.0 / 34.7 / 15.0 /
+  6.7 / 1.7 % at 2 in (the same rows as the 0.05 m flown before) and 63.3 / 32.7 / 14.7 / 5.0 /
+  1.3 % at 4 in.
+
+On a level shot outside `--wez` the results are the same bytes whatever the sight height, so a
+typed one prints this to stderr (stdout, JSON included, stays the results alone):
+
+```
+note: --sight-height changes nothing on a level shot outside --wez: monte-carlo solves no zero, so it moves only a canted shot or the --wez target box
+```
+
 ### Confidence-Controlled Sampling (`--adaptive`) — MBA-1352
 
 Every `monte-carlo --target-distance` run reports a hit probability, but a bare point estimate

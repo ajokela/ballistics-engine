@@ -96,7 +96,7 @@ use ballistics_engine::truing_service::{
     TallTargetRequestV1,
 };
 use ballistics_engine::wez::{
-    compute_wez_with_humidity, parse_target_size, TargetSizeMetric, WezResult, WezRow,
+    compute_wez_with_sight_height, parse_target_size, TargetSizeMetric, WezResult, WezRow,
 };
 // MBA-1372: SAAMI free-recoil and power-factor calculators.
 use ballistics_engine::atmosphere::{
@@ -146,7 +146,8 @@ use ballistics_engine::terminal_commands::{
     sight_offset_display_to_metric, stability, trajectory_default_velocity,
     windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
     CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause,
-    StabilityRequest, UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
+    StabilityRequest, UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL,
+    MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE, TRAJECTORY_DEFAULT_BC,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
 use ballistics_engine::terminal_commands::boxes::{
@@ -1673,6 +1674,14 @@ enum Commands {
         /// role here.
         #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
+
+        /// Sight height above bore (inches for imperial, mm for metric) [default: 2 in / 50 mm,
+        /// as every command's]. monte-carlo solves no zero, so a level shot's dispersion does not
+        /// move with it: it acts through --cant (the rifle turns about the line of sight,
+        /// carrying the bore around it) and, under --wez, through the line of sight the target
+        /// box is centered on
+        #[arg(long)]
+        sight_height: Option<f64>,
 
         /// WEZ (Weapon Employment Zone) sweep mode: report hit probability vs range for a
         /// target size instead of a single summary. See CLI_USAGE.md's WEZ section.
@@ -7304,9 +7313,9 @@ fn pressure_reference_profile_field(value: PressureReferenceMode) -> Option<Stri
 /// Pre-apply the MBA-1365 ASM->ICAO BC conversion for call sites that take a raw `bc: f64`
 /// and have no `BcReferenceStandard` field to carry through to `TrajectorySolver::new` (the
 /// single normalization boundary every other surface uses). Currently only the WEZ sweep
-/// (`compute_wez_with_humidity`), which owns its own independent solve plumbing. Exactly the same
+/// (`compute_wez_with_sight_height`), which owns its own independent solve plumbing. Exactly the same
 /// constant `TrajectorySolver::new` applies, so this is one multiply, not a second one —
-/// `compute_wez_with_humidity` always builds inputs at the `Icao` default, so nothing downstream
+/// `compute_wez_with_sight_height` always builds inputs at the `Icao` default, so nothing downstream
 /// repeats it.
 fn resolve_bc_for_reference_standard(bc: f64, standard: BcReferenceStandard) -> f64 {
     match standard {
@@ -10591,6 +10600,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             cd_scale,
             cant,
             sight_offset,
+            sight_height,
             wez,
             target_size,
             wind_call_error,
@@ -10612,6 +10622,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let sight_offset_lateral_m = sight_offset
                 .map(|v| sight_offset_display_to_metric(v, cli.units))
                 .unwrap_or(0.0);
+            // Every command's 2 in / 50 mm when omitted (0.05 m flew whatever the units up to
+            // 0.51.0, with no flag to change it).
+            let sight_height_m = UnitConverter::sight_height_to_metric(
+                sight_height.unwrap_or_else(|| default_sight_height(cli.units)),
+                cli.units,
+            );
+            if !sight_height_m.is_finite() {
+                return Err("--sight-height must be a finite number".into());
+            }
+            if sight_height.is_some() && cant == 0.0 && !wez {
+                eprintln!("{MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE}");
+            }
             // Convert inputs to metric (MBA-716)
             let velocity_metric = UnitConverter::velocity_to_metric(velocity, cli.units);
             let mass_metric = UnitConverter::mass_to_metric(bullet_mass, cli.units);
@@ -10665,7 +10687,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 // MBA-1352 review I2: --confidence/--seed are genuine no-ops here (the sweep's
                 // per-row p_hit carries no interval at all, and `run_monte_carlo_wez` seeds
                 // itself internally) -- disclosed rather than silent, since an unseeded WEZ run
-                // is itself reproducible run-to-run (compute_wez_with_humidity has no per-call
+                // is itself reproducible run-to-run (compute_wez_with_sight_height has no per-call
                 // randomness of its own to seed), which would otherwise make --seed look honored
                 // when tested the obvious way. Additive stderr only; the run still succeeds
                 // unchanged.
@@ -10691,7 +10713,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 let wez_end_metric = UnitConverter::distance_to_metric(wez_end, cli.units);
                 let wez_step_metric = UnitConverter::distance_to_metric(wez_step, cli.units);
 
-                // MBA-1365: `compute_wez_with_humidity` owns its own solve plumbing and has no
+                // MBA-1365: `compute_wez_with_sight_height` owns its own solve plumbing and has no
                 // `BcReferenceStandard` field to carry the conversion through, so apply the
                 // one ASM->ICAO multiply here instead — to both the mean and its std dev,
                 // which is linear-equivalent to converting every sampled BC downstream
@@ -10723,6 +10745,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     cd_scale,
                     cant,
                     sight_offset_lateral_m,
+                    sight_height_m,
                     humidity,
                     output,
                     cli.units,
@@ -10751,6 +10774,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     cd_scale,
                     cant,
                     sight_offset_lateral_m,
+                    sight_height_m,
                     humidity,
                     AdaptiveMcCliControls {
                         confidence,
@@ -10785,6 +10809,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     cd_scale,
                     cant,
                     sight_offset_lateral_m,
+                    sight_height_m,
                     humidity,
                     seed,
                     confidence.unwrap_or(ConfidenceLevel::P95),
@@ -16572,12 +16597,14 @@ fn run_monte_carlo_wez(
     cant: f64,
     // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
     sight_offset_lateral_m: f64,
+    // The sight's height above the bore, METERS.
+    sight_height_m: f64,
     // Relative humidity, PERCENT (clap has range-checked it).
     humidity: f64,
     output: MonteCarloOutput,
     units: UnitSystem,
 ) -> Result<(), Box<dyn Error>> {
-    let result = compute_wez_with_humidity(
+    let result = compute_wez_with_sight_height(
         velocity,
         angle,
         bc,
@@ -16606,6 +16633,7 @@ fn run_monte_carlo_wez(
         cant,
         sight_offset_lateral_m,
         RelativeHumidity::try_percent(humidity)?,
+        sight_height_m,
     )?;
 
     match output {
@@ -16662,6 +16690,7 @@ mod wez_tests {
             /* cd_scale */ 1.0,
             /* cant */ 0.0,
             /* sight_offset_lateral_m */ 0.0,
+            /* sight_height_m */ 0.0508,
             /* humidity */ DEFAULT_HUMIDITY_PERCENT,
             MonteCarloOutput::Summary,
             UnitSystem::Metric,
@@ -16702,6 +16731,8 @@ fn run_monte_carlo(
     // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
     // monte-carlo solves no zero, so only the physical initial displacement applies.
     sight_offset_lateral_m: f64,
+    // The sight's height above the bore, METERS.
+    sight_height_m: f64,
     // Relative humidity, PERCENT (clap has range-checked it); every sample flies it.
     humidity: f64,
     // MBA-1352: an explicit --seed makes this run reproducible (branches to the `_seeded`
@@ -16736,6 +16767,7 @@ fn run_monte_carlo(
         cd_scale,
         cant_angle: cant.to_radians(),
         sight_offset_lateral_m,
+        sight_height: sight_height_m,
         // The Monte Carlo sampler builds every trial's atmosphere from these inputs.
         humidity_percent: humidity,
         ..Default::default()
@@ -16967,6 +16999,8 @@ fn run_monte_carlo_adaptive(
     cant: f64,
     // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
     sight_offset_lateral_m: f64,
+    // The sight's height above the bore, METERS.
+    sight_height_m: f64,
     // Relative humidity, PERCENT (clap has range-checked it); every trial flies it.
     humidity: f64,
     controls: AdaptiveMcCliControls,
@@ -16988,6 +17022,7 @@ fn run_monte_carlo_adaptive(
         cd_scale,
         cant_angle: cant.to_radians(),
         sight_offset_lateral_m,
+        sight_height: sight_height_m,
         // The Monte Carlo sampler builds every trial's atmosphere from these inputs.
         humidity_percent: humidity,
         ..Default::default()

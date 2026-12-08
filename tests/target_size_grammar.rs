@@ -61,6 +61,10 @@ fn wez(target_size: &str, output: &str) -> Vec<String> {
         "300",
         "--wez-step",
         "100",
+        // The 0.05 m every sweep flew when the golden was captured (in inches, converting to
+        // 0.05 m exactly); the default is 2 in since 0.52.0, which moves these rows.
+        "--sight-height",
+        "1.968503937007874",
         "-o",
         output,
     ]

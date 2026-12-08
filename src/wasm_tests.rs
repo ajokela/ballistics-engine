@@ -2295,7 +2295,7 @@ Impact Velocity: 2510 fps\n";
     }
 
     /// The same pairing requirement applies to the `--wez` sweep path (a separate compute
-    /// core, `crate::wez::compute_wez_with_humidity`, from the base monte-carlo path above).
+    /// core, `crate::wez::compute_wez_with_sight_height`, from the base monte-carlo path above).
     #[wasm_bindgen_test]
     fn cd_scale_without_a_loaded_drag_table_errors_on_wez() {
         let err = WasmBallistics::new()
@@ -5235,6 +5235,35 @@ Impact Velocity: 2510 fps\n";
             }
         }
         counts
+    }
+
+    /// `monte-carlo --wez --sight-height`: the native bytes, imperial table and metric full, at
+    /// sight heights that move the sweep from the 2 in / 50 mm default.
+    #[wasm_bindgen_test]
+    fn monte_carlo_wez_prints_the_native_bytes() {
+        let (table, _, _) = check_parity_cases("monte-carlo");
+        assert!(table >= 2, "{table}");
+    }
+
+    /// This terminal has no `--cant`, so outside `--wez` a typed sight height cannot move the
+    /// answer: it is disclosed in the native note's words, and an omitted one says nothing.
+    #[wasm_bindgen_test]
+    fn monte_carlo_discloses_a_sight_height_it_cannot_use() {
+        let note = crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE;
+        let wasm = WasmBallistics::new();
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20";
+        let omitted = wasm.run_command(line).unwrap();
+        assert!(!omitted.contains(note), "{omitted}");
+        let typed = wasm
+            .run_command(&format!("{line} --sight-height 3"))
+            .unwrap();
+        assert!(typed.starts_with(&format!("{note}\n\n")), "{typed}");
+        let wez = wasm
+            .run_command(&format!(
+                "{line} --wez --target-size 18x30 --wez-start 200 --wez-end 200 --sight-height 3"
+            ))
+            .unwrap();
+        assert!(!wez.contains(note), "{wez}");
     }
 
     #[wasm_bindgen_test]

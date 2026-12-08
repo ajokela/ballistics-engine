@@ -1,0 +1,39 @@
+{
+  "target_size": {
+    "width_m": 0.45,
+    "height_m": 0.75
+  },
+  "wind_speed_std_mps": 1.0,
+  "wind_call_error_mps": 0.0,
+  "combined_wind_speed_std_mps": 1.0,
+  "num_sims_per_step": 40,
+  "rows": [
+    {
+      "range_m": 200.0,
+      "p_hit": 0.65,
+      "dominant_error_source": "other",
+      "wind_call_share": 0.0,
+      "mv_sd_share": 4.352086448817957e-6,
+      "other_share": 0.9999956479135512,
+      "attribution_unavailable": false
+    },
+    {
+      "range_m": 300.0,
+      "p_hit": 0.4,
+      "dominant_error_source": "other",
+      "wind_call_share": 0.0,
+      "mv_sd_share": 0.000011266474286699345,
+      "other_share": 0.9999887335257133,
+      "attribution_unavailable": false
+    },
+    {
+      "range_m": 400.0,
+      "p_hit": 0.125,
+      "dominant_error_source": "other",
+      "wind_call_share": 0.0,
+      "mv_sd_share": 0.000022956750241396936,
+      "other_share": 0.9999770432497587,
+      "attribution_unavailable": false
+    }
+  ]
+}

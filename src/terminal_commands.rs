@@ -790,6 +790,13 @@ pub fn check_twist_rate(value: f64) -> Result<f64, String> {
 /// Why [`check_twist_rate`] refuses a twist.
 pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 
+/// What `monte-carlo` prints when `--sight-height` is typed for a level shot outside `--wez`, on
+/// both terminals. The command solves no zero and its results are each shot's departure from the
+/// unperturbed one, so the sight height cancels unless `--cant` turns the bore about the line of
+/// sight or a `--wez` sweep centers its target box on that line. Disclosed, not refused: the flag
+/// is a real input whenever either is in play.
+pub const MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE: &str = "note: --sight-height changes nothing on a level shot outside --wez: monte-carlo solves no zero, so it moves only a canted shot or the --wez target box";
+
 /// Why `lead` refuses `--sight-height` on both terminals. Lead flies the bore level and solves
 /// no zero, and its answer is a time of flight and the lateral lead it gives, so no sight height
 /// can move it: a typed one would be an input silently ignored.

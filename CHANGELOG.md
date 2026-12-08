@@ -334,6 +334,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the `--wind-ref` frame as the shooter-relative degrees the solvers take, with the refusals of
   a clock position and of a missing `--shot-direction` in compass mode. The CLI and the browser
   terminal both call it.
+- **`monte-carlo --sight-height`** (inches imperial, mm metric), on the CLI and in the browser
+  terminal. It defaults to 2 in / 50 mm, as on every other command; `monte-carlo` had no such
+  flag and always flew 0.05 m, so a metric run is byte-identical and an imperial one flies
+  0.0508 m, which can move an imperial `--wez` row or a canted run's last digits: `monte-carlo
+  -v 2700 -b 0.475 -m 168 -d 0.308 -a 0.1432 -n 200 --angle-std 0.02 --wind-std 2
+  --velocity-std 10 --wez --target-size circle:10 --wez-start 100 --wez-end 300` gave P(hit)
+  61.5 / 39.5 / 79.5 % and now gives 62.0 / 41.5 / 79.5 %; `--sight-height 1.968503937007874`
+  flies the old 0.05 m exactly. It reaches the fixed-count run, `--adaptive` and `--wez`. The command solves no zero
+  and reports each shot's departure from the unperturbed one, so the sight height cancels on a
+  level shot, and a typed one there prints a one-line note to stderr. It acts in two places:
+  - under `--cant`: `monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 500 --seed 7
+    --target-distance 500 --cant 5` gives a mean range of 408.4124 m at `--sight-height 0`,
+    408.4348 m at the 2 in default and 408.5247 m at 10 in, and a hit probability of 5.6, 5.6
+    and 5.4 %. The 0.05 m flown before gave 408.4345 m and the same printed summary as 2 in;
+  - under `--wez`, whose target box is centered on the line of sight, the sight height above
+    the bore: with `-n 300 -a 0.1 --target-size 18x30`, P(hit) from 200 to 600 yd is 64.3 /
+    35.3 / 16.7 / 7.0 / 1.7 % at 0 in, 65.0 / 34.7 / 15.0 / 6.7 / 1.7 % at 2 in (the rows the
+    0.05 m gave) and 63.3 / 32.7 / 14.7 / 5.0 / 1.3 % at 4 in.
+
+  The browser terminal has no `--cant`, so its sight height moves only `--wez`, and a typed one
+  outside `--wez` prints the same note above the summary. Two shared parity cases hold the
+  browser's `--wez` output to the CLI's bytes at a typed sight height.
+- `ballistics_engine::wez::compute_wez_with_sight_height`: `compute_wez_with_humidity` with the
+  sight height as its last argument. `compute_wez_with_humidity` is unchanged; it flies the
+  0.05 m `BallisticInputs` defaults to.
 
 ### Docs
 
