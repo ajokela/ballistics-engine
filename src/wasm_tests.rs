@@ -3030,6 +3030,26 @@ Impact Velocity: 2510 fps\n";
                 "{shot} {extra}: {lateral} yd, the CLI's {cli_yd}"
             );
         }
+        // An auto zero flies with them, as on the CLI: 1000 yd after a 100 yd zero.
+        let zeroed = "--auto-zero 100 --max-range 1000";
+        for (extra, cli_yd) in [
+            (
+                "--wind-speed 10 --wind-direction 90 --enable-wind-shear --wind-shear-model \
+                 ekman_spiral --latitude 45",
+                -2.8790926934842895,
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-layer 20:90:100",
+                -2.9540600009540583,
+            ),
+        ] {
+            let lateral = lateral_yd(zeroed, extra);
+            assert!(
+                (lateral - cli_yd).abs() < 1e-6,
+                "{extra}: {lateral} yd, the CLI's {cli_yd}"
+            );
+        }
         // Inside the surface layer the Ekman spiral is logarithmic exactly, and one layer is
         // the same constant wind entered as a speed and a direction.
         assert_eq!(

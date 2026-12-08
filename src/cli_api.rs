@@ -11739,7 +11739,7 @@ mod boundary_layer_shear_height_tests {
     /// `wind_shear_model` `"none"` is no shear, as it is for `fast_integrate`, the RK45 kernel
     /// and `get_wind_at_position`, even with `enable_wind_shear` set (the CLI's
     /// `--enable-wind-shear --wind-shear-model none`). It used to fall into the unknown-name
-    /// fallback and apply the power law.
+    /// fallback and apply the power law; an unknown name is now refused.
     #[test]
     fn model_none_applies_no_shear_with_the_flag_set() {
         let inputs = BallisticInputs {
@@ -11777,8 +11777,22 @@ mod boundary_layer_shear_height_tests {
             power_law.z,
             off.z
         );
-        // An unrecognized name keeps the historical power-law fallback.
-        assert_eq!(with_model("typo").z.to_bits(), power_law.z.to_bits());
+        // An unrecognized name is refused, naming the models (0.52.0; it flew as the power law).
+        let mut solver = TrajectorySolver::new(
+            BallisticInputs {
+                enable_wind_shear: true,
+                wind_shear_model: "typo".to_string(),
+                ..inputs.clone()
+            },
+            WindConditions::default(),
+            AtmosphericConditions::default(),
+        );
+        solver.set_max_range(1_000.0);
+        assert_eq!(
+            solver.solve().unwrap_err().to_string(),
+            "unknown wind shear model 'typo': the models are none, logarithmic, power_law, \
+             ekman_spiral and custom_layers"
+        );
     }
 }
 

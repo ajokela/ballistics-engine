@@ -233,6 +233,18 @@ fn the_ekman_spiral_is_logarithmic_flat_and_turns_aloft() {
         assert_eq!(ekman, logarithmic, "{latitude}");
     }
 
+    // A zeroed request too: the zero search keeps the latitude the model needs.
+    let zeroed_log = solve(&flat_request_json(&model_clause("logarithmic")));
+    let zeroed_ekman = solve(&flat_request_json(&model_clause("ekman_spiral")).replace(
+        r#""relative_humidity": 0.5"#,
+        &format!(r#""relative_humidity": 0.5{NORTH}"#),
+    ));
+    assert_eq!(zeroed_ekman.samples, zeroed_log.samples);
+    assert_eq!(
+        zeroed_ekman.resolved_request.shot.muzzle_angle_rad,
+        zeroed_log.resolved_request.shot.muzzle_angle_rad
+    );
+
     let windage = |atmosphere: &str, model: &str| {
         solve(&lofted(atmosphere, HEADWIND, &model_clause(model)))
             .samples

@@ -34,6 +34,7 @@ fn normalize(source: &ResolvedSolveRequestV1) -> ResolvedSolveRequestV1 {
     match &mut normalized.wind {
         ResolvedWindV1::Constant(wind) => wind.wind_reference = None,
         ResolvedWindV1::Segmented(wind) => wind.wind_reference = None,
+        ResolvedWindV1::Layered(wind) => wind.wind_reference = None,
     }
     normalized
 }

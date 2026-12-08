@@ -448,6 +448,10 @@ fn profile_boundary_layer_speed_ratio_agl(profile: &WindShearProfile, height_agl
 ///
 /// The trajectory kernels do not call this: they know where their y = 0 is and use the
 /// height above ground directly (see the module docs).
+///
+/// Only `Logarithmic` and `PowerLaw` are speed ratios alone; every other model gives 1.0. The
+/// Ekman spiral turns the wind as well as scaling it, above a surface layer whose ratio is
+/// `Logarithmic`'s ([`EkmanBoundaryLayer`]), and custom layers replace the wind.
 pub fn boundary_layer_speed_ratio(height_rel_launch_m: f64, model: WindShearModel) -> f64 {
     boundary_layer_speed_ratio_agl(height_rel_launch_m + APPROX_MUZZLE_HEIGHT_AGL_M, model)
 }
