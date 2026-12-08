@@ -129,6 +129,8 @@ pub struct Bc5dDownloader {
     force_refresh: bool,
     /// Cached manifest
     manifest: Option<Bc5dManifest>,
+    /// Limit on each request, connection to last body byte
+    timeout: Duration,
 }
 
 impl Bc5dDownloader {
@@ -159,6 +161,7 @@ impl Bc5dDownloader {
             cache_dir,
             force_refresh,
             manifest: None,
+            timeout: Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
         })
     }
 
@@ -256,22 +259,22 @@ impl Bc5dDownloader {
 
         let mut response = ureq::get(&url)
             .config()
-            .timeout_global(Some(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS)))
+            .timeout_global(Some(self.timeout))
             .build()
             .call()
-            .map_err(|e| match e {
-                ureq::Error::Io(io_err) => {
-                    Bc5dDownloadError::NetworkError(format!("Connection failed: {}", io_err))
-                }
-                ureq::Error::Timeout(_) => {
-                    Bc5dDownloadError::NetworkError("Connection failed: timed out".to_string())
-                }
-                _ => Bc5dDownloadError::NetworkError(format!("{}", e)),
-            })?;
+            .map_err(request_error)?;
 
-        let json: serde_json::Value = response.body_mut().read_json().map_err(|e| {
-            Bc5dDownloadError::ManifestParseError(format!("Failed to parse JSON: {}", e))
-        })?;
+        let json: serde_json::Value =
+            response
+                .body_mut()
+                .read_json()
+                .map_err(|e| match request_error(e) {
+                    Bc5dDownloadError::Timeout => Bc5dDownloadError::Timeout,
+                    Bc5dDownloadError::NetworkError(msg) => Bc5dDownloadError::ManifestParseError(
+                        format!("Failed to parse JSON: {}", msg),
+                    ),
+                    other => other,
+                })?;
 
         // Parse manifest
         let version = json["version"].as_str().unwrap_or("unknown").to_string();
@@ -341,18 +344,10 @@ impl Bc5dDownloader {
 
         let response = ureq::get(&url)
             .config()
-            .timeout_global(Some(Duration::from_secs(DOWNLOAD_TIMEOUT_SECS)))
+            .timeout_global(Some(self.timeout))
             .build()
             .call()
-            .map_err(|e| match e {
-                ureq::Error::Io(io_err) => {
-                    Bc5dDownloadError::NetworkError(format!("Connection failed: {}", io_err))
-                }
-                ureq::Error::Timeout(_) => {
-                    Bc5dDownloadError::NetworkError("Connection failed: timed out".to_string())
-                }
-                _ => Bc5dDownloadError::NetworkError(format!("{}", e)),
-            })?;
+            .map_err(request_error)?;
 
         // Read response body. `into_body().into_reader()` reads without the 10MB limit
         // imposed by the convenience `read_to_*` helpers, matching the prior behavior.
@@ -361,8 +356,11 @@ impl Bc5dDownloader {
             .into_body()
             .into_reader()
             .read_to_end(&mut data)
-            .map_err(|e| {
-                Bc5dDownloadError::NetworkError(format!("Failed to read response: {}", e))
+            .map_err(|e| match request_error(ureq::Error::from(e)) {
+                Bc5dDownloadError::NetworkError(msg) => {
+                    Bc5dDownloadError::NetworkError(format!("Failed to read response: {}", msg))
+                }
+                other => other,
             })?;
 
         // Verify checksum
@@ -394,6 +392,23 @@ impl Bc5dDownloader {
         Err(Bc5dDownloadError::NetworkError(
             "Online features not enabled. Build with --features online".to_string(),
         ))
+    }
+}
+
+/// The download error for a failed request or body read: [`Bc5dDownloadError::Timeout`]
+/// when the request ran out of time (ureq's own timeout, or a socket read that timed out),
+/// otherwise a [`Bc5dDownloadError::NetworkError`] naming the cause.
+#[cfg(feature = "online")]
+fn request_error(e: ureq::Error) -> Bc5dDownloadError {
+    match e {
+        ureq::Error::Timeout(_) => Bc5dDownloadError::Timeout,
+        ureq::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
+            Bc5dDownloadError::Timeout
+        }
+        ureq::Error::Io(io_err) => {
+            Bc5dDownloadError::NetworkError(format!("Connection failed: {}", io_err))
+        }
+        other => Bc5dDownloadError::NetworkError(format!("{}", other)),
     }
 }
 
@@ -532,5 +547,89 @@ mod tests {
         assert!(msg.contains(".224"));
         assert!(msg.contains(".308"));
         assert!(msg.contains(".338"));
+    }
+
+    /// A loopback server that answers each connection, in order, with the given bytes
+    /// and then holds the connection open without sending more, so the client's
+    /// timeout is what ends the request.
+    #[cfg(feature = "online")]
+    fn stalling_server(responses: Vec<&'static [u8]>) -> String {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                // Read the request head before answering.
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|n| n > 0) && line != "\r\n" {
+                    line.clear();
+                }
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+                held.push(stream);
+            }
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        url
+    }
+
+    #[cfg(feature = "online")]
+    fn downloader_with_timeout(base_url: &str, timeout: Duration) -> Bc5dDownloader {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "bc5d-timeout-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        Bc5dDownloader {
+            base_url: base_url.to_string(),
+            cache_dir,
+            force_refresh: true,
+            manifest: None,
+            timeout,
+        }
+    }
+
+    /// A server that never answers the manifest request is a `Timeout`, not a
+    /// `NetworkError("Connection failed: timed out")`.
+    #[cfg(feature = "online")]
+    #[test]
+    fn manifest_request_that_gets_no_answer_is_a_timeout() {
+        let url = stalling_server(vec![b""]);
+        let mut downloader = downloader_with_timeout(&url, Duration::from_millis(300));
+        let err = downloader.available_calibers().unwrap_err();
+        assert!(matches!(err, Bc5dDownloadError::Timeout), "{err:?}");
+        assert_eq!(err.to_string(), "Download timed out");
+    }
+
+    /// A manifest body that stops arriving is a `Timeout`, not a parse error.
+    #[cfg(feature = "online")]
+    #[test]
+    fn manifest_body_that_stops_arriving_is_a_timeout() {
+        let url = stalling_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\n\r\n{\"version\"",
+        ]);
+        let mut downloader = downloader_with_timeout(&url, Duration::from_millis(300));
+        let err = downloader.available_calibers().unwrap_err();
+        assert!(matches!(err, Bc5dDownloadError::Timeout), "{err:?}");
+    }
+
+    /// A table body that stops arriving is a `Timeout`, not a read error.
+    #[cfg(feature = "online")]
+    #[test]
+    fn table_body_that_stops_arriving_is_a_timeout() {
+        const MANIFEST: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 103\r\nConnection: close\r\n\r\n{\"version\":\"1\",\"generated\":\"t\",\"tables\":{\"308\":{\"file\":\"bc5d_308.bin\",\"size\":1000,\"crc32\":\"00000000\"}}}";
+        let url = stalling_server(vec![
+            MANIFEST,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nBC5D",
+        ]);
+        let mut downloader = downloader_with_timeout(&url, Duration::from_millis(300));
+        let err = downloader.ensure_table(0.308).unwrap_err();
+        assert!(matches!(err, Bc5dDownloadError::Timeout), "{err:?}");
     }
 }
