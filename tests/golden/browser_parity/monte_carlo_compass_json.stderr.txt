@@ -1,0 +1,1 @@
+note: 2.0 % of the shots fell short of --target-distance: the bore is held at --angle 0 degrees from 1.5 m above the ground, with no zero solved; --auto-zero 300 zeroes the rifle at the target first, as trajectory --auto-zero does

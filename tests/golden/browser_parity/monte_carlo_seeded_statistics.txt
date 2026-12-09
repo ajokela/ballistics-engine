@@ -1,0 +1,2 @@
+range_min,range_max,range_mean,range_std,vel_min,vel_max,vel_mean,vel_std
+246.64,610.04,416.35,81.78,490.25,669.95,579.23,43.34

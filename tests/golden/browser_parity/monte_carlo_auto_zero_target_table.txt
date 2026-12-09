@@ -1,0 +1,23 @@
+╔════════════════════════════════════════╗
+║      MONTE CARLO RESULTS               ║
+║      100 simulations                   ║
+╠════════════════════════════════════════╣
+║ Mean Range:          592.05 yd         ║
+║ Std Dev Range:        97.95 yd         ║
+║ Mean Impact Vel:    1693.52 fps        ║
+║ Std Dev Velocity:    144.14 fps        ║
+║ CEP (arrivals):        0.51 yd         ║
+║ Target Shortfall:       0.0 %          ║
+║ Hit Probability:       29.0 %          ║
+╠════════════════════════════════════════╣
+║ Radii about mean point of impact (yd)  ║
+║ 100 shots          Measured  Rayleigh  ║
+║ R50:                   0.55      0.50  ║
+║ Mean Radius:           0.52      0.53  ║
+║ R90:                   0.97      0.91  ║
+║ R95:                   0.99*     1.04  ║
+║ R99:                   1.19*     1.29  ║
+║ Sigma:                           0.43  ║
+╚════════════════════════════════════════╝
+* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
+Hit probability 95% CI: [0.2101, 0.3854] (Wilson, n=100)

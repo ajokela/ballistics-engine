@@ -73,15 +73,77 @@ pub fn repeatable(command: &str, option: &str) -> bool {
 /// lists them: each missing argument's long flag and value placeholder on a line of its own, in
 /// the order given (the CLI's: `missing` holds the options as typed or as long flags). A group
 /// of which one argument is required (`zero`'s `--target-distance` or `--from-angle`) is listed
-/// whole when none of it is given. This is the one refusal reproduced past its first line, since
-/// the first line alone names nothing.
+/// whole when none of it is given. A flag that takes no value, required because another flag
+/// needs it (`monte-carlo --target-size` needs `--wez`), is listed bare, as the CLI lists it.
+/// This is the one refusal reproduced past its first line, since the first line alone names
+/// nothing.
 pub fn required_arguments_missing(command: &str, missing: &[&str]) -> String {
     let mut message = String::from("the following required arguments were not provided:");
     for option in missing {
         let long = long_flag(command, option);
-        message.push_str(&format!("\n  {long} <{}>", placeholder(command, long)));
+        if takes_no_value(command, long) {
+            message.push_str(&format!("\n  {long}"));
+        } else {
+            message.push_str(&format!("\n  {long} <{}>", placeholder(command, long)));
+        }
     }
     message
+}
+
+/// Whether `long` is a flag of `command` that takes no value and that another flag can require,
+/// so a refusal lists it without a placeholder.
+fn takes_no_value(command: &str, long: &str) -> bool {
+    matches!((command, long), ("monte-carlo", "--wez" | "--adaptive"))
+}
+
+/// The refusal of `value` for `option` that the option's own parser turned down for `reason`,
+/// as the CLI words it: `invalid value 'abc' for '--angle <ANGLE>': invalid float literal`.
+pub fn invalid_value_because(command: &str, option: &str, value: &str, reason: &str) -> String {
+    format!("{}: {reason}", invalid_value(command, option, value))
+}
+
+/// `raw` as a number within `min..=max`, or the CLI's refusal of it: the CLI's bounded number
+/// options (`monte-carlo -v`, `--auto-zero`, `-b`, `-m`, `-d`, `--wind-vertical`) name the
+/// option by its argument id (`velocity`, `auto_zero`) and put the reason where the value goes:
+/// `invalid value '7000 is not in range 0.000000..=6000.000000' for 'velocity'`.
+pub fn bounded_number(id: &str, raw: &str, min: f64, max: f64) -> Result<f64, String> {
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid value ''{raw}' is not a valid number' for '{id}'"))?;
+    if !value.is_finite() || value < min || value > max {
+        return Err(format!(
+            "invalid value '{value} is not in range {min:.6}..={max:.6}' for '{id}'"
+        ));
+    }
+    Ok(value)
+}
+
+/// Whether the CLI's parser reads `word`, typed where an option expects a number, as a negative
+/// number (a value) rather than as a flag: a `-` then digits, at most one `.` after the first
+/// digit, and at most one `e` exponent with digits after it (`-5`, `-0.5`, `-1e3`; not `-inf`,
+/// `-.5` or `-1e`). A word it does not read so is a flag: the option is left without its value
+/// when the command takes that flag, and the word is one the command does not take when not.
+pub fn is_negative_number(word: &str) -> bool {
+    let Some(digits) = word.strip_prefix('-') else {
+        return false;
+    };
+    let mut seen_dot = false;
+    let mut exponent_at = None;
+    for (i, byte) in digits.bytes().enumerate() {
+        match byte {
+            b'0'..=b'9' => {}
+            b'.' if !seen_dot && exponent_at.is_none() && i > 0 => seen_dot = true,
+            b'e' if exponent_at.is_none() && i > 0 => exponent_at = Some(i),
+            _ => return false,
+        }
+    }
+    !digits.is_empty() && exponent_at != Some(digits.len() - 1)
+}
+
+/// The refusal of two options that cannot be given together, `first` the one typed first, as
+/// the CLI words it: `the argument '--adaptive' cannot be used with '--wez'`.
+pub fn cannot_be_used_with(first: &str, second: &str) -> String {
+    format!("the argument '{first}' cannot be used with '{second}'")
 }
 
 /// The refusal of `value` for `option` where the option takes one of a fixed set, as
@@ -189,6 +251,32 @@ mod tests {
             unexpected_argument("--bogus"),
             "unexpected argument '--bogus' found"
         );
+        assert_eq!(
+            required_arguments_missing("monte-carlo", &["-d", "--wez"]),
+            "the following required arguments were not provided:\n  --diameter <DIAMETER>\n  \
+             --wez"
+        );
+        assert_eq!(
+            invalid_value_because("monte-carlo", "-a", "abc", "invalid float literal"),
+            "invalid value 'abc' for '--angle <ANGLE>': invalid float literal"
+        );
+        assert_eq!(
+            bounded_number("velocity", "7000", 0.0, 6000.0),
+            Err(
+                "invalid value '7000 is not in range 0.000000..=6000.000000' for 'velocity'".into()
+            )
+        );
+        assert_eq!(
+            bounded_number("velocity", "abc", 0.0, 6000.0),
+            Err("invalid value ''abc' is not a valid number' for 'velocity'".into())
+        );
+        assert_eq!(bounded_number("bc", "0.5", 0.001, 2.0), Ok(0.5));
+        for word in ["-5", "-0.5", "-1e3", "-10"] {
+            assert!(is_negative_number(word), "{word}");
+        }
+        for word in ["-inf", "-.5", "-1e", "-x", "5", "-", "-1.2.3", "--5"] {
+            assert!(!is_negative_number(word), "{word}");
+        }
         assert_eq!(
             required_arguments_missing("true-wind", &["-m", "--miss"]),
             "the following required arguments were not provided:\n  --mass <MASS>\n  \

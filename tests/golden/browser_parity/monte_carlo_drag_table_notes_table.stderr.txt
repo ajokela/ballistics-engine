@@ -1,0 +1,3 @@
+note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box
+warning: --cd-scale 3 is far outside the typical truing range (0.90-1.10)
+warning: --bc-reference army-standard-metro has no effect together with a custom drag table (--drag-table): the deck's Cd is divided by sectional density, not a BC value, so no BC-reference conversion applies

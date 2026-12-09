@@ -1,0 +1,1 @@
+note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box

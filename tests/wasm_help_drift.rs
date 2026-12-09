@@ -39,6 +39,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "an alias the --wind-direction-std entry names",
     ),
     (
+        "monte_carlo",
+        "--cant-angle",
+        "an alias the --cant entry names",
+    ),
+    (
         "reticle",
         "--profile",
         "native-only; the help says so and the arm refuses it",

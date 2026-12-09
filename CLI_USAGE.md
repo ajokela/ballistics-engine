@@ -27,8 +27,8 @@ The terminal at [ballistics.sh](https://ballistics.sh) and [ballistics.rs](https
 (and `runCommand` in the npm package) runs these commands with the CLI's flags:
 
 `trajectory`, `zero`, `come-ups`, `range-table`, `compare`, `stability`, `monte-carlo` (with
-`--wez`), `true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`, `powder`, `recoil`,
-`power-factor`, `drag-curve` and `reticle`.
+`--wez` and `--adaptive`), `true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`,
+`powder`, `recoil`, `power-factor`, `drag-curve` and `reticle`.
 
 Every other command (`mpbr`, `wind-card`, `tall-target`, `dsf`, `plan-truing`, `profile`,
 `hold-corridor`, `mark-to-range`, `bdc-match`, `optimal-zero`, `explain`, `tolerance`,
@@ -68,7 +68,7 @@ differ:
   in the CLI's words (`PDF output is not supported for zero calculation.`), as neither surface
   prints a PDF for them.
 - The browser refuses a value outside an option's set in its own words, except `--units`,
-  `trajectory -o`, and `-o` on `zero` and `estimate-bc`.
+  `trajectory -o`, `-o` on `zero` and `estimate-bc`, and every `monte-carlo` option.
 
 `come-ups`, `range-table`, `compare` and `stability` run the same code on both surfaces, so the
 same flags print the same table, CSV and JSON, byte for byte, in both unit systems, and refuse
@@ -88,6 +88,22 @@ stderr:
   after it. JSON and CSV carry no warning text; a truncated JSON card has its `truncated` block.
 - Both take a negative value either way, `--temperature -10` or `--temperature=-10`, on every
   command.
+
+`monte-carlo` (0.53.0) runs the same code on both surfaces too: every CLI flag with the CLI's
+defaults (`--velocity-std 1`, `--wind-std 1`, `--angle-std 0.1`, a level bore 1.5 m up), the
+summary box, `-o json` (or `full`) and `-o statistics`, `--target-distance` with its CEP, hit
+probability and Wilson interval, the wind and cant flags, `--seed`, `--adaptive` and the `--wez`
+sweep. The same `--seed` draws the same shots, so a seeded line prints the same bytes on both,
+and the CLI's parser refusals come in its words (`invalid value '80' for '--confidence
+<CONFIDENCE>': ...`, `the argument '--adaptive' cannot be used with '--wez'`). The lines the CLI
+writes to stderr (a shortfall note, a sight height that changes nothing, the flags a `--wez`
+sweep ignores) come first in the browser's summary, one per line, as the CLI's terminal shows
+them; `-o json` and `-o statistics` carry no note text. `--drag-table` reads a file, so the
+browser refuses it in one line saying to load the table with `loadDragTable`, which every run
+then flies. Before 0.53.0 the browser's `monte-carlo` was its own simulation: a 10 fps velocity
+spread, a 2 mph wind spread, a fixed 1 mrad sideways aim spread and its own plain-text summary,
+with no `--seed`, `--target-distance`, wind, `--cant` or `--adaptive` and no `-o json` outside
+`--wez`.
 
 ## Unit Systems
 
@@ -372,7 +388,7 @@ Warning: shot Mach range [1.47, 2.42] extends beyond the drag table domain [0.80
 
 **Monte Carlo caveat:** when a custom drag table is active, `--bc-std` dispersion is a no-op — the table fixes Cd directly, so perturbing the (ignored) BC value has no effect on drag. Velocity, angle, and wind dispersion still vary normally.
 
-**WASM:** the browser/Node build has no filesystem, so `--drag-table <FILE>` isn't a CLI flag there. Instead, call `wasm.loadDragTable(bytes)` with the raw bytes of the same `mach,cd` CSV (parsed by the identical `DragTable::from_csv_str`) before running a command; `wasm.hasDragTable()` reports whether one is loaded. With no file extension available to dispatch on, `loadDragTable` tries CSV first exactly as before, and only on CSV failure — if the text looks like a `.drg` deck — retries it through the same `.drg` parser the native CLI uses; if neither format parses, the error names both. Once loaded, the table is applied automatically to every `trajectory`, `zero`, `lead`, and `monte-carlo` run — including `lead`, which has no native `--drag-table` flag of its own — until a new table replaces it. As on the CLI, `zero`, `lead` and `monte-carlo` still require `-b`/`--bc` with a table loaded (its value is ignored for drag), and `trajectory` does not. See `loadDragTable`'s doc comment in `src/wasm.rs` for the exact contract.
+**WASM:** the browser/Node build has no filesystem, so `--drag-table <FILE>` isn't a CLI flag there (`monte-carlo`, which takes every other CLI flag, refuses it in one line pointing here). Instead, call `wasm.loadDragTable(bytes)` with the raw bytes of the same `mach,cd` CSV (parsed by the identical `DragTable::from_csv_str`) before running a command; `wasm.hasDragTable()` reports whether one is loaded. With no file extension available to dispatch on, `loadDragTable` tries CSV first exactly as before, and only on CSV failure — if the text looks like a `.drg` deck — retries it through the same `.drg` parser the native CLI uses; if neither format parses, the error names both. Once loaded, the table is applied automatically to every `trajectory`, `zero`, `lead`, and `monte-carlo` run — including `lead`, which has no native `--drag-table` flag of its own — until a new table replaces it. As on the CLI, `zero`, `lead` and `monte-carlo` still require `-b`/`--bc` with a table loaded (its value is ignored for drag), and `trajectory` does not. See `loadDragTable`'s doc comment in `src/wasm.rs` for the exact contract.
 
 #### Whole-Curve Drag Scale (`--cd-scale`)
 
@@ -2940,11 +2956,10 @@ says `Radii about mean point of impact:  N/A`. `-o json` gains the same figures 
 unperturbed shot, `mean_radius`, `r50`, `r90`, `r95`, `r99`, `rayleigh_sigma`,
 `rayleigh_mean_radius`, `rayleigh_r50` to `rayleigh_r99`, and `measured_supported`, the rule above
 for each of `r50` to `r99`. `-o statistics`, `--adaptive` (which keeps no impact positions) and
-`--wez` print what they printed before. The browser terminal prints the same rows and line after
-its own summary (its target plane is the unperturbed shot's ground impact, so about half of its
-shots arrive). The library functions are `monte_carlo::radial_dispersion(x, y)`,
-`monte_carlo::radial_percentile(x, y, p)`, `RadialDispersion::measured_is_supported(p)` and
-`MonteCarloResults::target_plane_dispersion()`.
+`--wez` print what they printed before. The browser terminal prints the same box, byte for byte
+(see [The browser terminal](#the-browser-terminal)). The library functions are
+`monte_carlo::radial_dispersion(x, y)`, `monte_carlo::radial_percentile(x, y, p)`,
+`RadialDispersion::measured_is_supported(p)` and `MonteCarloResults::target_plane_dispersion()`.
 
 ### Confidence-Controlled Sampling (`--adaptive`) — MBA-1352
 
@@ -3175,14 +3190,10 @@ prints `hit_probability` itself as a percentage for the existing `Hit Probabilit
 
 ### WEZ (Weapon Employment Zone) Sweep
 
-> Also available in the WASM terminal (ballistics.sh): `monte-carlo --wez` with the
-> WEZ flags (`--target-size`, `--wind-call-error`, `--wez-start/-end/-step`, `-o`)
-> and output matching the native CLI. The terminal's `monte-carlo` does not expose
-> the base-wind or hold flags (`--wind-speed`, `--wind-direction`, `--wind-vertical`,
-> `--cant`, `--target-distance`, `--target-radius`), which stay at their defaults;
-> it does accept `--drag-model` and `--auto-zero`, as the native command does. A sweep runs
-> num-sims full solves per range step in the browser — prefer `-n 300` for
-> interactive use.
+> Also available in the WASM terminal (ballistics.sh): `monte-carlo --wez` with every flag
+> the native command takes but `--drag-table` (load the table with `loadDragTable`), and the
+> same output (see [The browser terminal](#the-browser-terminal)). A sweep runs num-sims full
+> solves per range step in the browser — prefer `-n 300` for interactive use.
 
 `monte-carlo --wez` answers a different question than the base command above. Instead of a
 single summary at one `--target-distance`, it sweeps a range of distances and reports **hit

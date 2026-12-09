@@ -1121,7 +1121,9 @@ fn every_wasm_terminal_humidity_flag_goes_through_the_one_validator() {
     // 0.49.0's browser terminal range-checked `--humidity` only in true-velocity
     // and true-wind; every other command flew 150 % clamped. Every `--humidity`-family arm in
     // src/wasm.rs must parse its value with `humidity_value`, the terminal's wrapper over
-    // `atmosphere::parse_humidity_percent_arg` (the one validator, natively tested).
+    // `atmosphere::parse_humidity_percent_arg` (the one validator, natively tested), or, where
+    // the arm refuses in the CLI parser's words (`monte-carlo`), with
+    // `atmosphere::parse_humidity_percent_text`, the CLI parser's own way into it.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = fs::read_to_string(root.join("src/wasm.rs")).expect("read src/wasm.rs");
     let lines: Vec<&str> = text.lines().collect();
@@ -1140,7 +1142,9 @@ fn every_wasm_terminal_humidity_flag_goes_through_the_one_validator() {
         let arm_end = body[1..]
             .find("\n                \"-")
             .map_or(body.len(), |n| n + 1);
-        if !body[..arm_end].contains("humidity_value(") {
+        if !body[..arm_end].contains("humidity_value(")
+            && !body[..arm_end].contains("parse_humidity_percent_text(")
+        {
             offenders.push(format!("src/wasm.rs:{}: {}", index + 1, trimmed));
         }
     }
