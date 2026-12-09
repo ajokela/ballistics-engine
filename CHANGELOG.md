@@ -5,6 +5,254 @@ All notable changes to the ballistics-engine project will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **An omitted imperial `--pressure` is the ICAO 1013.25 hPa, as the help says.** It was 29.92
+  inHg, which the CLI converted to 1013.2079 hPa, so the same shot flew different air in the two
+  unit systems: 175 gr G7 0.262 at 2650 fps with a 60 in bore reached 1000 yd at
+  1202.2505967611962 fps in imperial and 1202.2024611173993 fps in metric. Both now fly
+  1202.2025350209005 fps, identical to the bit. This holds on the CLI, the browser terminal,
+  card requests, truing JSON and saved profiles. Sea-level imperial results move by up to about
+  8e-5 relative (energy; velocity about 4e-5), and card headers read DA 0 ft where they read 1 ft. Type `--pressure 29.92` for
+  the old air. A profile saved without a pressure still stores 29.92, byte-identical to 0.52.0,
+  and every reader flies it as 1013.25.
+- **Every unit conversion uses its exact constant.** m/s to fps is 1/0.3048 (it was 3.28084), the
+  inch of mercury is 33.86388640341 hPa (33.8639 in the CLI, 33.863886666667 in the browser), and
+  the spin rate uses 1/0.0254 in per m (39.3701). Results move in their last digits: an imperial
+  run at `--pressure 29.92` goes from 1202.2505967611962 to 1202.251135670344 fps, solve-json
+  outputs by at most 7.1e-8 relative (one drop 35 µm from its zero crossing moved 0.26 nm). A test now refuses a rounded factor anywhere outside
+  `constants.rs`.
+- **`range-table`, `compare` and the card service's range table read every column from the
+  flight through the wind.** They read drop, velocity, energy and time from a second, windless
+  flight, so a head- or tailwind moved only the Wind column. A 20 mph headwind at 1000 yd moves
+  the drop from 398.9 to 408.6 in and the velocity from 1175 to 1144 fps; a tailwind gives
+  389.9 in. The default 10 mph crosswind moves values slightly (.22 LR at 1000 yd: 3776.0 to
+  3776.8 in). The header names a wind from any bearing but 90° or 270° (`20 mph from 0°`) where
+  it called every wind a crosswind. Card numbers from the card service move with a head- or
+  tailwind too.
+- **Every command that reads a saved profile flies its whole drag description as `trajectory`
+  does:** drag model, BC segments (stored, or estimated under `use_bc_segments`), drag curve, BC
+  reference and DSF table, in the zero and the flight. Through 0.52.0 `range-table`,
+  `wind-card`, `mpbr`, `hold-corridor`, `reticle hold`, `mark-to-range`, `bdc-match`,
+  `optimal-zero` and `adaptive-card` flew the scalar BC alone, and six of them on G1 whatever
+  the profile's model: a G7 0.326 profile held 5.49 mil at 600 yd in `reticle hold`, now 3.94,
+  as `range-table` shows. A profile's DSF table now scales the drop everywhere a drop is
+  printed (a 300 yd `range-table` drop 7.272 → 7.738 mil in the test profile; `mpbr` 147.0 →
+  144.5 yd). `range-table`, `come-ups`, `wind-card` and `compare` take the zero from the
+  profile when `--zero-distance` is not typed, and every command reads a stored zero in one
+  order: a typed flag, the zero set, `auto_zero`, then `zero_distance`. A profile that stores
+  two different zeros flies `auto_zero` everywhere, and `profile.export_a7p` writes `auto_zero`
+  into the file's one zero slot with a warning (through 0.52.0 `plan-truing` and the `.a7p`
+  export read `zero_distance` first, and five commands read it alone, so one profile zeroed at
+  two ranges).
+- **A typed `--bc` replaces a saved profile's whole drag description.** Through 0.52.0
+  `trajectory`, `come-ups` and `lead` flew the profile's segments, curve or DSF table under it
+  (a BC-segments profile with `--bc 0.326 --drag-model g7` reached 500 yd at 1956.65 fps; now
+  2051.20). A typed `--drag-model` alone keeps the profile's BC and flies it on that model. A
+  stderr note says when a typed BC overrides a profile's model.
+- **A CSV `--profile` row flies its `DRAG_MODEL` or `BC_TYPE`** (any case): a G7 row reaches
+  500 yd at 2051.20 fps where it flew G1 at 1508.11 fps (with `--ignore-ground-impact`). A saved profile's drag model flies with its BC when `-v` is
+  typed (`come-ups` at 500 yd 3.790 → 2.843 mil).
+- **G6 and G8 always fly their compiled-in tables.** A `drag_tables/` folder near the working
+  directory replaced them (955.05 → 1206.58 fps in the test case). `--drag-table` is the only
+  way another curve flies.
+- **`TrajectorySolver` and `fast_trajectory::fast_integrate` fly the ladder `use_bc_segments`
+  estimates when no ladder is given,** as the RK45 path always did. They flew the scalar BC: a
+  140 gr .264 G7 0.326 at 2710 fps reaches 500 yd at 2044.7 fps instead of 2051.1. The browser's
+  `trajectory --use-bc-segments` with no BC5D table follows. The C ABI cannot set the flag.
+- **The trajectory sampler's zero-crossing flag marks the sample nearest each crossing** of the
+  line of sight. It marked the first sample past each crossing: a 200 yd zero sampled every
+  100 yd flagged its 300 yd sample, 8.25 in low, and now flags 200 yd. `TrajectorySample::flags`
+  moves for Rust callers and the Python and Ruby bindings; sampled distances, drops, drifts and
+  times do not. The C ABI and solve-json carry no zero flag; the browser terminal's sampled table shows the corrected one.
+- **`zero` and `zero --from-angle` report the max ordinate above the line of sight,** labelled
+  `Max Ord. above LOS`; it was the height above the bore (0.100 → 0.058 yd for a 200 yd zero
+  with a 1.5 in sight). JSON adds `max_ordinate_reference: "line_of_sight"`.
+- **`stability` treats an omitted temperature or pressure as ICAO standard at `--altitude`,** as
+  `trajectory` does: `--altitude 10000` gives Sg 3.35, not 2.47, and the minimum twist for
+  Sg 1.5 is 1:14.9" instead of 1:12.8".
+- **`monte-carlo` prints its summary in `--units`** (imperial by default: yd, fps, in); JSON and
+  the statistics stay SI. A stderr note says when most shots fall short with no zero solved.
+- **The pitch-damping summary prints its least-damped coefficient** (`Min -5.000 / Max 1.981 /
+  UNSTABLE` where it read `Min -5.000 / STABLE`), JSON gains `max_pitch_damping`, and `Max
+  Precession` becomes `Precession Phase`, to 2 decimals.
+- **Sampled output.** `-o json --sample-trajectory` carries a `sampled_trajectory` block with
+  each sample's flags, and `-o csv --sample-trajectory` prints the sampled rows without `--full`
+  with a trailing `flags` column (a breaking change for CSV readers that count columns).
+- **`come-ups` prints a Wind column** (JSON `wind`, CSV `wind_<unit>`) when wind, a horizontal
+  zero offset, a lateral sight offset or a zero-set windage moves the bullet sideways, and gains
+  `--windage-cf`. With a 10 mph wind from 90° it reads -0.208 … -1.522 mil, as `range-table`.
+- **solve-json, card requests and the MCP schema read a drag model in any case** (`"g7"` was
+  refused).
+- **The single-observation `true-velocity --offline` search reproduces the measured drop.** It
+  read the drop at the first integration step past the range, so whole bands of velocity gave
+  the same drop: 4.66 MIL at 600 yd (.308 168 gr G1 0.462, 1.5 in sight height) gave 2676.09 fps with a
+  0.028 MIL error, now 2665.51 fps with 0.0001 MIL. Confidence reads "high" below 0.005 MIL, "medium"
+  below 0.01, "low" otherwise.
+- **The online service is used only under an acceptance of the terms in force.** The acceptance
+  records the exact terms text, so any edit to the terms asks again. Terms that
+  changed since they were accepted are shown and asked again, once, at a terminal; anyone who
+  accepted before the terms last changed sees this on their first online run (`trajectory
+  --online` or `--compare`, `true-velocity`). A run that cannot fetch the terms is refused when
+  no acceptance is on file, where it went on. A run with no terminal to answer (a script, cron,
+  CI) is refused without sending or recording anything and says to run once in a terminal.
+- **`trajectory --online` without `--auto-zero` notes on stderr that the service zeroed the shot
+  at 100 yd** (100 m in metric), since the service always zeroes; `--auto-zero RANGE` chooses
+  another.
+- **The browser terminal's `monte-carlo` runs the CLI's code,** so the same flags and `--seed`
+  print the same summary box, JSON and statistics. Its defaults were its own: a 10 fps velocity
+  spread (now the CLI's 1 fps), a 2 mph wind spread (now 1 mph) and a fixed 1 mrad sideways aim
+  spread (now half `--angle-std`, as the CLI). `--angle 1 --angle-std 0 -n 2000` moves its
+  sigma from 0.92 to 0.18 yd. It takes every CLI flag but `--drag-table` (load a table with
+  `loadDragTable` instead): `--seed`, `--target-distance`, `--target-radius`, the wind flags,
+  `--cant`, `--sight-offset`, `--confidence`, `--adaptive`, `-o json` and `-o statistics`.
+- **`stability` finds each minimum twist where Sg crosses 1.5 or 1.0.** The search stopped
+  within 0.001 of the target Sg and returned a point past it, so a faster bullet could get a
+  faster minimum twist (175 gr, 1.24 in: 1:12.8" at 2775 fps, 1:12.7" at 2900 fps; now
+  1:12.8" and 1:12.9"). A 77 gr .224 at 2750 fps from 1:9 (Sg 1.37) moves from 1:8.46" to 1:8.61" for Sg
+  1.5; other answers move by up to 0.07 in or 0.4 mm.
+- **Browser terminal refusals are thrown as the CLI's message alone,** without `Error:` or
+  `Error calculating …:` prefixes. An unknown command word, a leading unknown flag and
+  `estimate-bc` with no data now throw where they returned text, and a bad `--wind-ref` or
+  `--wind-direction` reads the CLI's `invalid value …` line.
+
+### Breaking (Rust API)
+
+- **New public fields** (struct literals must add them):
+  `api_client::TrajectoryRequest::sight_height: Option<f64>`;
+  `api_client::TrajectoryResponse::max_range` and `end_point`;
+  `cli_api::TrajectoryResult::max_pitch_damping`;
+  `terminal_commands::StabilityRequest::presence`;
+  `terminal_commands::ComeUpsRequest::{windage_click, windage_cf, zero_set_windage_bias_mil}`;
+  `terminal_commands::RangeTableRequest::drag: LoadDrag`.
+- **Replaced fields:** `ComeUpsRequest` replaces `bc_segments_data`, `custom_drag_table` and
+  `dsf_table`, and `CompareLoad` replaces `bc_segments_data` and `custom_drag_table`, with
+  `drag: LoadDrag`, which also carries `use_bc_segments`, `bc_reference_standard` and `dsf`.
+- **New enum variants:** `Bc5dDownloadError::ServerError { status, url }`;
+  `KernelInputError::FlightAboveAtmosphere` and `KernelInputError::UnknownMethod`
+  (`KernelInputError` is `#[non_exhaustive]`).
+- **Changed signatures and behaviour:**
+  - `try_solve_trajectory_rust` returns `KernelInputError` as its error type.
+  - `integrate_trajectory`, `solve_trajectory_rust` and their `try_*` forms refuse a method
+    other than RK4 or RK45 (read in any case): the `try_*` forms with `UnknownMethod`, the
+    unchecked forms by returning the launch state alone. `"Euler"` and typos flew RK45, and
+    `"rk4"` flew RK45 where it now flies RK4. RK45 rows end with the state at the end of the
+    time span or at the ground.
+  - `ApiClient` methods return `ApiError::ServerError(status, reason)` for an HTTP status, where
+    they returned `NetworkError`. `TrajectoryRequest::ground_threshold` is measured from the
+    muzzle and sent in yards.
+  - `terminal_commands::windage_click_value_noop_warning` takes a second `bool`.
+  - The library's turret and hold refusals (`profile::require_angular_pair`,
+    `require_hold_bounds`, the optic profile) name profile fields, not CLI flags; the CLI's own
+    messages are unchanged. The DSF supersonic refusal no longer names a bridge command.
+- **Added:** `api_client::ApiError::from_status`, `TrajectoryRequestBuilder::sight_height`,
+  `TrajectoryResponse::end_at_ground`, `wind_shear::try_get_wind_at_position` (the wind the
+  solvers fly, with latitude and layers), `constants::STANDARD_PRESSURE_HPA` and
+  `STANDARD_PRESSURE_INHG`, `BallisticsError::flight_above_atmosphere()`,
+  `FlightAboveAtmosphere`, `MODELLED_ATMOSPHERE_TOP_M`, `BallisticInputs::velocity_bc_schedule`,
+  `hold_curve::LoadDrag`, `HoldCurve::solve_with_drag`, `hold_curve::run_sampled_flight_with_drag`,
+  `wind_scenarios::solve_robust_hold_with_drag`, `pdf_dope_card::flown_bc_label`,
+  `terminal_commands::boxes::fixed`, `terminal_commands::{check_click_value_flags,
+  check_trajectory_coriolis, CORIOLIS_NEEDS_LATITUDE, monte_carlo_zero_angle_deg}`, and
+  `profile::TURRET_WITHOUT_ELEVATION_CLICK`.
+
+### Breaking (CLI)
+
+- **Calls that now exit 1:**
+  - `trajectory --enable-coriolis` without `--latitude` (it flew no Coriolis drift); the browser
+    terminal throws the same message.
+  - A malformed `--elevation-click-value` or `--windage-click-value` beside a non-clicks unit, on
+    `trajectory`, `come-ups`, `range-table`, `compare`, `lead` and `wind-card`.
+  - `--use-cluster-bc` with a non-G7 BC, BC segments or a drag table (it did nothing there; a
+    single G7 BC it corrects as before: 1801.56 → 1801.16 fps at 1000 yd).
+  - A CSV `--profile` whose `DRAG_MODEL` and `BC_TYPE` cannot be read or disagree, or whose first
+    non-`#` row holds a number (the old `#RIFLE_NAME` header).
+- **solve-json:** a flight carried above the modelled atmosphere (84 km, from an absurd muzzle
+  velocity or wind) is `solve_failed`, exit 3, naming the muzzle velocity and the wind. It was
+  `invalid_value` at `$.atmosphere.temperature_k`, exit 2, blaming the station temperature. The
+  CLI's `trajectory` and `monte-carlo` say the same.
+
+### Fixed
+
+- **`trajectory --online` works.** Every run without `--ignore-ground-impact` failed with HTTP
+  400: the request put the ground at the muzzle, where the service can find no zero. It now
+  sends the ground at `--bore-height` below the muzzle, the CLI's sight height and a typed
+  `--bullet-length`. The service refuses a flight that reaches its ground short of the target,
+  which the default 1000 yd and 60 in bore always does, so the CLI asks for the whole flight and
+  ends it at the ground as a local trajectory does: the table says `Bullet struck ground at
+  512 yd`, JSON gains `max_range` and `truncated`. `--compare` ends both legs at the ground,
+  lists every point the service returns (it stopped at 10) and shows its BC confidence.
+- **API errors print as their status and the service's reason,** with the sign-in and
+  subscription hints (`Server error 401: A valid sign-in is required for this endpoint.`), not
+  `Network error: http status: 401`; the same for BC5D table downloads (`Server error 404 for
+  <url>`). A BC5D download that times out reports `Timeout`.
+- **The browser terminal reads `<command> --help`, `-h` and `help <command>`** and prints that
+  command's help, as the CLI does: 12 commands threw `unexpected argument '--help' found` and
+  the other 5 printed the whole help. It reads `--version` and `-V` and prints `ballistics
+  0.53.0`, where it answered `Error: Unknown command '--version'`.
+- **The browser terminal's `trajectory --sample-trajectory --sample-interval <m>`** prints rows
+  every interval with the CLI's Flags column, digit for digit the CLI's (drops 2.00, 0.00, 3.53,
+  13.48, 30.94, 57.22 in at 0–500 yd), where it printed rows at its own spacing; its CSV carries
+  the CLI's `flags` column.
+- **Tables and CSV never print `-0.00`:** `compare`, `come-ups`, `range-table`, the wind card, the
+  sampled table, the online tables, `true-velocity`'s error and the browser's trajectory tables,
+  and the `compare`, `come-ups` and `range-table` CSV (`compare -o csv` printed
+  `100,-0.00,-0.00,…` at the zero range).
+- **Wind shear.** RK45 with wind shear no longer raises the caller's `max_step` within 800 m, and
+  `"None"` in any case is no shear: a one-layer custom wind now equals a constant wind exactly
+  through `integrate_trajectory` (it differed by up to 5.1e-4 relative, by range and step). A logarithmic or power-law profile scales the
+  wind when there is no surface wind (at 100 m: 10.0 → 13.989 m/s).
+- **A metric profile file with no temperature or pressure flies 15 °C and 1013.25 hPa.** It was
+  read as 59 °C and 29.92 hPa: it flew a near vacuum or was refused (`no such air exists`), and
+  its `.a7p` export failed. Profiles, the bridge and `.a7p` export follow.
+- **`tolerance --target <bare number>`** no longer cites `--target-size`'s pre-0.52.0 meaning.
+- **`trajectory -o pdf`** refuses a missing `--sample-trajectory`, metadata or `--output-file`
+  before solving, with no warning ahead of it, and its footer names the drag that flew
+  (`BC:0.450-0.470 (g1 ladder)`, `BC:drag curve`) where it printed the scalar BC.
+- **The `.a7p` velocity rounding warning prints once.**
+- **Help text:** `-b` states its 0.5 fallback; `-o pdf` says it needs `--sample-trajectory`;
+  `true-velocity` says a single observation uses the online service unless `--offline`; Army
+  Standard Metro is "less dense", not "denser"; no help names `--elevation-click-value` where the
+  command lacks it; `--drag-model`, `--use-cluster-bc`, `-o`, `--full` and `compare --profile`
+  are corrected.
+- **The path-cache tests no longer flake.**
+
+### Added
+
+- **Miss radii beside CEP.** `monte-carlo`'s summary box and `-o json` report the group's miss
+  radii about its own mean point of impact, as Ballistipedia and mcgs do: the measured mean
+  radius and R50, R90, R95 and R99 beside the Rayleigh (circular normal) figures, with sigma
+  from Ballistipedia's unbiased estimator for a sample center. Only shots that reach the target
+  count. A measured radius with fewer than 10 shots beyond it (R99 below 1000 arrivals) is
+  marked `*` with a footnote, since the Rayleigh figure is then the better estimate: across
+  10-shot groups the measured R99 averages 0.72 of the true R99. The JSON gains `dispersion`
+  (metres, with `measured_supported`); `CEP (arrivals)` and every existing key are unchanged.
+  The browser terminal prints the same rows.
+- **Library:** `monte_carlo::{radial_dispersion, radial_percentile, RadialDispersion,
+  MEASURED_PERCENTILE_MIN_SHOTS_BEYOND}`, `RadialDispersion::measured_is_supported`,
+  `MonteCarloResults::target_plane_dispersion()`, and `terminal_commands::monte_carlo`, the
+  `monte-carlo` command both the CLI and the browser terminal run. `RadialDispersion` is
+  `#[non_exhaustive]`.
+
+- `monte-carlo --auto-zero RANGE`, on the CLI and in the browser terminal: it overrides `--angle`
+  and zeroes at the target first (at 600 yd the share of shots falling short drops from 96.7 % to
+  6.0 %).
+
+### Docs
+
+- The README's feature table lists all seven default features, the offline build line is
+  `--no-default-features --features cli,pdf,profile-import`, and its timings are measured (CPU
+  time, median of 50 runs (20 for `monte-carlo`) on an Apple M3 Max, about 7 ms of it process start-up): trajectory
+  9 ms, `monte-carlo` 1000 runs 97 ms, `estimate-bc` 207 ms, `zero` 10 ms.
+- The README and CLI_USAGE `true-velocity` example quote the engine's output (2469.4 fps).
+- Corrections to the 0.52.0 entry, made in place: one sentence still said the browser terminal
+  took a flag given twice at its last value and read option values in any case where the CLI
+  refused them, though the entry's first items say both surfaces refuse a repeated flag and read
+  any case; and the Ekman example's apex is 259.23 yd (about 237 m), 258.55 yd under
+  `ekman_spiral`, not 260 m.
+
 ## [0.52.0] - 2026-12-08
 
 ### Changed
@@ -184,11 +432,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
     The shot never leaves the 104.5 m surface layer, so `ekman_spiral` is `logarithmic` there at
     either latitude; one layer, `--wind-layer 10:90:33`, flies as the 10 mph crosswind exactly
-    (-4.4077 yd). Launched at 10 degrees to 2500 yd (apex 260 m) into a 10 mph headwind
-    (`--wind-direction 0`), the lateral is 0 under every model in 0.51.0 and under `logarithmic`
-    in 0.52.0; `ekman_spiral --latitude 45` reads -1.2951 yd (left: the wind aloft veers to
-    come from the right) and `--latitude -45` +1.2951 yd. In the 10 mph crosswind from 90 degrees
-    the same shot reads -20.5197 yd unsheared (0.51.0's `ekman_spiral`), -28.6143 under
+    (-4.4077 yd). Launched at 10 degrees to 2500 yd (apex 259.23 yd, about 237 m) into a 10 mph
+    headwind (`--wind-direction 0`), the lateral is 0 under every model in 0.51.0 and under
+    `logarithmic` in 0.52.0; `ekman_spiral --latitude 45` reads -1.2951 yd (left: the wind aloft
+    veers to come from the right) and `--latitude -45` +1.2951 yd. In the 10 mph crosswind from 90
+    degrees the same shot reads -20.5197 yd unsheared (0.51.0's `ekman_spiral`), -28.6143 under
     `logarithmic`, and -29.9140 and -30.0967 under `ekman_spiral` at 45 and -45 degrees.
   - `none`, `logarithmic` and `power_law` are unchanged: CLI output under each, in JSON, CSV and
     table form, flat, lofted, with a vertical wind, an auto zero, an inclined shot and metric
@@ -434,9 +682,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `terminal_commands::usage` words them. Shared parity cases hold the CLI and the browser to the
   same line for each command and for each of the 362 options the browser takes with a value.
   `trajectory --twist-right` takes its value optionally, as the CLI's does, so `--twist-right
-  --latitude 45` no longer fails. A flag given twice is still taken at its last value by the
-  browser (except on `bc-convert`) where the CLI refuses it, and the browser still reads most
-  option values in any case (`--drag-model G7`), which the CLI refuses.
+  --latitude 45` no longer fails.
 - **`estimate-bc` without `--sight-height` fits with 2 in, as its help says.** It fitted with
   0.05 m (1.9685 in) in imperial, on the CLI and in the browser terminal, while its help and
   every other command's default are 2 in (50 mm metric, which it already used). Fitting the
