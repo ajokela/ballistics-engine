@@ -471,17 +471,17 @@ pub fn come_ups(
             let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
             for r in &rows {
                 let wind_cell = match r.wind_adj {
-                    Some(wind) if is_clicks => format!(",{wind:.0}"),
-                    Some(wind) => format!(",{wind:.3}"),
+                    Some(wind) if is_clicks => format!(",{}", fixed(wind, 0)),
+                    Some(wind) => format!(",{}", fixed(wind, 3)),
                     None => String::new(),
                 };
                 if is_clicks {
                     writeln!(
                         out,
-                        "{:.0},{:.0},{:.0},{:.0},{:.0},{:.3}{}",
+                        "{:.0},{},{},{:.0},{:.0},{:.3}{}",
                         r.range,
-                        r.drop_adj.unwrap(),
-                        r.come_up.unwrap(),
+                        fixed(r.drop_adj.unwrap(), 0),
+                        fixed(r.come_up.unwrap(), 0),
                         r.velocity.unwrap(),
                         r.energy.unwrap(),
                         r.time.unwrap(),
@@ -490,10 +490,10 @@ pub fn come_ups(
                 } else {
                     writeln!(
                         out,
-                        "{:.0},{:.3},{:.3},{:.0},{:.0},{:.3}{}",
+                        "{:.0},{},{},{:.0},{:.0},{:.3}{}",
                         r.range,
-                        r.drop_adj.unwrap(),
-                        r.come_up.unwrap(),
+                        fixed(r.drop_adj.unwrap(), 3),
+                        fixed(r.come_up.unwrap(), 3),
                         r.velocity.unwrap(),
                         r.energy.unwrap(),
                         r.time.unwrap(),
@@ -964,12 +964,12 @@ pub fn range_table(
             for r in &rows {
                 writeln!(
                     out,
-                    "{:.0},{:.1},{:.3},{:.1},{:.2},{:.0},{:.0},{:.2}",
+                    "{:.0},{},{},{},{},{:.0},{:.0},{:.2}",
                     r.range,
-                    r.drop_linear.unwrap(),
-                    r.drop_adj.unwrap(),
-                    r.wind_linear.unwrap(),
-                    r.wind_adj.unwrap(),
+                    fixed(r.drop_linear.unwrap(), 1),
+                    fixed(r.drop_adj.unwrap(), 3),
+                    fixed(r.wind_linear.unwrap(), 1),
+                    fixed(r.wind_adj.unwrap(), 2),
                     r.velocity.unwrap(),
                     r.energy.unwrap(),
                     r.time.unwrap()
@@ -1629,11 +1629,11 @@ pub fn compare(
                 for res in &results {
                     let row = &res.rows[ri];
                     line.push_str(&format!(
-                        ",{:.2},{:.2},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                        row.drop_linear.unwrap(),
-                        row.drop_adj.unwrap(),
-                        row.wind_linear.unwrap(),
-                        row.wind_adj.unwrap(),
+                        ",{},{},{},{},{:.0},{:.0},{:.3}",
+                        fixed(row.drop_linear.unwrap(), 2),
+                        fixed(row.drop_adj.unwrap(), 2),
+                        fixed(row.wind_linear.unwrap(), 2),
+                        fixed(row.wind_adj.unwrap(), 2),
                         row.velocity.unwrap(),
                         row.energy.unwrap(),
                         row.time.unwrap()

@@ -269,6 +269,65 @@ fn no_table_prints_a_negative_zero() {
     }
 }
 
+/// Every CSV prints a value that rounds to zero unsigned too: `compare`'s CSV printed
+/// `100,-0.00,-0.00,...` at the zero range through the first 0.53.0 build, and `come-ups` and
+/// `range-table` format their signed cells the same way.
+#[test]
+fn no_csv_prints_a_negative_zero() {
+    let load = ["-v", "2700", "-b", "0.462", "-m", "168", "-d", "0.308"];
+    let span = [
+        "--zero-distance",
+        "100",
+        "--start",
+        "100",
+        "--end",
+        "300",
+        "--step",
+        "100",
+        "--wind-speed",
+        "0",
+        "-o",
+        "csv",
+    ];
+    let with = |command: &[&str], rest: &[&str]| {
+        let mut args = command.to_vec();
+        args.extend(load);
+        args.extend_from_slice(rest);
+        args.extend(span);
+        stdout(&args)
+    };
+    let mut compare = vec![
+        "compare",
+        "--load",
+        "A:G7:0.262:175:2650:0.308",
+        "--load",
+        "B:G1:0.45:150:2900:0.308",
+    ];
+    compare.extend(span);
+    for text in [
+        stdout(&compare),
+        with(&["come-ups"], &[]),
+        with(
+            &["come-ups"],
+            &[
+                "--adjustment-unit",
+                "clicks",
+                "--elevation-click-value",
+                "0.1mil",
+            ],
+        ),
+        with(&["range-table"], &[]),
+        with(&["--units", "metric", "range-table"], &[]),
+    ] {
+        let cells: Vec<String> = text
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| t.len() > 1 && is_negative_zero(t))
+            .map(str::to_string)
+            .collect();
+        assert!(cells.is_empty(), "{cells:?} in\n{text}");
+    }
+}
+
 /// come-ups prints the windage of whatever moves the bullet sideways, the drift range-table
 /// prints for the same load, and keeps its no-wind table as it was.
 #[test]
