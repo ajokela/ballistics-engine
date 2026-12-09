@@ -243,7 +243,9 @@ fn tos_url() -> String {
 #[cfg(feature = "online")]
 struct OnlineUse {
     what: String,
-    local: String,
+    /// How to calculate the same thing locally, for the hint under a refusal; `None` for a
+    /// command that runs online only.
+    local: Option<String>,
 }
 
 #[cfg(feature = "online")]
@@ -257,7 +259,7 @@ impl OnlineUse {
         };
         OnlineUse {
             what: what.to_string(),
-            local: format!("omit {what} to calculate locally"),
+            local: Some(format!("omit {what} to calculate locally")),
         }
     }
 
@@ -265,8 +267,26 @@ impl OnlineUse {
     fn true_velocity() -> Self {
         OnlineUse {
             what: "true-velocity".to_string(),
-            local: "add --offline to calculate locally".to_string(),
+            local: Some("add --offline to calculate locally".to_string()),
         }
+    }
+
+    /// A signed-in command (`recommend-powder`, `recommend-twist`, `recommend-col`,
+    /// `calibrate-bc`): it runs on the online service only, so a refusal has no local way to
+    /// point to.
+    fn signed_in(command: &str) -> Self {
+        OnlineUse {
+            what: command.to_string(),
+            local: None,
+        }
+    }
+
+    /// The hint line under a refusal, with its newline, or nothing.
+    fn hint(&self) -> String {
+        self.local
+            .as_ref()
+            .map(|local| format!("\nHint: {local}"))
+            .unwrap_or_default()
     }
 }
 
@@ -567,8 +587,9 @@ fn ensure_tos_accepted(online_use: &OnlineUse) -> Result<(), String> {
         }
         TermsVerdict::Unavailable { reason } => Err(format!(
             "{} uses the online service, whose Terms of Service must be accepted first, and \
-             they could not be fetched from {url}: {reason}\nHint: {}",
-            online_use.what, online_use.local
+             they could not be fetched from {url}: {reason}{}",
+            online_use.what,
+            online_use.hint()
         )),
         TermsVerdict::Ask {
             text,
@@ -583,19 +604,22 @@ fn ensure_tos_accepted(online_use: &OnlineUse) -> Result<(), String> {
             match prompt_tos_acceptance(online_use, &text, &hash, changed)? {
                 TermsAnswer::Accepted => Ok(()),
                 TermsAnswer::Refused => Err(format!(
-                    "Terms of Service not accepted: {} cannot use the online service.\nHint: {}",
-                    online_use.what, online_use.local
+                    "Terms of Service not accepted: {} cannot use the online service.{}",
+                    online_use.what,
+                    online_use.hint()
                 )),
                 TermsAnswer::NoAnswer => Err(format!(
                     "No answer was given, so nothing was recorded: {} cannot use the online \
-                     service until its Terms of Service are accepted.\nHint: {}",
-                    online_use.what, online_use.local
+                     service until its Terms of Service are accepted.{}",
+                    online_use.what,
+                    online_use.hint()
                 )),
                 TermsAnswer::NoTerminal => Err(format!(
                     "{} uses the online service, whose Terms of Service {state}, and they can only \
                      be accepted at a terminal: run the command once in a terminal to read and \
-                     accept them ({url}). Nothing was sent or recorded.\nHint: {}",
-                    online_use.what, online_use.local
+                     accept them ({url}). Nothing was sent or recorded.{}",
+                    online_use.what,
+                    online_use.hint()
                 )),
             }
         }
@@ -8975,6 +8999,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             velocity_tolerance,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("recommend-powder"))?;
             let mut body = serde_json::json!({
                 "cartridge": cartridge,
                 "bullet_weight": bullet_weight,
@@ -8998,6 +9023,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             muzzle_velocity,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("recommend-twist"))?;
             let mut body = serde_json::json!({
                 "caliber": caliber,
                 "weight": weight,
@@ -9017,6 +9043,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             bullet_type,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("recommend-col"))?;
             let mut params: Vec<(String, String)> = vec![("cartridge".into(), cartridge)];
             if let Some(bw) = bullet_weight {
                 params.push(("bullet_weight".into(), bw.to_string()));
@@ -9035,6 +9062,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             bullet_type,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("calibrate-bc"))?;
             let mut body = serde_json::json!({
                 "diameter": diameter,
                 "length": length,
@@ -29199,12 +29227,34 @@ mod terms_acceptance_tests {
             assert_eq!(online_use.what, what);
         }
         let true_velocity = OnlineUse::true_velocity();
-        assert!(!true_velocity.local.contains("--online"));
-        assert!(true_velocity.local.contains("--offline"));
+        let local = true_velocity.local.as_deref().unwrap();
+        assert!(!local.contains("--online"));
+        assert!(local.contains("--offline"));
         assert_eq!(
-            OnlineUse::trajectory(false, true).local,
-            "omit --compare to calculate locally"
+            true_velocity.hint(),
+            "\nHint: add --offline to calculate locally"
         );
+        assert_eq!(
+            OnlineUse::trajectory(false, true).local.as_deref(),
+            Some("omit --compare to calculate locally")
+        );
+    }
+
+    /// The signed-in commands run online only: their terms messages name the command and give
+    /// no hint, since there is no local way to point to.
+    #[test]
+    fn a_signed_in_command_is_named_and_has_no_local_hint() {
+        for command in [
+            "recommend-powder",
+            "recommend-twist",
+            "recommend-col",
+            "calibrate-bc",
+        ] {
+            let online_use = OnlineUse::signed_in(command);
+            assert_eq!(online_use.what, command);
+            assert_eq!(online_use.local, None);
+            assert_eq!(online_use.hint(), "");
+        }
     }
 
     /// Only an answer a person typed at a terminal is recorded. A run with no terminal (a

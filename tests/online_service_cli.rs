@@ -244,6 +244,55 @@ fn api_flight(drops_in: &[f64]) -> String {
 /// 2373.37 fps and 0.32663 s, the rest interpolated in range.
 const STRIKES_AT_327_YD: &[f64] = &[-2.0, 1.0, -10.0, -50.0, -98.0, -160.0, -240.0];
 
+/// The four signed-in commands (the online reverse solvers), each with the arguments it
+/// requires.
+fn signed_in_args(url: &str) -> Vec<Vec<&str>> {
+    vec![
+        vec![
+            "recommend-powder",
+            "--cartridge",
+            "308 Winchester",
+            "--bullet-weight",
+            "168",
+            "--desired-velocity",
+            "2650",
+            "--api-url",
+            url,
+        ],
+        vec![
+            "recommend-twist",
+            "--caliber",
+            "0.308",
+            "--weight",
+            "168",
+            "--overall-length",
+            "1.24",
+            "--nose-length",
+            "0.65",
+            "--api-url",
+            url,
+        ],
+        vec![
+            "recommend-col",
+            "--cartridge",
+            "308 Winchester",
+            "--api-url",
+            url,
+        ],
+        vec![
+            "calibrate-bc",
+            "--diameter",
+            "0.308",
+            "--length",
+            "1.24",
+            "--weight",
+            "168",
+            "--api-url",
+            url,
+        ],
+    ]
+}
+
 fn trajectory_args<'a>(extra: &[&'a str], url: &'a str) -> Vec<&'a str> {
     let mut args = vec!["trajectory"];
     args.extend_from_slice(LOAD);
@@ -470,20 +519,9 @@ fn api_statuses_come_back_as_statuses_with_their_hints() {
             "--api-url",
             &stand_in.url,
         ];
-        let recommend_twist = vec![
-            "recommend-twist",
-            "--caliber",
-            "0.308",
-            "--weight",
-            "168",
-            "--overall-length",
-            "1.24",
-            "--nose-length",
-            "0.65",
-            "--api-url",
-            &stand_in.url,
-        ];
-        for args in [trajectory, true_velocity, recommend_twist] {
+        let mut every = vec![trajectory, true_velocity];
+        every.extend(signed_in_args(&stand_in.url));
+        for args in every {
             let output = run(&home, &stand_in.terms_url(), &args);
             let stderr = stderr(&output);
             assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
@@ -653,6 +691,22 @@ fn without_an_acceptance_and_without_the_terms_nothing_is_sent() {
             assert!(!stderr.contains("--online"), "{stderr}");
         }
     }
+    // The signed-in commands sent their request without asking up to this release. They run
+    // online only, so the refusal points to no local way.
+    for args in signed_in_args(&stand_in.url) {
+        let output = run(&home, &stand_in.terms_url(), &args);
+        let stderr = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "{} uses the online service, whose Terms of Service must be accepted first",
+                args[0]
+            )),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Hint:"), "{stderr}");
+        assert!(!stderr.contains("--online"), "{stderr}");
+    }
     assert!(stand_in.api_requests().is_empty());
     assert!(!home.join(".ballistics").join("tos.json").exists());
     std::fs::remove_dir_all(home).unwrap();
@@ -683,11 +737,14 @@ fn a_run_without_a_terminal_is_refused_and_records_nothing() {
     ];
     let online = trajectory_args(&["--max-range", "500", "--online"], &stand_in.url);
     let compare = trajectory_args(&["--max-range", "500", "--compare"], &stand_in.url);
-    for (args, what) in [
+    let signed_in = signed_in_args(&stand_in.url);
+    let mut every = vec![
         (&online, "--online"),
         (&compare, "--compare"),
         (&true_velocity, "true-velocity"),
-    ] {
+    ];
+    every.extend(signed_in.iter().map(|args| (args, args[0])));
+    for (args, what) in every {
         for (record, state) in [
             (
                 Some("the old terms"),

@@ -95,7 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   records the exact terms text, so any edit to the terms asks again. Terms that
   changed since they were accepted are shown and asked again, once, at a terminal; anyone who
   accepted before the terms last changed sees this on their first online run (`trajectory
-  --online` or `--compare`, `true-velocity`). A run that cannot fetch the terms is refused when
+  --online` or `--compare`, `true-velocity`, and the online reverse solvers). The reverse
+  solvers `recommend-powder`, `recommend-twist`, `recommend-col` and `calibrate-bc` ask for the
+  terms too: they sent their request without asking. A run that cannot fetch the terms is refused when
   no acceptance is on file, where it went on. A run with no terminal to answer (a script, cron,
   CI) is refused without sending or recording anything and says to run once in a terminal.
 - **`trajectory --online` without `--auto-zero` notes on stderr that the service zeroed the shot

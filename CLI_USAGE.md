@@ -5532,7 +5532,8 @@ and a 402 the subscription hint. The online reverse solvers and `true-velocity` 
 same way.
 
 **Terms of Service.** Every run that uses the service (`trajectory --online` or `--compare`,
-`true-velocity` without `--offline`) first fetches the terms in force from
+`true-velocity` without `--offline`, and the online reverse solvers `recommend-powder`,
+`recommend-twist`, `recommend-col` and `calibrate-bc`) first fetches the terms in force from
 `https://ballistics.rs/terms.txt` and compares them, by their text, with the terms accepted in
 `~/.ballistics/tos.json`. Terms not yet accepted, or changed since they were accepted, are shown
 at the terminal and asked for: `y` accepts them, and any other answer refuses them and is
@@ -5929,8 +5930,10 @@ ballistics recommend-col --cartridge "308 Winchester"   # optional: --bullet-wei
 ballistics calibrate-bc --diameter 0.308 --length 1.24 --weight 175   # optional: --bullet-type "boat tail"
 ```
 
-If the service asks you to sign in, the CLI prints an actionable hint. These subcommands are
-available whenever the `online` feature is enabled (on by default).
+Each of them asks for the service's Terms of Service before its first request, as every online
+run does (see [Online Mode Parameters](#online-mode-parameters---online)); a refusal sends
+nothing. If the service asks you to sign in, the CLI prints an actionable hint. These subcommands
+are available whenever the `online` feature is enabled (on by default).
 
 ## Notes
 
