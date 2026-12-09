@@ -30,7 +30,9 @@ fn root() -> PathBuf {
 /// a fix round (`R` and digits: `R2`, `R10`, `R700`), a plan item or an earlier review
 /// round's finding (`C0a`, `C0b`, `C1`-`C19`), a finding (`H1`-`H24`, `T1`-`T9`), a gate
 /// (`G9`-`G19`, `G8b`), or a review finding (`HR-`, `GAP-`, `DOC-`, `API-`, `PHYS-`, `UX-` or
-/// `VAL-` and a number: `HR-4`, `UX-6`).
+/// `VAL-` and a number: `HR-4`, `UX-6`). `R50`, `R90`, `R95` and `R99` are not IDs: they are the
+/// miss-radius statistics (the radius holding that percent of a group's shots) that
+/// `monte-carlo` and `monte_carlo::radial_dispersion` report.
 fn is_process_id(token: &str) -> bool {
     let number = |digits: &str, low: u32, high: u32| {
         !digits.is_empty()
@@ -55,7 +57,7 @@ fn is_process_id(token: &str) -> bool {
                 .unwrap_or(rest);
             digits(suffix)
         }
-        'R' => digits(rest),
+        'R' => digits(rest) && !matches!(rest, "50" | "90" | "95" | "99"),
         'C' => matches!(rest, "0a" | "0b") || number(rest, 1, 19),
         'H' => number(rest, 1, 24),
         'T' => number(rest, 1, 9),
@@ -134,16 +136,16 @@ fn cites_the_plan(text: &str) -> bool {
 /// labels and review IDs, and legitimate uses of the same spelling. Every entry must still be
 /// needed ([`public_source_and_docs_cite_no_internal_plan_or_review_ids`] checks), so the list
 /// cannot outlive what it excuses.
-const EARLIER_WORK: [(&str, &str); 43] = [
+const EARLIER_WORK: [(&str, &str); 42] = [
+    // The published name of the Rayleigh sigma estimator `radial_dispersion` uses: Singh's
+    // (1992) estimator C2, as Ballistipedia cites it.
+    ("src/monte_carlo.rs", "1992 estimator C2"),
     // Example zero-set and profile-row names, and a test CSV row's name: data, not IDs.
     ("CLI_USAGE.md", "R1"),
     ("CLI_USAGE.md", "R700"),
     ("src/main.rs", "R700"),
     // The initial target range in the moving-target intercept equation.
     ("docs/SOLVE_JSON_V1.md", "R0"),
-    // A dispersion statistic's name: the radius holding 95 % of the shots.
-    ("examples/02_monte_carlo.rs", "R95"),
-    ("examples/README.md", "R95"),
     ("src/main.rs", "available zero sets"),
     ("tests/zero_sets.rs", "available zero sets"),
     ("tests/csv_numeric_cells.rs", "S1"),
@@ -661,7 +663,7 @@ fn the_detector_knows_an_id_from_a_name() {
     }
     for name in [
         "G1", "G7", "G8", "R1a", "S5bb", "S5BB", "C0", "C20", "C99", "H25", "T0", "MBA-1605",
-        "H2O", "S", "R", "C", "HR-", "API", "x_v", "1e-15",
+        "H2O", "S", "R", "C", "HR-", "API", "x_v", "1e-15", "R50", "R90", "R95", "R99",
     ] {
         assert!(!is_process_id(name), "{name} is not an ID");
     }
