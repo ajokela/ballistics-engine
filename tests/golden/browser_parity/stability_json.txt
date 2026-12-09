@@ -3,7 +3,7 @@
   "bullet_length": 0.995,
   "bullet_mass": 77.0,
   "min_twist_sg_1_0": 10.55,
-  "min_twist_sg_1_5": 8.46,
+  "min_twist_sg_1_5": 8.61,
   "muzzle_velocity": 2750.0,
   "stability_factor": 1.37,
   "status": "Marginally Stable",

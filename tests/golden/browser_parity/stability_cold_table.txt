@@ -5,8 +5,8 @@
 ║ Stability Factor (Sg):           1.96  ║
 ║ Status:                  Fully Stable  ║
 ║ Twist Rate:                1:250mm RH  ║
-║ Min Twist (Sg=1.5):         1:285.7mm  ║
-║ Min Twist (Sg=1.0):         1:350.2mm  ║
+║ Min Twist (Sg=1.5):         1:285.8mm  ║
+║ Min Twist (Sg=1.0):         1:350.1mm  ║
 ║ Bullet Length:             40.000  mm  ║
 ║ Muzzle Velocity:              823 m/s  ║
 ╚════════════════════════════════════════╝

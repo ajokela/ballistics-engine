@@ -1,2 +1,2 @@
 sg,status,twist_rate,min_twist_sg1.5,min_twist_sg1.0,length,velocity
-2.44,Fully Stable,254.0,323.8,397.0,31.000,823
+2.44,Fully Stable,254.0,324.2,397.1,31.000,823

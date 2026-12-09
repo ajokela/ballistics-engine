@@ -106,35 +106,8 @@ pub fn stability(
         "UNSTABLE"
     };
 
-    // Calculate minimum twist rate for Sg=1.5 and Sg=1.0 by binary search.
-    // Lower twist number = faster spin = higher Sg.
-    let find_twist_for_sg = |target_sg: f64| -> f64 {
-        let mut low = 1.0_f64; // 1 inch/turn (extremely fast)
-        let mut high = 40.0_f64; // 40 inches/turn (very slow)
-
-        for _ in 0..100 {
-            let mid = (low + high) / 2.0;
-            let test_inputs = BallisticInputs {
-                bullet_mass: mass_kg,
-                bullet_diameter: diameter_m,
-                bullet_length: length_m,
-                muzzle_velocity: velocity_m,
-                twist_rate: mid,
-                ..Default::default()
-            };
-            let test_sg =
-                crate::stability::compute_stability_coefficient(&test_inputs, atmo_params);
-            if test_sg > target_sg {
-                low = mid;
-            } else {
-                high = mid;
-            }
-            if (test_sg - target_sg).abs() < 0.001 {
-                break;
-            }
-        }
-        (low + high) / 2.0
-    };
+    // The slowest twist (inches per turn) that still gives each Sg.
+    let find_twist_for_sg = |target_sg: f64| twist_for_sg(&inputs, atmo_params, target_sg);
 
     let min_twist_1_5 = find_twist_for_sg(1.5);
     let min_twist_1_0 = find_twist_for_sg(1.0);
@@ -219,4 +192,97 @@ pub fn stability(
     }
 
     Ok(out)
+}
+
+/// The twist, in inches per turn, at which `inputs` (its own twist ignored) reaches
+/// `target_sg`, searched between 1 and 40 inches per turn. Sg falls strictly as the twist slows,
+/// so the bisection runs until the bracket cannot narrow in `f64`, and the answer is the point
+/// where Sg crosses the target. It is monotone in every input Sg is: a faster bullet never gets
+/// a faster minimum twist. A target outside the bracket returns its nearer end.
+fn twist_for_sg(
+    inputs: &BallisticInputs,
+    atmo_params: (f64, f64, f64, f64),
+    target_sg: f64,
+) -> f64 {
+    let mut low = 1.0_f64; // 1 inch per turn: very fast spin, high Sg
+    let mut high = 40.0_f64; // 40 inches per turn: very slow spin, low Sg
+    loop {
+        let mid = 0.5 * (low + high);
+        if mid <= low || mid >= high {
+            return mid;
+        }
+        let trial = BallisticInputs {
+            twist_rate: mid,
+            ..inputs.clone()
+        };
+        if crate::stability::compute_stability_coefficient(&trial, atmo_params) > target_sg {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bullet(velocity_mps: f64) -> BallisticInputs {
+        BallisticInputs {
+            bullet_mass: 175.0 * 0.000_064_798_91,
+            bullet_diameter: 0.308 * 0.0254,
+            bullet_length: 1.24 * 0.0254,
+            muzzle_velocity: velocity_mps,
+            ..Default::default()
+        }
+    }
+
+    const STANDARD_AIR: (f64, f64, f64, f64) = (0.0, 15.0, 1013.25, 1.0);
+
+    /// The answer is where Sg crosses the target, not a point near it: Sg there is the target to
+    /// within the bracket's last step (the earlier search stopped at |Sg - target| < 0.001 and
+    /// then returned the midpoint of a bracket it had already narrowed past that point).
+    #[test]
+    fn the_twist_is_where_sg_crosses_the_target() {
+        for velocity in [700.0, 800.0, 900.0] {
+            let inputs = bullet(velocity);
+            for target in [1.0, 1.5, 2.0] {
+                let twist = twist_for_sg(&inputs, STANDARD_AIR, target);
+                let at = |t: f64| {
+                    crate::stability::compute_stability_coefficient(
+                        &BallisticInputs {
+                            twist_rate: t,
+                            ..inputs.clone()
+                        },
+                        STANDARD_AIR,
+                    )
+                };
+                let sg = at(twist);
+                assert!(
+                    (sg - target).abs() <= 1e-12 * target,
+                    "{velocity} m/s, Sg {target}: twist {twist} gives Sg {sg}"
+                );
+            }
+        }
+    }
+
+    /// A faster bullet is more stable, so its slowest stable twist is never faster. The search
+    /// this replaced gave 12.8 in at 2775 ft/s and 12.7 in at 2900 ft/s for Sg 1.5.
+    #[test]
+    fn a_faster_bullet_never_gets_a_faster_minimum_twist() {
+        let mut previous = [0.0_f64; 2];
+        for step in 0..=40 {
+            let velocity_fps = 2400.0 + 12.5 * f64::from(step);
+            let inputs = bullet(velocity_fps * 0.3048);
+            for (slot, target) in [1.5, 1.0].into_iter().enumerate() {
+                let twist = twist_for_sg(&inputs, STANDARD_AIR, target);
+                assert!(
+                    twist > previous[slot],
+                    "Sg {target} at {velocity_fps} ft/s: {twist} after {}",
+                    previous[slot]
+                );
+                previous[slot] = twist;
+            }
+        }
+    }
 }
