@@ -100,8 +100,8 @@
 //!
 //! They were captured on macOS (aarch64), and the identical file then passed in Linux glibc
 //! containers on aarch64 and x86_64 (the CI platform). The aloft vapour model re-pinned its
-//! groups the same way, and glibc's bits for the seven values where it differed are in
-//! `LIBM_ALTERNATES`.
+//! groups the same way, and so did 0.53.0's exact unit constants; glibc's bits for the five
+//! values where it differs from the 0.53.0 pins are in `LIBM_ALTERNATES`.
 //!
 //! Each value is the IEEE-754 bit pattern of an `f64` (`f64::to_bits`), or an exact count.
 //! A `*.is_some` entry is 1 or 0. A `text` entry is the FNV-1a hash of a string such as a
@@ -238,7 +238,7 @@ enum Libm {
     /// x86_64 libm (measured under Rosetta 2) rounds some values apart from its aarch64 one,
     /// up to 1137 ulps through `density_matched_altitude_m`'s bisection, so it is unverified.
     Apple,
-    /// glibc, Linux aarch64 and x86_64 (the CI platform): every value matched except the seven
+    /// glibc, Linux aarch64 and x86_64 (the CI platform): every value matches except the five
     /// in [`LIBM_ALTERNATES`].
     Glibc,
 }
@@ -283,68 +283,56 @@ const UNVERIFIED_LIBM_ULPS: u64 = 2;
 
 /// The bit patterns another libm gives a few pinned values: `(group, case, label, libm, bits)`.
 ///
-/// The unified aloft vapour model re-pinned its groups from macOS (aarch64). In the Linux
-/// glibc containers, aarch64 and x86_64 alike, every re-pinned value then matched except these
-/// seven: glibc's `pow` rounds the virtual-temperature lapse a last bit apart from Apple's at some
-/// state of the RK4 30-degree lob at 50 %, and that ulp reaches the lob's final point (its speed,
-/// energy, Cd and height, one ulp each, and so the position digest) and one Monte Carlo trial's
-/// range (the ranges digest). Each value stays pinned bit for bit on every exact-bit platform: an
-/// alternate is accepted only on the libm it was measured on, and every other exact-bit platform
-/// must match the primary pin. (musl happens to give these seven bits too, among others; it is
-/// not an exact-bit platform, so it is held to [`UNVERIFIED_LIBM_ULPS`] instead.)
-/// [`every_libm_alternate_names_a_pinned_value_it_differs_from`] keeps the table honest.
+/// 0.53.0's exact unit constants re-pinned these groups from macOS (aarch64). The 0.53.0 pins
+/// were then run natively in Linux glibc on aarch64 and on x86_64 (an AVX2 and FMA host, like
+/// CI's), with every alternate switched off. Every value matched except these five, which are
+/// the same on both: glibc rounds a libm call in the spin-drift and Magnus terms a last bit
+/// apart from Apple's, and that ulp moves the lateral position `z` by 1 or 2 ulps (at most
+/// 2.8e-17 m). It does so at one point of each RK4 sea-level spin-drift-and-jump flight, and at
+/// 233 of the 1741 points of the RK4 Magnus flight at 1500 m and 100 %, three of whose 21
+/// samples carry it into their drift. Each value stays pinned bit for bit on every exact-bit
+/// platform: an alternate is accepted only on the libm it was measured on, and every other
+/// exact-bit platform must match the primary pin. (musl is not an exact-bit platform, so it is
+/// held to [`UNVERIFIED_LIBM_ULPS`] instead.)
 ///
-/// 0.53.0's exact unit constants re-pinned both groups from macOS (aarch64) again. These glibc
-/// bits were measured against the 0.50.0 pins and have not been re-measured since.
+/// The seven glibc alternates 0.50.0 recorded (the RK4 30-degree lob at 50 % and one Monte
+/// Carlo range) are gone: glibc gives the primary bits for all seven under 0.53.0's pins.
+/// [`every_libm_alternate_names_a_pinned_value_it_differs_from`] keeps the table honest.
 const LIBM_ALTERNATES: &[(&str, &str, &str, Libm, u64)] = &[
     (
-        "MONTE_CARLO_DEFAULT_HUMIDITY",
-        "seeded/icao-sea-level/default-rh",
-        "ranges digest",
-        Libm::Glibc,
-        0xaaf6b70a54d99f0d,
-    ),
-    (
-        "TS_LOB_HUMID",
-        "lob30/rk4/icao-sea-level/rh50/no-zones",
-        "impact_velocity",
-        Libm::Glibc,
-        0x4061977687c0d8b1,
-    ),
-    (
-        "TS_LOB_HUMID",
-        "lob30/rk4/icao-sea-level/rh50/no-zones",
-        "impact_energy",
-        Libm::Glibc,
-        0x405c132490c3a61f,
-    ),
-    (
-        "TS_LOB_HUMID",
-        "lob30/rk4/icao-sea-level/rh50/no-zones",
-        "points[29902].z",
-        Libm::Glibc,
-        0xc0574cddecb698cf,
-    ),
-    (
-        "TS_LOB_HUMID",
-        "lob30/rk4/icao-sea-level/rh50/no-zones",
-        "points[29902].speed",
-        Libm::Glibc,
-        0x4061977687c0d8b1,
-    ),
-    (
-        "TS_LOB_HUMID",
-        "lob30/rk4/icao-sea-level/rh50/no-zones",
-        "points[29902].drag_coefficient",
-        Libm::Glibc,
-        0x3fc092c72722a004,
-    ),
-    (
-        "TS_LOB_HUMID",
-        "lob30/rk4/icao-sea-level/rh50/no-zones",
+        "TS_EFFECTS_DRY",
+        "spin-drift+aerodynamic-jump/rk4/icao-sea-level/rh0",
         "points (time, x, y, z) digest",
         Libm::Glibc,
-        0xa9a2631de8fe39ed,
+        0x6b6f6569d9b6c613,
+    ),
+    (
+        "TS_EFFECTS_HUMID",
+        "spin-drift+aerodynamic-jump/rk4/icao-sea-level/rh50",
+        "points (time, x, y, z) digest",
+        Libm::Glibc,
+        0x05f5871c31e29a60,
+    ),
+    (
+        "TS_EFFECTS_HUMID",
+        "spin-drift+aerodynamic-jump/rk4/icao-sea-level/rh100",
+        "points (time, x, y, z) digest",
+        Libm::Glibc,
+        0x1531558bcde457c4,
+    ),
+    (
+        "TS_EFFECTS_HUMID",
+        "magnus/rk4/1500m-25C-830hPa/rh100",
+        "points (time, x, y, z) digest",
+        Libm::Glibc,
+        0xf940a4fe3adbd276,
+    ),
+    (
+        "TS_EFFECTS_HUMID",
+        "magnus/rk4/1500m-25C-830hPa/rh100",
+        "sampled_points (distance, drop, drift, time, flag count) digest",
+        Libm::Glibc,
+        0xbaf27ff4fd7364a4,
     ),
 ];
 
@@ -1629,16 +1617,18 @@ fn the_release_bump_moves_only_this_crate_and_never_the_0_49_0_oracle() {
     );
 }
 
-/// Each `LIBM_ALTERNATES` entry names a value the probe records, in a group the aloft vapour
-/// model may re-pin, and
+/// Each `LIBM_ALTERNATES` entry names a value the probe records, in a group held to its own
+/// literal pins (one the aloft vapour model may re-pin, or one 0.53.0's exact unit constants
+/// re-pinned) rather than to 0.49.0, and
 /// differs from that value's primary pin, so no alternate can widen a pin that does not need it
 /// or outlive the pin it was recorded for.
 #[test]
 fn every_libm_alternate_names_a_pinned_value_it_differs_from() {
     for &(group_name, case, label, _, bits) in LIBM_ALTERNATES {
         assert!(
-            aloft_model_may_change(group_name),
-            "{group_name} is IMMUTABLE"
+            aloft_model_may_change(group_name)
+                || REPINNED_BY_EXACT_UNIT_CONSTANTS.contains(&group_name),
+            "{group_name} is IMMUTABLE and held to 0.49.0"
         );
         let group = group_named(group_name);
         let probe = (group.probe)();
