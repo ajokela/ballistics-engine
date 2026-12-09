@@ -4636,6 +4636,26 @@ impl MonteCarloResults {
         }
     }
 
+    /// Miss-radius statistics of the samples that reached the target plane, about their own
+    /// mean point of impact: [`crate::monte_carlo::radial_dispersion`] with x the lateral
+    /// deviation (`impact_positions[i].z`, positive right) and y the vertical one
+    /// (`impact_positions[i].y`, positive up), both meters from the unperturbed shot at the
+    /// target plane.
+    ///
+    /// Unlike [`target_plane_cep`](Self::target_plane_cep), which measures each miss from the
+    /// unperturbed shot, these radii are measured from the group's center, as a group on paper
+    /// is. Its `n` counts the arrivals only: a sample that fell short adds nothing. `None` when
+    /// fewer than 2 samples reached the plane.
+    pub fn target_plane_dispersion(&self) -> Option<crate::monte_carlo::RadialDispersion> {
+        let (lateral, vertical): (Vec<f64>, Vec<f64>) = self
+            .impact_positions
+            .iter()
+            .filter(|position| Self::position_reached_target(position))
+            .map(|position| (position.z, position.y))
+            .unzip();
+        crate::monte_carlo::radial_dispersion(&lateral, &vertical)
+    }
+
     /// Fraction of simulations whose impact at the target plane lands within `hit_radius_m`
     /// of the point of aim. `impact_positions` are deviations from the baseline at the target
     /// plane (the downrange component is 0), so the vector norm is the radial miss distance.
@@ -7175,6 +7195,36 @@ mod monte_carlo_result_tests {
             Vector3::new(0.0, TARGET_NOT_REACHED_SENTINEL_M, 0.0),
         ]);
         assert_eq!(one_hit_one_shortfall.hit_probability(0.3), 0.5);
+    }
+
+    /// The dispersion counts arrivals only, reads z as x (lateral) and y as y (vertical), and
+    /// measures from the arrivals' own center.
+    #[test]
+    fn target_plane_dispersion_is_about_the_arrivals_center() {
+        let lateral = [0.10, 0.30, 0.20, 0.25, 0.15];
+        let vertical = [-0.40, -0.20, -0.35, -0.30, -0.25];
+        let mut positions: Vec<Vector3<f64>> = lateral
+            .iter()
+            .zip(vertical)
+            .map(|(z, y)| Vector3::new(0.0, y, *z))
+            .collect();
+        positions.insert(2, Vector3::new(0.0, TARGET_NOT_REACHED_SENTINEL_M, 0.0));
+        let results = make_results(positions);
+
+        let d = results.target_plane_dispersion().unwrap();
+        assert_eq!(
+            Some(d),
+            crate::monte_carlo::radial_dispersion(&lateral, &vertical)
+        );
+        assert_eq!(d.n, 5);
+        assert!((d.center_x - 0.2).abs() < 1e-15);
+        assert!((d.center_y + 0.3).abs() < 1e-15);
+
+        let one_arrival = make_results(vec![
+            Vector3::new(0.0, 0.1, 0.2),
+            Vector3::new(0.0, TARGET_NOT_REACHED_SENTINEL_M, 0.0),
+        ]);
+        assert_eq!(one_arrival.target_plane_dispersion(), None);
     }
 
     // MBA-1317: WEZ rectangular hit probability.

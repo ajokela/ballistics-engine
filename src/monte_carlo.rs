@@ -228,14 +228,26 @@ pub fn calculate_cep(wind_drift_values: &[f64], drop_values: &[f64]) -> f64 {
         return 0.0;
     }
 
+    let (_, _, distances) = sorted_radii_about_mean(wind_drift_values, drop_values);
+
+    // CEP is the median distance from center
+    percentile(&distances, 0.50)
+}
+
+/// The mean point `(mean_x, mean_y)` of equal-length, non-empty `x` and `y`, and each point's
+/// distance from it, sorted ascending.
+///
+/// [`calculate_cep`], [`radial_dispersion`] and [`radial_percentile`] all take their radii from
+/// here, so their medians agree bit for bit.
+fn sorted_radii_about_mean(x: &[f64], y: &[f64]) -> (f64, f64, Vec<f64>) {
     // Calculate mean point of impact
-    let mean_x = wind_drift_values.iter().sum::<f64>() / wind_drift_values.len() as f64;
-    let mean_y = drop_values.iter().sum::<f64>() / drop_values.len() as f64;
+    let mean_x = x.iter().sum::<f64>() / x.len() as f64;
+    let mean_y = y.iter().sum::<f64>() / y.len() as f64;
 
     // Calculate distance from each point to mean
-    let mut distances: Vec<f64> = wind_drift_values
+    let mut distances: Vec<f64> = x
         .iter()
-        .zip(drop_values.iter())
+        .zip(y.iter())
         .map(|(x, y)| {
             let dx = x - mean_x;
             let dy = y - mean_y;
@@ -246,8 +258,222 @@ pub fn calculate_cep(wind_drift_values: &[f64], drop_values: &[f64]) -> f64 {
     // Sort distances to find median (50th percentile)
     distances.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
-    // CEP is the median distance from center
-    percentile(&distances, 0.50)
+    (mean_x, mean_y, distances)
+}
+
+/// How many shots must lie beyond a measured radius percentile for
+/// [`RadialDispersion::measured_is_supported`] to call it well supported.
+pub const MEASURED_PERCENTILE_MIN_SHOTS_BEYOND: usize = 10;
+
+/// Miss-radius statistics of a group of impacts, about the group's own center (its mean point
+/// of impact), as Ballistipedia and the `mcgs` tool report them. [`radial_dispersion`] builds
+/// one.
+///
+/// Every radius is in the units of the coordinates given. Two sets of figures:
+///
+/// - **Measured** (`mean_radius`, `r50` to `r99`): the sample's own mean radius and radius
+///   percentiles, read with [`percentile`]'s rule (linear interpolation between the sorted radii
+///   at rank `p * (n - 1)`), the rule [`calculate_cep`] uses, so `r50` equals
+///   `calculate_cep(x, y)` bit for bit.
+/// - **Rayleigh** (`rayleigh_*`): the circular normal model fitted to all `n` shots. `R_p =
+///   sigma * sqrt(-2 ln(1 - p))` (1.17741, 2.14597, 2.44775 and 3.03485 sigma for R50, R90, R95
+///   and R99) and mean radius `sigma * sqrt(pi / 2)` (1.25331 sigma), from the estimate
+///   `rayleigh_sigma` (see [`radial_dispersion`] for the estimator and its source).
+///
+/// # Which to read
+///
+/// The Rayleigh figures assume a circular normal pattern: normal x and y spreads that are equal
+/// and uncorrelated, about one center. They use every shot, so they are the stable figures for a
+/// small group.
+///
+/// A measured percentile `R_p` is set by the roughly `n * (1 - p)` shots beyond it: in a 10-shot
+/// group R90, R95 and R99 all lie between the two farthest shots. Such a figure is low, since a
+/// radius read from the sample can never pass its farthest shot, and noisy: over 100,000
+/// 10-shot circular-normal groups the measured R99 averages 0.72 of the true R99, with a
+/// coefficient of variation of 0.21 and a root-mean-square error of 0.31 of the true R99, where
+/// the Rayleigh R99 gives 1.00, 0.17 and 0.17. [`Self::measured_is_supported`] applies the rule
+/// this crate uses: at least [`MEASURED_PERCENTILE_MIN_SHOTS_BEYOND`] (10) shots beyond it,
+/// `n * (1 - p) >= 10`. So R50 needs 20 shots, R90 100, R95 200 and R99 1000.
+///
+/// An elongated or skewed pattern (a vertical string from muzzle-velocity spread, a horizontal
+/// one from wind) breaks the Rayleigh assumption, and a supported measured percentile describes
+/// it better than the Rayleigh figure. A measured percentile that fails the rule does not: for
+/// small groups, read the Rayleigh figures. The measured mean radius uses every shot and needs
+/// no such rule.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[non_exhaustive]
+pub struct RadialDispersion {
+    /// Number of impacts.
+    pub n: usize,
+    /// The center the radii are measured from: the mean of the x coordinates.
+    pub center_x: f64,
+    /// The center the radii are measured from: the mean of the y coordinates.
+    pub center_y: f64,
+    /// Measured mean radius about the center.
+    pub mean_radius: f64,
+    /// Measured median radius (CEP) about the center; equals [`calculate_cep`] bit for bit.
+    pub r50: f64,
+    /// Measured 90th-percentile radius about the center.
+    pub r90: f64,
+    /// Measured 95th-percentile radius about the center.
+    pub r95: f64,
+    /// Measured 99th-percentile radius about the center.
+    pub r99: f64,
+    /// Estimated circular normal sigma (the per-axis standard deviation), unbiased for radii
+    /// measured from the sample center; see [`radial_dispersion`].
+    pub rayleigh_sigma: f64,
+    /// Rayleigh mean radius, `rayleigh_sigma * sqrt(pi / 2)`.
+    pub rayleigh_mean_radius: f64,
+    /// Rayleigh R50 (CEP), `rayleigh_sigma * sqrt(2 ln 2)`.
+    pub rayleigh_r50: f64,
+    /// Rayleigh R90, `rayleigh_sigma * sqrt(2 ln 10)`.
+    pub rayleigh_r90: f64,
+    /// Rayleigh R95, `rayleigh_sigma * sqrt(2 ln 20)`.
+    pub rayleigh_r95: f64,
+    /// Rayleigh R99, `rayleigh_sigma * sqrt(2 ln 100)`.
+    pub rayleigh_r99: f64,
+}
+
+impl RadialDispersion {
+    /// Whether the measured `p` radius percentile of this group is well supported: at least
+    /// [`MEASURED_PERCENTILE_MIN_SHOTS_BEYOND`] (10) shots lie beyond it, `n * (1 - p) >= 10`.
+    ///
+    /// R50 needs `n >= 20`, R90 `n >= 100`, R95 `n >= 200` and R99 `n >= 1000`. When this is
+    /// false, the Rayleigh figure is the better estimate of that radius (see
+    /// [`RadialDispersion`]). `false` for a `p` outside `[0, 1)`, NaN included.
+    ///
+    /// The comparison allows 1e-9 for the rounding of `1 - p`: in `f64`, `1 - 0.9` is
+    /// 0.09999999999999998, so 100 shots would otherwise not support R90.
+    pub fn measured_is_supported(&self, p: f64) -> bool {
+        (0.0..1.0).contains(&p)
+            && self.n as f64 * (1.0 - p) >= MEASURED_PERCENTILE_MIN_SHOTS_BEYOND as f64 - 1e-9
+    }
+}
+
+/// Miss-radius statistics of the points `(x[i], y[i])` about their mean point: the measured mean
+/// radius and R50/R90/R95/R99, and the Rayleigh (circular normal) sigma, mean radius and
+/// R50/R90/R95/R99. See [`RadialDispersion`] for what each assumes and which to read.
+///
+/// `None` when `x` and `y` differ in length, hold fewer than 2 points, hold a NaN or an
+/// infinity, or are so large that a statistic overflows `f64`.
+///
+/// # The sigma estimator
+///
+/// The radii are measured from the sample center, which costs two degrees of freedom, so the
+/// estimate is Ballistipedia's unbiased Rayleigh estimator for an unknown center (the "Rayleigh
+/// Estimates" section of <https://dbookstaber.github.io/ballistipedia/closed-form-precision/>,
+/// derived on <https://dbookstaber.github.io/ballistipedia/rayleigh-sigma-estimate/>; Singh's
+/// 1992 estimator C2):
+///
+/// ```text
+/// sigma_R^2 = c_B(n) * sum(r_i^2) / (2n) = sum(r_i^2) / (2(n - 1))     c_B(n) = n / (n - 1)
+/// sigma     = c_G(2n - 1) * sqrt(sigma_R^2)
+/// 1 / c_G(m) = c_4(m) = sqrt(2 / (m - 1)) * Gamma(m / 2) / Gamma((m - 1) / 2)
+/// ```
+///
+/// `sigma_R^2` is unbiased for `sigma^2` (Bessel's correction for the estimated center), and the
+/// Gaussian correction `c_G(2n - 1) = sqrt(n - 1) * Gamma(n - 1) / Gamma(n - 1/2)` removes the
+/// bias of its square root, so `sigma` is unbiased for `sigma`: 1.12838 at n = 2, 1.03166 at
+/// n = 5, 1.01398 at n = 10. The gamma ratio is evaluated by the exact recurrence
+/// `Gamma(k + 1) / Gamma(k + 3/2) = Gamma(k) / Gamma(k + 1/2) * k / (k + 1/2)` from
+/// `Gamma(1) / Gamma(3/2) = 2 / sqrt(pi)`: plain IEEE arithmetic, so every platform gets the
+/// same bits.
+pub fn radial_dispersion(x: &[f64], y: &[f64]) -> Option<RadialDispersion> {
+    if !radial_input_is_valid(x, y) {
+        return None;
+    }
+    let n = x.len();
+    let (center_x, center_y, radii) = sorted_radii_about_mean(x, y);
+
+    let mean_radius = radii.iter().sum::<f64>() / n as f64;
+    // Sum the squared radii from the coordinates, not by squaring the rounded radii.
+    let sum_r2: f64 = x
+        .iter()
+        .zip(y)
+        .map(|(x, y)| {
+            let dx = x - center_x;
+            let dy = y - center_y;
+            dx * dx + dy * dy
+        })
+        .sum();
+    let sigma_r2 = sum_r2 / (2.0 * (n - 1) as f64);
+    let sigma = gaussian_correction_2n_minus_1(n) * sigma_r2.sqrt();
+
+    // sqrt(-2 ln(1 - p)) from exact logarithm constants: ln(1/0.5) = ln 2, ln(1/0.1) = ln 10,
+    // ln(1/0.05) = ln 2 + ln 10, ln(1/0.01) = 2 ln 10. No libm call, so the bits match on every
+    // platform.
+    let k50 = (2.0 * std::f64::consts::LN_2).sqrt();
+    let k90 = (2.0 * std::f64::consts::LN_10).sqrt();
+    let k95 = (2.0 * (std::f64::consts::LN_2 + std::f64::consts::LN_10)).sqrt();
+    let k99 = (4.0 * std::f64::consts::LN_10).sqrt();
+    let k_mean = std::f64::consts::FRAC_PI_2.sqrt();
+
+    let dispersion = RadialDispersion {
+        n,
+        center_x,
+        center_y,
+        mean_radius,
+        r50: percentile(&radii, 0.50),
+        r90: percentile(&radii, 0.90),
+        r95: percentile(&radii, 0.95),
+        r99: percentile(&radii, 0.99),
+        rayleigh_sigma: sigma,
+        rayleigh_mean_radius: sigma * k_mean,
+        rayleigh_r50: sigma * k50,
+        rayleigh_r90: sigma * k90,
+        rayleigh_r95: sigma * k95,
+        rayleigh_r99: sigma * k99,
+    };
+    let all_finite = [
+        dispersion.center_x,
+        dispersion.center_y,
+        dispersion.mean_radius,
+        dispersion.r99,
+        dispersion.rayleigh_r99,
+    ]
+    .iter()
+    .all(|v| v.is_finite());
+    all_finite.then_some(dispersion)
+}
+
+/// The measured `p` radius percentile of the points `(x[i], y[i])` about their mean point, for
+/// any `p` in `[0, 1]` (0 is the nearest shot's radius, 1 the farthest's), read with the rule
+/// [`calculate_cep`] and [`radial_dispersion`] use: `radial_percentile(x, y, 0.5)` equals
+/// `calculate_cep(x, y)` bit for bit.
+///
+/// A measured percentile rests on the roughly `n * (1 - p)` shots beyond it; see
+/// [`RadialDispersion::measured_is_supported`] for when that is enough.
+///
+/// `None` for the inputs [`radial_dispersion`] refuses, or a `p` outside `[0, 1]` (NaN
+/// included).
+pub fn radial_percentile(x: &[f64], y: &[f64], p: f64) -> Option<f64> {
+    if !radial_input_is_valid(x, y) || !(0.0..=1.0).contains(&p) {
+        return None;
+    }
+    let (_, _, radii) = sorted_radii_about_mean(x, y);
+    Some(percentile(&radii, p)).filter(|r| r.is_finite())
+}
+
+/// Equal lengths, at least 2 points, every coordinate finite.
+fn radial_input_is_valid(x: &[f64], y: &[f64]) -> bool {
+    x.len() == y.len() && x.len() >= 2 && x.iter().chain(y).all(|v| v.is_finite())
+}
+
+/// Ballistipedia's Gaussian correction factor `c_G(2n - 1) = 1 / c_4(2n - 1) = sqrt(n - 1) *
+/// Gamma(n - 1) / Gamma(n - 1/2)`, for `n >= 2`.
+///
+/// `g(k) = Gamma(k) / Gamma(k + 1/2)` runs from `g(1) = 2 / sqrt(pi)` by `g(k + 1) = g(k) * k /
+/// (k + 1/2)` up to `g(n - 1)`. Against a 50-digit evaluation of the same product its relative
+/// error is 5e-15 at n = 1000 and 1e-13 at n = 1,000,000, where the log-gamma route loses about
+/// 3e-10 to cancellation.
+fn gaussian_correction_2n_minus_1(n: usize) -> f64 {
+    debug_assert!(n >= 2);
+    let mut g = std::f64::consts::FRAC_2_SQRT_PI;
+    for k in 1..n - 1 {
+        let k = k as f64;
+        g *= k / (k + 0.5);
+    }
+    ((n - 1) as f64).sqrt() * g
 }
 
 /// Calculate 95% confidence ellipse parameters using covariance matrix
@@ -416,5 +642,379 @@ mod tests {
         assert_eq!(percentile(&values, 0.0), 1.0);
         assert_eq!(percentile(&values, 0.5), 3.0);
         assert_eq!(percentile(&values, 1.0), 5.0);
+    }
+
+    // --- radial_dispersion -----------------------------------------------------------------
+
+    use rand::{rngs::StdRng, SeedableRng};
+    use rand_distr::{Distribution, Normal};
+
+    /// `n` circular-normal points with per-axis `sigma` about `(cx, cy)`.
+    fn circular_normal(rng: &mut StdRng, n: usize, cx: f64, cy: f64, sigma: f64) -> [Vec<f64>; 2] {
+        let normal = Normal::new(0.0, sigma).unwrap();
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        for _ in 0..n {
+            x.push(cx + normal.sample(rng));
+            y.push(cy + normal.sample(rng));
+        }
+        [x, y]
+    }
+
+    fn relative_error(actual: f64, expected: f64) -> f64 {
+        ((actual - expected) / expected).abs()
+    }
+
+    /// A fixed 12-shot group (elongated on purpose: the oracle checks arithmetic, not the model).
+    const ORACLE_X: [f64; 12] = [
+        0.4123, 1.9871, -0.8342, 0.0457, 2.6619, -1.4120, 0.9003, 0.3311, -0.2768, 1.2245, -2.0391,
+        0.7180,
+    ];
+    const ORACLE_Y: [f64; 12] = [
+        -2.1034, -1.4410, -2.9927, -1.8826, -2.3305, -3.0472, -0.9851, -2.6614, -1.7203, -2.2209,
+        -2.4486, -1.1937,
+    ];
+
+    /// The same statistics of `ORACLE_X`/`ORACLE_Y`, computed independently in Python 3.15 with
+    /// numpy 2.5.5: `numpy.mean`, `numpy.hypot`, `numpy.percentile` (its default linear rule),
+    /// and sigma from Ballistipedia's closed-form-precision page as written there, `c_G(2n - 1)
+    /// * sqrt(c_B(n) * sum(r^2) / (2n))` with `c_G` from the page's spreadsheet formula
+    /// `EXP(GAMMALN((N-1)/2) - LN(SQRT(2/(N-1))) - GAMMALN(N/2))` (`math.lgamma`), and
+    /// `sigma * sqrt(-2 * math.log(1 - p))`, `sigma * sqrt(pi / 2)`. Printed with `repr`.
+    #[test]
+    fn radial_dispersion_matches_an_independent_python_oracle() {
+        let d = radial_dispersion(&ORACLE_X, &ORACLE_Y).unwrap();
+        assert_eq!(d.n, 12);
+        let pins = [
+            ("center_x", d.center_x, 0.30989999999999995),
+            ("center_y", d.center_y, -2.0856166666666667),
+            ("mean_radius", d.mean_radius, 1.2357819239182823),
+            ("r50", d.r50, 1.1148650980144876),
+            ("r90", d.r90, 2.3254627486353745),
+            ("r95", d.r95, 2.3701885870766644),
+            ("r99", d.r99, 2.375541610700271),
+            ("rayleigh_sigma", d.rayleigh_sigma, 1.073846473786909),
+            (
+                "rayleigh_mean_radius",
+                d.rayleigh_mean_radius,
+                1.3458669669035315,
+            ),
+            ("rayleigh_r50", d.rayleigh_r50, 1.2643576008796076),
+            ("rayleigh_r90", d.rayleigh_r90, 2.3044380501973203),
+            ("rayleigh_r95", d.rayleigh_r95, 2.6285043028496764),
+            ("rayleigh_r99", d.rayleigh_r99, 3.2589675442376618),
+        ];
+        for (name, actual, oracle) in pins {
+            assert!(
+                relative_error(actual, oracle) < 1e-12,
+                "{name}: crate {actual:?}, oracle {oracle:?}"
+            );
+        }
+    }
+
+    /// Ballistipedia's worked 3-shot example: an equilateral triangle with 1/2" sides has
+    /// sigma = c_G(5) * sqrt(1/16) = (4/3) * sqrt(2/pi) / 4, about 0.25 (the page's "The 3-shot
+    /// Group").
+    #[test]
+    fn radial_dispersion_reproduces_ballistipedias_three_shot_group() {
+        let r = 1.0 / (2.0 * 3f64.sqrt());
+        let angles = [90f64, 210.0, 330.0].map(f64::to_radians);
+        let x = angles.map(|a| 5.0 + r * a.cos());
+        let y = angles.map(|a| -1.0 + r * a.sin());
+        let d = radial_dispersion(&x, &y).unwrap();
+        let expected = (4.0 / 3.0) * (2.0 / std::f64::consts::PI).sqrt() / 4.0;
+        assert!(
+            relative_error(d.rayleigh_sigma, expected) < 1e-14,
+            "{} vs {expected}",
+            d.rayleigh_sigma
+        );
+        assert!((d.rayleigh_sigma - 0.266).abs() < 0.001);
+    }
+
+    #[test]
+    fn gaussian_correction_matches_the_published_factor() {
+        // c_G(3) = 1 / c_4(3) = Gamma(1) / Gamma(3/2) = 2 / sqrt(pi), exactly the seed.
+        assert_eq!(
+            gaussian_correction_2n_minus_1(2),
+            std::f64::consts::FRAC_2_SQRT_PI
+        );
+        // c_G(5) = (4/3) sqrt(2/pi), the page's 3-shot factor.
+        let c5 = (4.0 / 3.0) * (2.0 / std::f64::consts::PI).sqrt();
+        assert!(relative_error(gaussian_correction_2n_minus_1(3), c5) < 1e-15);
+        // The page's series, c_4(m) = 1 - 1/(4m) - 7/(32m^2) - 19/(128m^3) + O(m^-4), at
+        // m = 2n - 1.
+        for n in [10usize, 100, 1000, 100_000] {
+            let m = (2 * n - 1) as f64;
+            let c4 = 1.0 - 1.0 / (4.0 * m) - 7.0 / (32.0 * m * m) - 19.0 / (128.0 * m * m * m);
+            // The series truncation, plus the recurrence's own rounding (4e-14 at n = 100,000).
+            let tolerance = 2.0 / (m * m * m * m) + 2e-13;
+            assert!(
+                relative_error(gaussian_correction_2n_minus_1(n), 1.0 / c4) < tolerance,
+                "n = {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn rayleigh_quantile_constants() {
+        let d = radial_dispersion(&ORACLE_X, &ORACLE_Y).unwrap();
+        let s = d.rayleigh_sigma;
+        for (name, value, constant) in [
+            ("R50", d.rayleigh_r50, 1.17741),
+            ("R90", d.rayleigh_r90, 2.14597),
+            ("R95", d.rayleigh_r95, 2.44775),
+            ("R99", d.rayleigh_r99, 3.03485),
+            ("mean radius", d.rayleigh_mean_radius, 1.25331),
+        ] {
+            assert!(
+                (value / s - constant).abs() < 5e-6,
+                "{name}: {} sigma",
+                value / s
+            );
+        }
+        for (value, p) in [
+            (d.rayleigh_r50, 0.5f64),
+            (d.rayleigh_r90, 0.9),
+            (d.rayleigh_r95, 0.95),
+            (d.rayleigh_r99, 0.99),
+        ] {
+            let quantile = s * (-2.0 * (1.0 - p).ln()).sqrt();
+            assert!(relative_error(value, quantile) < 1e-15, "p = {p}");
+        }
+    }
+
+    #[test]
+    fn r50_equals_calculate_cep_bit_for_bit() {
+        let mut rng = StdRng::seed_from_u64(20261208);
+        let mut samples = vec![
+            [ORACLE_X.to_vec(), ORACLE_Y.to_vec()],
+            [
+                vec![0.0, 1.0, -1.0, 0.5, -0.5],
+                vec![0.0, 0.5, -0.5, 1.0, -1.0],
+            ],
+            [vec![3.0, 3.0], vec![-1.0, 2.5]],
+        ];
+        for n in [2usize, 3, 10, 11, 1000, 1001] {
+            samples.push(circular_normal(&mut rng, n, 0.12, -3.4, 0.07));
+        }
+        for [x, y] in &samples {
+            let cep = calculate_cep(x, y);
+            let d = radial_dispersion(x, y).unwrap();
+            assert_eq!(d.r50.to_bits(), cep.to_bits(), "n = {}", x.len());
+            assert_eq!(
+                radial_percentile(x, y, 0.5).unwrap().to_bits(),
+                cep.to_bits(),
+                "n = {}",
+                x.len()
+            );
+            for (p, value) in [(0.9, d.r90), (0.95, d.r95), (0.99, d.r99)] {
+                assert_eq!(
+                    radial_percentile(x, y, p).unwrap().to_bits(),
+                    value.to_bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn radial_dispersion_refuses_what_has_no_answer() {
+        let x = [0.0, 1.0, 2.0];
+        let y = [0.0, 1.0, 2.0];
+        assert_eq!(radial_dispersion(&x, &y[..2]), None, "mismatched lengths");
+        assert_eq!(radial_dispersion(&[], &[]), None, "no points");
+        assert_eq!(radial_dispersion(&[1.0], &[2.0]), None, "one point");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(radial_dispersion(&[0.0, bad], &[0.0, 1.0]), None);
+            assert_eq!(radial_dispersion(&[0.0, 1.0], &[bad, 1.0]), None);
+            assert_eq!(radial_percentile(&[0.0, bad], &[0.0, 1.0], 0.5), None);
+        }
+        // Finite input whose statistics overflow f64.
+        assert_eq!(radial_dispersion(&[1e308, -1e308], &[0.0, 0.0]), None);
+        assert_eq!(radial_dispersion(&[1e308, 1e308], &[0.0, 0.0]), None);
+        assert_eq!(radial_percentile(&[1e308, -1e308], &[0.0, 0.0], 0.5), None);
+
+        assert_eq!(radial_percentile(&x, &y[..2], 0.5), None);
+        assert_eq!(radial_percentile(&[1.0], &[2.0], 0.5), None);
+        for p in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(radial_percentile(&x, &y, p), None, "p = {p}");
+        }
+        // The ends of [0, 1] are the nearest and farthest shots.
+        let radii = [2f64.sqrt(), 0.0, 2f64.sqrt()];
+        assert_eq!(radial_percentile(&x, &y, 0.0), Some(0.0));
+        assert_eq!(radial_percentile(&x, &y, 1.0), Some(radii[0]));
+
+        // Every shot through one hole is an honest zero, not a refusal.
+        let d = radial_dispersion(&[4.0; 5], &[-2.0; 5]).unwrap();
+        assert_eq!((d.center_x, d.center_y), (4.0, -2.0));
+        assert_eq!((d.r50, d.r99, d.mean_radius), (0.0, 0.0, 0.0));
+        assert_eq!((d.rayleigh_sigma, d.rayleigh_r99), (0.0, 0.0));
+    }
+
+    /// A large circular-normal sample satisfies the Rayleigh model, so the measured and Rayleigh
+    /// figures agree within sampling error, and both find the true center and sigma.
+    #[test]
+    fn measured_and_rayleigh_figures_agree_on_a_large_circular_normal_sample() {
+        let n = 100_000usize;
+        let sigma = 2.0;
+        let mut rng = StdRng::seed_from_u64(53);
+        let [x, y] = circular_normal(&mut rng, n, 3.0, -7.0, sigma);
+        let d = radial_dispersion(&x, &y).unwrap();
+        let nf = n as f64;
+
+        // Standard errors: the center, sigma (2n - 2 degrees of freedom), the mean radius
+        // (Var R = (2 - pi/2) sigma^2), and a sample p-quantile of the Rayleigh density f:
+        // sqrt(p (1 - p) / n) / f(R_p), with f(r) = r / sigma^2 exp(-r^2 / (2 sigma^2)).
+        let se_center = sigma / nf.sqrt();
+        assert!((d.center_x - 3.0).abs() < 5.0 * se_center, "{}", d.center_x);
+        assert!((d.center_y + 7.0).abs() < 5.0 * se_center, "{}", d.center_y);
+        let se_sigma = sigma / (2.0 * (nf - 1.0)).sqrt();
+        assert!((d.rayleigh_sigma - sigma).abs() < 5.0 * se_sigma);
+        let se_mean_radius = ((2.0 - std::f64::consts::FRAC_PI_2) / nf).sqrt() * sigma;
+        assert!(
+            (d.mean_radius - d.rayleigh_mean_radius).abs() < 5.0 * se_mean_radius,
+            "mean radius {} vs {}",
+            d.mean_radius,
+            d.rayleigh_mean_radius
+        );
+        for (p, measured, rayleigh) in [
+            (0.5, d.r50, d.rayleigh_r50),
+            (0.9, d.r90, d.rayleigh_r90),
+            (0.95, d.r95, d.rayleigh_r95),
+            (0.99, d.r99, d.rayleigh_r99),
+        ] {
+            let density =
+                rayleigh / (sigma * sigma) * (-(rayleigh * rayleigh) / (2.0 * sigma * sigma)).exp();
+            let se = (p * (1.0 - p) / nf).sqrt() / density;
+            assert!(
+                (measured - rayleigh).abs() < 5.0 * se,
+                "p = {p}: measured {measured}, Rayleigh {rayleigh}, se {se}"
+            );
+            assert!(d.measured_is_supported(p));
+        }
+    }
+
+    /// Ballistipedia's claim for the estimator: unbiased for sigma once the Gaussian correction
+    /// is applied, and low by the factor 1 / c_G(2n - 1) = c_4(2n - 1) without it. Checked over
+    /// 200,000 five-shot groups (c_4(9) = 0.96931).
+    #[test]
+    fn sigma_estimator_is_unbiased_over_five_shot_groups() {
+        let groups = 200_000usize;
+        let mut rng = StdRng::seed_from_u64(5);
+        let (mut sum, mut sum_sq, mut sum_uncorrected, mut sum_variance) = (0.0, 0.0, 0.0, 0.0);
+        for _ in 0..groups {
+            let [x, y] = circular_normal(&mut rng, 5, 0.0, 0.0, 1.0);
+            let s = radial_dispersion(&x, &y).unwrap().rayleigh_sigma;
+            let uncorrected = s / gaussian_correction_2n_minus_1(5);
+            sum += s;
+            sum_sq += s * s;
+            sum_uncorrected += uncorrected;
+            sum_variance += uncorrected * uncorrected;
+        }
+        let g = groups as f64;
+        let mean = sum / g;
+        let se = ((sum_sq / g - mean * mean) / g).sqrt();
+        let mean_uncorrected = sum_uncorrected / g;
+        let mean_variance = sum_variance / g;
+        let c4 = 1.0 / gaussian_correction_2n_minus_1(5);
+        println!(
+            "5-shot groups: mean sigma {mean:.5} (se {se:.5}), uncorrected {mean_uncorrected:.5} \
+             (c_4(9) = {c4:.5}), mean sigma_R^2 {mean_variance:.5}"
+        );
+        assert!((mean - 1.0).abs() < 4.0 * se, "corrected mean {mean}");
+        assert!(
+            (mean_uncorrected - c4).abs() < 4.0 * se,
+            "uncorrected {mean_uncorrected}"
+        );
+        assert!(
+            (1.0 - mean_uncorrected) > 20.0 * se,
+            "the correction matters"
+        );
+        // sigma_R^2 = sum r^2 / (2(n - 1)) is unbiased for sigma^2.
+        assert!(
+            (mean_variance - 1.0).abs() < 0.01,
+            "sigma_R^2 {mean_variance}"
+        );
+    }
+
+    /// Why the measured R99 of a small group is flagged: over 100,000 ten-shot circular-normal
+    /// groups it is low (it cannot pass the farthest shot) and spreads more than the Rayleigh
+    /// R99, which uses every shot.
+    #[test]
+    fn measured_r99_of_ten_shot_groups_is_low_and_noisy() {
+        let groups = 100_000usize;
+        let true_r99 = (2.0 * 100f64.ln()).sqrt();
+        let mut rng = StdRng::seed_from_u64(10);
+        let mut measured = Vec::with_capacity(groups);
+        let mut rayleigh = Vec::with_capacity(groups);
+        for _ in 0..groups {
+            let [x, y] = circular_normal(&mut rng, 10, 0.0, 0.0, 1.0);
+            let d = radial_dispersion(&x, &y).unwrap();
+            assert!(!d.measured_is_supported(0.99));
+            measured.push(d.r99);
+            rayleigh.push(d.rayleigh_r99);
+        }
+        // (mean / true R99, coefficient of variation, root-mean-square error / true R99)
+        let summary = |values: &[f64]| {
+            let n = values.len() as f64;
+            let mean = values.iter().sum::<f64>() / n;
+            let variance = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n;
+            let mse = values.iter().map(|v| (v - true_r99).powi(2)).sum::<f64>() / n;
+            (
+                mean / true_r99,
+                variance.sqrt() / mean,
+                mse.sqrt() / true_r99,
+            )
+        };
+        let (m_bias, m_cv, m_rmse) = summary(&measured);
+        let (r_bias, r_cv, r_rmse) = summary(&rayleigh);
+        println!(
+            "10-shot R99: measured mean/true {m_bias:.3} cv {m_cv:.3} rmse/true {m_rmse:.3}; \
+             Rayleigh mean/true {r_bias:.3} cv {r_cv:.3} rmse/true {r_rmse:.3}"
+        );
+        assert!(m_bias < 0.75, "measured R99 is low: {m_bias}");
+        assert!(
+            (r_bias - 1.0).abs() < 0.005,
+            "Rayleigh R99 is unbiased: {r_bias}"
+        );
+        assert!(m_cv > 1.15 * r_cv, "measured cv {m_cv} vs Rayleigh {r_cv}");
+        assert!(
+            m_rmse > 1.7 * r_rmse,
+            "measured rmse {m_rmse} vs Rayleigh {r_rmse}"
+        );
+    }
+
+    #[test]
+    fn measured_support_rule_at_its_boundaries() {
+        let group = |n: usize| {
+            let x: Vec<f64> = (0..n).map(|i| i as f64).collect();
+            let y: Vec<f64> = (0..n).map(|i| (i % 7) as f64).collect();
+            radial_dispersion(&x, &y).unwrap()
+        };
+        // n (1 - p) = 9.99 is short of 10; 10 is enough, whatever the rounding of 1 - p.
+        for (p, short, enough) in [
+            (0.5, 19, 20),
+            (0.9, 99, 100),
+            (0.95, 199, 200),
+            (0.99, 999, 1000),
+        ] {
+            assert!(
+                !group(short).measured_is_supported(p),
+                "p = {p}, n = {short}"
+            );
+            assert!(
+                group(enough).measured_is_supported(p),
+                "p = {p}, n = {enough}"
+            );
+        }
+        let d = group(999);
+        assert!((d.n as f64 * (1.0 - 0.99) - 9.99).abs() < 1e-9);
+        assert!(!d.measured_is_supported(0.99));
+        let d = group(1000);
+        assert!(d.measured_is_supported(0.99));
+        assert!(d.measured_is_supported(0.0));
+        for p in [1.0, -0.1, f64::NAN] {
+            assert!(!d.measured_is_supported(p), "p = {p}");
+        }
+        assert_eq!(MEASURED_PERCENTILE_MIN_SHOTS_BEYOND, 10);
     }
 }
