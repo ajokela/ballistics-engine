@@ -152,6 +152,10 @@ use ballistics_engine::terminal_commands::{
     RangeTableRequest, ShortFlightCause, StabilityRequest, UnitConverter,
     LEAD_SIGHT_HEIGHT_REFUSAL, MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE, TRAJECTORY_DEFAULT_BC,
 };
+// `monte-carlo`'s miss-radius rows, printed by the browser terminal too.
+use ballistics_engine::terminal_commands::{
+    monte_carlo_dispersion_footnote, monte_carlo_dispersion_rows,
+};
 // Box-drawn tables and summary boxes whose every line lines up.
 use ballistics_engine::terminal_commands::boxes::{
     column_width, fixed, grid_row, grid_rule, SummaryBox,
@@ -5984,7 +5988,7 @@ struct HitProbabilityCi {
     samples: u64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct MonteCarloResult {
     mean_range: f64,
     std_range: f64,
@@ -6000,6 +6004,43 @@ struct MonteCarloResult {
     /// present (possibly JSON `null`, matching `hit_probability`'s own null-not-absent
     /// convention) after it.
     hit_probability_ci: Option<HitProbabilityCi>,
+    /// The arrivals' miss radii about their own mean point of impact, metres (0.53.0); JSON
+    /// `null` when fewer than two simulations reached the target plane.
+    dispersion: Option<MonteCarloDispersion>,
+}
+
+/// [`MonteCarloResult::dispersion`]: every field of
+/// [`ballistics_engine::monte_carlo::RadialDispersion`] (x lateral, positive right; y vertical,
+/// positive up; metres), plus which measured percentiles rest on at least 10 shots beyond them.
+#[derive(Debug, Serialize)]
+struct MonteCarloDispersion {
+    #[serde(flatten)]
+    stats: ballistics_engine::monte_carlo::RadialDispersion,
+    measured_supported: MeasuredSupported,
+}
+
+/// [`RadialDispersion::measured_is_supported`](ballistics_engine::monte_carlo::RadialDispersion::measured_is_supported)
+/// for each measured percentile the JSON carries.
+#[derive(Debug, Serialize)]
+struct MeasuredSupported {
+    r50: bool,
+    r90: bool,
+    r95: bool,
+    r99: bool,
+}
+
+impl MonteCarloDispersion {
+    fn new(stats: ballistics_engine::monte_carlo::RadialDispersion) -> Self {
+        Self {
+            stats,
+            measured_supported: MeasuredSupported {
+                r50: stats.measured_is_supported(0.5),
+                r90: stats.measured_is_supported(0.9),
+                r95: stats.measured_is_supported(0.95),
+                r99: stats.measured_is_supported(0.99),
+            },
+        }
+    }
 }
 
 /// Parses a suffixed angular value into milliradians (MBA-1348): `28mil`, `96moa`,
@@ -18061,6 +18102,8 @@ fn run_monte_carlo(
     // all result vectors (and in the hit-probability denominator), but their finite -1e9 marker is
     // not a physical target-plane impact and must not become the median (MBA-1159).
     let cep = results.target_plane_cep();
+    // The same arrivals' miss radii about their own center (n counts arrivals only).
+    let dispersion = results.target_plane_dispersion();
     let target_shortfall_fraction = results.target_shortfall_fraction();
 
     // Calculate hit probability if target distance specified
@@ -18132,7 +18175,14 @@ fn run_monte_carlo(
             if let Some(prob) = hit_probability {
                 summary_box.line(format!(" Hit Probability:   {:>8.1} %", prob * 100.0));
             }
+            summary_box.rule();
+            for row in monte_carlo_dispersion_rows(dispersion.as_ref(), units) {
+                summary_box.line(row);
+            }
             print!("{}", summary_box.render());
+            if let Some(footnote) = monte_carlo_dispersion_footnote(dispersion.as_ref()) {
+                println!("{footnote}");
+            }
             // MBA-1352: additive line, printed after the box (not padded into its fixed-width
             // frame -- [lo, hi] has no fixed width, unlike every field the box itself prints).
             // Probability units throughout, matching --target-ci-half-width's own units rule.
@@ -18165,6 +18215,7 @@ fn run_monte_carlo(
                     high: hi,
                     samples: n,
                 }),
+                dispersion: dispersion.map(MonteCarloDispersion::new),
             };
             println!("{}", serde_json::to_string_pretty(&mc_result)?);
         }
