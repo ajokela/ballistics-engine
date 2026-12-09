@@ -855,6 +855,87 @@ pub fn monte_carlo_zero_angle_deg(
     .map(f64::to_degrees)
 }
 
+/// The mark `monte-carlo`'s summary puts after a measured radius that rests on fewer than
+/// [`crate::monte_carlo::MEASURED_PERCENTILE_MIN_SHOTS_BEYOND`] shots beyond it.
+pub const MONTE_CARLO_UNSUPPORTED_MARK: char = '*';
+
+/// The rows `monte-carlo`'s summary prints for its group's miss radii, on both terminals: the
+/// measured and Rayleigh figures of [`crate::cli_api::MonteCarloResults::target_plane_dispersion`]
+/// side by side, in yards or metres. A measured radius that
+/// [`RadialDispersion::measured_is_supported`](crate::monte_carlo::RadialDispersion::measured_is_supported)
+/// does not support carries [`MONTE_CARLO_UNSUPPORTED_MARK`], explained by
+/// [`monte_carlo_dispersion_footnote`]. With fewer than two shots at the target, one row says
+/// N/A. No row is wider than 39 columns, so the CLI's 40-column summary box keeps its width.
+pub fn monte_carlo_dispersion_rows(
+    dispersion: Option<&crate::monte_carlo::RadialDispersion>,
+    units: UnitSystem,
+) -> Vec<String> {
+    let Some(d) = dispersion else {
+        return vec![" Radii about mean point of impact:  N/A".to_string()];
+    };
+    let unit = match units {
+        UnitSystem::Imperial => "yd",
+        UnitSystem::Metric => "m",
+    };
+    let distance = |m: f64| format!("{:.2}", UnitConverter::distance_from_metric(m, units));
+    // (measured value, its mark) and the Rayleigh value.
+    let row = |label: &str, measured: Option<(f64, char)>, rayleigh: f64| {
+        let (measured, mark) = measured.map_or((String::new(), ' '), |(value, mark)| {
+            (distance(value), mark)
+        });
+        format!(" {label:<19}{measured:>8}{mark}{:>9}", distance(rayleigh))
+    };
+    let percentile = |value: f64, p: f64| {
+        let mark = if d.measured_is_supported(p) {
+            ' '
+        } else {
+            MONTE_CARLO_UNSUPPORTED_MARK
+        };
+        Some((value, mark))
+    };
+    vec![
+        format!(" Radii about mean point of impact ({unit})"),
+        format!(
+            " {:<19}{:>8} {:>9}",
+            format!("{} shots", d.n),
+            "Measured",
+            "Rayleigh"
+        ),
+        row("R50:", percentile(d.r50, 0.5), d.rayleigh_r50),
+        // The mean radius uses every shot: no percentile rule, never marked.
+        row(
+            "Mean Radius:",
+            Some((d.mean_radius, ' ')),
+            d.rayleigh_mean_radius,
+        ),
+        row("R90:", percentile(d.r90, 0.9), d.rayleigh_r90),
+        row("R95:", percentile(d.r95, 0.95), d.rayleigh_r95),
+        row("R99:", percentile(d.r99, 0.99), d.rayleigh_r99),
+        row("Sigma:", None, d.rayleigh_sigma),
+    ]
+    .into_iter()
+    .map(|row| row.trim_end().to_string())
+    .collect()
+}
+
+/// The line under `monte-carlo`'s summary explaining [`MONTE_CARLO_UNSUPPORTED_MARK`], when
+/// [`monte_carlo_dispersion_rows`] marked any measured radius; `None` when it marked none.
+pub fn monte_carlo_dispersion_footnote(
+    dispersion: Option<&crate::monte_carlo::RadialDispersion>,
+) -> Option<String> {
+    let d = dispersion?;
+    let marked = [0.5, 0.9, 0.95, 0.99]
+        .iter()
+        .any(|&p| !d.measured_is_supported(p));
+    marked.then(|| {
+        format!(
+            "{MONTE_CARLO_UNSUPPORTED_MARK} Rests on fewer than {} shots beyond it: the Rayleigh \
+             figure is the better estimate.",
+            crate::monte_carlo::MEASURED_PERCENTILE_MIN_SHOTS_BEYOND
+        )
+    })
+}
+
 /// Why `lead` refuses `--sight-height` on both terminals. Lead flies the bore level and solves
 /// no zero, and its answer is a time of flight and the lateral lead it gives, so no sight height
 /// can move it: a typed one would be an input silently ignored.
@@ -1175,5 +1256,56 @@ mod tests {
             FlownStation::from_flags(None, Some(-1.0), None, None, None, UnitSystem::Imperial)
                 .unwrap_err();
         assert!(refused.starts_with("--pressure"), "{refused}");
+    }
+
+    /// The dispersion rows line up under the summary box's value column, stay inside its 40
+    /// columns, and mark exactly the measured percentiles with fewer than 10 shots beyond them.
+    #[test]
+    fn monte_carlo_dispersion_rows_mark_unsupported_percentiles() {
+        // 150 shots: R50 and R90 supported, R95 (7.5 beyond) and R99 (1.5 beyond) not.
+        let x: Vec<f64> = (0..150).map(|i| (i as f64 * 0.37).sin() * 0.2).collect();
+        let y: Vec<f64> = (0..150).map(|i| (i as f64 * 0.73).cos() * 0.1).collect();
+        let d = crate::monte_carlo::radial_dispersion(&x, &y).unwrap();
+        let rows = monte_carlo_dispersion_rows(Some(&d), UnitSystem::Metric);
+        assert_eq!(rows[0], " Radii about mean point of impact (m)");
+        assert_eq!(rows[1], " 150 shots          Measured  Rayleigh");
+        let marked: Vec<bool> = rows[2..7].iter().map(|row| row.contains('*')).collect();
+        assert_eq!(marked, [false, false, false, true, true], "{rows:#?}");
+        assert!(rows[2].starts_with(" R50:"));
+        assert!(rows[7].starts_with(" Sigma:"));
+        for row in &rows {
+            assert!(row.chars().count() <= 39, "{row:?}");
+            assert_eq!(row.trim_end(), row);
+        }
+        // The measured column ends where the box's other values end (column 28).
+        assert_eq!(
+            rows[2].find(&format!("{:.2}", d.r50)).unwrap() + format!("{:.2}", d.r50).len(),
+            28
+        );
+        assert_eq!(
+            monte_carlo_dispersion_footnote(Some(&d)).as_deref(),
+            Some(
+                "* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better \
+                 estimate."
+            )
+        );
+
+        let imperial = monte_carlo_dispersion_rows(Some(&d), UnitSystem::Imperial);
+        assert_eq!(imperial[0], " Radii about mean point of impact (yd)");
+        assert!(imperial[2].ends_with(&format!("{:.2}", d.rayleigh_r50 / 0.9144)));
+
+        // 1000 shots support every percentile: no mark, no footnote.
+        let x: Vec<f64> = (0..1000).map(|i| (i as f64 * 0.37).sin()).collect();
+        let y: Vec<f64> = (0..1000).map(|i| (i as f64 * 0.73).cos()).collect();
+        let d = crate::monte_carlo::radial_dispersion(&x, &y).unwrap();
+        let rows = monte_carlo_dispersion_rows(Some(&d), UnitSystem::Imperial);
+        assert!(rows.iter().all(|row| !row.contains('*')), "{rows:#?}");
+        assert_eq!(monte_carlo_dispersion_footnote(Some(&d)), None);
+
+        assert_eq!(
+            monte_carlo_dispersion_rows(None, UnitSystem::Imperial),
+            [" Radii about mean point of impact:  N/A"]
+        );
+        assert_eq!(monte_carlo_dispersion_footnote(None), None);
     }
 }

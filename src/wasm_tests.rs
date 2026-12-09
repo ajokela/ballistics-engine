@@ -736,6 +736,58 @@ mod tests {
         assert!(result.contains("Impact Velocity Statistics"));
     }
 
+    /// The browser's monte-carlo summary ends with the CLI summary box's miss-radius rows and
+    /// footnote, from the same renderer (`terminal_commands::monte_carlo_dispersion_rows`).
+    /// Unseeded here, so it checks the shape: about half of 30 shots reach this terminal's target
+    /// plane (the unperturbed shot's ground impact), far too few for R90, R95 or R99.
+    #[wasm_bindgen_test]
+    fn monte_carlo_summary_ends_with_the_clis_dispersion_rows() {
+        let wasm = WasmBallistics::new();
+        for (units, unit) in [("imperial", "yd"), ("metric", "m")] {
+            let result = wasm
+                .run_command(&format!(
+                    "--units {units} monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 30"
+                ))
+                .unwrap();
+            let heading = format!(" Radii about mean point of impact ({unit})");
+            let block = result
+                .split_once(&format!("\n\n{heading}\n"))
+                .unwrap_or_else(|| panic!("no dispersion block: {result}"))
+                .1;
+            let lines: Vec<&str> = block.lines().collect();
+            let n: usize = lines[0].split_whitespace().next().unwrap().parse().unwrap();
+            assert!((2..=30).contains(&n), "{result}");
+            assert_eq!(
+                lines[0],
+                format!(
+                    " {:<19}{:>8} {:>9}",
+                    format!("{n} shots"),
+                    "Measured",
+                    "Rayleigh"
+                )
+            );
+            let labels: Vec<&str> = lines[1..7]
+                .iter()
+                .map(|line| line.split(':').next().unwrap().trim())
+                .collect();
+            assert_eq!(
+                labels,
+                ["R50", "Mean Radius", "R90", "R95", "R99", "Sigma"],
+                "{result}"
+            );
+            for line in &lines[3..6] {
+                assert!(line.contains('*'), "{line:?} in {result}");
+            }
+            assert!(!lines[2].contains('*'), "mean radius is never marked");
+            assert_eq!(
+                lines[7],
+                "* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better \
+                 estimate."
+            );
+            assert_eq!(lines.len(), 8, "{result}");
+        }
+    }
+
     #[wasm_bindgen_test]
     fn test_estimate_bc_command() {
         let wasm = WasmBallistics::new();

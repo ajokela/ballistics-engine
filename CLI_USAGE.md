@@ -2879,6 +2879,73 @@ to 0.52.0 it was metres and m/s whatever the units. `-o json`/`-o full` and `-o 
 SI (metres, m/s) under either. `--adaptive`'s summary follows the same rule: hit radius and target
 distance in yd or m, velocity in fps or m/s, drop and drift in inches or metres; its JSON stays SI.
 
+**Miss radii about the group's center** (0.53.0). The summary box ends with the group's miss
+radii, as [Ballistipedia](https://dbookstaber.github.io/ballistipedia/) and
+[mcgs](https://github.com/lstange/mcgs) report a group on paper: measured from the mean point of
+impact of the shots that reached the target plane, where `CEP (arrivals)` measures each miss from
+the unperturbed shot. `n` (the `shots` line) counts only the shots that reached the plane; a shot
+that falls short adds nothing.
+
+With `-v 2700 -b 0.475 -m 168 -d 0.308 --auto-zero 600 --target-distance 600 --seed 7` (the
+default 1000 simulations), 61 shots fall short and 939 reach the target:
+
+```
+╔════════════════════════════════════════╗
+║      MONTE CARLO RESULTS               ║
+║      1000 simulations                  ║
+╠════════════════════════════════════════╣
+║ Mean Range:          755.49 yd         ║
+║ Std Dev Range:        94.64 yd         ║
+║ Mean Impact Vel:    1471.45 fps        ║
+║ Std Dev Velocity:    122.42 fps        ║
+║ CEP (arrivals):        0.84 yd         ║
+║ Target Shortfall:       6.1 %          ║
+║ Hit Probability:        9.7 %          ║
+╠════════════════════════════════════════╣
+║ Radii about mean point of impact (yd)  ║
+║ 939 shots          Measured  Rayleigh  ║
+║ R50:                   0.85      0.87  ║
+║ Mean Radius:           0.92      0.93  ║
+║ R90:                   1.63      1.59  ║
+║ R95:                   1.79      1.81  ║
+║ R99:                   2.32*     2.24  ║
+║ Sigma:                           0.74  ║
+╚════════════════════════════════════════╝
+* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
+Hit probability 95% CI: [0.0802, 0.1169] (Wilson, n=1000)
+```
+
+- **Measured** is the group's own mean radius and radius percentiles R50 (the CEP), R90, R95 and
+  R99, read by linear interpolation between the sorted radii at rank p(n - 1), the rule
+  `monte_carlo::calculate_cep` uses.
+- **Rayleigh** is the circular normal model fitted to all n shots: R_p = sigma * sqrt(-2 ln(1 - p))
+  (R50 1.1774, R90 2.1460, R95 2.4477 and R99 3.0349 sigma) and mean radius sigma * sqrt(pi/2)
+  (1.2533 sigma). `Sigma` is Ballistipedia's unbiased estimator for radii measured from the
+  sample center ([closed-form precision](https://dbookstaber.github.io/ballistipedia/closed-form-precision/),
+  "Rayleigh Estimates"): sigma = c_G(2n - 1) * sqrt(sum(r^2) / (2(n - 1))), where 1/c_G(m) =
+  c_4(m) = sqrt(2/(m - 1)) Gamma(m/2) / Gamma((m - 1)/2). It assumes a circular normal pattern:
+  equal, uncorrelated horizontal and vertical spreads about one center.
+- **Which to read.** A measured R_p rests on the roughly n(1 - p) shots beyond it, so one with
+  fewer than 10 shots beyond it (R50 under 20 shots, R90 under 100, R95 under 200, R99 under 1000)
+  is marked `*`, and the line under the box says the Rayleigh figure is the better estimate. At
+  the default `-n 1000`, R99 is marked whenever a single shot falls short. A pattern strung out
+  vertically by muzzle-velocity spread or sideways by wind is not circular, and there a measured
+  figure that is not marked describes it better than the Rayleigh one. The measured mean radius
+  uses every shot and is never marked.
+
+The radii are in yards or metres, like the CEP. With fewer than two shots at the target the box
+says `Radii about mean point of impact:  N/A`. `-o json` gains the same figures in metres as a
+`dispersion` object (`null` with fewer than two shots at the target): `n`, the center
+`center_x` (lateral, positive right) and `center_y` (vertical, positive up) relative to the
+unperturbed shot, `mean_radius`, `r50`, `r90`, `r95`, `r99`, `rayleigh_sigma`,
+`rayleigh_mean_radius`, `rayleigh_r50` to `rayleigh_r99`, and `measured_supported`, the rule above
+for each of `r50` to `r99`. `-o statistics`, `--adaptive` (which keeps no impact positions) and
+`--wez` print what they printed before. The browser terminal prints the same rows and line after
+its own summary (its target plane is the unperturbed shot's ground impact, so about half of its
+shots arrive). The library functions are `monte_carlo::radial_dispersion(x, y)`,
+`monte_carlo::radial_percentile(x, y, p)`, `RadialDispersion::measured_is_supported(p)` and
+`MonteCarloResults::target_plane_dispersion()`.
+
 ### Confidence-Controlled Sampling (`--adaptive`) — MBA-1352
 
 Every `monte-carlo --target-distance` run reports a hit probability, but a bare point estimate
@@ -2940,23 +3007,36 @@ has a companion:
 ║ CEP (arrivals):        4.08 yd         ║
 ║ Target Shortfall:      61.9 %          ║
 ║ Hit Probability:        0.2 %          ║
+╠════════════════════════════════════════╣
+║ Radii about mean point of impact (yd)  ║
+║ 381 shots          Measured  Rayleigh  ║
+║ R50:                   3.39      3.41  ║
+║ Mean Radius:           3.62      3.63  ║
+║ R90:                   6.32      6.21  ║
+║ R95:                   7.38      7.08  ║
+║ R99:                   9.31*     8.78  ║
+║ Sigma:                           2.89  ║
 ╚════════════════════════════════════════╝
+* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
 Hit probability 95% CI: [0.0005, 0.0073] (Wilson, n=1000)
 ```
+
+(The box's miss radii and the line under it arrived in 0.53.0: see "Miss radii about the
+group's center" under [Monte Carlo Simulation](#monte-carlo-simulation).)
 
 This is the textbook point precisely because the estimate is small: "0.2%" alone reads as
 precise, but the 95% Wilson interval says the true probability could plausibly be anywhere from
 about 0.05% to 0.73% at only 1000 trials -- a better-than-13x range the bare percentage hides.
 `-o json`/`-o full` (same command, `-o json` added) gain the identical fact as an additive key,
-`hit_probability_ci`, alongside the unchanged existing keys:
+`hit_probability_ci`, alongside the unchanged existing keys (and, since 0.53.0, `dispersion`):
 
 ```json
 {
-  "mean_range": 480.3574271968461,
-  "std_range": 311.65775534042155,
-  "mean_impact_velocity": 564.3226474524072,
-  "std_impact_velocity": 141.2968711934205,
-  "cep": 3.7330001067218195,
+  "mean_range": 480.3574351818051,
+  "std_range": 311.65776511340846,
+  "mean_impact_velocity": 564.3226572519505,
+  "std_impact_velocity": 141.2968694478057,
+  "cep": 3.7330001775590786,
   "target_shortfall_fraction": 0.619,
   "hit_probability": 0.002,
   "hit_probability_ci": {
@@ -2965,6 +3045,28 @@ about 0.05% to 0.73% at only 1000 trials -- a better-than-13x range the bare per
     "low": 0.000548643588120728,
     "high": 0.007262807863492177,
     "samples": 1000
+  },
+  "dispersion": {
+    "n": 381,
+    "center_x": -0.0398822960630466,
+    "center_y": 3.2043415585324895,
+    "mean_radius": 3.3092149651215377,
+    "r50": 3.1000285204320064,
+    "r90": 5.776736160789871,
+    "r95": 6.743909749397386,
+    "r99": 8.516047937823444,
+    "rayleigh_sigma": 2.646724251552632,
+    "rayleigh_mean_radius": 3.3171769220467,
+    "rayleigh_r50": 3.1162796606128373,
+    "rayleigh_r90": 5.679780324788048,
+    "rayleigh_r95": 6.478510898424011,
+    "rayleigh_r99": 8.03242236661512,
+    "measured_supported": {
+      "r50": true,
+      "r90": true,
+      "r95": true,
+      "r99": false
+    }
   }
 }
 ```

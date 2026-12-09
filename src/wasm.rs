@@ -5729,7 +5729,7 @@ impl WasmBallistics {
                     UnitSystem::Metric => velocity_std,
                 };
 
-                format!(
+                let summary = format!(
                     "Monte Carlo Simulation Results\n\
                      ==============================\n\
                      Simulations Run: {}\n\n\
@@ -5796,7 +5796,18 @@ impl WasmBallistics {
                             1.0
                         }),
                     velocity_unit,
-                )
+                );
+                // The group's miss radii about its own center, in the rows (and with the
+                // footnote) the CLI's summary box prints, from the same shared renderer.
+                let dispersion = results.target_plane_dispersion();
+                let mut lines = crate::terminal_commands::monte_carlo_dispersion_rows(
+                    dispersion.as_ref(),
+                    units.engine(),
+                );
+                lines.extend(crate::terminal_commands::monte_carlo_dispersion_footnote(
+                    dispersion.as_ref(),
+                ));
+                format!("{summary}\n\n{}", lines.join("\n"))
             }
             // Thrown, not returned as text, like every other refusal here; air that cannot exist
             // aloft in the terminal's words.
