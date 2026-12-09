@@ -2,7 +2,13 @@
 
 A high-performance ballistics trajectory calculation engine with comprehensive physics modeling, automatic zeroing, and statistical analysis capabilities.
 
-**Project Website:** [https://ballistics.rs/](https://ballistics.rs/)
+**Project Website:** [https://ballistics.rs/](https://ballistics.rs/) · **Mobile Apps (iOS & Android):** [Ballistics Insight](https://ballistics.rs/app/)
+
+### See It In Action — Ballistics Insight™ (4K Official Trailer)
+
+[![Watch the Ballistics Insight 40-Second 4K Trailer](https://ballistics.rs/app/media/trailer-thumb.jpg)](https://youtu.be/BVBpla9msL8)
+
+*Powered on-device by `ballistics-engine` via the C/FFI JSON bridge — [watch the 40s 4K film on YouTube](https://youtu.be/BVBpla9msL8) or [get the app on iOS & Android](https://ballistics.rs/get/?from=readme).*
 
 ## Features
 
