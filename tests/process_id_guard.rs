@@ -136,7 +136,7 @@ fn cites_the_plan(text: &str) -> bool {
 /// labels and review IDs, and legitimate uses of the same spelling. Every entry must still be
 /// needed ([`public_source_and_docs_cite_no_internal_plan_or_review_ids`] checks), so the list
 /// cannot outlive what it excuses.
-const EARLIER_WORK: [(&str, &str); 42] = [
+const EARLIER_WORK: [(&str, &str); 41] = [
     // The published name of the Rayleigh sigma estimator `radial_dispersion` uses: Singh's
     // (1992) estimator C2, as Ballistipedia cites it.
     ("src/monte_carlo.rs", "1992 estimator C2"),
@@ -158,7 +158,6 @@ const EARLIER_WORK: [(&str, &str); 42] = [
     ("src/main.rs", "C2"),
     ("src/main.rs", "MBA-1357 Task 2 review"),
     ("src/main.rs", "design R9"),
-    ("src/main.rs", "the Plan B final review"),
     ("src/cli_api.rs", "C2"),
     ("src/optic.rs", "C1"),
     ("src/perturbation/taxonomy.rs", "review C1"),
