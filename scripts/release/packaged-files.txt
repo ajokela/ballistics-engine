@@ -152,6 +152,7 @@ src/target_shape.rs
 src/terminal_commands.rs
 src/terminal_commands/boxes.rs
 src/terminal_commands/cards.rs
+src/terminal_commands/monte_carlo.rs
 src/terminal_commands/short_flight.rs
 src/terminal_commands/stability.rs
 src/terminal_commands/usage.rs
