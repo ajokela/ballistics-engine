@@ -13,6 +13,7 @@
 //! - `range-table`: [`range_table`]
 //! - `compare`: [`compare`]
 //! - `stability`: [`stability`]
+//! - `monte-carlo`: [`monte_carlo::monte_carlo`], with its `--wez` sweep and `--adaptive` runs
 //!
 //! [`boxes`] draws their box-drawn tables and summary boxes, so every line of one lines up.
 //!
@@ -28,6 +29,7 @@
 
 pub mod boxes;
 mod cards;
+pub mod monte_carlo;
 mod short_flight;
 mod stability;
 pub mod usage;

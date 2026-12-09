@@ -729,12 +729,13 @@ terminal's command set, see [Trimming the WASM module](#trimming-the-wasm-module
 ### The browser terminal
 
 The terminal at ballistics.sh and ballistics.rs (`WasmBallistics.runCommand`) runs `trajectory`,
-`zero`, `come-ups`, `range-table`, `compare`, `stability`, `monte-carlo` (with `--wez`),
-`true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`, `powder`, `recoil`,
-`power-factor`, `drag-curve` and `reticle`, with the CLI's flags. `come-ups`, `range-table`,
-`compare` and `stability` run the same library code as the CLI, so the same flags print the same
-table, CSV and JSON on both, byte for byte. A browser has no disk, so `--profile` and
-`--zero-set` (saved profiles) are refused there with a line saying so.
+`zero`, `come-ups`, `range-table`, `compare`, `stability`, `monte-carlo` (with `--wez` and
+`--adaptive`), `true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`, `powder`,
+`recoil`, `power-factor`, `drag-curve` and `reticle`, with the CLI's flags. `come-ups`,
+`range-table`, `compare`, `stability` and `monte-carlo` run the same library code as the CLI, so
+the same flags print the same table, CSV and JSON on both, byte for byte (`monte-carlo` from the
+same `--seed`). A browser has no disk, so `--profile` and `--zero-set` (saved profiles) and
+`monte-carlo --drag-table` are refused there with a line saying so.
 
 Every other command (`mpbr`, `wind-card`, `profile`, `hold-corridor`, `explain`, ...) is in the
 installed CLI only: typed in the browser, it says so and how to get the CLI (the download page,
@@ -800,38 +801,42 @@ If you invoke `wasm-pack` directly instead, note the bare `--`: it forwards only
 arguments to cargo, so `--features` placed before it is consumed as an (invalid) `wasm-pack`
 flag.
 
-Measured just after 0.50.1, on the code that adds `come-ups`, `range-table`, `compare` and
-`stability` to the terminal (crate version 0.50.1 before its release bump), with
-`scripts/build-wasm.sh --target web` and the default release profile (`opt-level = 3`, LTO),
-against the full build's 1,742 KB raw / 641 KB gzip (all sizes decimal KB):
+Measured during 0.53.0, on the code that gives the browser terminal the CLI's `monte-carlo`
+(crate version 0.52.0 before its release bump), with `scripts/build-wasm.sh --target web` and
+the default release profile (`opt-level = 3`, LTO), against the full build's 1,867 KB raw /
+687 KB gzip (all sizes decimal KB):
 
 | feature | command(s) removed | raw | gzip |
 |---|---|---:|---:|
-| `wasm-truing` | `true-velocity`, `true-wind` | 76 KB | 25 KB |
-| `wasm-monte-carlo` | `monte-carlo`, including its `--wez` sweep | 69 KB | 31 KB |
-| `wasm-bc-convert` | `bc-convert` | 54 KB | 20 KB |
-| `wasm-compare` | `compare` | 41 KB | 16 KB |
-| `wasm-reticle` | `reticle` | 30 KB | 11 KB |
-| `wasm-lead` | `lead` | 21 KB | 8 KB |
-| `wasm-range-table` | `range-table` | 21 KB | 7 KB |
-| `wasm-come-ups` | `come-ups` | 20 KB | 8 KB |
-| `wasm-estimate-bc` | `estimate-bc` | 18 KB | 8 KB |
-| `wasm-powder` | `powder` | 15 KB | 6 KB |
-| `wasm-zero` | `zero` | 15 KB | 5 KB |
+| `wasm-monte-carlo` | `monte-carlo`, including `--adaptive` and the `--wez` sweep | 121 KB | 49 KB |
+| `wasm-truing` | `true-velocity`, `true-wind` | 72 KB | 25 KB |
+| `wasm-bc-convert` | `bc-convert` | 52 KB | 17 KB |
+| `wasm-compare` | `compare` | 40 KB | 15 KB |
+| `wasm-reticle` | `reticle` | 30 KB | 10 KB |
+| `wasm-come-ups` | `come-ups` | 23 KB | 7 KB |
+| `wasm-range-table` | `range-table` | 23 KB | 6 KB |
+| `wasm-lead` | `lead` | 22 KB | 7 KB |
+| `wasm-estimate-bc` | `estimate-bc` | 19 KB | 8 KB |
+| `wasm-powder` | `powder` | 16 KB | 6 KB |
+| `wasm-zero` | `zero` | 16 KB | 4 KB |
+| `wasm-recoil` | `recoil` | 12 KB | 4 KB |
 | `wasm-stability` | `stability` | 12 KB | 5 KB |
-| `wasm-recoil` | `recoil` | 11 KB | 3 KB |
-| `wasm-power-factor` | `power-factor` | 10 KB | 5 KB |
-| `wasm-drag-curve` | `drag-curve` | 6 KB | 3 KB |
-| **all of the above** | **`Calculator` + `trajectory` only** | **439 KB** | **159 KB** |
+| `wasm-power-factor` | `power-factor` | 11 KB | 5 KB |
+| `wasm-drag-curve` | `drag-curve` | 6 KB | 1 KB |
+| **all of the above** | **`Calculator` + `trajectory` only** | **500 KB** | **182 KB** |
 
 Each row is that feature's marginal cost, measured by dropping it from the full set. The
-commands share little, so the rows are close to additive: they sum to 420 KB raw / 159 KB gzip
-against a measured all-removed saving of 439 KB / 159 KB. The gap is mostly the card code that
-`come-ups`, `range-table` and `compare` share, which leaves only with the last of them. A
-trajectory-only module is **1,303,234 bytes raw, 481,738 gzip, 367,059 brotli**, against
-1,741,757 / 640,747 / 486,189 for the full build — 25% off the wire. (At 0.33.2 the same
-measurement gave 918 KB raw / 345 KB gzip for the full build and 483 KB / 191 KB for a
-trajectory-only one; the engine both builds on has grown since, the terminal much less.)
+commands share little, so the rows are close to additive: they sum to 476 KB raw / 170 KB gzip
+against a measured all-removed saving of 500 KB / 182 KB. The gap is code two or more commands
+share, which leaves only with the last of them; the card code `come-ups`, `range-table` and
+`compare` share is 7 KB raw / 4 KB gzip of it (dropping the three together saves 94 KB / 32 KB,
+against their rows' 87 KB / 28 KB). A trajectory-only module is **1,367,239 bytes raw, 504,852
+gzip, 385,190 brotli**, against 1,867,344 / 686,764 / 523,232 for the full build — 26% off the
+wire. `wasm-monte-carlo` cost 79 KB raw / 32 KB gzip on the same code just before the browser's
+`monte-carlo` became the CLI's (every CLI flag, `--adaptive`, and the CLI's summary box, JSON
+and refusals), and 69 KB / 31 KB at 0.50.1. (At 0.33.2 the same measurement gave 918 KB raw /
+345 KB gzip for the full build and 483 KB / 191 KB for a trajectory-only one; the engine both
+builds on has grown since, the terminal much less.)
 
 Splitting the help text into per-command chunks cost the full build about 3 KB raw / 1 KB
 gzipped when it was done, at 0.33.2 (35 `push_str` calls where there was one literal). That is

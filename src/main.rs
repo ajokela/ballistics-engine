@@ -66,7 +66,8 @@ use ballistics_engine::constants::{
 };
 // MBA-1352: confidence levels for monte-carlo's Wilson/adaptive CLI surface. ConfidenceLevel
 // itself derives no clap trait -- mc_stats.rs is deliberately clap-free so it keeps compiling
-// unconditionally for wasm32 -- so the CLI-only 90/95/99 mapping lives here (parse_confidence_level).
+// unconditionally for wasm32 -- so the 90/95/99 mapping is a plain parser the browser terminal
+// shares (terminal_commands::monte_carlo::parse_confidence_level).
 use ballistics_engine::mc_stats::ConfidenceLevel;
 use ballistics_engine::truing::{
     calculate_true_velocity_local_with_station_presence,
@@ -98,9 +99,6 @@ use ballistics_engine::truing_service::{
     derive_dsf_point_from_solve_v1, tall_target_v1, DsfServiceErrorV1, TallTargetErrorV1,
     TallTargetRequestV1,
 };
-use ballistics_engine::wez::{
-    compute_wez_with_sight_height, parse_target_size, TargetSizeMetric, WezResult, WezRow,
-};
 // MBA-1372: SAAMI free-recoil and power-factor calculators.
 use ballistics_engine::atmosphere::{
     resolve_station_conditions_with_presence, PressureReferenceMode, StationAtmospherePresence,
@@ -111,10 +109,9 @@ use ballistics_engine::recoil::{
     free_recoil, FirearmType, FreeRecoilInputs, GasVelocityModel, POUNDS_TO_KG,
 };
 use ballistics_engine::{
-    run_monte_carlo_adaptive_seeded, trajectory_sampling, AdaptiveMcReportV1,
-    AtmosphericConditions, BCSegmentData, BallisticInputs, BcReferenceStandard, DragModel,
-    McConvergence, McStopReason, MonteCarloParams, RelativeHumidity, TrajectorySolver,
-    WindConditions, DEFAULT_HUMIDITY_PERCENT,
+    trajectory_sampling, AtmosphericConditions, BCSegmentData, BallisticInputs,
+    BcReferenceStandard, DragModel, RelativeHumidity, TrajectorySolver, WindConditions,
+    DEFAULT_HUMIDITY_PERCENT,
 };
 // 0.33.0 decision-support Task 8: HoldCurve (mark-to-range/bdc-match/optimal-zero/reticle
 // hold --range) and the sampled-trajectory helpers it solves through, promoted into the
@@ -150,11 +147,12 @@ use ballistics_engine::terminal_commands::{
     trajectory_default_velocity, windage_click_value_noop_warning, zero_poi_display_to_metric,
     ComeUpsRequest, CommandFormat, CommandOutput, CompareLoad, CompareRequest, FlownStation,
     RangeTableRequest, ShortFlightCause, StabilityRequest, UnitConverter,
-    LEAD_SIGHT_HEIGHT_REFUSAL, MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE, TRAJECTORY_DEFAULT_BC,
+    LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
 };
-// `monte-carlo`'s miss-radius rows, printed by the browser terminal too.
-use ballistics_engine::terminal_commands::{
-    monte_carlo_dispersion_footnote, monte_carlo_dispersion_rows,
+// `monte-carlo`: the run and every byte it prints, shared with the browser terminal.
+use ballistics_engine::terminal_commands::monte_carlo::{
+    monte_carlo, monte_carlo_sight_height_note, parse_confidence_level, parse_positive_half_width,
+    MonteCarloAdaptive, MonteCarloFormat, MonteCarloMode, MonteCarloRequest, MonteCarloWez,
 };
 // Box-drawn tables and summary boxes whose every line lines up.
 use ballistics_engine::terminal_commands::boxes::{
@@ -915,41 +913,6 @@ fn shot_flag_labels(
             _ => None,
         },
     }
-}
-
-/// `--confidence`'s three permitted levels, parsed directly into
-/// [`ConfidenceLevel`] (MBA-1352). That type
-/// derives no clap trait of its own -- `mc_stats.rs` is deliberately clap-free so it keeps
-/// compiling for `wasm32-unknown-unknown` unconditionally -- so this CLI-only mapping stands
-/// in for a `ValueEnum` derive. A plain `fn(&str) -> Result<T, String>` used as a
-/// `value_parser` gets its owning `--flag` name attached to the error automatically by clap
-/// (see `parse_angular_mil` below for the same convention), so the message only needs to
-/// state the value and the allowed choices, matching the dial-plan budget-flags precedent from
-/// the Plan B final review (a bad value must name the flag, not just the value).
-fn parse_confidence_level(s: &str) -> Result<ConfidenceLevel, String> {
-    match s {
-        "90" => Ok(ConfidenceLevel::P90),
-        "95" => Ok(ConfidenceLevel::P95),
-        "99" => Ok(ConfidenceLevel::P99),
-        _ => Err(format!("confidence level '{s}' must be one of: 90, 95, 99")),
-    }
-}
-
-/// `--target-ci-half-width` must be finite and greater than zero -- the same rule
-/// [`McConvergence::validate`] enforces on the field it feeds, checked here at parse time so a
-/// bad value is a clap usage error naming `--target-ci-half-width` (MBA-1352) rather than the
-/// library's struct-qualified `"McConvergence.target_half_width"` message reaching the user
-/// unrewritten.
-fn parse_positive_half_width(s: &str) -> Result<f64, String> {
-    let v: f64 = s
-        .parse()
-        .map_err(|_| format!("half-width '{s}' is not a valid number"))?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err(format!(
-            "half-width '{s}' must be a finite value greater than zero (probability units, e.g. 0.02 = +-2 percentage points)"
-        ));
-    }
-    Ok(v)
 }
 
 #[derive(Parser)]
@@ -5970,79 +5933,6 @@ struct TrajectoryConfig {
     solved_zero_angle_deg: Option<f64>,
 }
 
-/// [`HitProbabilityCi::method`]'s only value on the fixed-count path: the classic fixed-`n`
-/// Wilson score interval (MBA-1352), as opposed to `--adaptive`'s anytime-valid confidence
-/// sequence (`AdaptiveMcReportV1::method`, a different string entirely -- the two must never
-/// be confused, since only one of them is still valid after optional stopping).
-const MC_FIXED_COUNT_CI_METHOD: &str = "wilson_fixed_n";
-
-/// Additive companion to [`MonteCarloResult::hit_probability`]: the same point estimate's
-/// fixed-`n` Wilson interval (MBA-1352), plus the method name, confidence level, and `n`
-/// needed to interpret it without cross-referencing anything else in the payload.
-#[derive(Debug, Serialize, Deserialize)]
-struct HitProbabilityCi {
-    method: String,
-    confidence_percent: u32,
-    low: f64,
-    high: f64,
-    samples: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct MonteCarloResult {
-    mean_range: f64,
-    std_range: f64,
-    mean_impact_velocity: f64,
-    std_impact_velocity: f64,
-    /// Median radial miss among simulations that reached the target plane; `None` when no
-    /// simulation reached it.
-    cep: Option<f64>,
-    target_shortfall_fraction: f64,
-    hit_probability: Option<f64>,
-    /// `Some` exactly when `hit_probability` is (i.e. only when `--target-distance` was given);
-    /// additive -- absent from no `MonteCarloResult` that existed before MBA-1352, and always
-    /// present (possibly JSON `null`, matching `hit_probability`'s own null-not-absent
-    /// convention) after it.
-    hit_probability_ci: Option<HitProbabilityCi>,
-    /// The arrivals' miss radii about their own mean point of impact, metres (0.53.0); JSON
-    /// `null` when fewer than two simulations reached the target plane.
-    dispersion: Option<MonteCarloDispersion>,
-}
-
-/// [`MonteCarloResult::dispersion`]: every field of
-/// [`ballistics_engine::monte_carlo::RadialDispersion`] (x lateral, positive right; y vertical,
-/// positive up; metres), plus which measured percentiles rest on at least 10 shots beyond them.
-#[derive(Debug, Serialize)]
-struct MonteCarloDispersion {
-    #[serde(flatten)]
-    stats: ballistics_engine::monte_carlo::RadialDispersion,
-    measured_supported: MeasuredSupported,
-}
-
-/// [`RadialDispersion::measured_is_supported`](ballistics_engine::monte_carlo::RadialDispersion::measured_is_supported)
-/// for each measured percentile the JSON carries.
-#[derive(Debug, Serialize)]
-struct MeasuredSupported {
-    r50: bool,
-    r90: bool,
-    r95: bool,
-    r99: bool,
-}
-
-impl MonteCarloDispersion {
-    fn new(stats: ballistics_engine::monte_carlo::RadialDispersion) -> Self {
-        Self {
-            stats,
-            measured_supported: MeasuredSupported {
-                r50: stats.measured_is_supported(0.5),
-                r90: stats.measured_is_supported(0.9),
-                r95: stats.measured_is_supported(0.95),
-                r99: stats.measured_is_supported(0.99),
-            },
-        }
-    }
-}
-
 /// Parses a suffixed angular value into milliradians (MBA-1348): `28mil`, `96moa`,
 /// `3.5smoa`, `0.5iphy`. The unit suffix is mandatory, mirroring `parse_click_value`'s
 /// accepted suffix set (`iphy` aliases `smoa`, the identical unit) — a bare number is
@@ -7913,20 +7803,6 @@ fn pressure_reference_profile_field(value: PressureReferenceMode) -> Option<Stri
     match value {
         PressureReferenceMode::Absolute => None,
         PressureReferenceMode::Qnh => Some("qnh".to_string()),
-    }
-}
-
-/// Pre-apply the MBA-1365 ASM->ICAO BC conversion for call sites that take a raw `bc: f64`
-/// and have no `BcReferenceStandard` field to carry through to `TrajectorySolver::new` (the
-/// single normalization boundary every other surface uses). Currently only the WEZ sweep
-/// (`compute_wez_with_sight_height`), which owns its own independent solve plumbing. Exactly the same
-/// constant `TrajectorySolver::new` applies, so this is one multiply, not a second one —
-/// `compute_wez_with_sight_height` always builds inputs at the `Icao` default, so nothing downstream
-/// repeats it.
-fn resolve_bc_for_reference_standard(bc: f64, standard: BcReferenceStandard) -> f64 {
-    match standard {
-        BcReferenceStandard::Icao => bc,
-        BcReferenceStandard::ArmyStandardMetro => bc * ballistics_engine::constants::ASM_TO_ICAO_BC,
     }
 }
 
@@ -11570,302 +11446,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             }
         }
 
-        Commands::MonteCarlo {
-            velocity,
-            angle,
-            auto_zero,
-            bc,
-            drag_model,
-            bc_reference,
-            mass,
-            diameter,
-            num_sims,
-            velocity_std,
-            angle_std,
-            bc_std,
-            wind_std,
-            wind_direction_std,
-            wind_speed,
-            wind_direction,
-            wind_ref,
-            shot_direction,
-            wind_vertical,
-            humidity,
-            target_distance,
-            target_radius,
-            drag_table,
-            cd_scale,
-            cant,
-            sight_offset,
-            sight_height,
-            wez,
-            target_size,
-            wind_call_error,
-            wez_start,
-            wez_end,
-            wez_step,
-            adaptive,
-            confidence,
-            target_ci_half_width,
-            min_samples,
-            max_samples,
-            mc_batch_size,
-            seed,
-            output,
-        } => {
-            let bullet_mass = mass;
-            let bullet_diameter = diameter;
-            // MBA-1396: lateral sight-mount offset (inches imperial / mm metric -> meters).
-            let sight_offset_lateral_m = sight_offset
-                .map(|v| sight_offset_display_to_metric(v, cli.units))
-                .unwrap_or(0.0);
-            // Every command's 2 in / 50 mm when omitted (0.05 m flew whatever the units up to
-            // 0.51.0, with no flag to change it).
-            let sight_height_m = UnitConverter::sight_height_to_metric(
-                sight_height.unwrap_or_else(|| default_sight_height(cli.units)),
-                cli.units,
-            );
-            if !sight_height_m.is_finite() {
-                return Err("--sight-height must be a finite number".into());
-            }
-            if sight_height.is_some() && cant == 0.0 && !wez && auto_zero.is_none() {
-                eprintln!("{MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE}");
-            }
-            // Convert inputs to metric (MBA-716)
-            let velocity_metric = UnitConverter::velocity_to_metric(velocity, cli.units);
-            let mass_metric = UnitConverter::mass_to_metric(bullet_mass, cli.units);
-            let diameter_metric = UnitConverter::diameter_to_metric(bullet_diameter, cli.units);
-            let velocity_std_metric = UnitConverter::velocity_to_metric(velocity_std, cli.units);
-            let wind_std_metric = UnitConverter::wind_to_metric(wind_std, cli.units);
-            let wind_speed_metric = UnitConverter::wind_to_metric(wind_speed, cli.units);
-            let wind_vertical_metric = UnitConverter::wind_to_metric(wind_vertical, cli.units);
-            let target_distance_metric =
-                target_distance.map(|d| UnitConverter::distance_to_metric(d, cli.units));
-            // Hit-zone radius in meters: default 0.3 m, or the user's --target-radius (in the
-            // selected unit). MBA-971.
-            let target_radius_metric = target_radius
-                .map(|r| UnitConverter::distance_to_metric(r, cli.units))
-                .unwrap_or(ballistics_engine::DEFAULT_HIT_RADIUS_M);
-            // Resolve --drag-table; no bc-segments flag exists on this subcommand, so there is
-            // nothing to conflict-warn against (mirrors the trajectory resolve at line ~3338).
-            let custom_drag_table = drag_table.as_deref().map(load_drag_table_or_exit);
-            // MBA-1356: --cd-scale requires --drag-table; validate before any solve. MonteCarlo
-            // has no --bc-adjustment flag, so the pairing error must not suggest one (0.28.1).
-            let cd_scale = resolve_cd_scale(cd_scale, custom_drag_table.is_some(), false)
-                .unwrap_or_else(|e| {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                });
-
-            // MBA-1368: a compass bearing becomes shooter-relative HERE — before
-            // MonteCarloParams is built and therefore before ANY dispersion sampling
-            // (the direction sigma disperses around the converted base). Shooter mode
-            // passes the entered degrees through untouched (bit-identical).
-            let wind_direction_relative_deg = resolve_wind_reference(
-                wind_ref,
-                wind_direction.degrees,
-                wind_direction.was_clock,
-                shot_direction,
-            )?;
-
-            // MBA-1365: --bc-reference army-standard-metro has no effect once a custom
-            // drag table replaces the BC-based retardation model entirely.
-            if custom_drag_table.is_some()
-                && matches!(bc_reference, BcReferenceStandard::ArmyStandardMetro)
-            {
-                eprintln!(
-                    "{}",
-                    ballistics_engine::cli_api::BC_REFERENCE_STANDARD_INERT_WARNING
-                );
-            }
-
-            // --auto-zero: the bore angle every path below disperses about, zeroed on the
-            // command's own unperturbed shot (its 1.5 m bore, sight height, load, wind and
-            // sea-level air), as trajectory --auto-zero zeroes.
-            let angle = match auto_zero {
-                Some(range) => {
-                    let unperturbed = BallisticInputs {
-                        muzzle_velocity: velocity_metric,
-                        bc_value: bc,
-                        bc_type: drag_model,
-                        bc_reference_standard: bc_reference,
-                        bullet_mass: mass_metric,
-                        bullet_diameter: diameter_metric,
-                        muzzle_height: MONTE_CARLO_BORE_HEIGHT_M,
-                        ground_threshold: 0.0,
-                        custom_drag_table: custom_drag_table.clone(),
-                        cd_scale,
-                        sight_offset_lateral_m,
-                        sight_height: sight_height_m,
-                        humidity_percent: humidity,
-                        ..Default::default()
-                    };
-                    let wind = WindConditions {
-                        speed: wind_speed_metric,
-                        direction: wind_direction_relative_deg.to_radians(),
-                        vertical_speed: wind_vertical_metric,
-                    };
-                    ballistics_engine::terminal_commands::monte_carlo_zero_angle_deg(
-                        &unperturbed,
-                        &wind,
-                        UnitConverter::distance_to_metric(range, cli.units),
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "--auto-zero {range}: {}",
-                            e.in_terminal_words(cli.units, "--temperature")
-                        )
-                    })?
-                }
-                None => angle,
-            };
-
-            if wez {
-                // MBA-1317: WEZ (Weapon Employment Zone) sweep mode.
-                // MBA-1352 review I2: --confidence/--seed are genuine no-ops here (the sweep's
-                // per-row p_hit carries no interval at all, and `run_monte_carlo_wez` seeds
-                // itself internally) -- disclosed rather than silent, since an unseeded WEZ run
-                // is itself reproducible run-to-run (compute_wez_with_sight_height has no per-call
-                // randomness of its own to seed), which would otherwise make --seed look honored
-                // when tested the obvious way. Additive stderr only; the run still succeeds
-                // unchanged.
-                if confidence.is_some() {
-                    eprintln!(
-                        "note: --confidence has no effect with --wez (the sweep reports a bare hit probability, no confidence interval)"
-                    );
-                }
-                if seed.is_some() {
-                    eprintln!(
-                        "note: --seed has no effect with --wez (the sweep seeds itself internally with a fixed per-range-step seed, not --seed)"
-                    );
-                }
-                let target_size_spec = target_size
-                    .as_deref()
-                    .ok_or("--target-size is required with --wez (e.g. --target-size 18x30)")?;
-                let target_size_parsed = parse_target_size(target_size_spec)
-                    .map_err(|e| format!("--target-size: {e}"))?;
-                let target_size_metric = target_size_parsed.to_metric(cli.units);
-                let wind_call_error_metric =
-                    UnitConverter::wind_to_metric(wind_call_error, cli.units);
-                let wez_start_metric = UnitConverter::distance_to_metric(wez_start, cli.units);
-                let wez_end_metric = UnitConverter::distance_to_metric(wez_end, cli.units);
-                let wez_step_metric = UnitConverter::distance_to_metric(wez_step, cli.units);
-
-                // MBA-1365: `compute_wez_with_sight_height` owns its own solve plumbing and has no
-                // `BcReferenceStandard` field to carry the conversion through, so apply the
-                // one ASM->ICAO multiply here instead — to both the mean and its std dev,
-                // which is linear-equivalent to converting every sampled BC downstream
-                // (k*(bc + std*z) == k*bc + (k*std)*z).
-                let bc_wez = resolve_bc_for_reference_standard(bc, bc_reference);
-                let bc_std_wez = resolve_bc_for_reference_standard(bc_std, bc_reference);
-
-                run_monte_carlo_wez(
-                    velocity_metric,
-                    angle,
-                    bc_wez,
-                    drag_model,
-                    mass_metric,
-                    diameter_metric,
-                    num_sims,
-                    velocity_std_metric,
-                    angle_std,
-                    bc_std_wez,
-                    wind_std_metric,
-                    wind_direction_std,
-                    wind_speed_metric,
-                    wind_direction_relative_deg,
-                    wind_vertical_metric,
-                    wind_call_error_metric,
-                    target_size_metric,
-                    wez_start_metric,
-                    wez_end_metric,
-                    wez_step_metric,
-                    custom_drag_table,
-                    cd_scale,
-                    cant,
-                    sight_offset_lateral_m,
-                    sight_height_m,
-                    humidity,
-                    output,
-                    cli.units,
-                )?;
-            } else if adaptive {
-                // MBA-1352: confidence-controlled sampling. --wez is rejected above (clap
-                // conflicts_with = "wez"), so this and the WEZ branch above are mutually
-                // exclusive by construction.
-                run_monte_carlo_adaptive(
-                    velocity_metric,
-                    angle,
-                    bc,
-                    drag_model,
-                    bc_reference,
-                    mass_metric,
-                    diameter_metric,
-                    velocity_std_metric,
-                    angle_std,
-                    bc_std,
-                    wind_std_metric,
-                    wind_speed_metric,
-                    wind_direction_relative_deg,
-                    wind_vertical_metric,
-                    target_distance_metric,
-                    target_radius_metric,
-                    custom_drag_table,
-                    cd_scale,
-                    cant,
-                    sight_offset_lateral_m,
-                    sight_height_m,
-                    humidity,
-                    AdaptiveMcCliControls {
-                        confidence,
-                        target_half_width: target_ci_half_width,
-                        min_samples,
-                        max_samples,
-                        batch_size: mc_batch_size,
-                        seed,
-                    },
-                    output,
-                    MonteCarloReporting {
-                        units: cli.units,
-                        zeroed: auto_zero.is_some(),
-                    },
-                )?;
-            } else {
-                run_monte_carlo(
-                    velocity_metric,
-                    angle,
-                    bc,
-                    drag_model,
-                    bc_reference,
-                    mass_metric,
-                    diameter_metric,
-                    num_sims,
-                    velocity_std_metric,
-                    angle_std,
-                    bc_std,
-                    wind_std_metric,
-                    wind_direction_std,
-                    wind_speed_metric,
-                    wind_direction_relative_deg,
-                    wind_vertical_metric,
-                    target_distance_metric,
-                    target_radius_metric,
-                    custom_drag_table,
-                    cd_scale,
-                    cant,
-                    sight_offset_lateral_m,
-                    sight_height_m,
-                    humidity,
-                    seed,
-                    confidence.unwrap_or(ConfidenceLevel::P95),
-                    output,
-                    MonteCarloReporting {
-                        units: cli.units,
-                        zeroed: auto_zero.is_some(),
-                    },
-                )?;
-            }
-        }
+        command @ Commands::MonteCarlo { .. } => run_monte_carlo_command(command, cli.units)?,
 
         Commands::Zero {
             velocity,
@@ -17717,124 +17298,71 @@ fn display_api_trajectory_result(
 }
 
 // ============================================================================
-// WEZ (Weapon Employment Zone) sweep mode -- MBA-1317
-//
-// The compute path (target-size parsing, the seeded sweep, and variance attribution) lives in
-// ballistics_engine::wez (MBA-1343 Phase B) so non-CLI front ends (e.g. the WASM terminal) can
-// reuse it; only the three renderers (summary table / statistics CSV / full JSON) remain here.
+// `monte-carlo`: the run and every byte it prints live in the library
+// (`ballistics_engine::terminal_commands::monte_carlo`), which the browser terminal runs too, so
+// the same flags draw the same shots and print the same output on both. Only what reads the
+// command line and the disk stays here.
 // ============================================================================
 
-/// Dominant-bucket label shared by the summary-table and statistics-CSV renderers.
-fn wez_dominant_label(row: &WezRow) -> String {
-    if row.attribution_unavailable {
-        "n/a".to_string()
-    } else {
-        row.dominant_error_source
-            .map(|b| b.to_string())
-            .unwrap_or_else(|| "none".to_string())
+/// `monte-carlo`: the sight-height note, the `--drag-table` file and `--cd-scale`, then the
+/// shared run ([`monte_carlo`]), its stderr lines as it says them and its stdout after.
+fn run_monte_carlo_command(command: Commands, units: UnitSystem) -> Result<(), Box<dyn Error>> {
+    let Commands::MonteCarlo {
+        sight_height,
+        cant,
+        wez,
+        auto_zero,
+        ref drag_table,
+        cd_scale,
+        ..
+    } = command
+    else {
+        unreachable!("run_monte_carlo_command runs monte-carlo only");
+    };
+    // Every command's 2 in / 50 mm when omitted (0.05 m flew whatever the units up to
+    // 0.51.0, with no flag to change it).
+    let sight_height_m = UnitConverter::sight_height_to_metric(
+        sight_height.unwrap_or_else(|| default_sight_height(units)),
+        units,
+    );
+    if !sight_height_m.is_finite() {
+        return Err("--sight-height must be a finite number".into());
     }
-}
-
-/// `-o full`: the entire [`WezResult`] as pretty JSON (the 0.25.0 JSON contract).
-fn print_wez_full(result: &WezResult) -> Result<(), Box<dyn Error>> {
-    println!("{}", serde_json::to_string_pretty(result)?);
+    if let Some(note) =
+        monte_carlo_sight_height_note(sight_height.is_some(), cant, wez, auto_zero.is_some())
+    {
+        eprintln!("{note}");
+    }
+    // No bc-segments flag exists on this subcommand, so there is nothing to conflict-warn
+    // against (mirrors the trajectory resolve).
+    let custom_drag_table = drag_table.as_deref().map(load_drag_table_or_exit);
+    // MBA-1356: --cd-scale requires --drag-table; validate before any solve. MonteCarlo has no
+    // --bc-adjustment flag, so the pairing error must not suggest one (0.28.1).
+    let cd_scale =
+        resolve_cd_scale(cd_scale, custom_drag_table.is_some(), false).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+    let request = monte_carlo_request(command, custom_drag_table, cd_scale);
+    let stdout = monte_carlo(request, units, &mut |note| eprintln!("{note}"))?;
+    print!("{stdout}");
     Ok(())
 }
 
-/// `-o statistics`: one CSV row per range step.
-fn print_wez_statistics(result: &WezResult, units: UnitSystem) {
-    println!("range,p_hit,dominant_error_source,wind_call_share,mv_sd_share,other_share");
-    for row in &result.rows {
-        println!(
-            "{:.2},{:.4},{},{:.4},{:.4},{:.4}",
-            UnitConverter::distance_from_metric(row.range_m, units),
-            row.p_hit,
-            wez_dominant_label(row),
-            row.wind_call_share,
-            row.mv_sd_share,
-            row.other_share
-        );
-    }
-}
-
-/// Default `-o summary`: the human-readable sweep table.
-fn print_wez_summary(result: &WezResult, units: UnitSystem) {
-    let dist_unit = match units {
-        UnitSystem::Imperial => "yd",
-        UnitSystem::Metric => "m",
-    };
-    let wind_unit = match units {
-        UnitSystem::Imperial => "mph",
-        UnitSystem::Metric => "m/s",
-    };
-    println!(
-        "WEZ sweep: {} sims/step, wind call {:.2} {wind_unit} + wind std {:.2} {wind_unit} (quadrature) = {:.2} {wind_unit} effective",
-        result.num_sims_per_step,
-        UnitConverter::wind_from_metric(result.wind_call_error_mps, units),
-        UnitConverter::wind_from_metric(result.wind_speed_std_mps, units),
-        UnitConverter::wind_from_metric(result.combined_wind_speed_std_mps, units),
-    );
-    println!("┌────────────┬──────────┬───────────────┬───────────┬───────────┬───────────┐");
-    println!(
-        "│ Range ({dist_unit:>2}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │"
-    );
-    println!("├────────────┼──────────┼───────────────┼───────────┼───────────┼───────────┤");
-    for row in &result.rows {
-        println!(
-            "│ {:>10.1} │ {:>7.1}% │ {:<13} │ {:>8.1}% │ {:>8.1}% │ {:>8.1}% │",
-            UnitConverter::distance_from_metric(row.range_m, units),
-            row.p_hit * 100.0,
-            wez_dominant_label(row),
-            row.wind_call_share * 100.0,
-            row.mv_sd_share * 100.0,
-            row.other_share * 100.0,
-        );
-    }
-    println!("└────────────┴──────────┴───────────────┴───────────┴───────────┴───────────┘");
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
-)]
-fn run_monte_carlo_wez(
-    velocity: f64,
-    angle: f64,
-    bc: f64,
-    // The G-model `bc` is referenced to (--drag-model, default G1).
-    drag_model: DragModel,
-    mass: f64,
-    diameter: f64,
-    num_sims: usize,
-    velocity_std: f64,
-    angle_std: f64,
-    bc_std: f64,
-    wind_std: f64,
-    wind_direction_std: f64,
-    wind_speed: f64,
-    wind_direction: f64,
-    wind_vertical: f64,
-    wind_call_error: f64,
-    target_size: TargetSizeMetric,
-    wez_start: f64,
-    wez_end: f64,
-    wez_step: f64,
+/// The [`MonteCarloRequest`] a parsed `monte-carlo` command line asks for, flying
+/// `custom_drag_table` (`--drag-table`, loaded) at `cd_scale` (`--cd-scale`, resolved).
+fn monte_carlo_request(
+    command: Commands,
     custom_drag_table: Option<ballistics_engine::drag::DragTable>,
     cd_scale: f64,
-    cant: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
-    sight_offset_lateral_m: f64,
-    // The sight's height above the bore, METERS.
-    sight_height_m: f64,
-    // Relative humidity, PERCENT (clap has range-checked it).
-    humidity: f64,
-    output: MonteCarloOutput,
-    units: UnitSystem,
-) -> Result<(), Box<dyn Error>> {
-    let result = compute_wez_with_sight_height(
+) -> MonteCarloRequest {
+    let Commands::MonteCarlo {
         velocity,
         angle,
+        auto_zero,
         bc,
+        drag_model,
+        bc_reference,
         mass,
         diameter,
         num_sims,
@@ -17845,674 +17373,148 @@ fn run_monte_carlo_wez(
         wind_direction_std,
         wind_speed,
         wind_direction,
+        wind_ref,
+        shot_direction,
         wind_vertical,
-        wind_call_error,
+        humidity,
+        target_distance,
+        target_radius,
+        drag_table: _,
+        cd_scale: _,
+        cant,
+        sight_offset,
+        sight_height,
+        wez,
         target_size,
+        wind_call_error,
         wez_start,
         wez_end,
         wez_step,
-        // --drag-model (default G1, the model every sweep flew before the flag existed).
+        adaptive,
+        confidence,
+        target_ci_half_width,
+        min_samples,
+        max_samples,
+        mc_batch_size,
+        seed,
+        output,
+    } = command
+    else {
+        unreachable!("monte_carlo_request reads monte-carlo only");
+    };
+    // clap's `conflicts_with` keeps --adaptive and --wez apart, and its `requires` keeps their
+    // own flags with them.
+    let mode = if wez {
+        MonteCarloMode::Wez(MonteCarloWez {
+            target_size,
+            wind_call_error,
+            start: wez_start,
+            end: wez_end,
+            step: wez_step,
+        })
+    } else if adaptive {
+        MonteCarloMode::Adaptive(MonteCarloAdaptive {
+            target_half_width: target_ci_half_width,
+            min_samples,
+            max_samples,
+            batch_size: mc_batch_size,
+        })
+    } else {
+        MonteCarloMode::Fixed
+    };
+    MonteCarloRequest {
+        velocity,
+        angle,
+        auto_zero,
+        bc,
         drag_model,
+        bc_reference,
+        mass,
+        diameter,
+        num_sims,
+        velocity_std,
+        angle_std,
+        bc_std,
+        wind_std,
+        wind_direction_std,
+        wind_speed,
+        wind_direction,
+        wind_reference: match wind_ref {
+            WindReferenceArg::Shooter => ballistics_engine::wind::WindReference::Shooter,
+            WindReferenceArg::Compass => ballistics_engine::wind::WindReference::Compass,
+        },
+        shot_direction,
+        wind_vertical,
+        humidity,
+        target_distance,
+        target_radius,
         custom_drag_table,
         cd_scale,
         cant,
-        sight_offset_lateral_m,
-        RelativeHumidity::try_percent(humidity)?,
-        sight_height_m,
-    )?;
-
-    match output {
-        MonteCarloOutput::Full => print_wez_full(&result)?,
-        MonteCarloOutput::Statistics => print_wez_statistics(&result, units),
-        MonteCarloOutput::Summary => print_wez_summary(&result, units),
+        sight_offset,
+        sight_height,
+        mode,
+        confidence,
+        seed,
+        format: match output {
+            MonteCarloOutput::Summary => MonteCarloFormat::Summary,
+            MonteCarloOutput::Full => MonteCarloFormat::Json,
+            MonteCarloOutput::Statistics => MonteCarloFormat::Statistics,
+        },
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
-mod wez_tests {
+mod monte_carlo_command_tests {
     use super::*;
 
-    // The compute-path tests (parse_target_size, step function, monotonicity, variance shares)
-    // moved to ballistics_engine::wez alongside the code they exercise (MBA-1343 Phase B). This
-    // one stays: it pins the CLI wrapper `run_monte_carlo_wez` (compute + print dispatch)
-    // end-to-end.
+    /// The parsed command line `args` (after the program name).
+    fn parsed(args: &str) -> Commands {
+        let matches = cli_command()
+            .try_get_matches_from(std::iter::once("ballistics").chain(args.split_whitespace()))
+            .expect("the line parses");
+        Cli::from_arg_matches(&matches).expect("a Cli").command
+    }
 
-    // ---- Solver-invalid input is a clean error, not a panic (MBA-1317) ---------------------
-
-    /// `-v 0` passes clap's own `0.0..=6000` velocity range check (clap permits the lower bound)
-    /// but fails `TrajectorySolver::solve()`'s stricter "> 0" gate. Before the fix,
-    /// `wez_solve_target_plane`'s `.expect(...)` on that failure turned this into a panic
-    /// (exit 101 with a backtrace) instead of the clean `Err` the base (non-WEZ) `monte-carlo`
-    /// command already returns for the identical input. This must return `Err`, never panic.
+    /// The browser terminal starts from [`MonteCarloRequest::new`] and changes only what its
+    /// line types, so the library's defaults must be the CLI's own: a bare load asks for the
+    /// same run on both surfaces. (On a big stack: building the whole command tree overflows a
+    /// test thread's 2 MiB in a debug build.)
     #[test]
-    fn zero_muzzle_velocity_is_a_clean_error_not_a_panic() {
-        let result = run_monte_carlo_wez(
-            /* velocity */ 0.0,
-            /* angle */ 0.0,
-            /* bc */ 0.475,
-            /* drag_model */ DragModel::G1,
-            /* mass */ 0.010_886,
-            /* diameter */ 0.007_82,
-            /* num_sims */ 10,
-            /* velocity_std */ 0.0,
-            /* angle_std */ 0.0,
-            /* bc_std */ 0.0,
-            /* wind_std */ 0.0,
-            /* wind_direction_std */ 0.0,
-            /* wind_speed */ 0.0,
-            /* wind_direction */ 0.0,
-            /* wind_vertical */ 0.0,
-            /* wind_call_error */ 0.0,
-            TargetSizeMetric::Rect {
-                width_m: 0.4572,
-                height_m: 0.762,
-            },
-            /* wez_start */ 200.0,
-            /* wez_end */ 300.0,
-            /* wez_step */ 100.0,
-            /* custom_drag_table */ None,
-            /* cd_scale */ 1.0,
-            /* cant */ 0.0,
-            /* sight_offset_lateral_m */ 0.0,
-            /* sight_height_m */ 0.0508,
-            /* humidity */ DEFAULT_HUMIDITY_PERCENT,
-            MonteCarloOutput::Summary,
-            UnitSystem::Metric,
+    fn the_shared_defaults_are_the_clis() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(shared_defaults_are_the_clis)
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    fn shared_defaults_are_the_clis() {
+        let cli = monte_carlo_request(
+            parsed("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308"),
+            None,
+            1.0,
         );
-        let err = result.expect_err("a zero muzzle velocity must not solve successfully");
-        assert!(
-            err.to_string().contains("muzzle_velocity"),
-            "expected a muzzle_velocity validation error, got: {err}"
-        );
-    }
-}
-
-/// The bore's height above the ground in every `monte-carlo` shot, metres (MBA-967).
-const MONTE_CARLO_BORE_HEIGHT_M: f64 = 1.5;
-
-/// How `monte-carlo` reports: the summary's `--units`, and whether `--auto-zero` set the angle.
-#[derive(Debug, Clone, Copy)]
-struct MonteCarloReporting {
-    units: UnitSystem,
-    zeroed: bool,
-}
-
-/// What `monte-carlo` says on stderr when shots fall short of `--target-distance` and no zero
-/// was solved: `shortfall` is the fraction that fell short, `angle_deg` the bore angle held.
-fn monte_carlo_shortfall_note(
-    shortfall: f64,
-    angle_deg: f64,
-    target_distance_m: f64,
-    units: UnitSystem,
-) -> Option<String> {
-    let target = UnitConverter::distance_from_metric(target_distance_m, units);
-    let target = if (target - target.round()).abs() < 1e-6 {
-        format!("{target:.0}")
-    } else {
-        format!("{target:.1}")
-    };
-    (shortfall > 0.0).then(|| {
-        format!(
-            "note: {:.1} % of the shots fell short of --target-distance: the bore is held at \
-             --angle {angle_deg} degrees from {MONTE_CARLO_BORE_HEIGHT_M} m above the ground, \
-             with no zero solved; --auto-zero {target} zeroes the rifle at the target first, as \
-             trajectory --auto-zero does",
-            shortfall * 100.0
-        )
-    })
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat arguments mirror the stable Monte Carlo CLI command shape"
-)]
-fn run_monte_carlo(
-    velocity: f64,
-    angle: f64,
-    bc: f64,
-    // The G-model `bc` is referenced to (--drag-model, default G1).
-    drag_model: DragModel,
-    bc_reference_standard: BcReferenceStandard,
-    mass: f64,
-    diameter: f64,
-    num_sims: usize,
-    velocity_std: f64,
-    angle_std: f64,
-    bc_std: f64,
-    wind_std: f64,
-    wind_direction_std: f64,
-    wind_speed: f64,
-    wind_direction: f64,
-    wind_vertical: f64,
-    target_distance: Option<f64>,
-    target_radius: f64,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
-    cd_scale: f64,
-    cant: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
-    // monte-carlo solves no zero, so only the physical initial displacement applies.
-    sight_offset_lateral_m: f64,
-    // The sight's height above the bore, METERS.
-    sight_height_m: f64,
-    // Relative humidity, PERCENT (clap has range-checked it); every sample flies it.
-    humidity: f64,
-    // MBA-1352: an explicit --seed makes this run reproducible (branches to the `_seeded`
-    // entry point below); `None` preserves the exact prior unseeded call, so a run without
-    // --seed is byte-for-byte the same code path as before this flag existed.
-    seed: Option<u64>,
-    // MBA-1352: confidence level for the additive Wilson companion below. Default (95) is
-    // ConfidenceLevel::P95, matching `run_monte_carlo_adaptive_seeded`'s own default level.
-    confidence: ConfidenceLevel,
-    output: MonteCarloOutput,
-    reporting: MonteCarloReporting,
-) -> Result<(), Box<dyn Error>> {
-    // Create base inputs. MBA-967: use the same bore-height/ground convention as the
-    // `trajectory` subcommand (standard 1.5 m bore height; this helper works in metric) so each
-    // simulation stops at a realistic ground impact instead of flying to the integrator's range
-    // cap. Without this, "Mean Range" reports the ~1000 m cap rather than the ground-impact range.
-    let bore_height_metric = MONTE_CARLO_BORE_HEIGHT_M;
-    // The base inputs are what each Monte Carlo sample perturbs, so the drag table must be set
-    // here for the deck to apply to every simulated shot (MBA-1285). MBA-1365:
-    // `bc_reference_standard` rides the same base_inputs into every per-sample
-    // `TrajectorySolver::new` call inside `run_monte_carlo_with_wind_and_direction_std_dev`,
-    // so the ASM->ICAO conversion is inherited by every simulation with no separate code path.
-    let base_inputs = BallisticInputs {
-        muzzle_velocity: velocity,
-        muzzle_angle: angle.to_radians(),
-        bc_value: bc,
-        bc_type: drag_model,
-        bc_reference_standard,
-        bullet_mass: mass,
-        bullet_diameter: diameter,
-        muzzle_height: bore_height_metric,
-        ground_threshold: 0.0,
-        custom_drag_table,
-        cd_scale,
-        cant_angle: cant.to_radians(),
-        sight_offset_lateral_m,
-        sight_height: sight_height_m,
-        // The Monte Carlo sampler builds every trial's atmosphere from these inputs.
-        humidity_percent: humidity,
-        ..Default::default()
-    };
-
-    // Create base wind conditions
-    let base_wind = WindConditions {
-        speed: wind_speed,
-        direction: wind_direction.to_radians(),
-        vertical_speed: wind_vertical,
-    };
-
-    // Set up Monte Carlo parameters
-    let mc_params = MonteCarloParams {
-        num_simulations: num_sims,
-        velocity_std_dev: velocity_std,
-        angle_std_dev: angle_std.to_radians(),
-        bc_std_dev: bc_std,
-        wind_speed_std_dev: wind_std,
-        target_distance,
-        base_wind_speed: wind_speed,
-        base_wind_direction: wind_direction.to_radians(),
-        azimuth_std_dev: angle_std.to_radians() * 0.5, // Use half of elevation std for horizontal spread
-    };
-
-    // Run Monte Carlo simulation. MBA-1352: an explicit --seed routes through the `_seeded`
-    // entry point for reproducible output; omitting it is the exact call this file made before
-    // --seed existed (same function, same argument order), so the no-seed default path is
-    // untouched byte-for-byte.
-    let results = match seed {
-        Some(seed) => ballistics_engine::run_monte_carlo_with_wind_and_direction_std_dev_seeded(
-            base_inputs,
-            base_wind,
-            mc_params,
-            wind_direction_std.to_radians(),
-            seed,
-        )?,
-        None => ballistics_engine::run_monte_carlo_with_wind_and_direction_std_dev(
-            base_inputs,
-            base_wind,
-            mc_params,
-            wind_direction_std.to_radians(),
-        )?,
-    };
-
-    // Calculate statistics
-    let mean_range = results.ranges.iter().sum::<f64>() / results.ranges.len() as f64;
-    let variance_range: f64 = results
-        .ranges
-        .iter()
-        .map(|r| (r - mean_range).powi(2))
-        .sum::<f64>()
-        / results.ranges.len() as f64;
-    let std_range = variance_range.sqrt();
-
-    let mean_velocity =
-        results.impact_velocities.iter().sum::<f64>() / results.impact_velocities.len() as f64;
-    let variance_velocity: f64 = results
-        .impact_velocities
-        .iter()
-        .map(|v| (v - mean_velocity).powi(2))
-        .sum::<f64>()
-        / results.impact_velocities.len() as f64;
-    let std_velocity = variance_velocity.sqrt();
-
-    // CEP is conditional on actually reaching the target plane. Samples that fall short stay in
-    // all result vectors (and in the hit-probability denominator), but their finite -1e9 marker is
-    // not a physical target-plane impact and must not become the median (MBA-1159).
-    let cep = results.target_plane_cep();
-    // The same arrivals' miss radii about their own center (n counts arrivals only).
-    let dispersion = results.target_plane_dispersion();
-    let target_shortfall_fraction = results.target_shortfall_fraction();
-
-    // Calculate hit probability if target distance specified
-    // MBA-971: hit probability is the fraction of samples landing within the hit radius of the
-    // point of aim at the target plane (shared MonteCarloResults::hit_probability), matching the
-    // FFI. The old range-precision notion (ground-impact range within 1 m of the target) reported
-    // 0% for any target short of the impact range.
-    let hit_probability = target_distance.map(|_target| results.hit_probability(target_radius));
-    // MBA-1352: additive Wilson companion to the point estimate above -- `Some` under the exact
-    // same condition as `hit_probability` (only when --target-distance was given), and its
-    // `p_hat` is byte-identical to `hit_probability`'s since `hit_probability_wilson` calls the
-    // very same `MonteCarloResults::hit_probability` internally (see cli_api.rs). Existing
-    // numeric estimates above are computed and printed exactly as before this addition.
-    let hit_probability_ci =
-        target_distance.map(|_target| results.hit_probability_wilson(target_radius, confidence));
-
-    // Shots that fell short with no zero solved: say why, and what zeroes the rifle.
-    if let Some(target_m) = target_distance.filter(|_| !reporting.zeroed) {
-        if let Some(note) =
-            monte_carlo_shortfall_note(target_shortfall_fraction, angle, target_m, reporting.units)
-        {
-            eprintln!("{note}");
-        }
-    }
-
-    match output {
-        MonteCarloOutput::Summary => {
-            // In --units: ranges (and the CEP, a radius like --target-radius) in yd / m,
-            // velocities in fps / m/s.
-            let units = reporting.units;
-            let (range_unit, velocity_unit) = match units {
-                UnitSystem::Imperial => ("yd", "fps"),
-                UnitSystem::Metric => ("m", "m/s"),
-            };
-            let range = |m: f64| UnitConverter::distance_from_metric(m, units);
-            let speed = |mps: f64| UnitConverter::velocity_from_metric(mps, units);
-            let mut summary_box = SummaryBox::new(40);
-            summary_box.line("      MONTE CARLO RESULTS");
-            summary_box.line(format!("      {} simulations", num_sims));
-            summary_box.rule();
-            summary_box.line(format!(
-                " Mean Range:        {:>8.2} {range_unit}",
-                range(mean_range)
-            ));
-            summary_box.line(format!(
-                " Std Dev Range:     {:>8.2} {range_unit}",
-                range(std_range)
-            ));
-            summary_box.line(format!(
-                " Mean Impact Vel:   {:>8.2} {velocity_unit}",
-                speed(mean_velocity)
-            ));
-            summary_box.line(format!(
-                " Std Dev Velocity:  {:>8.2} {velocity_unit}",
-                speed(std_velocity)
-            ));
-            if let Some(cep) = cep {
-                summary_box.line(format!(
-                    " CEP (arrivals):    {:>8.2} {range_unit}",
-                    range(cep)
-                ));
-            } else {
-                summary_box.line(" CEP (arrivals):         N/A");
-            }
-            summary_box.line(format!(
-                " Target Shortfall:  {:>8.1} %",
-                target_shortfall_fraction * 100.0
-            ));
-            if let Some(prob) = hit_probability {
-                summary_box.line(format!(" Hit Probability:   {:>8.1} %", prob * 100.0));
-            }
-            summary_box.rule();
-            for row in monte_carlo_dispersion_rows(dispersion.as_ref(), units) {
-                summary_box.line(row);
-            }
-            print!("{}", summary_box.render());
-            if let Some(footnote) = monte_carlo_dispersion_footnote(dispersion.as_ref()) {
-                println!("{footnote}");
-            }
-            // MBA-1352: additive line, printed after the box (not padded into its fixed-width
-            // frame -- [lo, hi] has no fixed width, unlike every field the box itself prints).
-            // Probability units throughout, matching --target-ci-half-width's own units rule.
-            if let Some((_, (lo, hi), n)) = hit_probability_ci {
-                // 4 decimal places, matching the adaptive block's precision (T5-2 review fix):
-                // at 3 dp a small-p, large-n interval can round both bounds to the same
-                // "[0.000, 0.000]", understating a real (if tiny) width rather than misstating
-                // it -- the interval is still narrower than 0.001 whenever that happens, so the
-                // reader's conclusion stays correct, but the extra digit keeps it informative.
-                println!(
-                    "Hit probability {}% CI: [{lo:.4}, {hi:.4}] (Wilson, n={n})",
-                    confidence.as_percent()
-                );
-            }
-        }
-
-        MonteCarloOutput::Full => {
-            let mc_result = MonteCarloResult {
-                mean_range,
-                std_range,
-                mean_impact_velocity: mean_velocity,
-                std_impact_velocity: std_velocity,
-                cep,
-                target_shortfall_fraction,
-                hit_probability,
-                hit_probability_ci: hit_probability_ci.map(|(_, (lo, hi), n)| HitProbabilityCi {
-                    method: MC_FIXED_COUNT_CI_METHOD.to_string(),
-                    confidence_percent: confidence.as_percent(),
-                    low: lo,
-                    high: hi,
-                    samples: n,
-                }),
-                dispersion: dispersion.map(MonteCarloDispersion::new),
-            };
-            println!("{}", serde_json::to_string_pretty(&mc_result)?);
-        }
-
-        MonteCarloOutput::Statistics => {
-            println!("range_min,range_max,range_mean,range_std,vel_min,vel_max,vel_mean,vel_std");
-            let range_min = results.ranges.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-            let range_max = results
-                .ranges
-                .iter()
-                .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-            let vel_min = results
-                .impact_velocities
-                .iter()
-                .fold(f64::INFINITY, |a, &b| a.min(b));
-            let vel_max = results
-                .impact_velocities
-                .iter()
-                .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-
-            println!(
-                "{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                range_min,
-                range_max,
-                mean_range,
-                std_range,
-                vel_min,
-                vel_max,
-                mean_velocity,
-                std_velocity
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// CLI-resolved `--adaptive` controls (MBA-1352), bundled into one argument so
-/// [`run_monte_carlo_adaptive`]'s signature does not grow a further trailing scalar parameter
-/// for every knob [`McConvergence`] exposes.
-///
-/// `confidence`/`min_samples`/`max_samples` stay `Option` all the way to
-/// [`run_monte_carlo_adaptive`] (rather than being defaulted at the clap layer) so that
-/// function can tell a value the user typed from one it didn't -- needed both to name
-/// `--max-samples`/`--min-samples` (not the library's `McConvergence` field names) in the
-/// cross-field validation error, and to say which side of it is an untouched default
-/// (review I3).
-struct AdaptiveMcCliControls {
-    confidence: Option<ConfidenceLevel>,
-    target_half_width: f64,
-    min_samples: Option<u64>,
-    max_samples: Option<u64>,
-    batch_size: u64,
-    seed: Option<u64>,
-}
-
-/// [`McConvergence::min_samples`]'s default, mirrored here (rather than a clap
-/// `default_value`) so [`run_monte_carlo_adaptive`] can state, in its own words, when an
-/// out-of-order `--min-samples`/`--max-samples` pair involves a value the user never typed
-/// (review I3).
-const DEFAULT_MC_MIN_SAMPLES: u64 = 1_000;
-/// [`McConvergence::max_samples`]'s default; see [`DEFAULT_MC_MIN_SAMPLES`].
-const DEFAULT_MC_MAX_SAMPLES: u64 = 100_000;
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat arguments mirror run_monte_carlo's stable CLI command shape; the six \
-              --adaptive-only knobs are bundled into AdaptiveMcCliControls rather than adding \
-              six more trailing scalars"
-)]
-fn run_monte_carlo_adaptive(
-    velocity: f64,
-    angle: f64,
-    bc: f64,
-    // The G-model `bc` is referenced to (--drag-model, default G1).
-    drag_model: DragModel,
-    bc_reference_standard: BcReferenceStandard,
-    mass: f64,
-    diameter: f64,
-    velocity_std: f64,
-    angle_std: f64,
-    bc_std: f64,
-    wind_std: f64,
-    wind_speed: f64,
-    wind_direction: f64,
-    wind_vertical: f64,
-    target_distance: Option<f64>,
-    target_radius: f64,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
-    cd_scale: f64,
-    cant: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
-    sight_offset_lateral_m: f64,
-    // The sight's height above the bore, METERS.
-    sight_height_m: f64,
-    // Relative humidity, PERCENT (clap has range-checked it); every trial flies it.
-    humidity: f64,
-    controls: AdaptiveMcCliControls,
-    output: MonteCarloOutput,
-    reporting: MonteCarloReporting,
-) -> Result<(), Box<dyn Error>> {
-    // Same bore-height/ground convention as run_monte_carlo (MBA-967): a realistic ground
-    // impact instead of the integrator's range cap.
-    let bore_height_metric = MONTE_CARLO_BORE_HEIGHT_M;
-    let base_inputs = BallisticInputs {
-        muzzle_velocity: velocity,
-        muzzle_angle: angle.to_radians(),
-        bc_value: bc,
-        bc_type: drag_model,
-        bc_reference_standard,
-        bullet_mass: mass,
-        bullet_diameter: diameter,
-        muzzle_height: bore_height_metric,
-        ground_threshold: 0.0,
-        custom_drag_table,
-        cd_scale,
-        cant_angle: cant.to_radians(),
-        sight_offset_lateral_m,
-        sight_height: sight_height_m,
-        // The Monte Carlo sampler builds every trial's atmosphere from these inputs.
-        humidity_percent: humidity,
-        ..Default::default()
-    };
-
-    let base_wind = WindConditions {
-        speed: wind_speed,
-        direction: wind_direction.to_radians(),
-        vertical_speed: wind_vertical,
-    };
-
-    // `num_simulations: 0` makes "ignored by the adaptive driver" visible in the value itself
-    // rather than only in a comment: --min-samples is the floor instead (see
-    // `run_monte_carlo_adaptive_seeded`'s own doc comment on the library side). There is no
-    // --wind-direction-std field here at all -- MonteCarloParams carries no direction-sigma
-    // field, and the adaptive driver always passes 0.0 (matching `run_monte_carlo_with_wind`),
-    // so that CLI flag has no effect under --adaptive; this is documented on the flag itself
-    // rather than silently threaded through to nowhere.
-    let mc_params = MonteCarloParams {
-        num_simulations: 0,
-        velocity_std_dev: velocity_std,
-        angle_std_dev: angle_std.to_radians(),
-        bc_std_dev: bc_std,
-        wind_speed_std_dev: wind_std,
-        target_distance,
-        base_wind_speed: wind_speed,
-        base_wind_direction: wind_direction.to_radians(),
-        azimuth_std_dev: angle_std.to_radians() * 0.5,
-    };
-
-    let min_samples = controls.min_samples.unwrap_or(DEFAULT_MC_MIN_SAMPLES);
-    let max_samples = controls.max_samples.unwrap_or(DEFAULT_MC_MAX_SAMPLES);
-
-    // MBA-1352 review I3: pre-validated here, at the CLI boundary, so an out-of-order pair is a
-    // clap-adjacent usage error naming `--max-samples`/`--min-samples` -- not
-    // `McConvergence::validate`'s field-qualified "McConvergence.max_samples ... must be at
-    // least McConvergence.min_samples ...", which names a library struct the CLI user has never
-    // heard of. `McConvergence::validate` itself is untouched and still gives that message to
-    // direct library callers; this short-circuits the CLI from ever reaching it for this one
-    // case. Each side of the message also states when its value is an untouched default rather
-    // than something the user typed, since `--min-samples 200000` alone quotes
-    // `DEFAULT_MC_MAX_SAMPLES` in the comparison without that qualifier being confusing about
-    // where the number came from.
-    if max_samples < min_samples {
-        let describe = |flag: &str, value: Option<u64>, default: u64| match value {
-            Some(v) => format!("{flag} ({v})"),
-            None => format!("{flag} (default {default})"),
-        };
-        return Err(format!(
-            "{} must be at least {}",
-            describe(
-                "--max-samples",
-                controls.max_samples,
-                DEFAULT_MC_MAX_SAMPLES
+        let library = MonteCarloRequest::new(2700.0, 0.475, 168.0, 0.308);
+        assert_eq!(format!("{cli:?}"), format!("{library:?}"));
+        for (flag, mode) in [
+            ("--wez", MonteCarloMode::Wez(MonteCarloWez::default())),
+            (
+                "--adaptive",
+                MonteCarloMode::Adaptive(MonteCarloAdaptive::default()),
             ),
-            describe(
-                "--min-samples",
-                controls.min_samples,
-                DEFAULT_MC_MIN_SAMPLES
-            ),
-        )
-        .into());
-    }
-
-    let convergence = McConvergence {
-        level: controls.confidence.unwrap_or(ConfidenceLevel::P95),
-        target_half_width: controls.target_half_width,
-        min_samples,
-        max_samples,
-        batch_size: controls.batch_size,
-    };
-
-    // No --seed: draw one fresh random seed for this run -- the same "unseeded means
-    // nondeterministic run to run" contract the fixed-count path keeps.
-    // `run_monte_carlo_adaptive_seeded` has no unseeded entry point of its own to delegate to,
-    // since every caller (this one included) must supply *some* concrete seed.
-    // `RngExt`, not `Rng`: rand 0.10 moved the `random::<T>()` extension method off `Rng` onto
-    // `RngExt` (see `mc_stats.rs`'s own tests for the same divergence).
-    use rand::RngExt as _;
-    let seed = controls.seed.unwrap_or_else(|| rand::rng().random::<u64>());
-
-    let report = run_monte_carlo_adaptive_seeded(
-        &base_inputs,
-        &base_wind,
-        &mc_params,
-        &convergence,
-        target_radius,
-        seed,
-    )
-    .map_err(|e| format!("--adaptive: {e}"))?;
-
-    // Shots that fell short with no zero solved: say why, and what zeroes the rifle.
-    if let Some(target_m) = target_distance.filter(|_| !reporting.zeroed && report.samples > 0) {
-        let shortfall = 1.0 - report.arrivals as f64 / report.samples as f64;
-        if let Some(note) = monte_carlo_shortfall_note(shortfall, angle, target_m, reporting.units)
-        {
-            eprintln!("{note}");
-        }
-    }
-
-    match output {
-        MonteCarloOutput::Summary => print_adaptive_mc_summary(&report, reporting.units),
-        MonteCarloOutput::Full => println!("{}", serde_json::to_string_pretty(&report)?),
-        MonteCarloOutput::Statistics => {
-            // The adaptive driver retains no per-trial ranges/velocities (that O(1)-memory
-            // property is the whole point, see `AdaptiveMcReportV1`'s own doc comment), so
-            // there is nothing to tabulate the way the fixed-count path's CSV rows do. An
-            // honest usage error naming the flag beats either silently falling back to another
-            // format or fabricating a single-row CSV out of the summary statistics.
-            return Err(
-                "--output statistics is not supported with --adaptive (the adaptive \
-                driver retains no per-trial data to tabulate); use --output summary or \
-                --output full/json instead"
-                    .into(),
+        ] {
+            let cli = monte_carlo_request(
+                parsed(&format!(
+                    "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 {flag}"
+                )),
+                None,
+                1.0,
             );
+            assert_eq!(cli.mode, mode, "{flag}");
         }
     }
-
-    Ok(())
-}
-
-/// The `--adaptive` table-output summary block (MBA-1352): p_hit, its interval, the three
-/// sample cardinalities, why the run stopped, the method/level, the hit geometry, and the six
-/// Welford statistics -- everything [`AdaptiveMcReportV1`] carries except `schema_version` and
-/// the `assumptions` sentences (see `-o json`/`-o full` for those verbatim). `stop_reason` is
-/// spelled out with the identical snake_case token the JSON wire form serializes
-/// ([`McStopReason`]'s `#[serde(rename_all = "snake_case")]`), so the two output formats read
-/// as one report told twice, not two reports that happen to agree.
-///
-/// Lengths and speeds follow `--units` (0.53.0; metric always, up to 0.52.0): the hit radius
-/// and target distance in yd / m, like `--target-radius` and `--target-distance`, the impact
-/// velocity in fps / m/s, the drop and drift in inches / metres.
-fn print_adaptive_mc_summary(report: &AdaptiveMcReportV1, units: UnitSystem) {
-    let stop_reason = match report.stop_reason {
-        McStopReason::TargetHalfWidthMet => "target_half_width_met",
-        McStopReason::MaxSamplesReached => "max_samples_reached",
-    };
-    let (range_unit, velocity_unit, offset_unit, offset_per_m) = match units {
-        UnitSystem::Imperial => ("yd", "fps", "in", 1.0 / 0.0254),
-        UnitSystem::Metric => ("m", "m/s", "m", 1.0),
-    };
-    let range = |m: f64| UnitConverter::distance_from_metric(m, units);
-    let speed = |mps: f64| UnitConverter::velocity_from_metric(mps, units);
-    println!("Adaptive Monte Carlo (confidence-controlled sampling, MBA-1352)");
-    println!("  method:            {}", report.method);
-    println!("  confidence level:  {}%", report.confidence_percent);
-    println!(
-        "  hit probability:   {:.4}  ({}% CI: [{:.4}, {:.4}])",
-        report.hit_probability, report.confidence_percent, report.ci_low, report.ci_high
-    );
-    println!(
-        "  samples:           {}  (attempts: {}, arrivals: {})",
-        report.samples, report.attempts, report.arrivals
-    );
-    println!("  stop reason:       {stop_reason}");
-    println!(
-        "  hit radius:        {:.4} {range_unit}",
-        range(report.hit_radius_m)
-    );
-    println!(
-        "  target distance:   {:.4} {range_unit}",
-        range(report.target_distance_m)
-    );
-    println!(
-        "  impact velocity:   mean {:.3} {velocity_unit}, std {:.3} {velocity_unit}",
-        speed(report.mean_impact_velocity_mps),
-        speed(report.std_impact_velocity_mps)
-    );
-    println!(
-        "  drop at target:    mean {:.4} {offset_unit}, std {:.4} {offset_unit}",
-        report.mean_drop_at_target_m * offset_per_m,
-        report.std_drop_at_target_m * offset_per_m
-    );
-    println!(
-        "  drift at target:   mean {:.4} {offset_unit}, std {:.4} {offset_unit}",
-        report.mean_wind_drift_at_target_m * offset_per_m,
-        report.std_wind_drift_at_target_m * offset_per_m
-    );
 }
 
 /// Ground stop for the `zero` command's solves. The library default (-100 m) stands in for

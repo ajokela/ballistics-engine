@@ -11,8 +11,6 @@ use crate::bc_table_5d::Bc5dTable;
 use crate::cli_api::calculate_zero_range_from_angle_with_resolved_conditions;
 #[cfg(feature = "wasm-estimate-bc")]
 use crate::cli_api::estimate_bc_fit_with_station_presence;
-#[cfg(feature = "wasm-monte-carlo")]
-use crate::cli_api::run_monte_carlo_with_direction_std_dev;
 #[cfg(feature = "wasm-estimate-bc")]
 use crate::cli_api::BcFitMode;
 use crate::cli_api::{
@@ -20,8 +18,6 @@ use crate::cli_api::{
     BallisticInputs as InternalBallisticInputs, BcReferenceStandard, TrajectorySolver,
     WindConditions,
 };
-#[cfg(feature = "wasm-monte-carlo")]
-use crate::cli_api::{MonteCarloParams, BC_REFERENCE_STANDARD_INERT_WARNING};
 use crate::constants::GRAINS_PER_GRAM;
 use crate::drag_model::DragModel;
 #[cfg(feature = "wasm-lead")]
@@ -616,7 +612,6 @@ fn typed(args: &[&str], spellings: &[&str]) -> bool {
 #[cfg(any(
     feature = "wasm-zero",
     feature = "wasm-lead",
-    feature = "wasm-monte-carlo",
     feature = "wasm-truing",
     feature = "wasm-estimate-bc",
     feature = "wasm-bc-convert",
@@ -1142,8 +1137,8 @@ fn trajectory_json_legend(units: UnitSystem, target_drops: bool) -> serde_json::
 }
 
 /// Map the WASM terminal's session unit system onto the engine-side
-/// [`crate::cli_api::UnitSystem`] shared by the truing and WEZ cores (MBA-1343).
-#[cfg(any(feature = "wasm-truing", feature = "wasm-monte-carlo"))]
+/// [`crate::cli_api::UnitSystem`] shared by the truing cores (MBA-1343).
+#[cfg(feature = "wasm-truing")]
 fn engine_units(units: UnitSystem) -> crate::cli_api::UnitSystem {
     match units {
         UnitSystem::Imperial => crate::cli_api::UnitSystem::Imperial,
@@ -1273,31 +1268,168 @@ fn parse_dsf_points(raw: &[String]) -> Result<Option<DsfTable>, JsValue> {
         .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Local mirror of the native CLI's `MonteCarloOutput` modes for the WEZ path
-/// (MBA-1343 Phase C). The WASM `-o` spellings map onto these in
-/// `run_monte_carlo_wez`.
+// ============================================================================
+// `monte-carlo`'s flags, read as the CLI's parser reads them (the command itself is the
+// library's, `terminal_commands::monte_carlo`, which both surfaces run)
+// ============================================================================
+
+/// The command word every `monte-carlo` refusal names.
 #[cfg(feature = "wasm-monte-carlo")]
-enum WezOutputMode {
-    Summary,
-    Statistics,
-    Full,
+const MONTE_CARLO: &str = "monte-carlo";
+
+/// Every long flag `monte-carlo` takes, its aliases and the global ones included.
+#[cfg(feature = "wasm-monte-carlo")]
+const MONTE_CARLO_LONG_FLAGS: &[&str] = &[
+    "--velocity",
+    "--angle",
+    "--auto-zero",
+    "--bc",
+    "--drag-model",
+    "--bc-reference",
+    "--mass",
+    "--diameter",
+    "--num-sims",
+    "--velocity-std",
+    "--angle-std",
+    "--bc-std",
+    "--wind-std",
+    "--wind-direction-std",
+    "--wind-dir-std",
+    "--wind-speed",
+    "--wind-direction",
+    "--wind-ref",
+    "--shot-direction",
+    "--wind-vertical",
+    "--humidity",
+    "--target-distance",
+    "--target-radius",
+    "--drag-table",
+    "--cd-scale",
+    "--cant",
+    "--cant-angle",
+    "--sight-offset",
+    "--sight-height",
+    "--wez",
+    "--target-size",
+    "--wind-call-error",
+    "--wez-start",
+    "--wez-end",
+    "--wez-step",
+    "--adaptive",
+    "--confidence",
+    "--target-ci-half-width",
+    "--min-samples",
+    "--max-samples",
+    "--mc-batch-size",
+    "--seed",
+    "--output",
+    "--units",
+    "--help",
+];
+
+/// The short flags `monte-carlo` takes (`-v`, `-a`, `-b`, `-m`, `-d`, `-n`, `-o`), the global
+/// `-u` and `-h` included.
+#[cfg(feature = "wasm-monte-carlo")]
+const MONTE_CARLO_SHORT_FLAGS: &str = "vabmdnouh";
+
+/// The value typed after the `monte-carlo` option at `args[i]`, as the CLI's parser takes it: a
+/// word that starts with `-` is the next flag, not a value, unless the option takes a number
+/// (`negative_numbers`) and the word is a negative number. A flag the command takes leaves the
+/// option without its value (`-n -v`); any other is a word the command does not take (`-n -5`).
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_text<'a>(args: &[&'a str], i: usize, negative_numbers: bool) -> Result<&'a str, JsValue> {
+    use crate::terminal_commands::usage;
+    let missing = || JsValue::from_str(&usage::value_required(MONTE_CARLO, args[i]));
+    let &value = args.get(i + 1).ok_or_else(missing)?;
+    if value.len() < 2
+        || !value.starts_with('-')
+        || (negative_numbers && usage::is_negative_number(value))
+    {
+        return Ok(value);
+    }
+    let is_flag = match value.strip_prefix("--") {
+        // `--` ends the options.
+        Some("") => true,
+        Some(_) => MONTE_CARLO_LONG_FLAGS.contains(&value),
+        None => value[1..].starts_with(|c| MONTE_CARLO_SHORT_FLAGS.contains(c)),
+    };
+    Err(if is_flag {
+        missing()
+    } else {
+        unexpected_argument(value)
+    })
 }
 
-/// Dominant-bucket label shared by the WEZ summary-table and statistics-CSV
-/// renderers — replicates the native CLI's `wez_dominant_label` (main.rs) exactly.
+/// `value` refused for the option at `args[i]`, which takes one of a fixed set.
 #[cfg(feature = "wasm-monte-carlo")]
-fn wez_dominant_label(row: &crate::wez::WezRow) -> String {
-    if row.attribution_unavailable {
-        "n/a".to_string()
-    } else {
-        row.dominant_error_source
-            .map(|b| b.to_string())
-            .unwrap_or_else(|| "none".to_string())
+fn mc_invalid_value(args: &[&str], i: usize, value: &str) -> JsValue {
+    JsValue::from_str(&crate::terminal_commands::usage::invalid_value(
+        MONTE_CARLO,
+        args[i],
+        value,
+    ))
+}
+
+/// `value` refused for the option at `args[i]` by its parser, for `reason`.
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_invalid_value_because(args: &[&str], i: usize, value: &str, reason: &str) -> JsValue {
+    JsValue::from_str(&crate::terminal_commands::usage::invalid_value_because(
+        MONTE_CARLO,
+        args[i],
+        value,
+        reason,
+    ))
+}
+
+/// The number typed after the option at `args[i]`, refused as the CLI refuses it:
+/// `invalid value 'abc' for '--angle <ANGLE>': invalid float literal`.
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_value(args: &[&str], i: usize) -> Result<f64, JsValue> {
+    let value = mc_text(args, i, true)?;
+    value.parse().map_err(|e: std::num::ParseFloatError| {
+        mc_invalid_value_because(args, i, value, &e.to_string())
+    })
+}
+
+/// [`mc_value`] held to the CLI option's own bounds, refused in that option's words (it names
+/// the option by its argument id, `id`).
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_bounded(args: &[&str], i: usize, id: &str, min: f64, max: f64) -> Result<f64, JsValue> {
+    let value = mc_text(args, i, true)?;
+    crate::terminal_commands::usage::bounded_number(id, value, min, max)
+        .map_err(|refusal| JsValue::from_str(&refusal))
+}
+
+/// The whole number typed after the option at `args[i]` (as on the CLI, a negative one is a word
+/// the command does not take).
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_count<T>(args: &[&str], i: usize) -> Result<T, JsValue>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    let value = mc_text(args, i, false)?;
+    value.parse().map_err(|e: std::num::ParseIntError| {
+        mc_invalid_value_because(args, i, value, &e.to_string())
+    })
+}
+
+/// [`mc_count`] of at least 1, as the CLI's `--max-samples` and `--mc-batch-size` take it.
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_positive_count(args: &[&str], i: usize) -> Result<u64, JsValue> {
+    let count: u64 = mc_count(args, i)?;
+    if count == 0 {
+        return Err(mc_invalid_value_because(
+            args,
+            i,
+            "0",
+            &format!("0 is not in 1..{}", u64::MAX),
+        ));
     }
+    Ok(count)
 }
 
 /// Meters -> user distance units (native `UnitConverter::distance_from_metric`).
-#[cfg(any(feature = "wasm-monte-carlo", feature = "wasm-truing"))]
+#[cfg(feature = "wasm-truing")]
 fn distance_from_metric(val: f64, units: UnitSystem) -> f64 {
     match units {
         UnitSystem::Metric => val,
@@ -1305,83 +1437,14 @@ fn distance_from_metric(val: f64, units: UnitSystem) -> f64 {
     }
 }
 
-/// m/s -> user wind units (native `UnitConverter::wind_from_metric`).
+/// The refusal of `--drag-table`: the CLI reads the table from a file, which the browser
+/// terminal cannot; a table loaded with `loadDragTable` is flown by every run instead.
 #[cfg(feature = "wasm-monte-carlo")]
-fn wind_from_metric(val: f64, units: UnitSystem) -> f64 {
-    match units {
-        UnitSystem::Metric => val,
-        UnitSystem::Imperial => val / 0.44704, // m/s to mph
-    }
-}
-
-/// `-o full`: the entire [`crate::wez::WezResult`] as pretty JSON — replicates the
-/// native `print_wez_full` (the 0.25.0 JSON contract) byte-for-byte, including the
-/// trailing newline native's `println!` emits.
-#[cfg(feature = "wasm-monte-carlo")]
-fn format_wez_full(result: &crate::wez::WezResult) -> Result<String, JsValue> {
-    let json = serde_json::to_string_pretty(result)
-        .map_err(|e| JsValue::from_str(&format!("could not serialize the JSON: {e}")))?;
-    Ok(format!("{json}\n"))
-}
-
-/// `-o statistics`: one CSV row per range step — replicates the native
-/// `print_wez_statistics` byte-for-byte.
-#[cfg(feature = "wasm-monte-carlo")]
-fn format_wez_statistics(result: &crate::wez::WezResult, units: UnitSystem) -> String {
-    let mut out = String::new();
-    out.push_str("range,p_hit,dominant_error_source,wind_call_share,mv_sd_share,other_share\n");
-    for row in &result.rows {
-        out.push_str(&format!(
-            "{:.2},{:.4},{},{:.4},{:.4},{:.4}\n",
-            distance_from_metric(row.range_m, units),
-            row.p_hit,
-            wez_dominant_label(row),
-            row.wind_call_share,
-            row.mv_sd_share,
-            row.other_share
-        ));
-    }
-    out
-}
-
-/// Default `-o summary`: the human-readable sweep table — replicates the native
-/// `print_wez_summary` byte-for-byte.
-#[cfg(feature = "wasm-monte-carlo")]
-fn format_wez_summary(result: &crate::wez::WezResult, units: UnitSystem) -> String {
-    let dist_unit = match units {
-        UnitSystem::Imperial => "yd",
-        UnitSystem::Metric => "m",
-    };
-    let wind_unit = match units {
-        UnitSystem::Imperial => "mph",
-        UnitSystem::Metric => "m/s",
-    };
-    let mut out = String::new();
-    out.push_str(&format!(
-        "WEZ sweep: {} sims/step, wind call {:.2} {wind_unit} + wind std {:.2} {wind_unit} (quadrature) = {:.2} {wind_unit} effective\n",
-        result.num_sims_per_step,
-        wind_from_metric(result.wind_call_error_mps, units),
-        wind_from_metric(result.wind_speed_std_mps, units),
-        wind_from_metric(result.combined_wind_speed_std_mps, units),
-    ));
-    out.push_str("┌────────────┬──────────┬───────────────┬───────────┬───────────┬───────────┐\n");
-    out.push_str(&format!(
-        "│ Range ({dist_unit:>2}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │\n"
-    ));
-    out.push_str("├────────────┼──────────┼───────────────┼───────────┼───────────┼───────────┤\n");
-    for row in &result.rows {
-        out.push_str(&format!(
-            "│ {:>10.1} │ {:>7.1}% │ {:<13} │ {:>8.1}% │ {:>8.1}% │ {:>8.1}% │\n",
-            distance_from_metric(row.range_m, units),
-            row.p_hit * 100.0,
-            wez_dominant_label(row),
-            row.wind_call_share * 100.0,
-            row.mv_sd_share * 100.0,
-            row.other_share * 100.0,
-        ));
-    }
-    out.push_str("└────────────┴──────────┴───────────────┴───────────┴───────────┴───────────┘\n");
-    out
+fn no_drag_table_file() -> JsValue {
+    JsValue::from_str(
+        "--drag-table reads a drag table from a file, which the browser terminal cannot do: \
+         load the table with loadDragTable instead, and every run flies it",
+    )
 }
 
 /// Render a multi-observation truing report as table / JSON / CSV — replicates the
@@ -5224,220 +5287,238 @@ impl WasmBallistics {
         }
     }
 
+    /// `monte-carlo`: the CLI's command, run and printed by the library both surfaces share
+    /// ([`crate::terminal_commands::monte_carlo`]), so the same flags draw the same shots from
+    /// the same `--seed` and print the same bytes. This parses the line as the CLI's parser
+    /// does: every flag it takes, its defaults, and its refusals in its words. A loaded drag
+    /// table (`loadDragTable`) is the CLI's `--drag-table`, which reads a file and is refused.
+    ///
+    /// The summary carries the lines the CLI writes to stderr ahead of it, where its terminal
+    /// shows them; `-o json` and `-o statistics` stay pure.
     #[cfg(feature = "wasm-monte-carlo")]
     fn handle_monte_carlo_command(
         &self,
         args: &[&str],
         units: UnitSystem,
     ) -> Result<String, JsValue> {
-        // Default values
-        let (default_velocity, default_mass, default_diameter) = match units {
-            UnitSystem::Imperial => (2700.0, 168.0, 0.308),
-            UnitSystem::Metric => (823.0, 10.9, 7.82),
+        use crate::terminal_commands::monte_carlo::{
+            monte_carlo, monte_carlo_sight_height_note, parse_confidence_level,
+            parse_positive_half_width, MonteCarloAdaptive, MonteCarloFormat, MonteCarloMode,
+            MonteCarloRequest, MonteCarloWez,
         };
+        use crate::terminal_commands::usage;
 
-        let mut velocity = default_velocity;
-        let mut angle = 0.0;
-        // --auto-zero RANGE (yd/m): the native flag; overrides --angle.
-        let mut auto_zero: Option<f64> = None;
-        let mut bc = 0.475;
-        let mut bc_reference_standard = BcReferenceStandard::Icao;
-        let mut mass = default_mass;
-        let mut diameter = default_diameter;
-        let mut num_sims = 1000;
-        // The two std-dev flags stay unset until parsed: the base (non-WEZ) path keeps
-        // this handler's historical defaults (10 fps / 3 m/s velocity std, 2 mph /
-        // 0.5 m/s wind std), while the --wez path uses the native CLI's clap defaults
-        // (1.0 each, user units) so a WEZ sweep with identical args is byte-identical
-        // to the native binary (MBA-1343 Phase C).
-        let mut velocity_std: Option<f64> = None;
-        let mut angle_std = 0.1;
-        let mut bc_std = 0.01;
-        let mut wind_speed_std: Option<f64> = None;
-        let mut wind_direction_std = 0.0;
-        let mut drag_model = "G1";
-        // MBA-1356: whole-curve drag scale for a custom drag table. None until parsed;
-        // resolved against self.drag_table once the arg-parse loop is done, shared by both
-        // the base and --wez dispatch below.
+        // The load is required (refused below when left out); every other flag starts at the
+        // CLI's default.
+        let mut request = MonteCarloRequest::new(0.0, 0.0, 0.0, 0.0);
+        let mut wez = MonteCarloWez::default();
+        let mut adaptive = MonteCarloAdaptive::default();
+        // `--wez` and `--adaptive` in the order typed, and where a flag only one of them takes
+        // was first typed: the CLI refuses the pair together, and either's own flags without it.
+        let mut modes: Vec<&str> = Vec::new();
+        let mut wez_flag_at: Option<usize> = None;
+        let mut adaptive_flag_at: Option<usize> = None;
         let mut cd_scale: Option<f64> = None;
-        // Relative humidity, PERCENT (validated at parse); native `monte-carlo --humidity`.
-        let mut humidity = crate::atmosphere::DEFAULT_HUMIDITY_PERCENT;
-        // Sight height above bore (in/mm); every command's 2 in / 50 mm when omitted.
-        let mut sight_height: Option<f64> = None;
-        // MBA-1343 Phase C: WEZ (Weapon Employment Zone) sweep mode, mirroring the
-        // native `monte-carlo --wez` flag set (MBA-1317). The wez-only flags are kept
-        // as Options so using one without --wez can be rejected (native clap's
-        // `requires = "wez"`), not silently ignored.
-        let mut wez = false;
-        let mut target_size: Option<String> = None;
-        let mut wind_call_error: Option<f64> = None;
-        let mut wez_start: Option<f64> = None;
-        let mut wez_end: Option<f64> = None;
-        let mut wez_step: Option<f64> = None;
-        let mut output = "summary";
 
-        // Parse arguments. Every value-taking flag goes through `require_value`, so a
-        // flag dangling at the end of the line is an error, never a silent skip; bare
-        // non-flag tokens are rejected like native clap's "unexpected argument".
-        let mut seen = Occurrences::new("monte-carlo");
+        let mut seen = Occurrences::new(MONTE_CARLO);
         let mut i = 0;
         while i < args.len() {
             seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    velocity = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    request.velocity = mc_bounded(args, i, "velocity", 0.0, 6000.0)?;
                     i += 1;
                 }
                 "-a" | "--angle" => {
-                    angle = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid angle"))?;
+                    request.angle = mc_value(args, i)?;
                     i += 1;
                 }
                 "--auto-zero" => {
-                    let range: f64 = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid auto-zero range"))?;
-                    if !(range.is_finite() && range > 0.0) {
-                        return Err(JsValue::from_str(
-                            "--auto-zero must be a positive, finite range",
-                        ));
-                    }
-                    auto_zero = Some(range);
+                    request.auto_zero = Some(mc_bounded(args, i, "auto_zero", 0.001, 100000.0)?);
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                    i += 1;
-                }
-                "--bc-reference" => {
-                    bc_reference_standard =
-                        parse_bc_reference_arg(require_value("monte-carlo", args, i)?)?;
-                    i += 1;
-                }
-                "-m" | "--mass" => {
-                    mass = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                    i += 1;
-                }
-                "-d" | "--diameter" => {
-                    diameter = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                    i += 1;
-                }
-                "-n" | "--num-sims" => {
-                    num_sims = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid number of simulations"))?;
-                    i += 1;
-                }
-                "--velocity-std" => {
-                    velocity_std = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity std"))?,
-                    );
-                    i += 1;
-                }
-                "--angle-std" => {
-                    angle_std = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid angle std"))?;
-                    i += 1;
-                }
-                "--bc-std" => {
-                    bc_std = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid BC std"))?;
-                    i += 1;
-                }
-                // --wind-std is the native CLI's name for this flag; accept both so a
-                // native command line pastes into the terminal unchanged.
-                "--wind-std" => {
-                    wind_speed_std = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind speed std"))?,
-                    );
-                    i += 1;
-                }
-                "--wind-direction-std" | "--wind-dir-std" => {
-                    wind_direction_std = require_value("monte-carlo", args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid wind direction std"))?;
+                    request.bc = mc_bounded(args, i, "bc", 0.001, 2.0)?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value("monte-carlo", args, i)?;
+                    let value = mc_text(args, i, false)?;
+                    request.drag_model = DragModel::from_str(value)
+                        .ok_or_else(|| mc_invalid_value(args, i, value))?;
                     i += 1;
                 }
-                "--cd-scale" => {
-                    cd_scale = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                    );
+                "--bc-reference" => {
+                    let value = mc_text(args, i, false)?;
+                    request.bc_reference = match value.to_ascii_lowercase().as_str() {
+                        "icao" => BcReferenceStandard::Icao,
+                        "army-standard-metro" => BcReferenceStandard::ArmyStandardMetro,
+                        _ => return Err(mc_invalid_value(args, i, value)),
+                    };
+                    i += 1;
+                }
+                "-m" | "--mass" => {
+                    request.mass = mc_bounded(args, i, "mass", 0.1, 2000.0)?;
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    request.diameter = mc_bounded(args, i, "diameter", 0.01, 60.0)?;
+                    i += 1;
+                }
+                "-n" | "--num-sims" => {
+                    request.num_sims = mc_count(args, i)?;
+                    i += 1;
+                }
+                "--velocity-std" => {
+                    request.velocity_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--angle-std" => {
+                    request.angle_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--bc-std" => {
+                    request.bc_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-std" => {
+                    request.wind_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction-std" | "--wind-dir-std" => {
+                    request.wind_direction_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    request.wind_speed = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    let value = mc_text(args, i, true)?;
+                    request.wind_direction = crate::wind::parse_wind_direction_standalone(value)
+                        .map_err(|e| mc_invalid_value_because(args, i, value, &e.to_string()))?;
+                    i += 1;
+                }
+                "--wind-ref" => {
+                    let value = mc_text(args, i, false)?;
+                    request.wind_reference = crate::wind::WindReference::parse(value)
+                        .map_err(|_| mc_invalid_value(args, i, value))?;
+                    i += 1;
+                }
+                "--shot-direction" => {
+                    request.shot_direction = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--wind-vertical" => {
+                    request.wind_vertical = mc_bounded(args, i, "wind_vertical", -100.0, 100.0)?;
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value("monte-carlo", args, i)?)?;
+                    let value = mc_text(args, i, true)?;
+                    request.humidity = crate::atmosphere::parse_humidity_percent_text(value)
+                        .map(crate::atmosphere::RelativeHumidity::percent)
+                        .map_err(|reason| {
+                            // A number is echoed as the CLI echoes it (`2e2` as `200`).
+                            let shown = value
+                                .trim()
+                                .parse::<f64>()
+                                .map(crate::atmosphere::echo_number)
+                                .unwrap_or_else(|_| value.to_string());
+                            mc_invalid_value_because(args, i, &shown, &reason)
+                        })?;
+                    i += 1;
+                }
+                "--target-distance" => {
+                    request.target_distance = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--target-radius" => {
+                    request.target_radius = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                // The CLI reads the table from a file; here a table is loaded with
+                // loadDragTable, and every run flies it.
+                "--drag-table" => return Err(no_drag_table_file()),
+                "--cd-scale" => {
+                    cd_scale = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--cant" | "--cant-angle" => {
+                    request.cant = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    request.sight_offset = Some(mc_value(args, i)?);
                     i += 1;
                 }
                 "--sight-height" => {
-                    sight_height = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?,
-                    );
+                    request.sight_height = Some(mc_value(args, i)?);
                     i += 1;
                 }
-                "--wez" => {
-                    wez = true;
-                }
+                "--wez" => modes.push("--wez"),
                 "--target-size" => {
-                    target_size = Some(require_value("monte-carlo", args, i)?.to_string());
+                    wez.target_size = Some(mc_text(args, i, false)?.to_string());
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wind-call-error" => {
-                    wind_call_error = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind call error"))?,
-                    );
+                    wez.wind_call_error = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wez-start" => {
-                    wez_start = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wez start range"))?,
-                    );
+                    wez.start = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wez-end" => {
-                    wez_end = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wez end range"))?,
-                    );
+                    wez.end = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wez-step" => {
-                    wez_step = Some(
-                        require_value("monte-carlo", args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wez step"))?,
+                    wez.step = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--adaptive" => modes.push("--adaptive"),
+                "--confidence" => {
+                    let value = mc_text(args, i, false)?;
+                    request.confidence = Some(
+                        parse_confidence_level(value)
+                            .map_err(|reason| mc_invalid_value_because(args, i, value, &reason))?,
                     );
                     i += 1;
                 }
+                "--target-ci-half-width" => {
+                    let value = mc_text(args, i, true)?;
+                    adaptive.target_half_width = parse_positive_half_width(value)
+                        .map_err(|reason| mc_invalid_value_because(args, i, value, &reason))?;
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--min-samples" => {
+                    adaptive.min_samples = Some(mc_count(args, i)?);
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--max-samples" => {
+                    adaptive.max_samples = Some(mc_positive_count(args, i)?);
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--mc-batch-size" => {
+                    adaptive.batch_size = mc_positive_count(args, i)?;
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--seed" => {
+                    request.seed = Some(mc_count(args, i)?);
+                    i += 1;
+                }
                 "-o" | "--output" => {
-                    output = require_value("monte-carlo", args, i)?;
+                    let value = mc_text(args, i, false)?;
+                    request.format = MonteCarloFormat::parse(value)
+                        .ok_or_else(|| mc_invalid_value(args, i, value))?;
                     i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
@@ -5452,559 +5533,101 @@ impl WasmBallistics {
             }
             i += 1;
         }
-        refuse_missing("monte-carlo", args, &LOAD_FLAGS, &[])?;
-
-        // MBA-1356: --cd-scale requires a loaded drag table, mirroring the native CLI's
-        // --cd-scale/--drag-table pairing requirement. Validate before any solve — shared by
-        // both the --wez and base dispatch below, since both read the same self.drag_table.
-        if cd_scale.is_some() && self.drag_table.borrow().is_none() {
-            return Err(JsValue::from_str(CD_SCALE_REQUIRES_DRAG_TABLE));
+        // As the CLI's parser refuses them once the line has parsed: --wez with --adaptive
+        // first, then the required load and the flags another flag needs, in one list.
+        if let [first, second, ..] = modes[..] {
+            return Err(JsValue::from_str(&usage::cannot_be_used_with(
+                first, second,
+            )));
         }
+        let mut missing: Vec<&str> = LOAD_FLAGS
+            .iter()
+            .filter(|spellings| !typed(args, spellings))
+            .map(|spellings| spellings[0])
+            .collect();
+        let is_wez = modes.contains(&"--wez");
+        let is_adaptive = modes.contains(&"--adaptive");
+        // The switch a typed flag needs, in the order the flags were first typed. The CLI's
+        // parser lets one go missing when the other switch is given (the two conflict), and the
+        // line runs with the given one; it lists it all the same when something else is missing.
+        let mut needed: Vec<(usize, &str)> = [
+            (wez_flag_at, "--wez", is_wez),
+            (adaptive_flag_at, "--adaptive", is_adaptive),
+        ]
+        .into_iter()
+        .filter_map(|(at, switch, given)| Some((at?, switch)).filter(|_| !given))
+        .collect();
+        needed.sort_unstable();
+        // (Only the switch not given can be needed, so one given excuses every need.)
+        if !missing.is_empty() || (!needed.is_empty() && !is_wez && !is_adaptive) {
+            missing.extend(needed.iter().map(|&(_, switch)| switch));
+            return Err(JsValue::from_str(&usage::required_arguments_missing(
+                MONTE_CARLO,
+                &missing,
+            )));
+        }
+        request.mode = if is_wez {
+            MonteCarloMode::Wez(wez)
+        } else if is_adaptive {
+            MonteCarloMode::Adaptive(adaptive)
+        } else {
+            MonteCarloMode::Fixed
+        };
 
-        // The native conversion (UnitConverter::sight_height_to_metric) of the typed or default
-        // sight height.
-        let sight_height_m = sight_height
-            .unwrap_or_else(|| crate::terminal_commands::default_sight_height(units.engine()))
-            * match units {
-                UnitSystem::Imperial => 0.0254,
-                UnitSystem::Metric => 0.001,
-            };
+        // What the CLI says and refuses before the run, in its order: the sight height, then
+        // the drag table and its --cd-scale.
+        let engine_units = units.engine();
+        let mut notes: Vec<String> = Vec::new();
+        let sight_height_m = crate::terminal_commands::UnitConverter::sight_height_to_metric(
+            request
+                .sight_height
+                .unwrap_or_else(|| crate::terminal_commands::default_sight_height(engine_units)),
+            engine_units,
+        );
         if !sight_height_m.is_finite() {
             return Err(JsValue::from_str("--sight-height must be a finite number"));
         }
-        // --auto-zero: the bore angle both paths below disperse about, zeroed on this
-        // command's own unperturbed shot (its 1.5 m bore, sight height, load and sea-level air,
-        // no wind: this terminal's monte-carlo flies none), as native zeroes it.
-        if let Some(range) = auto_zero {
-            let (velocity_mps, mass_kg, diameter_m, range_m) = match units {
-                UnitSystem::Imperial => (
-                    velocity * 0.3048,
-                    mass * crate::constants::GRAINS_TO_KG,
-                    diameter * 0.0254,
-                    range * 0.9144,
-                ),
-                UnitSystem::Metric => (velocity, mass * 0.001, diameter * 0.001, range),
-            };
-            let unperturbed = InternalBallisticInputs {
-                muzzle_velocity: velocity_mps,
-                bc_value: bc,
-                bc_type: DragModel::from_str(drag_model)
-                    .ok_or_else(|| JsValue::from_str("Invalid drag model"))?,
-                bc_reference_standard,
-                bullet_mass: mass_kg,
-                bullet_diameter: diameter_m,
-                muzzle_height: 1.5,
-                ground_threshold: 0.0,
-                custom_drag_table: self.drag_table.borrow().clone(),
-                cd_scale: cd_scale.unwrap_or(1.0),
-                sight_height: sight_height_m,
-                humidity_percent: humidity,
-                ..Default::default()
-            };
-            angle = crate::terminal_commands::monte_carlo_zero_angle_deg(
-                &unperturbed,
-                &crate::WindConditions::default(),
-                range_m,
-            )
-            .map_err(|e| {
-                JsValue::from_str(&format!(
-                    "--auto-zero {range}: {}",
-                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
-                ))
-            })?;
-        }
-        // MBA-1343 Phase C: WEZ sweep mode. Mirrors the native dispatch
-        // (Commands::MonteCarlo with `wez: true` in main.rs): convert to metric, run
-        // the shared seeded compute (ballistics_engine::wez::compute_wez_with_sight_height), and
-        // render summary / statistics / full exactly as the native printers do.
-        if wez {
-            return self.run_monte_carlo_wez(
-                units,
-                velocity,
-                angle,
-                bc,
-                bc_reference_standard,
-                mass,
-                diameter,
-                num_sims,
-                velocity_std,
-                angle_std,
-                bc_std,
-                wind_speed_std,
-                wind_direction_std,
-                wind_call_error,
-                target_size.as_deref(),
-                wez_start,
-                wez_end,
-                wez_step,
-                drag_model,
-                cd_scale,
-                humidity,
-                sight_height_m,
-                output,
-            );
-        }
-        // The wez-only flags mirror native clap's `requires = "wez"`: using one
-        // without --wez is an error, never a silent no-op.
-        if target_size.is_some() {
-            return Err(JsValue::from_str("--target-size requires --wez"));
-        }
-        if wind_call_error.is_some() {
-            return Err(JsValue::from_str("--wind-call-error requires --wez"));
-        }
-        if wez_start.is_some() {
-            return Err(JsValue::from_str("--wez-start requires --wez"));
-        }
-        if wez_end.is_some() {
-            return Err(JsValue::from_str("--wez-end requires --wez"));
-        }
-        if wez_step.is_some() {
-            return Err(JsValue::from_str("--wez-step requires --wez"));
-        }
-        // Base monte-carlo has a single (summary) output format on the WASM surface;
-        // the statistics/full modes native supports there remain a documented gap.
-        match output.to_lowercase().as_str() {
-            "summary" | "table" => {}
-            other => {
-                return Err(JsValue::from_str(&format!(
-                    "-o {other} requires --wez in the WASM terminal (base monte-carlo has a single summary output)"
-                )));
-            }
-        }
-        // Historical base-path defaults (pre-WEZ behavior, unchanged).
-        let velocity_std = velocity_std.unwrap_or(if units == UnitSystem::Imperial {
-            10.0
-        } else {
-            3.0
-        });
-        let wind_speed_std = wind_speed_std.unwrap_or(if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            0.5
-        });
-
-        // Build inputs
-        let mut inputs = InternalBallisticInputs::default();
-
-        // Convert units
-        match units {
-            UnitSystem::Imperial => {
-                inputs.muzzle_velocity = velocity * 0.3048;
-                inputs.bullet_mass = mass * crate::constants::GRAINS_TO_KG;
-                inputs.bullet_diameter = diameter * 0.0254;
-            }
-            UnitSystem::Metric => {
-                inputs.muzzle_velocity = velocity;
-                inputs.bullet_mass = mass * 0.001;
-                inputs.bullet_diameter = diameter * 0.001;
-            }
-        }
-
-        // MBA-1135: mass-based length estimate (mirrors CLI/FFI); replaces the mass-blind
-        // 4.5-caliber heuristic. WASM otherwise left it at the struct default.
-        inputs.bullet_length =
-            crate::stability::estimate_bullet_length_m(inputs.bullet_diameter, inputs.bullet_mass);
-        if inputs.bullet_length <= 0.0 {
-            inputs.bullet_length = inputs.bullet_diameter * 4.5;
-        }
-
-        inputs.sight_height = sight_height_m;
-        // This terminal has no --cant, so outside --wez and --auto-zero a typed sight height
-        // never moves the answer: disclosed in the native note's words, never silently taken.
-        let sight_height_note = sight_height.filter(|_| auto_zero.is_none()).map(|_| {
-            format!(
-                "{}\n\n",
-                crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE
-            )
-        });
-
-        inputs.bc_value = bc;
-        inputs.bc_reference_standard = bc_reference_standard;
-        // Honor --drag-model (mirrors the trajectory/zero handlers); previously the Monte
-        // Carlo path silently always used the G1 default even when G7 was intended.
-        let drag_model_parsed = DragModel::from_str(drag_model)
-            .ok_or_else(|| JsValue::from_str("Invalid drag model"))?;
-        inputs.bc_type = drag_model_parsed;
-        // Custom drag table (MBA-1328): see handle_trajectory_command for the rationale —
-        // applied unconditionally, no gate flag, mirrors native --drag-table on `monte-carlo`.
-        // Note: with a table active, --bc-std dispersion becomes a no-op for drag (the table
-        // fixes Cd directly) — same documented caveat as native (CLI_USAGE.md).
-        if let Some(table) = self.drag_table.borrow().as_ref() {
-            inputs.custom_drag_table = Some(table.clone());
-        }
-        // MBA-1356: pairing already validated (before any solve, above); just apply. The
-        // warning is prepended to the result string below, table-only.
-        if let Some(scale) = cd_scale {
-            inputs.cd_scale = scale;
-        }
-        let cd_scale_warning = cd_scale.and_then(cd_scale_range_warning);
-        // MBA-1365: table-only, same rationale as handle_trajectory_command.
-        let bc_reference_warning = inputs
-            .bc_reference_standard_inert_warning()
-            .map(|w| format!("{w}\n\n"));
-        inputs.muzzle_angle = angle * std::f64::consts::PI / 180.0;
-        inputs.muzzle_height = 1.5;
-        inputs.ground_threshold = 0.0;
-        // The sampler builds every trial's atmosphere from these inputs.
-        inputs.humidity_percent = humidity;
-
-        // Create Monte Carlo parameters
-        let params = MonteCarloParams {
-            num_simulations: num_sims,
-            velocity_std_dev: velocity_std
-                * (if units == UnitSystem::Imperial {
-                    0.3048
-                } else {
-                    1.0
-                }),
-            angle_std_dev: angle_std * std::f64::consts::PI / 180.0,
-            bc_std_dev: bc_std,
-            wind_speed_std_dev: wind_speed_std
-                * (if units == UnitSystem::Imperial {
-                    0.44704
-                } else {
-                    1.0
-                }),
-            base_wind_speed: 0.0,
-            base_wind_direction: 0.0,
-            azimuth_std_dev: 0.001,
-            target_distance: None,
-        };
-
-        let body = match run_monte_carlo_with_direction_std_dev(
-            inputs,
-            params,
-            wind_direction_std * std::f64::consts::PI / 180.0,
+        if let Some(note) = monte_carlo_sight_height_note(
+            request.sight_height.is_some(),
+            request.cant,
+            is_wez,
+            request.auto_zero.is_some(),
         ) {
-            Ok(results) => {
-                // Calculate statistics
-                let mean_range: f64 =
-                    results.ranges.iter().sum::<f64>() / results.ranges.len() as f64;
-                let mean_velocity: f64 = results.impact_velocities.iter().sum::<f64>()
-                    / results.impact_velocities.len() as f64;
-
-                let range_std = {
-                    let variance: f64 = results
-                        .ranges
-                        .iter()
-                        .map(|r| (r - mean_range).powi(2))
-                        .sum::<f64>()
-                        / results.ranges.len() as f64;
-                    variance.sqrt()
-                };
-
-                let velocity_std = {
-                    let variance: f64 = results
-                        .impact_velocities
-                        .iter()
-                        .map(|v| (v - mean_velocity).powi(2))
-                        .sum::<f64>()
-                        / results.impact_velocities.len() as f64;
-                    variance.sqrt()
-                };
-
-                // Convert back to display units
-                let (range_unit, velocity_unit) = match units {
-                    UnitSystem::Imperial => ("yards", "fps"),
-                    UnitSystem::Metric => ("meters", "m/s"),
-                };
-
-                let display_mean_range = match units {
-                    UnitSystem::Imperial => mean_range * crate::constants::YARDS_PER_METER,
-                    UnitSystem::Metric => mean_range,
-                };
-
-                let display_range_std = match units {
-                    UnitSystem::Imperial => range_std * crate::constants::YARDS_PER_METER,
-                    UnitSystem::Metric => range_std,
-                };
-
-                let display_mean_velocity = match units {
-                    UnitSystem::Imperial => mean_velocity * crate::constants::MPS_TO_FPS,
-                    UnitSystem::Metric => mean_velocity,
-                };
-
-                let display_velocity_std = match units {
-                    UnitSystem::Imperial => velocity_std * crate::constants::MPS_TO_FPS,
-                    UnitSystem::Metric => velocity_std,
-                };
-
-                let summary = format!(
-                    "Monte Carlo Simulation Results\n\
-                     ==============================\n\
-                     Simulations Run: {}\n\n\
-                     Range Statistics:\n\
-                     - Mean: {:.1} {}\n\
-                     - Std Dev: {:.1} {}\n\
-                     - Min: {:.1} {}\n\
-                     - Max: {:.1} {}\n\n\
-                     Impact Velocity Statistics:\n\
-                     - Mean: {:.0} {}\n\
-                     - Std Dev: {:.0} {}\n\
-                     - Min: {:.0} {}\n\
-                     - Max: {:.0} {}",
-                    num_sims,
-                    display_mean_range,
-                    range_unit,
-                    display_range_std,
-                    range_unit,
-                    results
-                        .ranges
-                        .iter()
-                        .min_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            crate::constants::YARDS_PER_METER
-                        } else {
-                            1.0
-                        }),
-                    range_unit,
-                    results
-                        .ranges
-                        .iter()
-                        .max_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            crate::constants::YARDS_PER_METER
-                        } else {
-                            1.0
-                        }),
-                    range_unit,
-                    display_mean_velocity,
-                    velocity_unit,
-                    display_velocity_std,
-                    velocity_unit,
-                    results
-                        .impact_velocities
-                        .iter()
-                        .min_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            crate::constants::MPS_TO_FPS
-                        } else {
-                            1.0
-                        }),
-                    velocity_unit,
-                    results
-                        .impact_velocities
-                        .iter()
-                        .max_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            crate::constants::MPS_TO_FPS
-                        } else {
-                            1.0
-                        }),
-                    velocity_unit,
-                );
-                // The group's miss radii about its own center, in the rows (and with the
-                // footnote) the CLI's summary box prints, from the same shared renderer.
-                let dispersion = results.target_plane_dispersion();
-                let mut lines = crate::terminal_commands::monte_carlo_dispersion_rows(
-                    dispersion.as_ref(),
-                    units.engine(),
-                );
-                lines.extend(crate::terminal_commands::monte_carlo_dispersion_footnote(
-                    dispersion.as_ref(),
-                ));
-                format!("{summary}\n\n{}", lines.join("\n"))
-            }
-            // Thrown, not returned as text, like every other refusal here; air that cannot exist
-            // aloft in the terminal's words.
-            Err(e) => {
-                return Err(JsValue::from_str(
-                    &e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
-                        .to_string(),
-                ))
-            }
-        };
-        // MBA-1356: table-only prepend, same pattern as the trajectory handler — this
-        // command has no JSON/CSV output mode to protect from contamination.
-        Ok(format!(
-            "{}{}{}{}",
-            sight_height_note.as_deref().unwrap_or(""),
-            cd_scale_warning.as_deref().unwrap_or(""),
-            bc_reference_warning.as_deref().unwrap_or(""),
-            body
-        ))
-    }
-
-    /// Native `monte-carlo --wez` parity path (MBA-1343 Phase C): unit conversions
-    /// mirror the native dispatch factor-for-factor, the compute is the shared
-    /// per-step-seeded [`crate::wez::compute_wez_with_sight_height`] core (deterministic, so outputs
-    /// are directly comparable to the native binary), and the three renderers replicate the native
-    /// printers byte-for-byte.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
-    )]
-    #[cfg(feature = "wasm-monte-carlo")]
-    fn run_monte_carlo_wez(
-        &self,
-        units: UnitSystem,
-        velocity: f64,
-        angle: f64,
-        bc: f64,
-        bc_reference_standard: BcReferenceStandard,
-        mass: f64,
-        diameter: f64,
-        num_sims: usize,
-        velocity_std: Option<f64>,
-        angle_std: f64,
-        bc_std: f64,
-        wind_speed_std: Option<f64>,
-        wind_direction_std: f64,
-        wind_call_error: Option<f64>,
-        target_size: Option<&str>,
-        wez_start: Option<f64>,
-        wez_end: Option<f64>,
-        wez_step: Option<f64>,
-        drag_model: &str,
-        cd_scale: Option<f64>,
-        humidity: f64,
-        sight_height_m: f64,
-        output: &str,
-    ) -> Result<String, JsValue> {
-        // Native clap defaults: --velocity-std 1.0, --wind-std 1.0, --wind-call-error
-        // 0.0, --wez-start 200, --wez-end 1000, --wez-step 100 — all in user units.
-        // (The base WASM monte-carlo keeps its own historical std defaults; see
-        // handle_monte_carlo_command.)
-        let velocity_std = velocity_std.unwrap_or(1.0);
-        let wind_speed_std = wind_speed_std.unwrap_or(1.0);
-        let wind_call_error = wind_call_error.unwrap_or(0.0);
-        let wez_start = wez_start.unwrap_or(200.0);
-        let wez_end = wez_end.unwrap_or(1000.0);
-        let wez_step = wez_step.unwrap_or(100.0);
-
-        // Native MonteCarloOutput mode names first; the WASM terminal's conventional
-        // table/csv/json spellings map onto the same three modes (table -> summary,
-        // csv -> statistics, json -> full).
-        let output = match output.to_lowercase().as_str() {
-            "summary" | "table" => WezOutputMode::Summary,
-            "statistics" | "csv" => WezOutputMode::Statistics,
-            "full" | "json" => WezOutputMode::Full,
-            other => {
-                return Err(JsValue::from_str(&format!(
-                    "Invalid --output '{other}' (expected summary, statistics, or full; \
-                     table/csv/json are accepted aliases)"
-                )))
-            }
-        };
-
-        let target_size_spec = target_size.ok_or_else(|| {
-            JsValue::from_str("--target-size is required with --wez (e.g. --target-size 18x30)")
-        })?;
-        let target_size_parsed = crate::wez::parse_target_size(target_size_spec)
-            .map_err(|e| JsValue::from_str(&format!("--target-size: {e}")))?;
-        let target_size_metric = target_size_parsed.to_metric(engine_units(units));
-
-        // Unit conversions, mirroring the native dispatch (UnitConverter::*_to_metric).
-        let (velocity_metric, mass_metric, diameter_metric) = match units {
-            UnitSystem::Imperial => (
-                velocity * 0.3048,
-                mass * crate::constants::GRAINS_TO_KG,
-                diameter * 0.0254,
-            ),
-            UnitSystem::Metric => (velocity, mass * 0.001, diameter * 0.001),
-        };
-        let velocity_std_metric = match units {
-            UnitSystem::Imperial => velocity_std * 0.3048, // fps to m/s
-            UnitSystem::Metric => velocity_std,
-        };
-        let to_wind = |v: f64| match units {
-            UnitSystem::Imperial => v * 0.44704, // mph to m/s
-            UnitSystem::Metric => v,
-        };
-        let to_distance = |v: f64| match units {
-            UnitSystem::Imperial => v * 0.9144, // yards to meters
-            UnitSystem::Metric => v,
-        };
-
-        // Custom drag table (MBA-1328): applied unconditionally when loaded, mirroring
-        // native --drag-table on `monte-carlo` (see handle_monte_carlo_command).
-        let custom_drag_table = self.drag_table.borrow().as_ref().cloned();
-
-        // --drag-model, as native `monte-carlo --drag-model` (default G1). Same
-        // validation/message as the base path below.
-        let drag_model = DragModel::from_str(drag_model)
-            .ok_or_else(|| JsValue::from_str("Invalid drag model"))?;
-
-        // MBA-1356: pairing already validated by the caller (handle_monte_carlo_command,
-        // before any solve); just resolve the value and the out-of-range nudge here.
-        let cd_scale_warning = cd_scale.and_then(cd_scale_range_warning);
-        let cd_scale = cd_scale.unwrap_or(1.0);
-        // MBA-1365: table-only, same rationale as handle_trajectory_command.
-        // `compute_wez_with_sight_height` has no `BallisticInputs` to ask, so check the same two
-        // primitives directly.
-        let bc_reference_warning = if custom_drag_table.is_some()
-            && matches!(
-                bc_reference_standard,
-                BcReferenceStandard::ArmyStandardMetro
-            ) {
-            Some(format!("{BC_REFERENCE_STANDARD_INERT_WARNING}\n\n"))
-        } else {
-            None
-        };
-
-        // MBA-1365: `compute_wez_with_sight_height` owns its own solve plumbing (no
-        // `BcReferenceStandard` field), so apply the one ASM->ICAO multiply here instead — to both
-        // the mean and its std dev, linear-equivalent to converting every sampled BC downstream.
-        let bc_metric = match bc_reference_standard {
-            BcReferenceStandard::Icao => bc,
-            BcReferenceStandard::ArmyStandardMetro => bc * crate::constants::ASM_TO_ICAO_BC,
-        };
-        let bc_std_metric = match bc_reference_standard {
-            BcReferenceStandard::Icao => bc_std,
-            BcReferenceStandard::ArmyStandardMetro => bc_std * crate::constants::ASM_TO_ICAO_BC,
-        };
-
-        // Flags the WASM monte-carlo surface does not (yet) expose keep the native
-        // defaults: base wind (--wind-speed / --wind-direction / --wind-vertical) and
-        // --cant are all 0.
-        let result = crate::wez::compute_wez_with_sight_height(
-            velocity_metric,
-            angle,
-            bc_metric,
-            mass_metric,
-            diameter_metric,
-            num_sims,
-            velocity_std_metric,
-            angle_std,
-            bc_std_metric,
-            to_wind(wind_speed_std),
-            wind_direction_std,
-            0.0, // wind_speed
-            0.0, // wind_direction
-            0.0, // wind_vertical
-            to_wind(wind_call_error),
-            target_size_metric,
-            to_distance(wez_start),
-            to_distance(wez_end),
-            to_distance(wez_step),
-            drag_model,
-            custom_drag_table,
-            cd_scale,
-            0.0, // cant
-            0.0, // sight_offset_lateral_m (not exposed on this surface, like cant)
-            // Validated when --humidity was parsed; this cannot fail.
-            crate::atmosphere::RelativeHumidity::try_percent(humidity)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?,
-            sight_height_m,
-        )
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
-        match output {
-            // JSON/CSV must stay pure machine output — the cd_scale nudge is table-only,
-            // same convention as every other prepended warning in this file.
-            WezOutputMode::Full => format_wez_full(&result),
-            WezOutputMode::Statistics => Ok(format_wez_statistics(&result, units)),
-            WezOutputMode::Summary => Ok(format!(
-                "{}{}{}",
-                cd_scale_warning.as_deref().unwrap_or(""),
-                bc_reference_warning.as_deref().unwrap_or(""),
-                format_wez_summary(&result, units)
-            )),
+            notes.push(note.to_string());
         }
+        // A table loaded with loadDragTable is the CLI's --drag-table: every shot and the
+        // sweep fly it (MBA-1328), and --cd-scale needs it (MBA-1356).
+        request.custom_drag_table = self.drag_table.borrow().clone();
+        if let Some(scale) = cd_scale {
+            if request.custom_drag_table.is_none() {
+                return Err(JsValue::from_str(CD_SCALE_REQUIRES_DRAG_TABLE));
+            }
+            if let Some(warning) = cd_scale_range_warning(scale) {
+                notes.push(warning.trim_end().to_string());
+            }
+            request.cd_scale = scale;
+        }
+
+        let format = request.format;
+        let stdout = monte_carlo(request, engine_units, &mut |note| {
+            notes.push(note.to_string())
+        })
+        .map_err(|e| {
+            // Thrown, like every refusal here; air that cannot exist aloft in the terminal's
+            // words, as the CLI words it.
+            JsValue::from_str(
+                &crate::terminal_commands::in_terminal_words(e, engine_units, SHOT_AIR_FLAGS[1])
+                    .to_string(),
+            )
+        })?;
+        Ok(match format {
+            MonteCarloFormat::Summary => {
+                let mut text: String = notes.iter().map(|note| format!("{note}\n")).collect();
+                text.push_str(&stdout);
+                text
+            }
+            MonteCarloFormat::Json | MonteCarloFormat::Statistics => stdout,
+        })
     }
 
     /// `true-velocity` (MBA-1343 Phase C): the native command's local compute paths on
@@ -10855,43 +10478,75 @@ Reticle Command:
 Monte Carlo Command:
   ballistics monte-carlo -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
 
+  The CLI's command: the same flags, defaults and output, and the same shots
+  from the same --seed.
+
   Options:
-    -v, --velocity <VEL>         Base velocity [required]
-    -b, --bc <BC>                Base BC [required]
-    --bc-reference <REF>         BC reference standard: icao (default) or
-                                 army-standard-metro (an Army Standard Metro BC,
-                                 converted to ICAO before the solve)
-    -m, --mass <MASS>            Mass [required]
-    -d, --diameter <DIA>         Diameter [required]
-    --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
-    --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
-                                 (1.0 = neutral, typical 0.90-1.10). Requires a
-                                 drag table (loadDragTable)
-    -n, --num-sims <N>           Number of simulations
-    --velocity-std <STD>         Velocity std deviation
-    --angle-std <STD>            Angle std deviation
-    --bc-std <STD>               BC std deviation
-    --wind-std <STD>             Wind speed std deviation
-    --wind-direction-std <STD>   Wind direction std deviation (degrees;
-                                 --wind-dir-std also accepted)
-    --humidity <H>               Relative humidity (0-100%), flown by every
-                                 simulation and the WEZ sweep [default: 50]; a
-                                 sensor reading up to 5 outside is read as 0 or 100
-    --sight-height <H>           Sight height above bore (in/mm) [default: 2/50].
-                                 Without --auto-zero no zero is solved, so it
-                                 moves only the --wez target box, centered on the
-                                 line of sight (this terminal has no --cant)
+    -v, --velocity <VEL>         Base velocity (fps/m/s) [required]
+    -a, --angle <ANGLE>          Launch angle (degrees): the bore held level by
+                                 default, 1.5 m above the ground, so a far
+                                 --target-distance falls short. --auto-zero
+                                 overrides it [default: 0]
     --auto-zero <RANGE>          Zero the rifle at this range first (yd/m), as
                                  trajectory --auto-zero does: every shot and the
                                  --wez sweep disperse about that bore angle.
                                  Overrides --angle
+    -b, --bc <BC>                Base BC [required]
+    --drag-model <MODEL>         Drag model --bc is referenced to
+                                 (G1/G2/G5/G6/G7/G8/GI/GS/RA4) [default: g1]
+    --bc-reference <REF>         BC reference standard: icao (default) or
+                                 army-standard-metro (an Army Standard Metro BC,
+                                 converted to ICAO before the solve)
+    -m, --mass <MASS>            Mass (gr/g) [required]
+    -d, --diameter <DIA>         Diameter (in/mm) [required]
+    -n, --num-sims <N>           Number of simulations [default: 1000]
+    --velocity-std <STD>         Velocity std deviation (fps/m/s) [default: 1]
+    --angle-std <STD>            Angle std deviation (degrees) [default: 0.1]
+    --bc-std <STD>               BC std deviation [default: 0.01]
+    --wind-std <STD>             Wind speed std deviation (mph/m/s) [default: 1]
+    --wind-direction-std <STD>   Wind direction std deviation (degrees;
+                                 --wind-dir-std also accepted) [default: 0]
+    --wind-speed <SPEED>         Base wind speed (mph/m/s) [default: 0]
+    --wind-direction <DIR>       Wind direction: degrees (wind-FROM: 0=headwind,
+                                 90=from right) or a clock position (3oc, 10h30;
+                                 12oc = headwind) [default: 0]
+    --wind-ref <REF>             shooter (default) or compass (an earth-fixed
+                                 bearing, 0 = north; needs --shot-direction)
+    --shot-direction <DEG>       Compass bearing of the shot (0 = north), read
+                                 only by --wind-ref compass
+    --wind-vertical <SPEED>      Base vertical wind (mph/m/s); positive = updraft
+                                 [default: 0]
+    --humidity <H>               Relative humidity (0-100%), flown by every shot
+                                 and the WEZ sweep [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --target-distance <DIST>     Target distance (yd/m): adds the CEP, the
+                                 target shortfall and the hit probability
+    --target-radius <R>          Hit-zone radius around the point of aim at the
+                                 target (yd/m) [default: 0.3 m]
+    --drag-table <FILE>          CLI only: it reads a file. Load the table with
+                                 loadDragTable instead: every run flies it
+    --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
+                                 (1.0 = neutral, typical 0.90-1.10). Requires a
+                                 drag table (loadDragTable)
+    --cant <DEGREES>             Rifle cant, positive = clockwise (--cant-angle
+                                 also accepted): POI moves right and low
+                                 [default: 0]
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm; positive =
+                                 sight right of bore)
+    --sight-height <H>           Sight height above bore (in/mm) [default: 2/50].
+                                 Without --auto-zero no zero is solved, so it
+                                 acts through --cant and the --wez target box
+    --confidence <LEVEL>         Confidence level of the hit-probability interval:
+                                 90, 95 or 99 [default: 95]
+    --seed <SEED>                Seed the random draws: the same seed gives the
+                                 same shots and the same output, here and in
+                                 the CLI
+    -o, --output <FORMAT>        summary (default), json (or full) or statistics.
+                                 json and statistics are SI whatever --units
 
   WEZ (Weapon Employment Zone) sweep:
     --wez                        WEZ sweep mode: hit probability vs range for a
                                  target size instead of a single summary
-    -a, --angle <ANGLE>          Launch (elevation) angle in degrees, held for
-                                 every sweep step (from `ballistics zero`,
-                                 typically; --auto-zero solves it) [default: 0]
     --target-size <WxH|circle:D> WEZ target size (inches imperial, cm metric),
                                  centered on the point of aim: WIDTHxHEIGHT or
                                  rect:WIDTHxHEIGHT (e.g. 18x30), or
@@ -10904,12 +10559,21 @@ Monte Carlo Command:
     --wez-start <DIST>           Sweep start range (yd/m) [default: 200]
     --wez-end <DIST>             Sweep end range, inclusive (yd/m) [default: 1000]
     --wez-step <DIST>            Sweep step (yd/m) [default: 100]
-    -o, --output <FORMAT>        WEZ output format: summary/statistics/full
-                                 (table/csv/json accepted as aliases)
-                                 [default: summary]
 
-  Browser note: a WEZ sweep runs num-sims full trajectory solves per range step
-  (deterministic but heavy) — prefer -n 300 or fewer for interactive use."#,
+  Confidence-controlled sampling:
+    --adaptive                   Run in batches until the hit probability's
+                                 interval is as narrow as --target-ci-half-width
+                                 (or --max-samples is reached) instead of
+                                 --num-sims shots. Not with --wez or -o statistics
+    --target-ci-half-width <W>   Stop at this half-width, in probability units
+                                 [default: 0.02]
+    --min-samples <N>            Never stop before this many shots [default: 1000]
+    --max-samples <N>            Never fire more than this many [default: 100000]
+    --mc-batch-size <N>          Shots between convergence checks [default: 500]
+
+  Browser note: every shot is a full trajectory solve, -n per range step on a
+  WEZ sweep and up to --max-samples under --adaptive: prefer -n 300 or fewer,
+  and a lower --max-samples, for interactive use."#,
         );
         #[cfg(feature = "wasm-truing")]
         help.push_str(

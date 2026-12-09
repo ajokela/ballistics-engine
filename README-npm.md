@@ -113,14 +113,14 @@ see **Size** under Caveats).
 
 ## Caveats
 
-- **Size**: this package ships the full command surface — 1,742 KB raw, 641 KB gzipped, 486 KB
-  brotli (measured just after 0.50.1; decimal KB). It is not code-split or lazily loaded, so the
+- **Size**: this package ships the full command surface — 1,867 KB raw, 687 KB gzipped, 523 KB
+  brotli (measured during 0.53.0; decimal KB). It is not code-split or lazily loaded, so the
   whole engine loads up front.
 
   **About a quarter of that is the terminal, and you can drop it.** Every command except
   `trajectory` is behind its own cargo feature, while the `Calculator` API is never gated.
-  Rebuilding with only what you call gets a trajectory-only module down to **1,303 KB raw /
-  482 KB gzipped** — 25% off the wire — with byte-identical trajectory output:
+  Rebuilding with only what you call gets a trajectory-only module down to **1,367 KB raw /
+  505 KB gzipped** — 26% off the wire — with byte-identical trajectory output:
 
   ```bash
   # Calculator + trajectory only
@@ -135,7 +135,8 @@ see **Size** under Caveats).
   The per-command features and their measured savings are tabulated under
   "Trimming the WASM module" in the [source repo's
   README](https://github.com/ajokela/ballistics-engine#trimming-the-wasm-module). The biggest
-  single win is `wasm-monte-carlo` (31 KB gzipped, and it takes the `--wez` sweep with it).
+  single win is `wasm-monte-carlo` (49 KB gzipped, and it takes `--adaptive` and the `--wez`
+  sweep with it).
 - **Single-threaded**: no SIMD/threads assumptions; no `SharedArrayBuffer` or
   cross-origin-isolation (COOP/COEP) headers required.
 - **No filesystem/network**: table loaders (`loadDragTable`, `loadBc5dTable`) and any file-based

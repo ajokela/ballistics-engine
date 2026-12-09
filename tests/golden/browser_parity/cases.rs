@@ -8,13 +8,88 @@
 // lines the CLI writes to stderr where its terminal shows them (`stderr_first`: ahead of the
 // card, else after it). A refusal is the native message, which the CLI prints after its
 // `Error: ` (or `error: `) and the browser terminal throws, except where `browser_message`
-// records a deliberate difference.
+// records a deliberate difference. One allowance, `matches_golden`: a `monte-carlo` run's JSON
+// holds each number to a part in 10^12 rather than to its last bit.
 //
 // The goldens are the native CLI's output, captured from the binary. The first nine cases reuse
 // tests/golden/'s card pins (tests/card_golden_cli.rs). To re-capture one after an intended
 // change, run its command line through the native binary and say so in the commit message.
 // Command lines are split on whitespace, with "double quotes" around a value holding spaces,
 // as the browser terminal splits them.
+
+/// How far apart a number in a `monte-carlo` run's JSON may land from its golden: a part in
+/// 10^12 of the number, or 10^-12 for a number under 1. Such a run prints every bit of statistics
+/// over its shots, each flown through `sin`, `cos`, `exp` and `powf`, and the libm a wasm32 build
+/// links (as Linux's does) rounds some of those a last bit apart from the macOS libm the goldens
+/// were captured on: the browser printed `std_impact_velocity` 43.34418446485039 where the
+/// golden says 43.3441844648504. Every byte between the numbers is still held exactly, and the
+/// summary box and `-o statistics`, which round, are held byte for byte.
+pub const MONTE_CARLO_JSON_TOLERANCE: f64 = 1e-12;
+
+/// `Ok` when `actual` is the golden `expected` for `command`: byte for byte, except that a
+/// `monte-carlo` run's JSON (`-o json` or `-o full`) holds each number to
+/// [`MONTE_CARLO_JSON_TOLERANCE`]. `Err` says where they part.
+pub fn matches_golden(command: &str, expected: &str, actual: &str) -> Result<(), String> {
+    if actual == expected {
+        return Ok(());
+    }
+    let parted = || format!("expected:\n{expected}\nactual:\n{actual}");
+    let monte_carlo_json = command.split_whitespace().any(|word| word == "monte-carlo")
+        && (command.contains("-o json") || command.contains("-o full"));
+    if !monte_carlo_json {
+        return Err(parted());
+    }
+    let (expected_text, expected_numbers) = json_numbers(expected);
+    let (actual_text, actual_numbers) = json_numbers(actual);
+    if expected_text != actual_text || expected_numbers.len() != actual_numbers.len() {
+        return Err(parted());
+    }
+    for (want, got) in expected_numbers.iter().zip(&actual_numbers) {
+        let (Ok(want_value), Ok(got_value)) = (want.parse::<f64>(), got.parse::<f64>()) else {
+            return Err(format!("{want} or {got} is no number\n{}", parted()));
+        };
+        let scale = want_value.abs().max(got_value.abs()).max(1.0);
+        if (want_value - got_value).abs() > MONTE_CARLO_JSON_TOLERANCE * scale {
+            return Err(format!("{got} is not {want}\n{}", parted()));
+        }
+    }
+    Ok(())
+}
+
+/// `json` with each number outside a string replaced by `#`, and the numbers in order.
+fn json_numbers(json: &str) -> (String, Vec<&str>) {
+    let mut text = String::new();
+    let mut numbers = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut chars = json.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if in_string {
+            text.push(c);
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+        } else if c == '-' || c.is_ascii_digit() {
+            let mut end = at + c.len_utf8();
+            while let Some(&(next_at, next)) = chars.peek() {
+                if !(next.is_ascii_digit() || matches!(next, '.' | 'e' | 'E' | '+' | '-')) {
+                    break;
+                }
+                end = next_at + next.len_utf8();
+                chars.next();
+            }
+            numbers.push(&json[at..end]);
+            text.push('#');
+        } else {
+            in_string = c == '"';
+            text.push(c);
+        }
+    }
+    (text, numbers)
+}
 
 /// One command line and the native CLI's output for it.
 pub struct ParityCase {
@@ -29,6 +104,23 @@ pub struct ParityCase {
     /// Whether the CLI writes its stderr before the card (else after it).
     pub stderr_first: bool,
 }
+
+/// A drag table both terminals fly: the CLI reads it from a file (`--drag-table <FILE>`), the
+/// browser terminal has it loaded (`loadDragTable`).
+pub const DRAG_TABLE_CSV: &str =
+    "mach,cd\n0.0,0.5\n0.5,0.5\n1.0,0.5\n1.5,0.5\n2.0,0.5\n3.0,0.5\n";
+
+/// `monte-carlo` flying [`DRAG_TABLE_CSV`], with every line the CLI writes to stderr before the
+/// box, in its order: the sight height it cannot use, the `--cd-scale` range warning, and the
+/// inert `--bc-reference`. `command` leaves out `--drag-table <FILE>`, which the CLI's half
+/// adds.
+pub const DRAG_TABLE_CASE: ParityCase = ParityCase {
+    name: "monte_carlo_drag_table_notes_table",
+    command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1 --cd-scale 3 --bc-reference army-standard-metro --sight-height 3",
+    stdout: include_str!("monte_carlo_drag_table_notes_table.txt"),
+    stderr: include_str!("monte_carlo_drag_table_notes_table.stderr.txt"),
+    stderr_first: true,
+};
 
 /// One command line both surfaces refuse, and the refusal's words.
 pub struct RefusalCase {
@@ -71,6 +163,97 @@ pub const PARITY_CASES: &[ParityCase] = &[
         stdout: include_str!("monte_carlo_wez_auto_zero_table.txt"),
         stderr: "",
         stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_seeded_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42",
+        stdout: include_str!("monte_carlo_seeded_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_seeded_json",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42 -o json",
+        stdout: include_str!("monte_carlo_seeded_json.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_seeded_statistics",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42 -o statistics",
+        stdout: include_str!("monte_carlo_seeded_statistics.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_auto_zero_target_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42 --auto-zero 300 --target-distance 300",
+        stdout: include_str!("monte_carlo_auto_zero_target_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_auto_zero_target_json",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42 --auto-zero 300 --target-distance 300 -o json",
+        stdout: include_str!("monte_carlo_auto_zero_target_json.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_small_run_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 40 --seed 7",
+        stdout: include_str!("monte_carlo_small_run_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_shortfall_note_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42 --target-distance 600",
+        stdout: include_str!("monte_carlo_shortfall_note_table.txt"),
+        stderr: include_str!("monte_carlo_shortfall_note_table.stderr.txt"),
+        stderr_first: true,
+    },
+    ParityCase {
+        name: "monte_carlo_sight_height_note_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1 --sight-height 3",
+        stdout: include_str!("monte_carlo_sight_height_note_table.txt"),
+        stderr: include_str!("monte_carlo_sight_height_note_table.stderr.txt"),
+        stderr_first: true,
+    },
+    ParityCase {
+        name: "monte_carlo_metric_wind_table",
+        command: "--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 -n 60 --seed 9 --wind-speed 4 --wind-direction 3oc --wind-direction-std 10 --cant 1 --sight-offset 5 --target-distance 300 --auto-zero 300 --target-radius 0.2 --confidence 90 --drag-model g7 --humidity 80",
+        stdout: include_str!("monte_carlo_metric_wind_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_compass_json",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50 --seed 3 --wind-speed 10 --wind-direction 45 --wind-ref compass --shot-direction 90 --wind-vertical 2 --bc-reference army-standard-metro --target-distance 300 -o json",
+        stdout: include_str!("monte_carlo_compass_json.txt"),
+        stderr: include_str!("monte_carlo_compass_json.stderr.txt"),
+        stderr_first: true,
+    },
+    ParityCase {
+        name: "monte_carlo_adaptive_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --seed 5 --auto-zero 300 --target-distance 300 --target-ci-half-width 0.05 --min-samples 100 --max-samples 1000 --mc-batch-size 100",
+        stdout: include_str!("monte_carlo_adaptive_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "monte_carlo_adaptive_json",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --seed 5 --target-distance 300 --target-ci-half-width 0.08 --min-samples 100 --max-samples 1000 --mc-batch-size 100 --confidence 99 -o json",
+        stdout: include_str!("monte_carlo_adaptive_json.txt"),
+        stderr: include_str!("monte_carlo_adaptive_json.stderr.txt"),
+        stderr_first: true,
+    },
+    ParityCase {
+        name: "monte_carlo_wez_seed_note_table",
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez --target-size 18x30 -n 20 --wez-start 200 --wez-end 300 --seed 3 --confidence 90",
+        stdout: include_str!("monte_carlo_wez_seed_note_table.txt"),
+        stderr: include_str!("monte_carlo_wez_seed_note_table.stderr.txt"),
+        stderr_first: true,
     },
     ParityCase {
         name: "come_ups_table",
@@ -409,6 +592,56 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
         command: "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 400 --wind-ref compass --wind-segment 10:90:400",
         message: "--wind-ref compass requires --shot-direction (earth-fixed wind bearings are re-referenced against the shot azimuth; omitting it would silently treat bearings as shooter-relative)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --wind-ref compass",
+        message: "--wind-ref compass requires --shot-direction (earth-fixed wind bearings are re-referenced against the shot azimuth; omitting it would silently treat bearings as shooter-relative)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --wind-direction 3oc --wind-ref compass --shot-direction 0",
+        message: "clock positions are shooter-relative by definition; use degrees with --wind-ref compass",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --min-samples 500 --max-samples 100",
+        message: "--max-samples (100) must be at least --min-samples (500)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --min-samples 100 --max-samples 100 --mc-batch-size 100 -o statistics",
+        message: "--output statistics is not supported with --adaptive (the adaptive driver retains no per-trial data to tabulate); use --output summary or --output full/json instead",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 0",
+        message: "No successful simulations",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --cd-scale 1.1",
+        message: "--cd-scale requires --drag-table",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --sight-height nan",
+        message: "--sight-height must be a finite number",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --auto-zero 5000",
+        message: "--auto-zero 5000: Cannot find zero angle: trajectory cannot reach target distance at any angle",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --wez",
+        message: "--target-size is required with --wez (e.g. --target-size 18x30)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --wez --target-size 18x30 --wez-start 400 --wez-end 200",
+        message: "--wez-end must be finite and >= --wez-start",
         browser_message: None,
     },
     RefusalCase {
@@ -870,6 +1103,130 @@ pub const USAGE_CASES: &[UsageCase] = &[
         message: "the argument '--full' cannot be used multiple times",
     },
     UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --wez",
+        message: "the argument '--adaptive' cannot be used with '--wez'",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez --adaptive --target-size 18x30",
+        message: "the argument '--wez' cannot be used with '--adaptive'",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --target-size 18x30",
+        message: "the following required arguments were not provided:\n  --wez",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 --wez-step 50 --min-samples 5",
+        message: "the following required arguments were not provided:\n  --diameter <DIAMETER>\n  --wez\n  --adaptive",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 --min-samples 5 --wez-step 50",
+        message: "the following required arguments were not provided:\n  --diameter <DIAMETER>\n  --adaptive\n  --wez",
+    },
+    UsageCase {
+        command: "monte-carlo -m 168 --target-size 1x1 --adaptive",
+        message: "the following required arguments were not provided:\n  --velocity <VELOCITY>\n  --bc <BC>\n  --diameter <DIAMETER>\n  --wez",
+    },
+    UsageCase {
+        command: "monte-carlo -v 7000",
+        message: "invalid value '7000 is not in range 0.000000..=6000.000000' for 'velocity'",
+    },
+    UsageCase {
+        command: "monte-carlo -v abc",
+        message: "invalid value ''abc' is not a valid number' for 'velocity'",
+    },
+    UsageCase {
+        command: "monte-carlo --auto-zero inf",
+        message: "invalid value 'inf is not in range 0.001000..=100000.000000' for 'auto_zero'",
+    },
+    UsageCase {
+        command: "monte-carlo --wind-vertical nan",
+        message: "invalid value 'NaN is not in range -100.000000..=100.000000' for 'wind_vertical'",
+    },
+    UsageCase {
+        command: "monte-carlo --angle abc",
+        message: "invalid value 'abc' for '--angle <ANGLE>': invalid float literal",
+    },
+    UsageCase {
+        command: "monte-carlo --seed abc",
+        message: "invalid value 'abc' for '--seed <SEED>': invalid digit found in string",
+    },
+    UsageCase {
+        command: "monte-carlo --seed 99999999999999999999",
+        message: "invalid value '99999999999999999999' for '--seed <SEED>': number too large to fit in target type",
+    },
+    UsageCase {
+        command: "monte-carlo -n 1.5",
+        message: "invalid value '1.5' for '--num-sims <NUM_SIMS>': invalid digit found in string",
+    },
+    UsageCase {
+        command: "monte-carlo -n -5",
+        message: "unexpected argument '-5' found",
+    },
+    UsageCase {
+        command: "monte-carlo -n -v",
+        message: "a value is required for '--num-sims <NUM_SIMS>' but none was supplied",
+    },
+    UsageCase {
+        command: "monte-carlo --drag-model -x",
+        message: "unexpected argument '-x' found",
+    },
+    UsageCase {
+        command: "monte-carlo --angle -1 --angle-std -x",
+        message: "unexpected argument '-x' found",
+    },
+    UsageCase {
+        command: "monte-carlo --max-samples 0",
+        message: "invalid value '0' for '--max-samples <MAX_SAMPLES>': 0 is not in 1..18446744073709551615",
+    },
+    UsageCase {
+        command: "monte-carlo --mc-batch-size 0",
+        message: "invalid value '0' for '--mc-batch-size <MC_BATCH_SIZE>': 0 is not in 1..18446744073709551615",
+    },
+    UsageCase {
+        command: "monte-carlo --confidence 80",
+        message: "invalid value '80' for '--confidence <CONFIDENCE>': confidence level '80' must be one of: 90, 95, 99",
+    },
+    UsageCase {
+        command: "monte-carlo --target-ci-half-width 0",
+        message: "invalid value '0' for '--target-ci-half-width <TARGET_CI_HALF_WIDTH>': half-width '0' must be a finite value greater than zero (probability units, e.g. 0.02 = +-2 percentage points)",
+    },
+    UsageCase {
+        command: "monte-carlo --target-ci-half-width abc",
+        message: "invalid value 'abc' for '--target-ci-half-width <TARGET_CI_HALF_WIDTH>': half-width 'abc' is not a valid number",
+    },
+    UsageCase {
+        command: "monte-carlo --wind-direction bogus",
+        message: "invalid value 'bogus' for '--wind-direction <WIND_DIRECTION>': invalid wind direction 'bogus': expected degrees (e.g. 90) or a clock position like 3oc or 10h30 (12oc = headwind)",
+    },
+    UsageCase {
+        command: "monte-carlo --wind-ref bogus",
+        message: "invalid value 'bogus' for '--wind-ref <WIND_REF>'",
+    },
+    UsageCase {
+        command: "monte-carlo --drag-model bogus",
+        message: "invalid value 'bogus' for '--drag-model <DRAG_MODEL>'",
+    },
+    UsageCase {
+        command: "monte-carlo --bc-reference asm",
+        message: "invalid value 'asm' for '--bc-reference <BC_REFERENCE>'",
+    },
+    UsageCase {
+        command: "monte-carlo -o table",
+        message: "invalid value 'table' for '--output <OUTPUT>'",
+    },
+    UsageCase {
+        command: "monte-carlo --humidity 2e2",
+        message: "invalid value '200' for '--humidity <HUMIDITY>': relative humidity must be a percent from 0 to 100 (a sensor reading from -5 to 105 is read as 0 or 100)",
+    },
+    UsageCase {
+        command: "monte-carlo --humidity abc",
+        message: "invalid value 'abc' for '--humidity <HUMIDITY>': not a number; relative humidity is a percent from 0 to 100 (a sensor reading from -5 to 105 is read as 0 or 100)",
+    },
+    UsageCase {
+        command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --adaptive",
+        message: "the argument '--adaptive' cannot be used multiple times",
+    },
+    UsageCase {
         command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez --wez",
         message: "the argument '--wez' cannot be used multiple times",
     },
@@ -932,7 +1289,7 @@ pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "monte-carlo",
-        "--angle --angle-std --bc --bc-reference --bc-std --cd-scale --diameter --drag-model --humidity --mass --num-sims --output --sight-height --target-size --velocity --velocity-std --wez-end --wez-start --wez-step --wind-call-error --wind-dir-std --wind-direction-std --wind-std -a -b -d -m -n -o -v",
+        "--angle --angle-std --auto-zero --bc --bc-reference --bc-std --cant --cant-angle --cd-scale --confidence --diameter --drag-model --humidity --mass --max-samples --mc-batch-size --min-samples --num-sims --output --seed --shot-direction --sight-height --sight-offset --target-ci-half-width --target-distance --target-radius --target-size --velocity --velocity-std --wez-end --wez-start --wez-step --wind-call-error --wind-dir-std --wind-direction --wind-direction-std --wind-ref --wind-speed --wind-std --wind-vertical -a -b -d -m -n -o -v",
     ),
     (
         "true-velocity",
@@ -1063,6 +1420,7 @@ pub fn sample_value(option: &str) -> &'static str {
         "--time-step" => "0.001",
         "--humidity" | "--zero-humidity" => "50",
         "--num-sims" | "-n" => "10",
+        "--confidence" => "95",
         _ => "1",
     }
 }
@@ -1171,6 +1529,11 @@ pub const CASE_CASES: &[CaseCase] = &[
         line: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 -a 0.1 --wez --target-size 18x30 --wez-start 100 --wez-end 200 --wez-step 100",
         option: "--output",
         values: "summary json statistics",
+    },
+    CaseCase {
+        line: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1 --wind-speed 5 --wind-direction 45 --shot-direction 90",
+        option: "--wind-ref",
+        values: "shooter compass",
     },
     CaseCase {
         line: "true-velocity --offline --range 300 --measured-drop 1.8 -b 0.475 -m 168 -d 0.308",

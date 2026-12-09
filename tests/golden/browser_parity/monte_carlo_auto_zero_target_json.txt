@@ -1,0 +1,38 @@
+{
+  "mean_range": 541.3680478839037,
+  "std_range": 89.56876111009456,
+  "mean_impact_velocity": 516.1851018672404,
+  "std_impact_velocity": 43.933633868126456,
+  "cep": 0.4619720634788341,
+  "target_shortfall_fraction": 0.0,
+  "hit_probability": 0.29,
+  "hit_probability_ci": {
+    "method": "wilson_fixed_n",
+    "confidence_percent": 95,
+    "low": 0.2101483574912227,
+    "high": 0.3853889117557111,
+    "samples": 100
+  },
+  "dispersion": {
+    "n": 100,
+    "center_x": -0.04142000329230644,
+    "center_y": 0.035673033106908385,
+    "mean_radius": 0.4757726590553139,
+    "r50": 0.5021825977695482,
+    "r90": 0.8855958311619316,
+    "r95": 0.9077568331909232,
+    "r99": 1.0922653777232063,
+    "rayleigh_sigma": 0.388919728372238,
+    "rayleigh_mean_radius": 0.48743859384983007,
+    "rayleigh_r50": 0.457917986139469,
+    "rayleigh_r90": 0.8346085240405038,
+    "rayleigh_r95": 0.9519770325123895,
+    "rayleigh_r99": 1.180314693970272,
+    "measured_supported": {
+      "r50": true,
+      "r90": true,
+      "r95": false,
+      "r99": false
+    }
+  }
+}

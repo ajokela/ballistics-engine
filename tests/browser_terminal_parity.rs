@@ -1,5 +1,5 @@
-//! The native half of the browser-terminal parity pins for `come-ups`, `range-table`, `compare`
-//! and `stability`.
+//! The native half of the browser-terminal parity pins for `come-ups`, `range-table`, `compare`,
+//! `stability` and `monte-carlo`.
 //!
 //! `tests/golden/browser_parity/cases.rs` lists command lines with the native CLI's output for
 //! each. This file runs every one through the native binary and holds its stdout and stderr to
@@ -68,12 +68,10 @@ fn the_cli_prints_every_parity_golden() {
             case.name,
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(
-            String::from_utf8(out.stdout).expect("utf8"),
-            case.stdout,
-            "{}: stdout",
-            case.name
-        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8");
+        if let Err(parted) = matches_golden(case.command, case.stdout, &stdout) {
+            panic!("{}: stdout: {parted}", case.name);
+        }
         assert_eq!(
             String::from_utf8(out.stderr).expect("utf8"),
             case.stderr,
@@ -81,6 +79,51 @@ fn the_cli_prints_every_parity_golden() {
             case.name
         );
     }
+}
+
+/// [`matches_golden`] lets a `monte-carlo` JSON number land a last bit or so from its golden,
+/// and nothing else: not a number further off, not a changed byte between numbers, not a
+/// table, and not the digits inside a key or a string.
+#[test]
+fn a_monte_carlo_json_golden_allows_a_last_bit_and_nothing_else() {
+    let json = "monte-carlo -n 100 --seed 42 -o json";
+    let golden = "{\n  \"r50\": 43.3441844648504,\n  \"cep\": -0.5,\n  \"n\": 56\n}\n";
+    let last_bit = "{\n  \"r50\": 43.34418446485039,\n  \"cep\": -0.5,\n  \"n\": 56\n}\n";
+    assert_eq!(matches_golden(json, golden, golden), Ok(()));
+    assert_eq!(matches_golden(json, golden, last_bit), Ok(()));
+    assert_eq!(
+        matches_golden("monte-carlo -n 100 --seed 42 -o full", golden, last_bit),
+        Ok(())
+    );
+    for refused in [
+        "{\n  \"r50\": 43.3441844649504,\n  \"cep\": -0.5,\n  \"n\": 56\n}\n",
+        "{\n  \"r50\": 43.3441844648504,\n  \"cep\": 0.5,\n  \"n\": 56\n}\n",
+        "{\n  \"r50\": 43.3441844648504,\n  \"cep\": -0.5,\n  \"n\": 57\n}\n",
+        "{\n  \"r51\": 43.3441844648504,\n  \"cep\": -0.5,\n  \"n\": 56\n}\n",
+        "{\n  \"r50\": 43.3441844648504,\n  \"cep\": -0.5,\n  \"n\": 56\n}",
+        "{\n  \"r50\": 43.3441844648504,\n  \"cep\": -0.5\n}\n",
+    ] {
+        assert!(matches_golden(json, golden, refused).is_err(), "{refused}");
+    }
+    assert!(matches_golden("monte-carlo -n 100 --seed 42", golden, last_bit).is_err());
+    assert!(matches_golden("come-ups -o json", golden, last_bit).is_err());
+}
+
+/// The CLI half of [`DRAG_TABLE_CASE`]: the table read from a file.
+#[test]
+fn the_cli_prints_the_drag_table_golden() {
+    let dir = std::env::temp_dir().join(format!("bx-browser-parity-table-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let table = dir.join("table.csv");
+    std::fs::write(&table, DRAG_TABLE_CSV).unwrap();
+    let mut args = split(DRAG_TABLE_CASE.command);
+    args.push("--drag-table".to_string());
+    args.push(table.display().to_string());
+    let (code, stdout, stderr) = isolated(&args);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, DRAG_TABLE_CASE.stdout);
+    assert_eq!(stderr, DRAG_TABLE_CASE.stderr);
 }
 
 #[test]
@@ -177,6 +220,23 @@ fn the_cases_cover_every_command_and_format() {
                 .iter()
                 .any(|case| split(case.command).iter().any(|w| w == command)),
             "no refusal case for {command}"
+        );
+    }
+    // `monte-carlo` has no CSV: its formats are the summary, JSON and statistics, each seeded.
+    for format in ["", "-o json", "-o statistics"] {
+        assert!(
+            PARITY_CASES.iter().any(|case| {
+                let words = split(case.command);
+                let has_format = match format {
+                    "" => !words.iter().any(|w| w == "-o"),
+                    f => case.command.contains(f),
+                };
+                words.iter().any(|w| w == "monte-carlo")
+                    && words.iter().any(|w| w == "--seed")
+                    && !words.iter().any(|w| w == "--wez" || w == "--adaptive")
+                    && has_format
+            }),
+            "no seeded parity case for monte-carlo {format}"
         );
     }
 }

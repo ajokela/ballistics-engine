@@ -724,67 +724,65 @@ mod tests {
         }
     }
 
+    /// `monte-carlo` prints the CLI's summary box, and a `--seed` draws the same shots every
+    /// time (the CLI's bytes are pinned in tests/golden/browser_parity).
     #[wasm_bindgen_test]
     fn test_monte_carlo_command() {
         let wasm = WasmBallistics::new();
-        let result = wasm
-            .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100")
-            .unwrap();
-        assert!(result.contains("Monte Carlo Simulation Results"));
-        assert!(result.contains("Simulations Run: 100"));
-        assert!(result.contains("Range Statistics"));
-        assert!(result.contains("Impact Velocity Statistics"));
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42";
+        let result = wasm.run_command(line).unwrap();
+        assert!(result.contains("MONTE CARLO RESULTS"), "{result}");
+        assert!(result.contains("100 simulations"), "{result}");
+        assert!(result.contains("Mean Range:"), "{result}");
+        assert!(result.contains("Mean Impact Vel:"), "{result}");
+        assert_eq!(result, wasm.run_command(line).unwrap());
     }
 
-    /// The browser's monte-carlo summary ends with the CLI summary box's miss-radius rows and
-    /// footnote, from the same renderer (`terminal_commands::monte_carlo_dispersion_rows`).
-    /// Unseeded here, so it checks the shape: about half of 30 shots reach this terminal's target
-    /// plane (the unperturbed shot's ground impact), far too few for R90, R95 or R99.
+    /// The browser's monte-carlo summary carries the CLI summary box's miss-radius rows and
+    /// footnote, in either unit system: 12 of 30 shots reach the target plane (the unperturbed
+    /// shot's ground impact) here, too few to support any measured radius but the mean.
     #[wasm_bindgen_test]
     fn monte_carlo_summary_ends_with_the_clis_dispersion_rows() {
         let wasm = WasmBallistics::new();
-        for (units, unit) in [("imperial", "yd"), ("metric", "m")] {
-            let result = wasm
-                .run_command(&format!(
-                    "--units {units} monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 30"
-                ))
-                .unwrap();
-            let heading = format!(" Radii about mean point of impact ({unit})");
-            let block = result
-                .split_once(&format!("\n\n{heading}\n"))
-                .unwrap_or_else(|| panic!("no dispersion block: {result}"))
-                .1;
-            let lines: Vec<&str> = block.lines().collect();
-            let n: usize = lines[0].split_whitespace().next().unwrap().parse().unwrap();
-            assert!((2..=30).contains(&n), "{result}");
-            assert_eq!(
-                lines[0],
-                format!(
-                    " {:<19}{:>8} {:>9}",
-                    format!("{n} shots"),
-                    "Measured",
-                    "Rayleigh"
-                )
-            );
-            let labels: Vec<&str> = lines[1..7]
+        for (line, unit) in [
+            (
+                "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 30 --seed 7",
+                "yd",
+            ),
+            (
+                "--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 -n 30 --seed 7",
+                "m",
+            ),
+        ] {
+            let result = wasm.run_command(line).unwrap();
+            let rows: Vec<&str> = result
+                .lines()
+                .map(|row| row.trim_matches('║').trim_end())
+                .collect();
+            let heading = rows
                 .iter()
-                .map(|line| line.split(':').next().unwrap().trim())
+                .position(|row| *row == format!(" Radii about mean point of impact ({unit})"))
+                .unwrap_or_else(|| panic!("no dispersion block: {result}"));
+            let labels: Vec<&str> = rows[heading + 2..heading + 8]
+                .iter()
+                .map(|row| row.split(':').next().unwrap().trim())
                 .collect();
             assert_eq!(
                 labels,
                 ["R50", "Mean Radius", "R90", "R95", "R99", "Sigma"],
                 "{result}"
             );
-            for line in &lines[3..6] {
-                assert!(line.contains('*'), "{line:?} in {result}");
-            }
-            assert!(!lines[2].contains('*'), "mean radius is never marked");
-            assert_eq!(
-                lines[7],
-                "* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better \
-                 estimate."
+            assert!(
+                !rows[heading + 3].contains('*'),
+                "mean radius is never marked"
             );
-            assert_eq!(lines.len(), 8, "{result}");
+            assert!(
+                result.ends_with(
+                    "\n* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the \
+                     better estimate.\n"
+                ),
+                "{result}"
+            );
         }
     }
 
@@ -1085,10 +1083,10 @@ mod tests {
         let result = wasm
             .run_command("--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 -n 50")
             .unwrap();
-        assert!(result.contains("m/s"));
-        assert!(result.contains("meters"));
-        assert!(!result.contains("yards"));
-        assert!(!result.contains("fps"));
+        assert!(result.contains(" m/s "), "{result}");
+        assert!(result.contains(" m "), "{result}");
+        assert!(!result.contains(" yd "), "{result}");
+        assert!(!result.contains(" fps "), "{result}");
     }
 
     #[wasm_bindgen_test]
@@ -1176,8 +1174,8 @@ mod tests {
              --wind-std 3 --wind-dir-std 10",
             )
             .unwrap();
-        assert!(result.contains("Monte Carlo Simulation Results"));
-        assert!(result.contains("Std Dev"));
+        assert!(result.contains("MONTE CARLO RESULTS"), "{result}");
+        assert!(result.contains("Std Dev"), "{result}");
     }
 
     #[wasm_bindgen_test]
@@ -2420,7 +2418,7 @@ Impact Velocity: 2510 fps\n";
         let monte_carlo = wasm
             .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50")
             .unwrap();
-        assert!(monte_carlo.contains("Monte Carlo Simulation Results"));
+        assert!(monte_carlo.contains("MONTE CARLO RESULTS"));
     }
 
     // -----------------------------------------------------------------------------
@@ -3277,7 +3275,8 @@ Impact Velocity: 2510 fps\n";
 
     /// `monte-carlo --auto-zero` zeroes the rifle before the shots fly, as the CLI does: a WEZ
     /// sweep at 600 yd from the level bore and from a 600 yd zero are different answers, the
-    /// zeroed one byte for byte the native one, and a range that is no range is refused.
+    /// zeroed one byte for byte the native one, and a range that is no range is refused in the
+    /// CLI parser's words.
     #[wasm_bindgen_test]
     fn monte_carlo_auto_zero_zeroes_the_rifle() {
         let wasm = WasmBallistics::new();
@@ -3301,7 +3300,10 @@ Impact Velocity: 2510 fps\n";
                     .expect_err(&line)
                     .as_string()
                     .unwrap(),
-                "--auto-zero must be a positive, finite range",
+                format!(
+                    "invalid value '{bad} is not in range 0.001000..=100000.000000' for \
+                     'auto_zero'"
+                ),
                 "{line}"
             );
         }
@@ -4950,7 +4952,7 @@ Impact Velocity: 2510 fps\n";
             "--humidity",
         ),
         (
-            "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20",
+            "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1",
             "--humidity",
         ),
         (
@@ -4999,8 +5001,7 @@ Impact Velocity: 2510 fps\n";
 
     /// The sensor band (owner decision 2026-11-01): every humidity flag reads a sensor reading
     /// within 5 points of the range as the end it reads as, so each command's output is the end's,
-    /// byte for byte. `monte-carlo` is left out of the comparison (its draws are unseeded here) but
-    /// must fly the reading.
+    /// byte for byte (`monte-carlo`'s draws seeded).
     #[wasm_bindgen_test]
     fn every_humidity_flag_flies_a_sensor_reading_as_the_end_it_reads_as() {
         let wasm = WasmBallistics::new();
@@ -5017,10 +5018,7 @@ Impact Velocity: 2510 fps\n";
                     wasm.run_command(&format!("{base} {flag} {value}"))
                         .unwrap_or_else(|e| panic!("`{base} {flag} {value}` flies: {e:?}"))
                 };
-                let flown = at(reading);
-                if !base.starts_with("monte-carlo") {
-                    assert_eq!(flown, at(end), "`{base} {flag} {reading}`");
-                }
+                assert_eq!(at(reading), at(end), "`{base} {flag} {reading}`");
             }
         }
     }
@@ -5640,8 +5638,8 @@ Impact Velocity: 2510 fps\n";
         include!("../tests/golden/browser_parity/cases.rs");
     }
     use browser_parity::{
-        sample_value, ParityCase, CASE_CASES, FIT_CASES, PARITY_CASES, REFUSAL_CASES,
-        SAMPLED_CASES, USAGE_CASES, VALUE_OPTIONS,
+        matches_golden, sample_value, ParityCase, CASE_CASES, DRAG_TABLE_CASE, DRAG_TABLE_CSV,
+        FIT_CASES, PARITY_CASES, REFUSAL_CASES, SAMPLED_CASES, USAGE_CASES, VALUE_OPTIONS,
     };
 
     /// The browser half of `FIT_CASES`: the browser's `estimate-bc` fits the BCs the CLI does
@@ -5667,11 +5665,14 @@ Impact Velocity: 2510 fps\n";
         }
     }
 
-    /// What the browser terminal returns for a parity case: the native stdout for JSON and CSV;
-    /// for a table, the native stdout with the native stderr where the native terminal shows it.
+    /// What the browser terminal returns for a parity case: the native stdout for JSON and CSV
+    /// (and `monte-carlo`'s `-o full` and `-o statistics`); for a table, the native stdout with
+    /// the native stderr where the native terminal shows it.
     fn browser_expected(case: &ParityCase) -> String {
-        let json_or_csv = case.command.contains("-o json") || case.command.contains("-o csv");
-        if json_or_csv {
+        let machine_output = ["-o json", "-o csv", "-o full", "-o statistics"]
+            .iter()
+            .any(|format| case.command.contains(format));
+        if machine_output {
             case.stdout.to_string()
         } else if case.stderr_first {
             format!("{}{}", case.stderr, case.stdout)
@@ -5692,16 +5693,12 @@ Impact Velocity: 2510 fps\n";
             let out = wasm
                 .run_command(case.command)
                 .unwrap_or_else(|e| panic!("{}: threw {:?}", case.name, e.as_string()));
-            assert_eq!(
-                out,
-                browser_expected(case),
-                "{}: {}",
-                case.name,
-                case.command
-            );
-            if case.command.contains("-o json") {
+            if let Err(parted) = matches_golden(case.command, &browser_expected(case), &out) {
+                panic!("{}: {}: {parted}", case.name, case.command);
+            }
+            if case.command.contains("-o json") || case.command.contains("-o full") {
                 counts.1 += 1;
-            } else if case.command.contains("-o csv") {
+            } else if case.command.contains("-o csv") || case.command.contains("-o statistics") {
                 counts.2 += 1;
             } else {
                 counts.0 += 1;
@@ -5710,34 +5707,112 @@ Impact Velocity: 2510 fps\n";
         counts
     }
 
-    /// `monte-carlo --wez`: the native bytes at a typed sight height (imperial table, metric
-    /// full), a typed `--drag-model g7` and an `--auto-zero`, each moving the sweep from its
-    /// default.
+    /// `monte-carlo`: the native bytes for the same flags and `--seed` in every format, its
+    /// stderr notes above the summary (a shortfall, a sight height it cannot use, the flags a
+    /// sweep ignores), with `--auto-zero` and `--target-distance`, a run too small for R90-R99
+    /// (the `*` footnote), every wind flag, `--adaptive`, and the `--wez` sweep at a typed sight
+    /// height, a typed `--drag-model g7` and an `--auto-zero`.
     #[wasm_bindgen_test]
-    fn monte_carlo_wez_prints_the_native_bytes() {
-        let (table, _, _) = check_parity_cases("monte-carlo");
-        assert!(table >= 4, "{table}");
+    fn monte_carlo_prints_the_native_bytes() {
+        let (table, json, statistics) = check_parity_cases("monte-carlo");
+        assert!(
+            table >= 11 && json >= 5 && statistics >= 1,
+            "{table} {json} {statistics}"
+        );
     }
 
-    /// This terminal has no `--cant`, so outside `--wez` a typed sight height cannot move the
-    /// answer: it is disclosed in the native note's words, and an omitted one says nothing.
+    /// `--drag-table` reads a file, which the browser cannot: it is refused in one line that
+    /// says how this terminal flies a drag table (`loadDragTable`), which a run here then flies.
+    #[wasm_bindgen_test]
+    fn monte_carlo_refuses_a_drag_table_file_and_flies_a_loaded_table() {
+        let wasm = WasmBallistics::new();
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1";
+        let thrown = wasm
+            .run_command(&format!("{line} --drag-table deck.csv"))
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert_eq!(
+            thrown,
+            "--drag-table reads a drag table from a file, which the browser terminal cannot do: \
+             load the table with loadDragTable instead, and every run flies it"
+        );
+        let unloaded = wasm.run_command(line).unwrap();
+        wasm.load_drag_table(FLAT_CD_CSV.as_bytes()).unwrap();
+        assert_ne!(wasm.run_command(line).unwrap(), unloaded);
+    }
+
+    /// The browser half of `DRAG_TABLE_CASE`: the table loaded, the CLI's stderr lines above the
+    /// box in the CLI's order.
+    #[wasm_bindgen_test]
+    fn monte_carlo_flies_a_loaded_table_with_the_clis_notes() {
+        let wasm = WasmBallistics::new();
+        wasm.load_drag_table(DRAG_TABLE_CSV.as_bytes()).unwrap();
+        assert_eq!(
+            wasm.run_command(DRAG_TABLE_CASE.command).unwrap(),
+            browser_expected(&DRAG_TABLE_CASE)
+        );
+    }
+
+    /// As on the CLI, a flag only the other mode takes rides along unread when that mode's
+    /// switch is given (`--min-samples` under `--wez`, `--target-size` under `--adaptive`), and
+    /// is refused for want of its own switch when neither is.
+    #[wasm_bindgen_test]
+    fn monte_carlo_reads_only_the_given_modes_flags() {
+        let wasm = WasmBallistics::new();
+        let load = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308";
+        let sweep = format!("{load} -n 20 --wez --target-size 18x30 --wez-start 200 --wez-end 200");
+        assert_eq!(
+            wasm.run_command(&format!("{sweep} --min-samples 5"))
+                .unwrap(),
+            wasm.run_command(&sweep).unwrap()
+        );
+        let adaptive = format!(
+            "{load} --adaptive --seed 3 --min-samples 100 --max-samples 100 --mc-batch-size 100"
+        );
+        assert_eq!(
+            wasm.run_command(&format!("{adaptive} --target-size 1x1 --wez-step 5"))
+                .unwrap(),
+            wasm.run_command(&adaptive).unwrap()
+        );
+        assert_eq!(
+            wasm.run_command(&format!("{load} --target-size 1x1 --min-samples 4"))
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default(),
+            "the following required arguments were not provided:\n  --wez\n  --adaptive"
+        );
+    }
+
+    /// On a level shot without `--auto-zero` or `--wez` a typed sight height cannot move the
+    /// answer: the summary discloses it in the native note's words, on its own line above the
+    /// box as the CLI's terminal shows its stderr, and an omitted one, a canted shot, a zeroed
+    /// rifle and a sweep say nothing. `-o json` stays pure.
     #[wasm_bindgen_test]
     fn monte_carlo_discloses_a_sight_height_it_cannot_use() {
         let note = crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE;
         let wasm = WasmBallistics::new();
-        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20";
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1";
         let omitted = wasm.run_command(line).unwrap();
         assert!(!omitted.contains(note), "{omitted}");
         let typed = wasm
             .run_command(&format!("{line} --sight-height 3"))
             .unwrap();
-        assert!(typed.starts_with(&format!("{note}\n\n")), "{typed}");
-        let wez = wasm
-            .run_command(&format!(
-                "{line} --wez --target-size 18x30 --wez-start 200 --wez-end 200 --sight-height 3"
-            ))
+        assert_eq!(typed, format!("{note}\n{omitted}"));
+        let json = wasm
+            .run_command(&format!("{line} --sight-height 3 -o json"))
             .unwrap();
-        assert!(!wez.contains(note), "{wez}");
+        assert!(json.starts_with('{'), "{json}");
+        for used in [
+            "--cant 2",
+            "--auto-zero 300",
+            "--wez --target-size 18x30 --wez-start 200 --wez-end 200",
+        ] {
+            let out = wasm
+                .run_command(&format!("{line} --sight-height 3 {used}"))
+                .unwrap();
+            assert!(!out.contains(note), "{used}: {out}");
+        }
     }
 
     #[wasm_bindgen_test]
