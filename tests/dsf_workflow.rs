@@ -697,8 +697,9 @@ fn drop_only_invariant_end_to_end_then_clear_dsf_restores_exactly() {
     let mut last_base_row: Option<Vec<f64>> = None;
     let mut last_corr_row: Option<Vec<f64>> = None;
     for (b, c) in base_lines.zip(corr_lines) {
-        let bcols: Vec<f64> = b.split(',').map(|s| s.parse().unwrap()).collect();
-        let ccols: Vec<f64> = c.split(',').map(|s| s.parse().unwrap()).collect();
+        // The six numeric columns; 0.53.0 appended the row's flags after them.
+        let bcols: Vec<f64> = b.split(',').take(6).map(|s| s.parse().unwrap()).collect();
+        let ccols: Vec<f64> = c.split(',').take(6).map(|s| s.parse().unwrap()).collect();
         assert!(
             (bcols[0] - ccols[0]).abs() < 1e-9,
             "distance must be byte-identical"

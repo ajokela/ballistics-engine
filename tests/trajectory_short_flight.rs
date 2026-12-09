@@ -234,4 +234,37 @@ mod pdf {
         let faults = crate::pdf_text::layout_faults(&pages, &runs, 10.0);
         assert!(faults.is_empty(), "{}", faults.join("\n"));
     }
+
+    /// A card that cannot be made is refused before anything is solved, so the refusal comes
+    /// alone: 0.52.0 solved first and printed the short flight's warning ahead of "PDF output
+    /// requires --sample-trajectory".
+    #[test]
+    fn a_card_without_its_samples_is_refused_alone() {
+        let dir = std::env::temp_dir().join(format!("bx_short_flight_req_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("card.pdf");
+        let path_text = path.to_str().expect("utf-8 path").to_string();
+        for (extra, refusal) in [
+            (
+                vec!["-o", "pdf", "--output-file", path_text.as_str()],
+                "Error: PDF output requires --sample-trajectory flag for trajectory data\n",
+            ),
+            (
+                vec!["--sample-trajectory", "-o", "pdf"],
+                "Error: PDF output requires --output-file\n",
+            ),
+        ] {
+            let args: Vec<&str> = load("1000").into_iter().chain(extra).collect();
+            let output = Command::new(env!("CARGO_BIN_EXE_ballistics"))
+                .args(&args)
+                .env("HOME", &dir)
+                .output()
+                .expect("run the CLI");
+            assert_eq!(output.status.code(), Some(1), "{args:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+            assert_eq!(stderr(&output), refusal, "{args:?}");
+            assert!(!path.exists(), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

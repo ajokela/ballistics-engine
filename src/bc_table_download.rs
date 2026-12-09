@@ -36,6 +36,9 @@ const MANIFEST_FILE: &str = "manifest.json";
 pub enum Bc5dDownloadError {
     /// Network error during download
     NetworkError(String),
+    /// The server answered with an HTTP status other than success: the status, and the URL
+    /// that was asked for
+    ServerError { status: u16, url: String },
     /// Request timed out
     Timeout,
     /// IO error reading/writing files
@@ -54,6 +57,9 @@ impl std::fmt::Display for Bc5dDownloadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Bc5dDownloadError::NetworkError(msg) => write!(f, "Network error: {}", msg),
+            Bc5dDownloadError::ServerError { status, url } => {
+                write!(f, "Server error {} for {}", status, url)
+            }
             Bc5dDownloadError::Timeout => write!(f, "Download timed out"),
             Bc5dDownloadError::IoError(e) => write!(f, "IO error: {}", e),
             Bc5dDownloadError::ChecksumMismatch { expected, actual } => {
@@ -262,13 +268,13 @@ impl Bc5dDownloader {
             .timeout_global(Some(self.timeout))
             .build()
             .call()
-            .map_err(request_error)?;
+            .map_err(|e| download_error(e, &url))?;
 
         let json: serde_json::Value =
             response
                 .body_mut()
                 .read_json()
-                .map_err(|e| match request_error(e) {
+                .map_err(|e| match download_error(e, &url) {
                     Bc5dDownloadError::Timeout => Bc5dDownloadError::Timeout,
                     Bc5dDownloadError::NetworkError(msg) => Bc5dDownloadError::ManifestParseError(
                         format!("Failed to parse JSON: {}", msg),
@@ -347,7 +353,7 @@ impl Bc5dDownloader {
             .timeout_global(Some(self.timeout))
             .build()
             .call()
-            .map_err(request_error)?;
+            .map_err(|e| download_error(e, &url))?;
 
         // Read response body. `into_body().into_reader()` reads without the 10MB limit
         // imposed by the convenience `read_to_*` helpers, matching the prior behavior.
@@ -356,7 +362,7 @@ impl Bc5dDownloader {
             .into_body()
             .into_reader()
             .read_to_end(&mut data)
-            .map_err(|e| match request_error(ureq::Error::from(e)) {
+            .map_err(|e| match download_error(ureq::Error::from(e), &url) {
                 Bc5dDownloadError::NetworkError(msg) => {
                     Bc5dDownloadError::NetworkError(format!("Failed to read response: {}", msg))
                 }
@@ -395,12 +401,18 @@ impl Bc5dDownloader {
     }
 }
 
-/// The download error for a failed request or body read: [`Bc5dDownloadError::Timeout`]
-/// when the request ran out of time (ureq's own timeout, or a socket read that timed out),
-/// otherwise a [`Bc5dDownloadError::NetworkError`] naming the cause.
+/// The download error for a failed request or body read: an HTTP status the server answered
+/// with is that status (ureq's default `http_status_as_error` makes it an `Err`), never a
+/// network failure; a request that ran out of time (ureq's own timeout, or a socket read that
+/// timed out) is [`Bc5dDownloadError::Timeout`]; anything else is a
+/// [`Bc5dDownloadError::NetworkError`] naming the cause.
 #[cfg(feature = "online")]
-fn request_error(e: ureq::Error) -> Bc5dDownloadError {
-    match e {
+fn download_error(error: ureq::Error, url: &str) -> Bc5dDownloadError {
+    match error {
+        ureq::Error::StatusCode(status) => Bc5dDownloadError::ServerError {
+            status,
+            url: url.to_string(),
+        },
         ureq::Error::Timeout(_) => Bc5dDownloadError::Timeout,
         ureq::Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::TimedOut => {
             Bc5dDownloadError::Timeout
@@ -533,6 +545,76 @@ mod tests {
         let caliber: f64 = 0.224;
         let key = format!("{}", (caliber * 1000.0).round() as i32);
         assert_eq!(key, "224");
+    }
+
+    /// A loopback server that answers every request with `status` and an empty body, for
+    /// `requests` requests.
+    #[cfg(feature = "online")]
+    fn answering(status: u16, requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(requests) {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+        (url, server)
+    }
+
+    /// An HTTP status from the table server, for the manifest or for a table, is reported as
+    /// that status and the URL asked for. It was filed as a network error ("Network error: http
+    /// status: 404"), which sent users looking for a connection problem.
+    #[cfg(feature = "online")]
+    #[test]
+    fn a_status_from_the_table_server_is_reported_as_that_status() {
+        for status in [403_u16, 404, 500] {
+            let (url, server) = answering(status, 2);
+            let mut downloader = Bc5dDownloader {
+                base_url: url.clone(),
+                cache_dir: std::env::temp_dir(),
+                force_refresh: true,
+                manifest: None,
+                timeout: Duration::from_secs(DOWNLOAD_TIMEOUT_SECS),
+            };
+            let manifest = downloader.available_calibers().unwrap_err();
+            let manifest_url = format!("{url}/{MANIFEST_FILE}");
+            assert!(
+                matches!(&manifest, Bc5dDownloadError::ServerError { status: s, url: u }
+                    if *s == status && *u == manifest_url),
+                "{manifest:?}"
+            );
+            assert_eq!(
+                manifest.to_string(),
+                format!("Server error {status} for {manifest_url}")
+            );
+
+            let table = downloader
+                .download_table(
+                    "bc5d_308.bin",
+                    &std::env::temp_dir().join("never-written.bin"),
+                    "00000000",
+                )
+                .unwrap_err();
+            assert!(
+                matches!(&table, Bc5dDownloadError::ServerError { status: s, url: u }
+                    if *s == status && *u == format!("{url}/bc5d_308.bin")),
+                "{table:?}"
+            );
+            server.join().unwrap();
+        }
     }
 
     #[test]

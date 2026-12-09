@@ -476,11 +476,13 @@ pub(crate) fn calculate_drop_at_velocity(
     bc_segments: &Option<Vec<BCSegmentData>>,
     station_presence: StationAtmospherePresence,
 ) -> Result<f64, Box<dyn Error>> {
-    // Preserve the historical MIL contract by delegating to the shared linear-drop
-    // core (MBA-1316). `interpolate = false` reproduces the original "first point
-    // at or past the range" sampling, and the default environment (MBA-1392) is the
-    // calm/no-spin/no-Coriolis model this path has always used, so it stays
-    // byte-identical.
+    // The shared linear-drop core (MBA-1316), read exactly at the range: the drop is
+    // interpolated between the samples that bracket it, so it is a smooth function of the
+    // velocity the search below can converge on. (Read at the first sample past the range, as
+    // it was up to 0.52.0, it moved in steps of one integration step's travel: a whole band of
+    // velocities gave the same drop and the search stopped up to ~0.05 MIL and ~11 fps away.)
+    // The default environment (MBA-1392) is the calm/no-spin/no-Coriolis model this path has
+    // always used.
     let (drop_m, downrange_m) = solve_trajectory_drop(
         velocity_fps,
         bc,
@@ -496,7 +498,7 @@ pub(crate) fn calculate_drop_at_velocity(
         altitude_ft,
         bc_segments,
         &TruingEnvironment::default(),
-        false,
+        true,
         station_presence,
     )?;
 
@@ -776,7 +778,7 @@ pub fn correct_chrono_velocity_fps_with_station_presence(
 pub struct TrueVelocityLocalResult {
     /// The fitted effective muzzle velocity, in feet per second.
     pub effective_velocity_fps: f64,
-    /// Number of binary-search iterations actually run.
+    /// Number of trajectory solves the bisection ran.
     pub iterations: i32,
     /// Signed residual at the returned velocity, in MIL:
     /// `calculated_drop_mil - measured_drop_mil`. Positive means the model still
@@ -785,9 +787,11 @@ pub struct TrueVelocityLocalResult {
     pub final_error_mil: f64,
     /// The model-predicted drop (MIL) at the returned velocity.
     pub calculated_drop_mil: f64,
-    /// Convergence quality: `"high"` (converged, |error| < 0.005 mil),
-    /// `"medium"` (converged within the 0.01 mil tolerance, or stopped early
-    /// with |error| < 0.1 mil), or `"low"` (did not converge; |error| >= 0.1 mil).
+    /// How well the returned velocity reproduces the measured drop: `"high"`
+    /// (|error| < 0.005 mil), `"medium"` (|error| < 0.01 mil, the tolerance), or
+    /// `"low"` (|error| >= 0.01 mil: no velocity between 1500 and 4500 fps reproduces the
+    /// drop, and the returned one is the nearest bound). A search that did not reach the
+    /// tolerance is never labelled better than `"low"`.
     pub confidence: String,
 }
 
@@ -877,23 +881,29 @@ pub fn calculate_true_velocity_local_with_station_presence(
         return Err("measured drop must be finite".into());
     }
 
-    // Binary search between velocity bounds
+    // Bisection between velocity bounds on the drop read exactly at the range, which falls
+    // smoothly as the velocity rises. It stops when the drop is reproduced to the solver's own
+    // precision or the bracket is narrower than the velocity the report prints, and returns
+    // the velocity whose drop it reports.
     let mut velocity_low = 1500.0;
     let mut velocity_high = 4500.0;
-    let tolerance_mil = 0.01; // 0.01 MIL tolerance
-    let max_iterations = 50;
+    // The drop a fit must reproduce to be called converged.
+    let tolerance_mil = 0.01;
+    // Close enough that another solve changes nothing a report prints.
+    let exact_mil = 1e-4;
+    let bracket_fps = 0.01;
+    let max_iterations = 60;
 
     let mut iterations = 0;
-    let mut last_error = 0.0;
-    let mut last_calculated_drop = 0.0;
+    let mut velocity = velocity_low;
+    let mut error = f64::INFINITY;
+    let mut calculated_drop = f64::NAN;
 
     for i in 0..max_iterations {
         iterations = i + 1;
-        let test_velocity = (velocity_low + velocity_high) / 2.0;
-
-        // Run trajectory at test velocity
-        let calculated_drop_mil = calculate_drop_at_velocity(
-            test_velocity,
+        velocity = (velocity_low + velocity_high) / 2.0;
+        calculated_drop = calculate_drop_at_velocity(
+            velocity,
             bc,
             drag_model,
             mass_gr,
@@ -908,59 +918,38 @@ pub fn calculate_true_velocity_local_with_station_presence(
             bc_segments,
             station_presence,
         )?;
-
-        last_calculated_drop = calculated_drop_mil;
-        let error = calculated_drop_mil - measured_drop_mil;
-        last_error = error;
-
-        if error.abs() < tolerance_mil {
-            // Converged
-            let confidence = if error.abs() < 0.005 {
-                "high"
-            } else {
-                "medium"
-            };
-
-            return Ok(TrueVelocityLocalResult {
-                effective_velocity_fps: test_velocity,
-                iterations,
-                final_error_mil: error,
-                calculated_drop_mil,
-                confidence: confidence.to_string(),
-            });
+        error = calculated_drop - measured_drop_mil;
+        if error.abs() < exact_mil {
+            break;
         }
 
-        // Higher calculated drop = bullet is slower = need higher velocity
-        // Lower calculated drop = bullet is faster = need lower velocity
-        if calculated_drop_mil > measured_drop_mil {
-            // Bullet dropping more than observed = slower than actual
-            // Need higher velocity
-            velocity_low = test_velocity;
+        // More drop than measured: the bullet is slower than this, so the answer is faster.
+        if calculated_drop > measured_drop_mil {
+            velocity_low = velocity;
         } else {
-            // Bullet dropping less = faster than actual
-            // Need lower velocity
-            velocity_high = test_velocity;
+            velocity_high = velocity;
         }
-
-        // Check for convergence issues
-        if (velocity_high - velocity_low).abs() < 0.5 {
+        if velocity_high - velocity_low < bracket_fps {
             break;
         }
     }
 
-    // Did not converge within tolerance, return best estimate
-    let final_velocity = (velocity_low + velocity_high) / 2.0;
-    let confidence = if last_error.abs() < 0.1 {
+    // The label says how well the returned velocity reproduces the measurement, and nothing
+    // better than "low" when it does not reproduce it to the tolerance: a drop no velocity
+    // between the bounds produces ends at a bound with the residual it has there.
+    let confidence = if error.abs() < 0.005 {
+        "high"
+    } else if error.abs() < tolerance_mil {
         "medium"
     } else {
         "low"
     };
 
     Ok(TrueVelocityLocalResult {
-        effective_velocity_fps: final_velocity,
+        effective_velocity_fps: velocity,
         iterations,
-        final_error_mil: last_error,
-        calculated_drop_mil: last_calculated_drop,
+        final_error_mil: error,
+        calculated_drop_mil: calculated_drop,
         confidence: confidence.to_string(),
     })
 }
@@ -2794,5 +2783,93 @@ mod zero_without_shot_coriolis_tests {
             (batched - expected_in).abs() < 1e-4,
             "batched model: drop {batched} in, flown from the CLI's zero {expected_in} in"
         );
+    }
+}
+
+#[cfg(test)]
+mod single_observation_tests {
+    use super::*;
+
+    /// A .308 load: 168 gr, G1 0.462, 100 yd zero, 1.5 in sight, ICAO air.
+    fn true_velocity(measured_drop_mil: f64) -> TrueVelocityLocalResult {
+        calculate_true_velocity_local(
+            measured_drop_mil,
+            600.0,
+            0.462,
+            DragModelArg::G1,
+            168.0,
+            0.308,
+            100.0,
+            1.5,
+            59.0,
+            29.92,
+            50.0,
+            0.0,
+            &None,
+        )
+        .unwrap()
+    }
+
+    /// The forward model's drop at `velocity_fps`, read exactly at 600 yd.
+    fn drop_at(velocity_fps: f64) -> f64 {
+        let (drop_m, downrange_m) = solve_trajectory_drop(
+            velocity_fps,
+            0.462,
+            DragModelArg::G1,
+            168.0,
+            0.308,
+            100.0,
+            600.0,
+            1.5,
+            59.0,
+            29.92,
+            50.0,
+            0.0,
+            &None,
+            &TruingEnvironment::default(),
+            true,
+            StationAtmospherePresence::NEITHER,
+        )
+        .unwrap();
+        drop_m / downrange_m * 1000.0
+    }
+
+    /// The drop the model gives at a velocity comes back as that velocity. Read at the first
+    /// integration step past the range (0.52.0), the drop moved in steps, and the search
+    /// stopped at the first midpoint within 0.01 MIL: the audit's 4.66 MIL came back as
+    /// 2676.1 fps after 13 iterations, "medium", and 3.78 and 3.80 MIL both as 2921.1 fps.
+    ///
+    /// The forward model zeroes every candidate to the zero search's 0.1 mm, which leaves its
+    /// drop at 600 yd uneven by up to about 0.0015 MIL (2731.50 fps: 4.398389 MIL, 2731.75
+    /// fps: 4.398834), about 0.4 fps here; so the velocity is held to 0.5 fps and the drop it
+    /// reproduces to 0.001 MIL.
+    #[test]
+    fn a_drop_comes_back_as_the_velocity_that_flies_it() {
+        for velocity in [2665.0, 2700.0, 2731.5] {
+            let result = true_velocity(drop_at(velocity));
+            assert!(
+                (result.effective_velocity_fps - velocity).abs() < 0.5,
+                "{velocity} fps came back as {} fps",
+                result.effective_velocity_fps
+            );
+            assert!(result.final_error_mil.abs() < 0.001, "{result:?}");
+            assert_eq!(result.confidence, "high", "{result:?}");
+            // The residual reported is the returned velocity's own.
+            assert_eq!(
+                result.calculated_drop_mil,
+                drop_at(result.effective_velocity_fps)
+            );
+        }
+    }
+
+    /// A drop no velocity up to the 4500 fps bound reproduces ends at the bound, labelled
+    /// "low" with the residual it has there. Up to 0.52.0 a miss under 0.1 MIL was "medium",
+    /// and the residual came from a different velocity than the one returned.
+    #[test]
+    fn a_drop_out_of_reach_is_labelled_low() {
+        let result = true_velocity(drop_at(4500.0) - 0.05);
+        assert!(result.effective_velocity_fps > 4499.9, "{result:?}");
+        assert!((result.final_error_mil - 0.05).abs() < 0.001, "{result:?}");
+        assert_eq!(result.confidence, "low", "{result:?}");
     }
 }

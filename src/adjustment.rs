@@ -462,8 +462,8 @@ pub enum AdjustmentUnit {
     /// Inches per hundred yards (numerically identical to SMOA)
     #[serde(alias = "IPHY")]
     Iphy,
-    /// Whole turret clicks; requires an elevation click graduation
-    /// (--elevation-click-value or the profile's elevation_click)
+    /// Whole turret clicks; requires the click graduation of the axis it dials, from the
+    /// command's click-value flag or the saved profile (the option's help names which)
     #[serde(alias = "CLICKS")]
     Clicks,
 }

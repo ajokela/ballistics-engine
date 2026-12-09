@@ -209,11 +209,14 @@ fn target_takes_bare_wxh_as_rect_and_refuses_a_bare_number() {
     assert!(ok, "{stderr}");
     assert_eq!(bare, rect);
 
+    // `--target` never took a bare number, so the refusal cites no `--target-size` history
+    // (0.52.0 said "before 0.52.0, --target-size 10 meant a circle of radius 10").
     let (_, stderr, ok) = tolerance("10");
     assert!(!ok);
-    assert!(
-        stderr.contains("'10' is a single number, which is ambiguous: give circle:DIAMETER"),
-        "{stderr}"
+    assert_eq!(
+        stderr,
+        "Error: invalid target: '10' is a single number, which is ambiguous: give \
+         circle:DIAMETER or WIDTHxHEIGHT\n"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -342,15 +342,16 @@ fn csv_sampled_points_also_gains_ring_mil_column() {
     let out = run(&args);
     let mut lines = out.lines();
     let header = lines.next().expect("header line");
+    // 0.53.0: the sampled rows end with their flags, after the ring.
     assert!(
-        header.ends_with(",ring_mil"),
-        "sampled CSV header should also end with ,ring_mil: {header}"
+        header.ends_with(",ring_mil,flags"),
+        "sampled CSV header should also carry ,ring_mil (then ,flags): {header}"
     );
     let row = lines.next().expect("at least one sampled row");
     assert_eq!(
         row.split(',').count(),
-        7,
-        "expected 7 columns in sampled CSV row: {row}"
+        8,
+        "expected 8 columns in sampled CSV row (6 base + ring_mil + flags): {row}"
     );
 }
 

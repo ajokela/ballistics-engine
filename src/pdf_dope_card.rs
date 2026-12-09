@@ -127,6 +127,31 @@ pub fn ladder_bc_label(
     format!("{figure} ({} {kind})", drag_model.to_lowercase())
 }
 
+/// [`DopeCardConfig::bc_label`] for rows flown on `inputs` (0.53.0), as declared, before the
+/// solver normalizes them: `drag curve` under a drag table; else [`ladder_bc_label`] over the
+/// velocity-BC schedule the solver flies
+/// ([`crate::BallisticInputs::velocity_bc_schedule`], the one it estimates under
+/// `use_bc_segments` included), with `+gap` when the schedule leaves a speed uncovered between
+/// its bands, or over a Mach-keyed BC table; else empty, which prints the scalar BC.
+pub fn flown_bc_label(inputs: &crate::BallisticInputs) -> String {
+    if inputs.custom_drag_table.is_some() {
+        return "drag curve".to_string();
+    }
+    let model = inputs.bc_type.to_string();
+    if let Some(schedule) = inputs.velocity_bc_schedule() {
+        let bcs: Vec<f64> = schedule.iter().map(|s| s.bc_value).collect();
+        let gap = crate::bc_estimation::has_interior_gap(&schedule);
+        return ladder_bc_label(&model, &bcs, inputs.bc_value, gap);
+    }
+    match inputs.bc_segments.as_deref() {
+        Some(table) if !table.is_empty() => {
+            let bcs: Vec<f64> = table.iter().map(|&(_, bc)| bc).collect();
+            ladder_bc_label(&model, &bcs, inputs.bc_value, false)
+        }
+        _ => String::new(),
+    }
+}
+
 /// Preset font size profiles for dope cards
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FontSizePreset {

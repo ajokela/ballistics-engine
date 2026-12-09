@@ -414,11 +414,19 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
         .stdout,
     )
     .expect("json");
+    // Re-captured in 0.53.0 (the single-observation search reads the drop exactly at the
+    // range and runs until it reproduces the measurement), old -> new: effective_velocity
+    // 2355.46875 -> 2346.6796875, iterations 8 -> 10, calculated_drop_mil 1.7904747300277135
+    // (0.0095 mil short of the 1.8 measured) -> 1.7999290453718415. Re-captured again in 0.53.0
+    // for its exact unit constants and the standard 1013.25 hPa an omitted imperial pressure now
+    // flies (the rounded 29.92 inHg, 1013.2075 hPa, before; with both put back the old pin
+    // held): calculated_drop_mil 1.7999290453718415 -> 1.7999518301500432 (+1.3e-5); the
+    // effective velocity and the iteration count did not move.
     assert_eq!(
         single["effective_velocity"].as_f64().expect("f64"),
-        2355.46875
+        2346.6796875
     );
-    assert_eq!(single["iterations"].as_i64().expect("i64"), 8);
+    assert_eq!(single["iterations"].as_i64().expect("i64"), 10);
     // Re-captured in 0.50.0 (the default 50 % RH aloft now holds the station's
     // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
     // calculated_drop_mil 1.790474723938981 -> 1.7904747300277135 (+3.4e-9); the multi-observation
@@ -427,16 +435,15 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
     // 164.59999067092036 (-8.5e-7) and mv_window_start_m 485.1346823453194 -> 485.1346911093253
     // (+1.8e-8). The quantized effective velocity and the iteration count did not move.
     // Re-captured again in 0.53.0 when the omitted imperial pressure these runs fly became the
-    // standard 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa), old -> new:
-    // calculated_drop_mil 1.790474660820999 -> 1.7904809022234613 (+3.5e-6), fitted_muzzle_velocity
-    // 2751.860036918503 -> 2751.8600217667936 (-5.5e-9), fitted_bc 0.31372101286341175 ->
-    // 0.3137342256443235 (+4.2e-5, the air's density change), condition_number
-    // 164.59977115313072 -> 164.61957122256405 (+1.2e-4) and mv_window_start_m 485.1346911013489
-    // -> 485.13469193342127 (+1.7e-9). The quantized effective velocity and the iteration count
-    // did not move.
+    // standard 1013.25 hPa (it was the rounded 29.92 inHg, 1013.2075 hPa), old -> new: the
+    // multi-observation fit's fitted_muzzle_velocity 2751.860036918503 -> 2751.8600217667936
+    // (-5.5e-9), fitted_bc 0.31372101286341175 -> 0.3137342256443235 (+4.2e-5, the air's
+    // density change), condition_number 164.59977115313072 -> 164.61957122256405 (+1.2e-4) and
+    // mv_window_start_m 485.1346911013489 -> 485.13469193342127 (+1.7e-9); the single drop is
+    // noted above.
     assert_eq!(
         single["calculated_drop_mil"].as_f64().expect("f64"),
-        1.7904809022234613
+        1.7999518301500432
     );
 
     let multi: Value = serde_json::from_slice(

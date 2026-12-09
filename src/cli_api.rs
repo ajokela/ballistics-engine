@@ -55,7 +55,7 @@ pub enum OutputFormat {
 /// calibrated against the ICAO Standard Atmosphere's sea-level density
 /// ([`crate::constants::ICAO_DENSITY_LB_FT3`]), which most modern published BCs already
 /// assume. Some vendors (notably Sierra, Hornady, and Barnes for many bullets) instead
-/// publish BCs referenced to the older, denser Army Standard Metro atmosphere
+/// publish BCs referenced to the older, less dense Army Standard Metro atmosphere
 /// ([`crate::constants::ASM_DENSITY_LB_FT3`]). Feeding an ASM-referenced BC into this
 /// engine as if it were ICAO-referenced under-predicts drag by about 1.8% — declaring
 /// `ArmyStandardMetro` here corrects for that exactly once, at input normalization (see
@@ -92,9 +92,18 @@ pub const BC_REFERENCE_STANDARD_INERT_WARNING: &str =
 pub struct BallisticsError {
     message: String,
     atmosphere: Option<crate::atmosphere::AtmosphereError>,
+    flight: Option<crate::atmosphere::FlightAboveAtmosphere>,
 }
 
 impl BallisticsError {
+    /// The flight refusal behind this error, when a solve's flight left the atmosphere this
+    /// engine models ([`crate::atmosphere::FlightAboveAtmosphere`]): its speeds are wrong, not its
+    /// air. Up to 0.52.0 such a flight was refused as air that cannot exist aloft, on the
+    /// temperature ([`Self::atmosphere_error`]).
+    pub fn flight_above_atmosphere(&self) -> Option<&crate::atmosphere::FlightAboveAtmosphere> {
+        self.flight.as_ref()
+    }
+
     /// The atmosphere refusal behind this error, when a solve refused its air: today, air that
     /// cannot exist aloft ([`crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero`]), which a
     /// trajectory kernel finds only in flight. A surface that names its readings states it in its
@@ -118,6 +127,12 @@ impl BallisticsError {
     /// Any other error, and one already stated in a terminal's words, is returned unchanged;
     /// [`Self::atmosphere_error`] still carries the refusal.
     pub fn in_terminal_words(mut self, units: UnitSystem, temperature_label: &str) -> Self {
+        // A flight that left the atmosphere, in the run's units (fps, mph and feet imperial).
+        if let Some(flight) = &self.flight {
+            if self.message == flight.to_string() {
+                self.message = flight.message_in(matches!(units, UnitSystem::Imperial));
+            }
+        }
         if let Some(error) = &self.atmosphere {
             if error.reason() == crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero
                 && self.message == error.to_string()
@@ -141,9 +156,11 @@ impl fmt::Display for BallisticsError {
 
 impl Error for BallisticsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.atmosphere
-            .as_ref()
-            .map(|error| error as &(dyn Error + 'static))
+        match (&self.atmosphere, &self.flight) {
+            (Some(error), _) => Some(error as &(dyn Error + 'static)),
+            (None, Some(flight)) => Some(flight as &(dyn Error + 'static)),
+            (None, None) => None,
+        }
     }
 }
 
@@ -152,6 +169,7 @@ impl From<String> for BallisticsError {
         BallisticsError {
             message: msg,
             atmosphere: None,
+            flight: None,
         }
     }
 }
@@ -161,6 +179,7 @@ impl From<&str> for BallisticsError {
         BallisticsError {
             message: msg.to_string(),
             atmosphere: None,
+            flight: None,
         }
     }
 }
@@ -170,6 +189,17 @@ impl From<crate::atmosphere::AtmosphereError> for BallisticsError {
         BallisticsError {
             message: error.to_string(),
             atmosphere: Some(error),
+            flight: None,
+        }
+    }
+}
+
+impl From<crate::atmosphere::FlightAboveAtmosphere> for BallisticsError {
+    fn from(flight: crate::atmosphere::FlightAboveAtmosphere) -> Self {
+        BallisticsError {
+            message: flight.to_string(),
+            atmosphere: None,
+            flight: Some(flight),
         }
     }
 }
@@ -327,11 +357,12 @@ pub struct BallisticInputs {
     /// legacy behavior and remain active when this flag is false.
     ///
     /// An empty `bc_segments_data` is the same as `None`. With the flag on and no velocity
-    /// ladder, every solver flies a non-empty Mach `bc_segments` table. Without one,
-    /// `TrajectorySolver` and `fast_trajectory::fast_integrate` fly the scalar BC, while the RK45
-    /// kernel behind `fast_integrate_with_segments` /
-    /// `trajectory_integration::integrate_trajectory` / `derivatives::compute_derivatives`
-    /// auto-estimates a ladder when `bc_segments` is `None` (MBA-955, legacy opt-in).
+    /// ladder, every solver flies a non-empty Mach `bc_segments` table. Without one, every
+    /// solver path flies the ladder estimated from the bullet's BC, drag model, caliber and
+    /// weight ([`Self::velocity_bc_schedule`]; MBA-955, opt-in) when `bc_segments` is `None`.
+    /// Through 0.52.0 `TrajectorySolver` and `fast_trajectory::fast_integrate` flew the scalar
+    /// BC there while the RK45 kernel estimated the ladder; [`Self::normalize_for_solve`]
+    /// estimates it once for every path from 0.53.0.
     pub use_bc_segments: bool,
     pub bc_segments: Option<Vec<(f64, f64)>>, // Mach-BC pairs
     pub bc_segments_data: Option<Vec<crate::BCSegmentData>>, // Velocity-BC segments
@@ -368,7 +399,11 @@ pub struct BallisticInputs {
     // MBA-959: apply aerodynamic jump as a muzzle launch-angle perturbation.
     // EXPERIMENTAL — the underlying model is heuristic and not yet validated; default OFF.
     pub enable_aerodynamic_jump: bool,
-    pub use_cluster_bc: bool, // Use cluster-based BC degradation
+    /// Correct the scalar BC for velocity with the bullet-cluster ladder
+    /// ([`crate::cluster_bc`]). The ladder is fitted against G7, so it applies only to a G7
+    /// `bc_value` with no BC segments and no custom drag table; otherwise the solver ignores
+    /// it (the CLI's `--use-cluster-bc` refuses those loads instead).
+    pub use_cluster_bc: bool,
 
     // Custom drag model support
     /// A caller-supplied Cd-vs-Mach curve that replaces the `bc_type` G-model curve at every
@@ -578,6 +613,27 @@ impl BallisticInputs {
         }
     }
 
+    /// The velocity-keyed BC schedule these inputs fly, in fps bands: the explicit
+    /// `bc_segments_data` when `use_bc_segments` is on and it is non-empty, else (with no Mach
+    /// table) the schedule estimated from the bullet's BC, drag model, caliber and weight,
+    /// else `None` (the scalar BC, or the Mach table, flies). Every solver path flies exactly
+    /// this schedule (0.53.0); a caller can read it to label what flew.
+    pub fn velocity_bc_schedule(&self) -> Option<Vec<crate::BCSegmentData>> {
+        if !self.use_bc_segments {
+            return None;
+        }
+        if let Some(segments) = self.bc_segments_data.as_ref().filter(|s| !s.is_empty()) {
+            return Some(segments.clone());
+        }
+        if self.bc_segments.is_some() {
+            return None;
+        }
+        let mut derived = self.clone();
+        derived.caliber_inches = derived.bullet_diameter / 0.0254;
+        derived.weight_grains = derived.bullet_mass / crate::constants::GRAINS_TO_KG;
+        crate::derivatives::estimate_bc_segments_for(&derived, derived.bc_value)
+    }
+
     /// Apply every input-conditioning step integration requires, exactly once (MBA-1415).
     ///
     /// **Every public entry point into integration must call this**, not just
@@ -597,6 +653,32 @@ impl BallisticInputs {
     /// just converted into, so a second call finds nothing to do). A step that scales a value
     /// in place without disarming itself would double-apply silently — do not add one.
     pub fn normalize_for_solve(&mut self) {
+        // Derived imperial fields, recomputed from the canonical SI values. These are an
+        // absolute override, NOT a fallback: a caller that sets only `caliber_inches` /
+        // `weight_grains` and leaves the SI fields at their defaults has those imperial values
+        // overwritten here. SI is authoritative on these inputs. First, because the schedule
+        // estimate below reads them.
+        self.caliber_inches = self.bullet_diameter / 0.0254;
+        self.weight_grains = self.bullet_mass / crate::constants::GRAINS_TO_KG;
+
+        // `use_bc_segments` with no velocity schedule and no Mach table flies the schedule
+        // estimated from the bullet, on every solver path (0.53.0): the per-step derivative
+        // path always estimated it, while this solver flew the scalar BC, so a caller's flight
+        // depended on the path it took. Estimated from the declared BC before the reference
+        // conversion below, which then converts the schedule with every other BC. Disarms
+        // itself: the schedule it stores is a schedule.
+        if self.use_bc_segments
+            && self
+                .bc_segments_data
+                .as_ref()
+                .is_none_or(|segments| segments.is_empty())
+            && self.bc_segments.is_none()
+        {
+            if let Some(segments) = self.velocity_bc_schedule() {
+                self.bc_segments_data = Some(segments);
+            }
+        }
+
         // MBA-1365: normalize a declared Army-Standard-Metro BC reference to the ICAO
         // reference this engine's retardation constant (CD_TO_RETARD) is calibrated against,
         // before any retardation math runs. Every BC representation on these inputs (the
@@ -628,13 +710,6 @@ impl BallisticInputs {
             // makes a second call a no-op instead of a silent second scaling.
             self.bc_reference_standard = BcReferenceStandard::Icao;
         }
-
-        // Derived imperial fields, recomputed from the canonical SI values. These are an
-        // absolute override, NOT a fallback: a caller that sets only `caliber_inches` /
-        // `weight_grains` and leaves the SI fields at their defaults has those imperial values
-        // overwritten here. SI is authoritative on these inputs.
-        self.caliber_inches = self.bullet_diameter / 0.0254;
-        self.weight_grains = self.bullet_mass / crate::constants::GRAINS_TO_KG;
 
         // Resolve the muzzle velocity for the ambient temperature before integration. A
         // measured powder-temperature -> velocity curve (data-driven, non-linear) takes
@@ -1233,10 +1308,18 @@ pub struct TrajectoryResult {
     pub termination: TrajectoryTermination,
     pub points: Vec<TrajectoryPoint>,
     pub sampled_points: Option<Vec<TrajectorySample>>, // Trajectory samples at regular intervals
-    pub min_pitch_damping: Option<f64>, // Minimum pitch damping coefficient (for stability warning)
-    pub transonic_mach: Option<f64>,    // Mach number when entering transonic regime
+    /// The most negative (most damped) pitch-damping coefficient met in flight, with
+    /// `enable_pitch_damping`. It says how strongly the flight was damped at best, not whether
+    /// it stayed damped: see `max_pitch_damping` for that.
+    pub min_pitch_damping: Option<f64>,
+    /// The least negative (least damped) pitch-damping coefficient met in flight, with
+    /// `enable_pitch_damping` (0.53.0). Positive means the flight crossed a band where pitch
+    /// damping destabilizes the bullet, so this, not `min_pitch_damping`, is the one a
+    /// stability verdict reads.
+    pub max_pitch_damping: Option<f64>,
+    pub transonic_mach: Option<f64>, // Mach number when entering transonic regime
     pub angular_state: Option<AngularState>, // Final angular state if precession/nutation enabled
-    pub max_yaw_angle: Option<f64>,     // Maximum yaw angle during flight (radians)
+    pub max_yaw_angle: Option<f64>,  // Maximum yaw angle during flight (radians)
     pub max_precession_angle: Option<f64>, // Maximum precession angle (radians)
     // MBA-959: aerodynamic-jump components applied at the muzzle (None unless
     // enable_aerodynamic_jump). EXPERIMENTAL.
@@ -2345,6 +2428,7 @@ impl TrajectorySolver {
 
         for (name, value) in [
             ("min_pitch_damping", result.min_pitch_damping),
+            ("max_pitch_damping", result.max_pitch_damping),
             ("transonic_mach", result.transonic_mach),
             ("max_yaw_angle", result.max_yaw_angle),
             ("max_precession_angle", result.max_precession_angle),
@@ -2466,14 +2550,29 @@ impl TrajectorySolver {
             step_start.y,
             self.inputs.shooting_angle,
         );
-        crate::atmosphere::air_aloft_refusal(
+        match crate::atmosphere::air_aloft_refusal(
             &KernelAtmosphere::Station(*station),
             self.atmo_sock.as_ref(),
             step_start.x,
             altitude_m,
             step_s * self.speed_budget(end_time),
-        )
-        .map_or(error, BallisticsError::from)
+            self.inputs.muzzle_velocity,
+            self.wind_speed_bound(),
+        ) {
+            Some(crate::atmosphere::AloftRefusal::Air(refusal)) => BallisticsError::from(refusal),
+            Some(crate::atmosphere::AloftRefusal::Flight(flight)) => BallisticsError::from(flight),
+            None => error,
+        }
+    }
+
+    /// The largest wind speed this flight can meet, m/s: the scalar wind's horizontal and
+    /// vertical speeds together, or a segmented wind's fastest segment.
+    fn wind_speed_bound(&self) -> f64 {
+        let scalar_wind = self.wind.speed.abs() + self.wind.vertical_speed.abs();
+        match &self.wind_sock {
+            Some(sock) => scalar_wind.max(sock.max_speed_mps()),
+            None => scalar_wind,
+        }
     }
 
     /// Ceiling on ground-frame speed a physical trajectory can reach by time `t` (see
@@ -2481,12 +2580,8 @@ impl TrajectorySolver {
     /// wind-shear amplification and integrator transients; genuine divergence clears the
     /// budget by orders of magnitude.
     fn speed_budget(&self, time: f64) -> f64 {
-        let scalar_wind = self.wind.speed.abs() + self.wind.vertical_speed.abs();
-        let wind_bound = match &self.wind_sock {
-            Some(sock) => scalar_wind.max(sock.max_speed_mps()),
-            None => scalar_wind,
-        };
-        2.0 * (self.inputs.muzzle_velocity + wind_bound + 10.0) + self.gravity.magnitude() * time
+        2.0 * (self.inputs.muzzle_velocity + self.wind_speed_bound() + 10.0)
+            + self.gravity.magnitude() * time
     }
 
     /// Store one public trajectory point, collapsing a downrange stall, without exceeding the
@@ -3127,6 +3222,7 @@ impl TrajectorySolver {
         let mut collapsed_steps = 0;
         let mut max_height = position.y;
         let mut min_pitch_damping = f64::INFINITY; // Track minimum pitch damping coefficient
+        let mut max_pitch_damping = f64::NEG_INFINITY; // ...and the least damped point
         let mut transonic_mach = None; // Track when we enter transonic
                                        // Downrange distances where the projectile crosses Mach 1.2 (transonic) then Mach 1.0
                                        // (subsonic), so the sampled trajectory output can flag those transitions
@@ -3230,10 +3326,10 @@ impl TrajectorySolver {
                 // Calculate pitch damping coefficient
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
 
-                // Track minimum (most critical for stability)
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                // Track the most and the least damped points: the least damped one (the
+                // maximum) is what a stability verdict reads.
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Calculate precession/nutation if enabled
@@ -3331,6 +3427,11 @@ impl TrajectorySolver {
             } else {
                 None
             },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
+            } else {
+                None
+            },
             transonic_mach,
             angular_state,
             max_yaw_angle: if self.inputs.enable_precession_nutation {
@@ -3379,6 +3480,7 @@ impl TrajectorySolver {
         let mut collapsed_steps = 0;
         let mut max_height = position.y;
         let mut min_pitch_damping = f64::INFINITY; // Track minimum pitch damping coefficient
+        let mut max_pitch_damping = f64::NEG_INFINITY; // ...and the least damped point
         let mut transonic_mach = None; // Track when we enter transonic
                                        // Downrange distances where the projectile crosses Mach 1.2 (transonic) then Mach 1.0
                                        // (subsonic), so the sampled trajectory output can flag those transitions
@@ -3481,10 +3583,10 @@ impl TrajectorySolver {
                 // Calculate pitch damping coefficient
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
 
-                // Track minimum (most critical for stability)
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                // Track the most and the least damped points: the least damped one (the
+                // maximum) is what a stability verdict reads.
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Calculate precession/nutation if enabled (RK4 solver)
@@ -3594,6 +3696,11 @@ impl TrajectorySolver {
             } else {
                 None
             },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
+            } else {
+                None
+            },
             transonic_mach,
             angular_state,
             max_yaw_angle: if self.inputs.enable_precession_nutation {
@@ -3670,6 +3777,7 @@ impl TrajectorySolver {
         // RK45 path always reported null even with --enable-pitch-damping /
         // --enable-precession set. Mirror the RK4 tracking here.
         let mut min_pitch_damping = f64::INFINITY;
+        let mut max_pitch_damping = f64::NEG_INFINITY;
         let mut transonic_mach: Option<f64> = None;
         let pitch_coeffs = PitchDampingCoefficients::from_bullet_type(
             self.inputs.bullet_model.as_deref().unwrap_or("default"),
@@ -3736,9 +3844,8 @@ impl TrajectorySolver {
                     transonic_mach = Some(mach);
                 }
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Retry the same state until the embedded error estimate accepts the
@@ -3836,6 +3943,11 @@ impl TrajectorySolver {
             sampled_points,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
+            } else {
+                None
+            },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
             } else {
                 None
             },
@@ -6632,6 +6744,7 @@ mod result_sanity_tests {
             points: vec![],
             sampled_points: None,
             min_pitch_damping: None,
+            max_pitch_damping: None,
             transonic_mach: None,
             angular_state: None,
             max_yaw_angle: None,
@@ -8668,6 +8781,55 @@ mod cluster_bc_reference_space_tests {
             (corrected / 0.190 - 1.004).abs() < 1e-12,
             "solver selected the wrong G7 cluster multiplier: {}",
             corrected / 0.190
+        );
+    }
+
+    /// `use_bc_segments` with no schedule flies the schedule estimated from the bullet on
+    /// `TrajectorySolver`, as the per-step derivative path always did (0.53.0; through 0.52.0
+    /// the solver flew the scalar BC there, so a library caller's flight depended on the path).
+    #[test]
+    fn use_bc_segments_without_a_schedule_flies_the_estimated_schedule() {
+        let base = BallisticInputs {
+            muzzle_velocity: 2710.0 * 0.3048,
+            bc_value: 0.326,
+            bc_type: DragModel::G7,
+            bullet_mass: 140.0 * crate::constants::GRAINS_TO_KG,
+            bullet_diameter: 0.264 * 0.0254,
+            target_distance: 500.0 * 0.9144,
+            use_rk4: true,
+            ..BallisticInputs::default()
+        };
+        let impact_fps = |inputs: BallisticInputs| {
+            let mut solver = TrajectorySolver::new(
+                inputs,
+                WindConditions::default(),
+                AtmosphericConditions::default(),
+            );
+            solver.set_max_range(500.0 * 0.9144);
+            solver.solve().expect("solves").impact_velocity / 0.3048
+        };
+        let scalar = impact_fps(base.clone());
+        let flagged = BallisticInputs {
+            use_bc_segments: true,
+            ..base.clone()
+        };
+        let estimate = crate::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
+            0.326,
+            0.264,
+            140.0,
+            "140gr bullet",
+            "G7",
+        );
+        let explicit = BallisticInputs {
+            bc_segments_data: Some(estimate.clone()),
+            ..flagged.clone()
+        };
+        let (flag_only, with_schedule) = (impact_fps(flagged.clone()), impact_fps(explicit));
+        eprintln!("scalar {scalar} fps, flag only {flag_only} fps, explicit {with_schedule} fps");
+        assert_eq!(flag_only.to_bits(), with_schedule.to_bits());
+        assert!(
+            (flag_only - scalar).abs() > 1.0,
+            "{flag_only} vs scalar {scalar}"
         );
     }
 

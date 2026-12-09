@@ -156,9 +156,12 @@ independent:
 Commands with only ONE angular column resolve it through whichever axis the column
 actually is, with no separate `--windage-unit` flag to set: `wind-card`'s drift and
 `lead`'s hold are both windage-type (horizontal), so `--adjustment-unit` on those two
-commands drives the windage axis directly. `come-ups` is the mirror case — a pure
-elevation table, so `--adjustment-unit` there is always the elevation axis (see the
-`--windage-click-value` note below).
+commands drives the windage axis directly. `come-ups` is the mirror case — an elevation
+table, so `--adjustment-unit` there is the elevation axis — except that since 0.53.0 it adds
+a Wind column when anything moves the bullet sideways (`--wind-speed`, `--zero-poi-right`,
+`--sight-offset`, a zero set's `poi_right_mil`), in the same unit, on the windage axis's click
+graduation (`--windage-click-value`), tracking CF (`--windage-cf`) and zero-set correction.
+Through 0.52.0 come-ups took those flags and printed no windage at all.
 
 ### Scope tracking correction factors (`--elevation-cf`, `--windage-cf`, `tall-target`) — MBA-1358
 
@@ -175,7 +178,8 @@ scope (CF < 1) needs **more** dial.
 - **`--elevation-cf <FACTOR>`** — corrects elevation dial values: `come-ups`,
   `range-table`/`compare` Drop columns, the PDF dope card's Drop column, and the
   `zero` command's MOA/mrad outputs (native and browser terminal).
-- **`--windage-cf <FACTOR>`** — corrects windage/lead dial values: `wind-card` drift,
+- **`--windage-cf <FACTOR>`** — corrects windage/lead dial values: `come-ups`' Wind column
+  (0.53.0), `wind-card` drift,
   `range-table`/`compare` Wind columns, `lead` (mover lead is a dialed quantity), the
   mover Ring column/fields (`--target-speed`), and the PDF Wind/Lead columns.
 
@@ -259,12 +263,13 @@ convention as every other unit — e.g. the mover Ring column reads `Ring(clicks
 come-ups' Drop column reads `Drop (CLICKS)` — and the values print as whole integers
 instead of a decimal angle. Drop/Ring use the **elevation** click graduation; Wind/Lead
 (on `range-table`, `compare`, and the PDF dope card), plus `wind-card`'s drift and
-`lead`'s hold, use the **windage** one. `come-ups` has no windage column, so its
-`--windage-click-value` flag can never affect its output — since 0.29.0 it warns on
-stderr rather than silently accepting it:
+`lead`'s hold, use the **windage** one, as does `come-ups`' Wind column (0.53.0; the windage
+graduation falls back to the elevation one). A come-ups table without a Wind column has
+nothing for `--windage-click-value` to dial, so it warns on stderr rather than silently
+accepting the flag:
 
 ```
-warning: --windage-click-value has no effect on come-ups (it has no windage column); did you mean --elevation-click-value?
+warning: --windage-click-value has no effect on these come-ups (they print no Wind column: nothing moves the bullet sideways); did you mean --elevation-click-value?
 ```
 
 The default `mil`/`moa`/`smoa`/`iphy` output is completely unaffected by any of this —
@@ -320,6 +325,8 @@ model warns and is treated as G1 for the estimate, same as `true-velocity`/`plan
 ### Custom Drag Tables
 
 Supply a measured or manufacturer-published drag curve — Hornady CDM data, a Lapua/Doppler-radar-derived deck, or your own — instead of relying on a G1/G7 reference curve plus a single BC value. Available via `--drag-table <FILE>` on the `trajectory`, `zero`, and `monte-carlo` subcommands.
+
+`--drag-table` is the only way another curve flies. The nine reference curves (G1, G2, G5, G6, G7, G8, GI, GS, RA4) are all compiled into the binary. Through 0.52.0 a `drag_tables/` folder holding `g6.csv`/`g6.npy` or `g8.csv`/`g8.npy`, in the working directory or up to three directories above it, silently replaced the G6 or G8 curve for every solve run from there (a flat Cd 0.5 `g6.csv` two directories up moved a 2700 fps, G6 0.3 shot's 1000 yd arrival from 1206.63 to 955.05 fps); 0.53.0 reads no such folder.
 
 **CSV format:** two columns, `mach,cd`, one point per line.
 - A single leading header row (e.g. `mach,cd`) is tolerated and skipped.
@@ -387,7 +394,7 @@ warning: --cd-scale 3 is far outside the typical truing range (0.90-1.10)
 
 #### BC Reference Standard (`--bc-reference`)
 
-A published ballistic coefficient is not a pure property of the bullet — it also encodes an assumed reference air density. This engine's retardation math is calibrated to the **ICAO Standard Atmosphere** (the basis for `CD_TO_RETARD`), which most modern published BCs already assume. Some vendors — notably Sierra, Hornady, and Barnes for many bullets — instead publish BCs referenced to the older, denser **Army Standard Metro** atmosphere. Feeding an Army-Standard-Metro BC into this engine as if it were ICAO under-predicts drag by about 1.8%.
+A published ballistic coefficient is not a pure property of the bullet — it also encodes an assumed reference air density. This engine's retardation math is calibrated to the **ICAO Standard Atmosphere** (the basis for `CD_TO_RETARD`), which most modern published BCs already assume. Some vendors — notably Sierra, Hornady, and Barnes for many bullets — instead publish BCs referenced to the older, less dense **Army Standard Metro** atmosphere. Feeding an Army-Standard-Metro BC into this engine as if it were ICAO under-predicts drag by about 1.8%.
 
 `--bc-reference <icao|army-standard-metro>` declares which one `--bc` (and any BC segments) is referenced to. `icao` is the default and is a complete no-op — omitting the flag, or passing `--bc-reference icao` explicitly, is byte-identical to every run before this flag existed. `army-standard-metro` multiplies the declared BC by a fixed ratio derived from the two reference densities (`ASM_DENSITY_LB_FT3 / ICAO_DENSITY_LB_FT3 ≈ 0.98237`) exactly once, at input normalization, before any retardation math runs — so the conversion applies uniformly to a scalar `--bc`, `--bc-segment` entries, Monte Carlo BC sampling, and a `zero`/`trajectory` auto-zero solve, with no risk of it being applied twice or missed on one code path.
 
@@ -495,7 +502,11 @@ The qualifiers travel with the value they describe:
 - **A stored temperature or pressure** keeps its presence marker, so one typed when the profile
   was saved flies as typed. The 59 °F / 29.92 inHg `profile save` stores for an omitted flag is
   no reading, so the run flies its own default instead: a profile saved in imperial with no
-  weather flies 1013.25 hPa in a metric run, as no profile does.
+  weather flies 1013.25 hPa in a metric run, as no profile does. A profile file with no
+  `temperature` or `pressure` at all reads as the standard air of its own `units`, also no
+  reading: 59 °F / 29.92 inHg in an imperial file, 15 °C / 1013.25 hPa in a metric one (through
+  0.52.0 a metric file read as 59 °C and 29.92 hPa, air no flight could fly, so the run was
+  refused).
 - **The zero** is solved in the same air. `trajectory --auto-zero` inherits the resolved shot
   day for every `--zero-*` flag left out; the other commands zero in the air they fly.
 - **`stability`** reads the stored temperature, pressure, altitude and density altitude. Its
@@ -671,6 +682,13 @@ multiply Sg by 1.0032 at 15 °C / 50 %, 1.0080 at 30 °C / 50 % and 1.0192 at 35
 .308 175 gr at 2600 fps (1:10 twist), spin drift at 1000 yd would move from 13.04 to 13.07 in at
 15 °C / 50 %, and from 12.83 to 13.00 in at 35 °C / 90 %.
 
+**`stability` flies the air `trajectory` flies** (0.53.0). A `--temperature` or `--pressure`
+left out is the ICAO standard value at `--altitude`, as on `trajectory`; a typed one flies as
+typed. Before 0.53.0 an omitted reading was the sea-level 59 °F / 29.92 inHg at any altitude, so
+`--altitude` alone changed nothing: `stability --mass 168 --diameter 0.308 --length 1.215
+--twist-rate 10 --velocity 2700 --altitude 10000` printed Sg 2.47, the sea-level number, where
+`trajectory` at 10000 ft reports 3.35. It now prints 3.35.
+
 #### Temperature: one rule on every command (0.50.0)
 
 A station temperature is held to one rule wherever it comes from: `--temperature`,
@@ -721,7 +739,14 @@ command now answers for every temperature a solve flies, wherever its density al
 
   The same station flies a flat shot (`--angle 1`: 693 m, apex 6.1 m) as it always did. Over a
   realistic station the air reaches 0 K only far above any flight: 183 km above 15 °C at sea
-  level.
+  level. A flight carried past the modelled atmosphere, which ends 84 km (275591 ft) up where
+  the ICAO table does, is the flight's fault, not the station's: an absurd muzzle velocity or
+  wind fails the trajectory naming both (0.53.0; up to 0.52.0 it blamed a 59 °F station):
+
+  ```
+  $ ballistics trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --wind-speed 1e300 --max-range 1000 --angle 30
+  Error: trajectory failed: at a muzzle velocity of 2700.0 fps and a wind of 1.000e300 mph the flight leaves the modelled atmosphere, which ends 275591 ft above mean sea level (check the muzzle velocity, the wind and their units)
+  ```
 
 #### One Rule for Each Station Pressure, Altitude and Density Altitude
 
@@ -983,10 +1008,40 @@ Load gun profiles and shooting locations from CSV files for batch processing:
 
 **Gun Profile CSV Format** (`gun_profiles.csv`):
 ```csv
-#RIFLE_NAME,VELOCITY,BC,BC_TYPE,BULLET_WEIGHT,CALIBER,ZERO_TEMP,ZERO_ALT,VELOCITY_ADJ,BC_ADJ
+RIFLE_NAME,VELOCITY,BC,BC_TYPE,BULLET_WEIGHT,CALIBER,ZERO_TEMP,ZERO_ALT,VELOCITY_ADJ,BC_ADJ
 AR22,1115,0.138,G1,40,0.22,32,1370,1,1.0
 R700_65CM,2822,0.270,G7,140,0.264,57,1806,53,0.85
 ```
+
+The first line that does not start with `#` is the header; a line starting with `#` is a
+comment. Through 0.52.0 this example showed the header as `#RIFLE_NAME,...`, so the header was
+skipped, the `AR22` row was read as the header, and the run flew defaults with only "did you
+mean" warnings; a header row holding a number is now refused (`the first row is not a header:
+its cell '1115' is a number`).
+
+**`BC_TYPE` / `DRAG_MODEL` (0.53.0).** The row's drag model, in any case (`G7`, `g7`): it
+qualifies the row's `BC`, so it applies when that BC flies. `DRAG_MODEL` and `BC_TYPE` are the
+same column under two names; a row giving both must give the same model, and a cell naming no
+drag model stops the run. Through 0.52.0 both columns were recognized and never read: the
+`R700_65CM` row flew its G7 BC on G1. `BULLET_WEIGHT` and `CALIBER` are recognized but not read;
+give `-m`/`-d` as below.
+
+**Which drag model flies (0.53.0).** A typed `--drag-model` wins. Otherwise the model travels
+with the BC it qualifies: the CSV row's `DRAG_MODEL`/`BC_TYPE` when the CSV's `BC` flies, a
+`--saved-profile`'s model when the saved profile's BC flies, and G1 for a BC typed with `--bc`
+(the CLI's model for a bare `--bc`, with a note on stderr when a profile's own BC was on another
+model). Every other command that reads a saved profile (`mpbr`, `come-ups`, `lead`, `wind-card`,
+`range-table`, `plan-truing`, `hold-corridor`, `reticle hold`, `mark-to-range`, `bdc-match`,
+`optimal-zero`, `adaptive-card`) follows the same rule with its `--profile`, and so do the
+profile's BC segments, drag curve and BC reference (see
+[Importing profiles (.a7p)](#importing-profiles-a7p)): a typed `--bc` flies alone. Through
+0.52.0 `hold-corridor`, `reticle hold` and the four inverse solvers flew a profile's BC on G1
+whatever its model, and `plan-truing` flew a typed `--bc` on the profile's model. Through 0.52.0
+a saved profile's model applied only while
+`--velocity` was left untyped, so typing the day's velocity flew a G7 profile's BC on G1, and a
+typed `--drag-model` lost to the profile's: a 6.5 mm 140 gr G7 0.326 profile at 2710 fps,
+`trajectory --saved-profile p65 -v 2710 --max-range 500`, arrived at 1657.81 fps (the G1 flight)
+and now at 2097.83 fps.
 
 **Location CSV Format** (`locations.csv`):
 ```csv
@@ -1079,16 +1134,28 @@ sentinel, physically inert once the curve is in use, that makes any
 consumer which still expects a scalar BC fail loudly instead of silently
 solving under an assumed G1 model.
 
-These two fields are consumed automatically by `trajectory --saved-profile`,
-`come-ups --profile`, and `lead --profile`: a saved profile's `bc_segments`
-feeds the same velocity-keyed BC schedule as `--bc-segment`/`--bc-table-dir`
-(only when the run did not already supply one of those), and `drag_curve`
-feeds the same custom drag table as `--drag-table` (only when the run did
-not already supply `--drag-table`). `mpbr`, `wind-card`, `stability`, and
-`range-table` do not yet consume these two fields from a saved profile —
-a profile with multi-BC/CUSTOM data still works there, but only via its
-scalar `bc`/`drag_model` fallback. `profile show` prints a summary line
-(row/point count and range) for whichever of the two is present.
+These two fields fly on every command that reads a saved profile, in its zero
+as in its flight, exactly as `trajectory --saved-profile` flies them (0.53.0):
+`trajectory`, `come-ups`, `lead`, `compare` (which tags such a load
+`[BC segments]` or `[custom drag curve]`), `range-table`, `wind-card`, `mpbr`,
+`hold-corridor`, `reticle hold --range`, `mark-to-range`, `bdc-match`,
+`optimal-zero`, `adaptive-card` (whose PDF footer then prints the ladder's BC
+range, or `drag curve`) and `dsf`. A saved profile's `bc_segments` feeds the
+same velocity-keyed BC schedule as `--bc-segment`/`--bc-table-dir` (on
+`trajectory`, only when the run did not already supply one of those), and
+`drag_curve` the same custom drag table as `--drag-table` (only when the run
+did not already supply `--drag-table`). They travel with the profile's BC, as
+its `drag_model`, `bc_reference` and `use_bc_segments` do: a typed `--bc`
+flies alone, on the typed `--drag-model` or G1. `plan-truing` plans for a
+scalar BC, so it refuses a profile whose segments (stored or estimated) or
+curve would fly; type `--bc` to plan for a scalar. `stability` and `dial-plan`
+fly no drag. Through 0.52.0 `range-table`, `wind-card`, `mpbr`,
+`hold-corridor`, `reticle hold` and the four inverse solvers flew the scalar
+`bc` alone; `come-ups`, `lead` and `compare` ignored `bc_reference` and
+`use_bc_segments`, and `dsf` ignored `use_bc_segments`; and `trajectory`,
+`come-ups` and `lead` flew the profile's segments or curve under a typed
+`--bc`. `profile show` prints a summary line (row/point count and range) for
+whichever of the two is present.
 
 **DSF (drop-scale-factor) table (MBA-1357).** A profile can also carry `dsf_points`, a
 Mach-keyed table of drop corrections accumulated by the `dsf` command (see
@@ -1102,9 +1169,9 @@ DSF table (2 points, Mach 0.65-0.95):
 `profile save NAME ... --clear-dsf` removes an existing table; without `--clear-dsf`,
 re-saving a profile (e.g. to tweak an unrelated field) carries its DSF table forward
 unchanged — `profile save` has no flags of its own to express DSF points, so silently
-dropping them on every unrelated edit would be hostile. `trajectory --saved-profile` and
-`come-ups --profile` automatically apply a profile's DSF table to the solved drop and
-print a table-output-only note; see [DSF Truing](#dsf-drop-scale-factor-truing).
+dropping them on every unrelated edit would be hostile. Every command that flies a saved
+profile applies its DSF table to the solved drop; see
+[DSF Truing](#dsf-drop-scale-factor-truing).
 
 **A re-save never silently loses stored data (0.50.0).** The carry-forward reads the stored
 file even when a load would refuse one of its values. For example, a stored humidity beyond
@@ -1226,8 +1293,8 @@ next depends on whether a zero is solved:
   `offset / zero distance` — so drift reads `-offset` at the muzzle, `0` at the zero
   range, and continues right past it. This matches what AB Mobile, JBM, and Shooter
   compute; it is **not** a constant parallel offset.
-* **Without a zero** (an explicit `--angle` flight, or `monte-carlo`, which solves no
-  zero): only the constant physical displacement applies — drift starts at `-offset` and
+* **Without a zero** (an explicit `--angle` flight, or `monte-carlo` without
+  `--auto-zero`, which then solves no zero): only the constant physical displacement applies — drift starts at `-offset` and
   stays uncorrected. The flag's help text states this explicitly.
 
 ```bash
@@ -1282,7 +1349,8 @@ Semantics:
   win** over the set.
 * `--zero-set NAME` exists on `trajectory`, `come-ups`, `wind-card`, `range-table`,
   `dsf`, and `plan-truing`. The dial corrections reach *total-correction* dial outputs
-  (come-ups, wind-card drift, range-table Drop/Wind, the PDF dope card's Drop/Wind);
+  (come-ups Drop and Wind, wind-card drift, range-table Drop/Wind, the PDF dope card's
+  Drop/Wind);
   component holds (mover Ring, lead) deliberately stay uncorrected — they compose on
   top of a wind dial that already carries the correction. On `dsf`/`plan-truing` only
   the set's zero distance participates (a DSF observation is a physical impact, not a
@@ -1372,16 +1440,17 @@ regardless of `--units`, so `91.44` below is exactly 100 yd):
   --sample-trajectory --sample-interval 91.44 -o csv --full
 ```
 
-Level output — `drift_in` is exactly zero at every range:
+Level output — `drift_in` is exactly zero at every range (the last column, `flags`, carries
+each row's flags, the ones the table's Flags column shows):
 
 ```
-distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s
-0.00,2.00,0.00,2700.00,2718.96,0.0000
-100.00,0.00,0.00,2519.55,2367.68,0.1150
-200.00,3.48,0.00,2346.19,2053.06,0.2384
-300.00,13.29,0.00,2179.61,1771.88,0.3711
-400.00,30.43,0.00,2019.83,1521.62,0.5141
-500.00,56.11,0.00,1867.27,1300.44,0.6686
+distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s,flags
+0.00,2.00,0.00,2700.00,2718.96,0.0000,
+100.00,0.00,0.00,2519.55,2367.68,0.1150,apex
+200.00,3.48,0.00,2346.19,2053.06,0.2384,
+300.00,13.29,0.00,2179.61,1771.88,0.3711,
+400.00,30.43,0.00,2019.83,1521.62,0.5141,
+500.00,56.11,0.00,1867.27,1300.44,0.6686,
 ```
 
 10-degree canted output — the right-and-low effect grows with range, so `drift_in` and
@@ -1391,13 +1460,13 @@ correction has any range to leak into windage, so `drop_in` briefly runs *lower*
 level (1.97 vs 2.00 at 0 yd) before flipping higher by 100 yd:
 
 ```
-distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s
-0.00,1.97,-0.35,2700.00,2718.96,0.0000
-100.00,0.04,0.43,2519.55,2367.68,0.1150
-200.00,3.59,1.22,2346.19,2053.06,0.2384
-300.00,13.46,2.00,2179.61,1771.88,0.3711
-400.00,30.67,2.78,2019.83,1521.62,0.5141
-500.00,56.42,3.56,1867.27,1300.44,0.6686
+distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s,flags
+0.00,1.97,-0.35,2700.00,2718.96,0.0000,
+100.00,0.04,0.43,2519.55,2367.68,0.1150,apex
+200.00,3.59,1.22,2346.19,2053.06,0.2384,
+300.00,13.46,2.00,2179.61,1771.88,0.3711,
+400.00,30.67,2.78,2019.83,1521.62,0.5141,
+500.00,56.42,3.56,1867.27,1300.44,0.6686,
 ```
 
 The small offset already present at the muzzle (`drift_in = -0.35` at 0 yd) is the bore
@@ -1953,7 +2022,11 @@ Besides the usual load/atmosphere arguments shared with `trajectory` (`-v -b -m 
 --drag-model --sight-height --temperature --pressure --humidity --altitude`, plus
 `--profile`), `wind-card` adds:
 
-- **`--zero-distance <DIST>`** (required) — zero distance, yards imperial / meters metric.
+- **`--zero-distance <DIST>`** — zero distance, yards imperial / meters metric. Required
+  without `--profile`; untyped beside one, it is the `--zero-set`'s, else the profile's stored
+  zero (`auto_zero`, then `zero_distance`), and a profile that stores none is an error (0.53.0;
+  through 0.52.0 it was required with a profile too). `range-table` and `come-ups` take it the
+  same way, and `compare` takes the stored zero of its `--profile` loads, which must agree.
 - **`--wind-speeds <CSV>`** — comma-separated wind speeds, one column per value (default
   `5,10,15,20`, mph imperial / m/s metric).
 - **`--wind-angle <DEG>`** — a single wind angle in degrees, wind-FROM convention (same as
@@ -2213,28 +2286,28 @@ cloud's mean point of impact without changing its reported spread — the same p
 Calm baseline:
 
 ```
-distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s
-0.00,0.05,0.00,823.00,3691.44,0.0000
-100.00,-0.30,0.00,792.49,3422.84,0.1238
-200.00,-0.49,0.00,762.61,3169.54,0.2525
-300.00,-0.51,0.00,733.35,2931.05,0.3862
-400.00,-0.36,0.00,704.75,2706.89,0.5253
-500.00,0.00,0.00,676.82,2496.58,0.6701
-600.00,0.57,0.00,649.57,2299.59,0.8209
+distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s,flags
+0.00,0.05,0.00,823.00,3691.44,0.0000,
+100.00,-0.30,0.00,792.49,3422.84,0.1238,zero_crossing
+200.00,-0.49,0.00,762.61,3169.54,0.2525,
+300.00,-0.51,0.00,733.35,2931.05,0.3862,apex
+400.00,-0.36,0.00,704.75,2706.89,0.5253,
+500.00,0.00,0.00,676.82,2496.58,0.6701,zero_crossing
+600.00,0.57,0.00,649.57,2299.59,0.8209,
 ```
 
 5 m/s updraft — `drop_m` runs smaller at every range past the zero, and by 600 m point of
 impact sits about 8 cm higher than the calm run (`0.49` vs `0.57`):
 
 ```
-distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s
-0.00,0.05,0.00,823.00,3691.44,0.0000
-100.00,-0.25,0.00,792.49,3422.85,0.1238
-200.00,-0.41,0.00,762.61,3169.55,0.2525
-300.00,-0.44,0.00,733.35,2931.06,0.3862
-400.00,-0.30,0.00,704.75,2706.89,0.5253
-500.00,-0.00,0.00,676.82,2496.56,0.6701
-600.00,0.49,0.00,649.57,2299.55,0.8209
+distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s,flags
+0.00,0.05,0.00,823.00,3691.44,0.0000,
+100.00,-0.25,0.00,792.49,3422.85,0.1238,zero_crossing
+200.00,-0.41,0.00,762.61,3169.55,0.2525,
+300.00,-0.44,0.00,733.35,2931.06,0.3862,apex
+400.00,-0.30,0.00,704.75,2706.89,0.5253,
+500.00,-0.00,0.00,676.82,2496.56,0.6701,
+600.00,0.49,0.00,649.57,2299.55,0.8209,zero_crossing
 ```
 
 ### Wind Shear Models
@@ -2379,6 +2452,14 @@ number you originally zeroed at. That is the point of the feature, but it surpri
 expect a round trip to be exact. Re-supply the same `--wind-*`, `--sight-height`, and zero-day
 atmosphere flags if you want the original range back.
 
+**`max_ordinate` is the path's highest point above the line of sight** (0.53.0), the max
+ordinate `mpbr` reports, in both modes: the table labels it `Max Ord. above LOS` and the JSON
+carries `"max_ordinate_reference": "line_of_sight"`. Before 0.53.0 it was the highest point
+above the bore, a sight height more: with `--velocity 2700 --bc 0.462 --mass 168 --diameter
+0.308 --sight-height 1.5`, a 200 yd zero read 0.100 yd and now reads 0.058 yd, and at the 254 yd
+zero `mpbr --vital-zone 8` picks for that load it read 0.152 yd (5.47 in) where `mpbr` says
+4.0 in; it now reads 0.110 yd (3.97 in).
+
 **`max_ordinate` is conditional** (MBA-1419): present in JSON/CSV — and printed in the
 table — only when the diagnostics trajectory actually turned over inside its solve envelope.
 When the solve is still climbing at its limit (a steep launch under a slick drag model), the
@@ -2432,8 +2513,13 @@ for a high-BC load) at the loose end of that range.
 ### Load Comparison (`compare`)
 
 Run several loads side by side. Each load is zeroed independently at the shared
-`--zero-distance`, then solved twice (a no-wind pass for pure drop, a wind pass for drift),
-exactly like `range-table`. A `--load` spec flies the typed `--temperature`, `--pressure`,
+`--zero-distance` (required without `--profile`; untyped beside one, the stored zero of the
+`--profile` loads, `auto_zero` then `zero_distance`, which must agree; 0.53.0, through 0.52.0
+the flag was required with profiles too), then flown once through the wind, which every column
+reads (drop, drift, velocity, energy and time), exactly like `range-table`. Before 0.53.0 both
+commands read drop, velocity, energy and time from a second, windless flight, so a head- or
+tailwind moved only the Wind column, and `range-table`'s header called every wind a crosswind;
+it now names a wind from any other bearing, `20 mph from 0°`. A `--load` spec flies the typed `--temperature`, `--pressure`,
 `--humidity` and `--altitude`, or their defaults; a `--profile` load flies the profile's stored
 weather for each one not typed (0.50.0; see
 [A saved profile's weather](#a-saved-profiles-weather-0500)), so type them to fly every load in
@@ -2743,8 +2829,8 @@ range is 363.96 m as G1 and 408.61 m with `--drag-model g7`, and the hit probabi
 `--sight-height` (0.52.0) is the sight's height above the bore, in inches (imperial) or mm
 (metric), default 2 in / 50 mm as on every other command. Up to 0.51.0 `monte-carlo` had no
 such flag and always flew 0.05 m, so a metric run is byte-identical and an imperial one now flies
-0.0508 m (`--sight-height 1.968503937007874` flies the old 0.05 m exactly). It reaches the fixed-count run, `--adaptive` and `--wez`, but monte-carlo solves no
-zero and reports each shot's departure from the unperturbed one, so the sight height cancels on a
+0.0508 m (`--sight-height 1.968503937007874` flies the old 0.05 m exactly). It reaches the fixed-count run, `--adaptive` and `--wez`, but without `--auto-zero`
+monte-carlo solves no zero and reports each shot's departure from the unperturbed one, so the sight height cancels on a
 level shot. It acts in two places:
 
 - **Under `--cant`**, the rifle turns about the line of sight and carries the bore around it.
@@ -2761,8 +2847,29 @@ On a level shot outside `--wez` the results are the same bytes whatever the sigh
 typed one prints this to stderr (stdout, JSON included, stays the results alone):
 
 ```
-note: --sight-height changes nothing on a level shot outside --wez: monte-carlo solves no zero, so it moves only a canted shot or the --wez target box
+note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box
 ```
+
+`--auto-zero <RANGE>` (0.53.0) zeroes the rifle first, in yards (imperial) or metres (metric), as
+`trajectory --auto-zero` does: the bore angle that puts the unperturbed shot (its load, sight
+height, 1.5 m bore height and wind) on the line of sight at that range, which every shot then
+disperses about. It overrides `--angle`, and reaches the fixed-count run, `--adaptive` and `--wez`,
+on the CLI and in the browser terminal. Without it the command holds the bore at `--angle`, level
+by default, 1.5 m above the ground, so a far `--target-distance` is mostly short. Up to 0.52.0
+there was no zero and nothing said so: `-v 2700 -b 0.462 -m 168 -d 0.308 --target-distance 600
+-n 300 --seed 7` reports a 96.7 % shortfall and a 0.0 % hit probability. Such a run now prints
+this to stderr (stdout, JSON included, stays the results alone), and with `--auto-zero 600` the
+shortfall is 6.0 % (the default 0.1 degree angle spread's low shots) and the hit probability 9.0 %:
+
+```
+note: 96.7 % of the shots fell short of --target-distance: the bore is held at --angle 0 degrees from 1.5 m above the ground, with no zero solved; --auto-zero 600 zeroes the rifle at the target first, as trajectory --auto-zero does
+```
+
+**The summary is in `--units`** (0.53.0): yards and fps under imperial, metres and m/s under
+metric, as `--target-distance` and `--target-radius` are read; the CEP is in yards or metres. Up
+to 0.52.0 it was metres and m/s whatever the units. `-o json`/`-o full` and `-o statistics` stay
+SI (metres, m/s) under either. `--adaptive`'s summary follows the same rule: hit radius and target
+distance in yd or m, velocity in fps or m/s, drop and drift in inches or metres; its JSON stays SI.
 
 ### Confidence-Controlled Sampling (`--adaptive`) — MBA-1352
 
@@ -2818,11 +2925,11 @@ has a companion:
 ║      MONTE CARLO RESULTS               ║
 ║      1000 simulations                  ║
 ╠════════════════════════════════════════╣
-║ Mean Range:          480.36 m          ║
-║ Std Dev Range:       311.66 m          ║
-║ Mean Impact Vel:     564.32 m/s        ║
-║ Std Dev Velocity:    141.30 m/s        ║
-║ CEP (arrivals):        3.73 m          ║
+║ Mean Range:          525.33 yd         ║
+║ Std Dev Range:       340.83 yd         ║
+║ Mean Impact Vel:    1851.45 fps        ║
+║ Std Dev Velocity:    463.57 fps        ║
+║ CEP (arrivals):        4.08 yd         ║
 ║ Target Shortfall:      61.9 %          ║
 ║ Hit Probability:        0.2 %          ║
 ╚════════════════════════════════════════╝
@@ -2837,11 +2944,11 @@ about 0.05% to 0.73% at only 1000 trials -- a better-than-13x range the bare per
 
 ```json
 {
-  "mean_range": 480.35763209156374,
-  "std_range": 311.65807211958315,
-  "mean_impact_velocity": 564.3227501383241,
-  "std_impact_velocity": 141.29683010644374,
-  "cep": 3.7330017194509684,
+  "mean_range": 480.3574271968461,
+  "std_range": 311.65775534042155,
+  "mean_impact_velocity": 564.3226474524072,
+  "std_impact_velocity": 141.2968711934205,
+  "cep": 3.7330001067218195,
   "target_shortfall_fraction": 0.619,
   "hit_probability": 0.002,
   "hit_probability_ci": {
@@ -2875,11 +2982,11 @@ Adaptive Monte Carlo (confidence-controlled sampling, MBA-1352)
   hit probability:   0.1912  (90% CI: [0.1645, 0.2200])
   samples:           2500  (attempts: 2500, arrivals: 1725)
   stop reason:       target_half_width_met
-  hit radius:        0.3000 m
-  target distance:   365.7600 m
-  impact velocity:   mean 560.851 m/s, std 31.466 m/s
-  drop at target:    mean 0.3291 m, std 0.4407 m
-  drift at target:   mean -0.0043 m, std 0.3236 m
+  hit radius:        0.3281 yd
+  target distance:   400.0000 yd
+  impact velocity:   mean 1840.063 fps, std 103.234 fps
+  drop at target:    mean 12.9558 in, std 17.3503 in
+  drift at target:   mean -0.1689 in, std 12.7390 in
 ```
 
 It ran 2500 of the 20,000 permitted trials -- exactly what the requested 90% / ±0.03 precision
@@ -2913,12 +3020,12 @@ value, so `-o full` works too -- prints the identical report as its versioned wi
   "stop_reason": "target_half_width_met",
   "hit_radius_m": 0.3,
   "target_distance_m": 365.76,
-  "mean_impact_velocity_mps": 560.8513010242867,
-  "std_impact_velocity_mps": 31.46555841729584,
-  "mean_drop_at_target_m": 0.3290765670086509,
-  "std_drop_at_target_m": 0.44069648856048765,
-  "mean_wind_drift_at_target_m": -0.004288891866863569,
-  "std_wind_drift_at_target_m": 0.32356953067182526
+  "mean_impact_velocity_mps": 560.8511835576863,
+  "std_impact_velocity_mps": 31.46557633126076,
+  "mean_drop_at_target_m": 0.329076553800564,
+  "std_drop_at_target_m": 0.4406964708827922,
+  "mean_wind_drift_at_target_m": -0.004288891866940902,
+  "std_wind_drift_at_target_m": 0.32356953067159455
 }
 ```
 
@@ -2963,7 +3070,7 @@ prints `hit_probability` itself as a percentage for the existing `Hit Probabilit
 > and output matching the native CLI. The terminal's `monte-carlo` does not expose
 > the base-wind or hold flags (`--wind-speed`, `--wind-direction`, `--wind-vertical`,
 > `--cant`, `--target-distance`, `--target-radius`), which stay at their defaults;
-> it does accept `--drag-model`, which the native command lacks. A sweep runs
+> it does accept `--drag-model` and `--auto-zero`, as the native command does. A sweep runs
 > num-sims full solves per range step in the browser — prefer `-n 300` for
 > interactive use.
 
@@ -3283,21 +3390,29 @@ The command outputs:
 - **Effective Velocity**: The calculated muzzle velocity that produces the measured drop
 - **Velocity Adjustment**: Difference from chrono velocity (if provided)
 - **Adjustment Percent**: Percentage adjustment from chrono
-- **Confidence**: High/Medium/Low based on convergence quality
-- **Iterations**: Number of iterations to converge
-- **Final Error**: Remaining error in MILs
+- **Confidence**: how well the effective velocity reproduces the measured drop. The local
+  calculation (`--offline`) reads the drop exactly at `--range` and searches until it reproduces
+  the measurement: `high` below 0.005 MIL of remaining error, `medium` below 0.01 MIL, and `low`
+  only when no velocity from 1500 to 4500 fps reproduces it (the velocity is then the nearest
+  bound). The online service labels its own answers.
+- **Iterations**: Number of trajectory solves the search ran
+- **Final Error**: Remaining error in MILs, at the velocity reported
 
-Example output:
+Example output (the chronograph comparison above, `--chrono-velocity 2822 --offline`):
 ```
-True Velocity Results
-═════════════════════
-Effective Velocity:    2740 fps
-Chrono Velocity:       2822 fps
-Velocity Adjustment:   -82 fps (-2.91%)
-Confidence:            high
-Iterations:            12
-Final Error:           0.001 MIL
-Calculated Drop:       5.10 MIL
+╔════════════════════════════════════════════════════════════╗
+║           VELOCITY TRUING RESULTS                          ║
+╠════════════════════════════════════════════════════════════╣
+║  Effective Muzzle Velocity:   2469.4  fps                  ║
+║  Adjustment from Chrono:      -352.6  fps                  ║
+║  Adjustment Percentage:       -12.50%                      ║
+╠════════════════════════════════════════════════════════════╣
+║  Confidence:                    high                       ║
+║  Iterations:                      13                       ║
+║  Final Error:                 0.0000 MIL                   ║
+║  Calculated Drop:               5.10 MIL                   ║
+║  Measured Drop:                 5.10 MIL                   ║
+╚════════════════════════════════════════════════════════════╝
 ```
 
 ### Wind-Call Truing (`true-wind`) — MBA-1392
@@ -3883,15 +3998,28 @@ as typed (see [Typed and omitted atmosphere](#typed-and-omitted-atmosphere)).
 
 #### Auto-apply
 
-`trajectory --saved-profile NAME` and `come-ups --profile NAME` automatically apply a
-profile's DSF table to every solved point's drop (byte-identical velocity/energy/time of
-flight/windage — this is a **drop-only** correction) and, for **table output only**,
-print:
+Every command that flies a saved profile (`trajectory --saved-profile NAME`, and `come-ups`,
+`range-table`, `compare`, `mpbr`, `hold-corridor`, `reticle hold`, `mark-to-range`,
+`bdc-match`, `optimal-zero` and `adaptive-card` with `--profile NAME`) automatically applies
+the profile's DSF table to every solved point's drop (byte-identical velocity/energy/time of
+flight/windage — this is a **drop-only** correction). Through 0.52.0 only `trajectory` and
+`come-ups` did. `trajectory` and `come-ups` print, for **table output only**:
 ```
 DSF table active (2 points, Mach 0.65-0.95)
 ```
-JSON and CSV output carry the corrected drop numbers too, but get no equivalent text or
-extra top-level field — the note above is purely a human-facing display detail.
+`compare` tags the load `[DSF]`, and every other command says so on stderr
+(`note: saved profile 'NAME' DSF table (2 points, Mach 0.65-0.95) scales the drop`). JSON and
+CSV output carry the corrected drop numbers too, but get no equivalent text or extra
+top-level field.
+
+`wind-card` and `lead` print no drop, so the table changes nothing there, and `plan-truing`
+plans the observations an MV/BC truing reduces against the unscaled flight, so it flies
+without the table.
+
+The table travels with the profile's BC (0.53.0): it is the ratio of the observed drop to the
+drop the profile's own BC predicted, so a typed `--bc` that replaces the profile's flies
+without it, on every command (`trajectory` and `come-ups` included, which applied it under a
+typed `--bc` through 0.52.0), and a note on stderr says so.
 
 > The WASM terminal (ballistics.sh) supports DSF truing on `trajectory` too, but has no
 > saved-profile storage to carry a table between calls — pass it per call instead with
@@ -4852,7 +4980,7 @@ axis in feet and misdiagnosed a bug. The document carries a `legend` block (appe
   from some 3D conventions: `x` is lateral and `z` is downrange here, not the other way round.
 
 **Mover ring** (`mover_ring_m`/`mover_ring_mil`, only with `--target-speed > 0`) and the
-`min_pitch_damping`/`transonic_mach`/`max_yaw_angle`/`max_precession_angle`/
+`min_pitch_damping`/`max_pitch_damping`/`transonic_mach`/`max_yaw_angle`/`max_precession_angle`/
 `final_pitch_angle`/`final_yaw_angle` diagnostics (only with `--enable-pitch-damping` /
 `--enable-precession`) carry their unit in the field name already and are covered above and
 in the [Mover Ring](#mover-ring---target-speed) section, not restated in `legend`.
@@ -4886,8 +5014,9 @@ Consequences worth knowing before you chart it:
 - **Absent** (not `null`) on a point whose sectional density is unknown, since the
   projectile's own Cd is undefined without both mass and diameter.
 
-JSON only. CSV's sampled-interval branch (`--sample-interval`) reports a different point type
-that carries no Cd, so a column there would be populated in one branch and empty in the other.
+JSON's `trajectory[]` points only. The sampled rows (`--sample-trajectory`, in CSV and in
+JSON's `sampled_trajectory`) are a different point type that carries no Cd, so a column there
+would be populated in one form and empty in the other.
 Without the flag, output is byte-identical to before this field existed.
 
 **Browser terminal:** `--with-drag-coefficient` works there too on `-o json` (MBA-1427). The
@@ -4985,18 +5114,33 @@ differ from native's. The parity covers these six keys only. The terminal emits 
 ./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 -o csv > trajectory.csv
 ```
 
-**Two documents, not one.** `-o csv` emits either of two shapes, and which one you get is
+**Three documents, not one.** `-o csv` emits one of three shapes, and which one you get is
 part of the contract:
 
-- **Summary** (the default, no `--full`): a `metric,value,unit` header
+- **Summary** (the default: no `--full`, no `--sample-trajectory`): a `metric,value,unit` header
   followed by one row per summary quantity — `max_range`, `max_height`, `time_of_flight`,
   `impact_velocity`, `impact_energy`, plus `stability_coefficient`, `spin_drift` and
   `zero_angle_degrees` when the run produced them. Distances are `yd`/`m` throughout this
   document, including `max_height` (the point table uses inches/centimeters for drop).
-- **Point table** (`--full`): one row per trajectory point, under a column header.
-  `--sample-trajectory` does not select this document — it changes which points the table
-  holds once `--full` has asked for it. There is no summary row here; adding one would break
-  every parser reading this as a uniform table.
+- **Sampled rows** (`--sample-trajectory`, with or without `--full`): one row per sample,
+  every `--sample-interval` meters, under
+  `distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s,flags`
+  (`distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s,flags` under `--units metric`),
+  with a `ring_mil` column before `flags` when `--target-speed` is set. `flags` holds the row's
+  flags, the ones the table's Flags column shows (`zero_crossing`, `mach_transition`, `apex`),
+  joined by `;`, and is empty for a row with none. Through 0.52.0 these rows needed `--full`
+  (without it `--sample-trajectory` printed the summary) and carried no flags.
+- **Point table** (`--full` without `--sample-trajectory`): one row per integration step,
+  under a column header. There is no summary row in either table; adding one would break every
+  parser reading them as uniform tables.
+
+`-o json` carries the same samples, when `--sample-trajectory` is given, as a
+`sampled_trajectory` block (0.53.0; through 0.52.0 JSON dropped them): its `units` name each
+quantity's unit (`yd`/`in`/`fps`/`ft-lb`, or `m`/`m`/`m/s`/`J` under `--units metric`, and
+`s`), `drop_reference` says which line `drop` is measured from (`los`, or `target` with
+`--drops-reference target`), and each of its `rows` holds `distance`, `drop` (positive = below
+the line), `drift` (positive = right), `velocity`, `energy`, `time`, `ring_mil` (only with
+`--target-speed`) and `flags`.
 
 **WASM (MBA-1433):** the browser terminal's `--full` sets sampling density rather than the
 document shape, so it selects the summary form with its own flag: `trajectory -o csv
@@ -5037,6 +5181,7 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | Parameter | Description |
 |-----------|-------------|
 | `--output-file` | Output file path (required for PDF) |
+| `--sample-trajectory` / `--sample-interval` | Required for PDF: the card's rows are the trajectory samples, every `--sample-interval` meters (`-o pdf` without `--sample-trajectory` is refused) |
 | `--adjustment-unit` | Angular unit for the Drop column and the mover Ring (elevation axis): `mil` (default), `moa`, `smoa`, `iphy`, or `clicks` — see [Turret Adjustment Units](#turret-adjustment-units) |
 | `--windage-unit` | Independent angular unit for the Wind/Lead columns (MBA-1410); falls back to `--adjustment-unit` when omitted — see [Turret Adjustment Units](#turret-adjustment-units) |
 | `--elevation-click-value` / `--windage-click-value` | Turret click graduations for `--adjustment-unit clicks`, e.g. `0.1mil` or `0.25moa` — see [Turret Adjustment Units](#turret-adjustment-units) |
@@ -5062,7 +5207,12 @@ Generate a printable dope card with two-column layout, color-coded values, and a
   and density altitude are the station air the rows were solved in: ICAO air at `--altitude`
   for an omitted pressure or temperature, a typed one as typed, and the station pressure for
   `--pressure-type qnh` (MBA-1593)
-- Footer with timestamp, load data, BC, and velocity
+- Footer with timestamp, load data, BC, and velocity. The BC is what the rows flew (0.53.0,
+  as `adaptive-card`'s footer): under a ladder (`--bc-segment`, `--bc-table-dir`,
+  `--use-bc-segments`, a saved profile's segments) the range of its band BCs, for example
+  `BC:0.450-0.470 (g1 ladder)`, widened to the scalar and marked `ladder+gap` when a speed
+  between its bands is uncovered and the scalar flies there; `BC:drag curve` under
+  `--drag-table`. Through 0.52.0 it printed the scalar BC whatever flew
 - A card that ends short of `--max-range` says where and why in a red footer line, for
   example `TRUNCATED at 514 yd: 1000 yd requested, the bullet strikes the ground at 515 yd
   from a 60 in bore (--bore-height, --ignore-ground-impact)`; the rows are the ones the flight
@@ -5079,13 +5229,13 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 
 | Parameter | Description | Default | Imperial | Metric |
 |-----------|-------------|---------|----------|--------|
-| -v, --velocity | Muzzle velocity | Required | fps | m/s |
+| -v, --velocity | Muzzle velocity | the CSV or saved profile's, else 2800 fps (853.44 m/s) | fps | m/s |
 | -a, --angle | Launch angle | 0.0° | degrees | degrees |
-| -b, --bc | Ballistic coefficient | Required | - | - |
+| -b, --bc | Ballistic coefficient, referenced to --drag-model | the CSV or saved profile's, else 0.5 | - | - |
 | --bc-reference | BC reference standard (icao/army-standard-metro); see [BC Reference Standard](#bc-reference-standard---bc-reference). Also on `zero`, `monte-carlo`, `profile save` | icao | - | - |
 | -m, --mass | Projectile mass | Required | grains | grams |
 | -d, --diameter | Projectile diameter | Required | inches | mm |
-| --drag-model | Drag model (g1/g2/g5/g6/g7/g8/gi/gs/ra4) | g1 | - | - |
+| --drag-model | Drag model (g1/g2/g5/g6/g7/g8/gi/gs/ra4, any case); untyped, a profile's model travels with its BC (see [CSV Profile and Location Support](#csv-profile-and-location-support)) | g1 | - | - |
 | --auto-zero | Auto-zero distance | None | yards | meters |
 | --zero-velocity | Zero-day muzzle velocity (auto-zero only); overrides both powder models | shot-day velocity | fps | m/s |
 | --zero-temperature | Zero-day air temperature (auto-zero only); also resolves linear powder velocity unless `--zero-velocity` is set | shot-day temperature | °F | °C |
@@ -5117,7 +5267,7 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --print-bc-segments | Print the BC5D-generated segment ladder as ready-to-paste `--bc-segment` arguments (requires `--bc-table-dir`) | false | fps | m/s |
 | --full | Show all trajectory points | false | - | - |
 | --enable-magnus | Enable Magnus effect | false | - | - |
-| --enable-coriolis | Enable Coriolis effect | false | - | - |
+| --enable-coriolis | Enable Coriolis effect; needs --latitude (refused without one), --shot-direction defaults to 0 (north) | false | - | - |
 | --enable-spin-drift | Enable empirical Litz spin drift | false | - | - |
 | --twist-rate | Barrel twist rate | 12 | inches/turn | inches/turn |
 | --twist-right | Right-hand twist | false | - | - |
@@ -5128,8 +5278,9 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --cant | Rifle cant about the line of sight (alias `--cant-angle`); positive = clockwise, POI right and low. Also on `monte-carlo`, not `zero` | 0 | degrees | degrees |
 | --enable-wind-shear | Wind shear with altitude | false | - | - |
 | --wind-shear-model | With `--enable-wind-shear`: `power_law`, `logarithmic`, `ekman_spiral` (needs `--latitude`), `custom_layers` (needs `--wind-layer`) or `none` | power_law | - | - |
-| --sample-trajectory | Sample at regular intervals | false | - | - |
+| --sample-trajectory | Sample at regular intervals; the samples print in every `-o` form (the table's Sampled Trajectory, JSON's `sampled_trajectory`, CSV's rows) and are the PDF card's rows | false | - | - |
 | --sample-interval | Sampling interval (always meters, not unit-system dependent) | 10 | meters | meters |
+| --use-cluster-bc | Correct a single G7 BC for velocity with the built-in bullet-cluster ladder. Refused (0.53.0) with another drag model (the ladder is fitted against G7; through 0.52.0 it was silently skipped), with BC segments (they already vary the BC with velocity) and with a drag table | false | - | - |
 | --enable-pitch-damping | Transonic stability analysis | false | - | - |
 | --enable-precession | Angular motion physics | false | - | - |
 | --use-rk4-fixed | Use fixed-step RK4 instead of adaptive RK45 | false | - | - |
@@ -5208,11 +5359,11 @@ ballistics trajectory -v 2600 -b 0.243 -m 175 -d 0.308 --max-range 1000 \
 
 ### Online Mode Parameters (--online)
 
-When using `--online`, calculations are routed through the Flask API for ML-enhanced predictions:
+When using `--online`, calculations are routed through the online API for ML-enhanced predictions:
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| --online | Route through Flask API | false |
+| --online | Route through online API | false |
 | --api-url | API endpoint URL | https://api.ballistics.7.62x51mm.sh |
 | --api-timeout | Request timeout (seconds) | 10 |
 | --offline-fallback | Fall back to local if API fails | false |
@@ -5225,8 +5376,51 @@ When using `--online`, calculations are routed through the Flask API for ML-enha
 **Note:** Weather features require `--latitude`, `--longitude`, and `--shot-direction`. A negative value works either way, `--longitude -115.2` or `--longitude=-115.2`.
 
 `--online` (and `--compare`, which builds the same remote request) routes through the
-Flask API, a separate HTTP service that is **G1/G7 only** — a wider drag model warns and
+online API, a separate HTTP service that is **G1/G7 only** — a wider drag model warns and
 is treated as G1 for that remote request, same as `true-velocity`/`plan-truing`.
+
+The request describes the rifle the local solve flies: its `--sight-height` (omitted from the
+request, the service would use a default of its own) and a typed `--bullet-length`. The service
+zeroes every shot: at the `--auto-zero` range, or at 100 yd (100 m with `--units metric`) when
+none is given, where a local `trajectory` without `--auto-zero` flies the `--angle` it is given (a
+level bore by default). A plain `--online` run without `--auto-zero` says so on stderr:
+
+```
+note: the online service zeroes every shot: it flew this one zeroed at 100 yd (choose the range with --auto-zero RANGE)
+```
+
+`--compare` zeroes its local leg at the same range, so both legs fly the same rifle.
+
+The flight ends at the ground as a local one does. The service is asked for the flight past the
+ground (it refuses, with HTTP 400, a flight that strikes its ground short of `--max-range`, which
+the default 1000 yd from a 60 in bore always does), and the CLI ends it where it reaches the ground
+`--bore-height` below the bore: the crossing is interpolated between the returned rows, the rows
+past it are dropped, and Max Range, Time of Flight and the impact velocity and energy are the
+crossing's. The table closes with `Bullet struck ground at 512 yd`; JSON and CSV print the
+local trajectory's stderr warning, and the JSON carries its `truncated` block. `--compare` ends
+both legs at the ground and names each (`Bullet struck ground at 512 yd (API)`,
+`... 515 yd (local)`). `--ignore-ground-impact` flies the whole range on both.
+
+`--compare` lists every point the service returns, at `--sample-interval` (meters), and shows
+the service's BC confidence when it reports one. No online table prints a negative zero
+(`-0.00`); a difference that rounds to zero prints `+0.00`.
+
+An HTTP error from the service is reported as its status with the reason the service gave
+(`Error: API request failed: Server error 400: ...`); a 401 adds the `ballistics login` hint
+and a 402 the subscription hint. The online reverse solvers and `true-velocity` report them the
+same way.
+
+**Terms of Service.** Every run that uses the service (`trajectory --online` or `--compare`,
+`true-velocity` without `--offline`) first fetches the terms in force from
+`https://ballistics.rs/terms.txt` and compares them, by their text, with the terms accepted in
+`~/.ballistics/tos.json`. Terms not yet accepted, or changed since they were accepted, are shown
+at the terminal and asked for: `y` accepts them, and any other answer refuses them and is
+recorded, and the run stops before anything is sent. A run with no terminal to ask at (standard
+input closed or not a terminal: a script, cron, CI) is refused before anything is sent and records
+nothing, so an earlier acceptance stays on file; run the command once in a terminal to read and
+accept the terms. If the terms cannot be fetched, a run that has accepted this release's terms
+goes on with a warning that they could not be checked; any other run is refused before anything
+is sent.
 
 ### BC5D Table Parameters
 
@@ -5265,7 +5459,7 @@ BC5D (5-Dimensional BC Correction) tables provide ML-derived corrections for imp
 | --bc-table-dir | Directory with BC5D tables | None | - | - |
 | --bc-table-auto | Auto-download BC5D tables | false | - | - |
 
-**Note:** The true-velocity command works in both online and offline modes. Use `--offline` for fully local calculation, or omit for API-based calculation (requires `online` feature).
+**Note:** The true-velocity command works in both online and offline modes. A single observation is calculated by the online service unless `--offline` is given (the first run asks for the service's Terms of Service; see [Online Mode Parameters](#online-mode-parameters---online)); `--observed` and the uncertainty options always calculate locally.
 
 
 ## Practical Examples
@@ -5344,6 +5538,14 @@ BC5D (5-Dimensional BC Correction) tables provide ML-derived corrections for imp
   --max-range 2000
 ```
 
+The summary prints the most damped (`Min Pitch Damping`) and the least damped (`Max Pitch
+Damping`) coefficient the flight met; negative is damped. `Transonic Status` is read from the
+least damped one: `UNSTABLE` above 0, `MARGINAL` above -2, else `STABLE`. Through 0.52.0 it was
+read from the most damped one, so a flight through the transonic band, where the default
+coefficient is +2, printed `STABLE`: a 168 gr .308 at 2700 fps (G1 0.462, 1:10 twist, 1.215 in)
+to 1200 yd prints `Min Pitch Damping: -5.000`, `Max Pitch Damping: 1.982`, `UNSTABLE`. JSON
+carries both as `min_pitch_damping` and `max_pitch_damping` (0.53.0).
+
 ### Precession and Nutation Physics
 ```bash
 # Enable angular motion modeling
@@ -5353,6 +5555,11 @@ BC5D (5-Dimensional BC Correction) tables provide ML-derived corrections for imp
   --enable-precession \
   --max-range 1000
 ```
+
+`Precession Phase` and `Nutation Phase` are the angles the two modes turned through over the
+flight, accumulated (hundreds to thousands of radians), not an amplitude; the yaw amplitudes are `Max Yaw
+Angle` and `Final Yaw Angle`. JSON's `max_precession_angle` is the same accumulated precession
+phase (0.52.0's table called it `Max Precession`).
 
 ### Advanced Physics - Magnus and Spin Drift
 ```bash
@@ -5413,6 +5620,17 @@ slightly higher; a **west** shot is depressed and prints lower; north/south sit 
 between. The horizontal (left/right) Coriolis drift is essentially direction-independent
 in the northern hemisphere (always to the right). Prior to 0.21.0 `--shot-direction` was
 ignored by the local solver, so east and west gave identical output.
+
+**`--enable-coriolis` needs `--latitude`** (0.53.0). The deflection follows from the latitude,
+which has no default, so `trajectory --enable-coriolis` without one is refused, in the CLI and the
+browser terminal alike:
+
+```
+Error: --enable-coriolis needs --latitude: the Coriolis deflection follows from the latitude, which has no default; add --latitude <DEGREES> (and --shot-direction <DEGREES>, else the shot is taken as due north)
+```
+
+Before 0.53.0 it flew no Coriolis at all and said nothing (0.00 in of drift at 1000 yd where
+`--latitude 40` gives 2.52 in). `--shot-direction` keeps its default of 0, due north.
 
 **The zero leaves Coriolis out.** `--auto-zero` solves the rifle's zero without the shot's
 Coriolis, so `--enable-coriolis`, `--latitude` and `--shot-direction` move the trajectory and

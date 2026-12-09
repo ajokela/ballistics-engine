@@ -365,10 +365,15 @@ impl Lossy {
             } else {
                 format!("1/{scale} {unit}")
             };
-            self.warnings.push(format!(
+            let warning = format!(
                 "{field}: {value} {unit} does not fit .a7p's {grid} grid; \
                  written as {recovered} {unit}"
-            ));
+            );
+            // One number written into two places (the muzzle velocity is also a scalar BC's
+            // coefficient row) rounds once, so it is reported once (0.52.0 said it twice).
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
         }
         Ok(stored)
     }

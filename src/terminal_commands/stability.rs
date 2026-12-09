@@ -5,6 +5,9 @@
 
 use super::boxes::SummaryBox;
 use super::{CommandFormat, UnitConverter};
+use crate::atmosphere::{
+    resolve_station_conditions_with_presence, PressureReferenceMode, StationAtmospherePresence,
+};
 use crate::cli_api::UnitSystem;
 use crate::BallisticInputs;
 use std::error::Error;
@@ -23,12 +26,18 @@ pub struct StabilityRequest {
     pub twist_rate: f64,
     /// Muzzle velocity, fps / m/s.
     pub velocity: f64,
-    /// The station temperature the Miller correction uses, °F / °C.
+    /// The station temperature, °F / °C.
     pub temperature: f64,
-    /// The station pressure the Miller correction uses, inHg / hPa (a QNH already reduced).
+    /// The station pressure, inHg / hPa (a QNH already reduced).
     pub pressure: f64,
     /// The station altitude, feet / metres.
     pub altitude: f64,
+    /// Which of `temperature` and `pressure` were readings (typed, or stored in a profile).
+    /// The Miller correction uses the air every solve flies by the presence rule
+    /// ([`resolve_station_conditions_with_presence`]): a reading as given, an omitted one the
+    /// ICAO standard value at `altitude`. Up to 0.52.0 an omitted one was the sea-level default
+    /// at any altitude, so `--altitude` alone moved nothing (0.53.0).
+    pub presence: StationAtmospherePresence,
 }
 
 /// `stability`: the Miller stability factor at the request's twist, its status (fully stable
@@ -49,15 +58,23 @@ pub fn stability(
         temperature,
         pressure,
         altitude,
+        presence,
     } = request;
     // Convert to metric (SI) for the stability calculation
     let mass_kg = UnitConverter::mass_to_metric(mass, units);
     let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
     let length_m = UnitConverter::sight_height_to_metric(length, units); // inches/mm to meters
     let velocity_m = UnitConverter::velocity_to_metric(velocity, units);
-    let temperature_c = UnitConverter::temperature_to_metric(temperature, units);
-    let pressure_hpa = UnitConverter::pressure_to_metric(pressure, units);
     let altitude_m = UnitConverter::altitude_to_metric(altitude, units);
+    // The air `trajectory` flies at this station: a reading as given, an omitted one the ICAO
+    // standard value at the altitude.
+    let (temperature_c, pressure_hpa) = resolve_station_conditions_with_presence(
+        UnitConverter::temperature_to_metric(temperature, units),
+        UnitConverter::pressure_to_metric(pressure, units),
+        altitude_m,
+        PressureReferenceMode::Absolute,
+        presence,
+    );
 
     // Twist rate: for imperial it's inches/turn, for metric it's mm/turn
     // compute_stability_coefficient expects twist_rate in inches/turn

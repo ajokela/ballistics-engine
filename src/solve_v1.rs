@@ -744,7 +744,8 @@ pub(crate) fn prepare_request(
         // Altitude-dependent wind shear (0.36.0). `enable_wind_shear` is derived from the
         // model rather than carried as its own request flag, so a request cannot express an
         // "enabled, model none" pair: `cli_api`'s shear branch once ran power-law shear for
-        // it, and still maps any name it does not recognize to the power law.
+        // it. (It also flew any name it did not recognize as the power law through 0.51; from
+        // 0.52.0 it refuses one.)
         //
         // No shooter altitude is passed, and none exists to pass: this solve path runs on
         // `TrajectorySolver`, whose `get_wind_at_altitude` keys the boundary-layer profile off

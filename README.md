@@ -87,11 +87,18 @@ The binary will be at: `target/release/ballistics`
 
 | Feature | Default | Description |
 |---------|---------|-------------|
+| `cli` | ✅ Yes | The `ballistics` binary; a build without it builds the library only |
 | `online` | ✅ Yes | HTTP client for API integration (`--online` flag) |
+| `pdf` | ✅ Yes | PDF dope cards (`-o pdf`) |
+| `profile-import` | ✅ Yes | `.a7p` profile import (`profile import`) |
+| `profile-export` | ✅ Yes | `.a7p` profile export (the JSON bridge's `profile.export_a7p`) |
+| `ffi` | ✅ Yes | The C ABI (`ballistics_*` symbols) |
+| `bridge` | ✅ Yes | The versioned JSON command bridge |
 
-To build without network capabilities:
+To build the binary without network capabilities, turn the defaults off and the binary back on
+(`--no-default-features` alone builds no binary, since the binary needs `cli`):
 ```bash
-cargo build --release --no-default-features
+cargo build --release --no-default-features --features cli,pdf,profile-import
 ```
 
 ## Quick Start
@@ -420,7 +427,7 @@ Calculate the effective muzzle velocity that produces a measured drop at a known
   --mass 168 --diameter 0.308
 ```
 
-Use case: A shooter measures 5.1 MIL of drop at 600 yards. Their chronograph showed 2822 fps. The command calculates the effective velocity is actually ~2740 fps, suggesting a -82 fps adjustment for accurate ballistic predictions.
+Use case: A shooter measures 5.1 MIL of drop at 600 yards. Their chronograph showed 2822 fps. The command (`--offline`) finds that 2469.4 fps reproduces the measured drop, a -352.6 fps (-12.50%) adjustment for accurate ballistic predictions.
 
 **Downrange chronograph correction (MBA-1377).** Most chronographs (and radar units) read some distance downrange rather than at the muzzle — 10-15 ft is typical for optical screens, 25 m for Lapua/JBM's reference distance — so the raw reading is a few fps low. `--chrono-distance` back-solves the true muzzle velocity from that reading via secant iteration on the same forward drag model (BC/`--drag-model`/atmosphere) the rest of the command uses; zero or absent is an exact no-op. It's a pure display-side correction (`--chrono-velocity` never feeds the drop-based solve either way) and validates its input to a sane 1-98 ft / 0.3-30 m band (100 ft is out of range) rather than silently extrapolating a bad distance into a bad velocity.
 
@@ -547,7 +554,7 @@ The CLI can query a remote ballistics API server instead of calculating locally.
 ./ballistics trajectory \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --online \
-  --api-url https://your-api.example.com/v1/calculate \
+  --api-url https://your-api.example.com \
   --max-range 1000
 ```
 
@@ -612,18 +619,26 @@ Analyze projectile stability through the transonic regime:
   --max-range 2000
 ```
 
-Provides warnings about transonic instability and minimum pitch damping coefficients.
+Reports the most and the least damped pitch-damping coefficients the flight met (negative =
+damped) and a transonic status read from the least damped one: `UNSTABLE` when the flight
+crosses a band where the coefficient is positive (0.52.0 read the most damped one, and called
+such a flight `STABLE`).
 
 ### Trajectory Sampling
 
 Collect trajectory data at regular intervals for detailed analysis:
 
 ```bash
+# Sample every 25 meters (the interval is meters whatever --units says)
 ./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 \
   --sample-trajectory \
-  --sample-interval 25  # Sample every 25 meters
+  --sample-interval 25 \
   --max-range 1000 -o json
 ```
+
+The samples, with their flags (zero crossings, Mach transitions, the apex), print in every
+output form: the table's Sampled Trajectory block, JSON's `sampled_trajectory` block and CSV's
+rows.
 
 ### Angular Motion Physics
 
@@ -1221,11 +1236,20 @@ humidity)`. See [CHANGELOG.md](CHANGELOG.md) for the 0.50.0 migration.
 
 ## Performance
 
-Optimized Rust implementation provides:
-- Single trajectory (1000m): ~5ms
-- Monte Carlo (1000 runs): ~500ms  
-- BC estimation: ~50ms
-- Zero calculation: ~10ms
+One run of the release binary, measured as the process's CPU time (user + system), median of 50
+runs (20 for Monte Carlo), on an Apple M3 Max. Each figure includes about 7 ms of process start-up
+(`ballistics --version` alone):
+
+| Command | CPU time |
+|---------|----------|
+| `trajectory`, 1000 m, auto-zeroed at 100 m | 9 ms |
+| `monte-carlo -n 1000` at 600 yd | 97 ms |
+| `estimate-bc` from two drops | 207 ms |
+| `zero` at 300 yd | 10 ms |
+
+The machine was heavily loaded by other work while measuring, so wall-clock times varied from
+these to several times them; CPU time, which a busy machine does not inflate as much, is the figure
+given. Every command runs on one thread.
 
 A humid flight costs what a dry one does. The air's water-vapour mole fraction, and a downrange
 zone's density ratio, are computed once when the `StationAir` or `AtmoSock` is built, never per

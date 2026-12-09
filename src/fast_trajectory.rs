@@ -334,14 +334,15 @@ pub(crate) fn fast_integrate_with_gravity(
 /// why the flight failed: a step that fails to a non-finite state ends the flight there, as a
 /// failed solution (`success = false`) holding the states before it, never a NaN state; when the
 /// air within that step's reach falls to absolute zero
-/// ([`crate::atmosphere::air_aloft_refusal`]), the refusal says so. The lean Monte Carlo
-/// reports it; the public entry points report the failed solution.
+/// ([`crate::atmosphere::air_aloft_refusal`]), the refusal says so: the air's, or, past the
+/// modelled atmosphere, the flight's. The lean Monte Carlo reports it; the public entry points
+/// report the failed solution.
 pub(crate) fn fast_integrate_flight(
     inputs: &BallisticInputs,
     wind_sock: &WindSock,
     params: FastIntegrationParams,
     gravity: Gravity,
-) -> (FastSolution, Option<crate::atmosphere::AtmosphereError>) {
+) -> (FastSolution, Option<crate::atmosphere::AloftRefusal>) {
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
     // station is valid by construction (KernelAtmosphere). Shear that cannot be flown is never
     // flown as other shear or as none.
@@ -612,6 +613,13 @@ pub(crate) fn fast_integrate_flight(
         if !new_state.iter().all(|value| value.is_finite()) {
             failed = true;
             let speed = (state[3] * state[3] + state[4] * state[4] + state[5] * state[5]).sqrt();
+            // The flight's speeds, which a flight out of the atmosphere is refused on: the
+            // launch speed and the fastest wind any segment or layer blows.
+            let wind_speed_mps = inputs
+                .wind_layers
+                .iter()
+                .map(|layer| layer.speed_mps.abs())
+                .fold(wind_sock.max_speed_mps(), f64::max);
             refusal = crate::atmosphere::air_aloft_refusal(
                 atmosphere,
                 atmo_sock,
@@ -623,6 +631,8 @@ pub(crate) fn fast_integrate_flight(
                     inputs.shooting_angle,
                 ),
                 2.0 * dt * (speed + 10.0),
+                inputs.muzzle_velocity,
+                wind_speed_mps,
             );
             break;
         }
@@ -3018,6 +3028,46 @@ mod tests {
             (flown - auto).abs() > 10.0,
             "the caller's ladder must not be replaced by the auto-estimate: ladder={flown} estimate={auto}"
         );
+    }
+
+    /// Plain `fast_integrate` flies the ladder `use_bc_segments` estimates when the caller gives
+    /// none, as the segmented path and `TrajectorySolver` do (0.53.0; through 0.52.0 it flew the
+    /// scalar BC there).
+    #[test]
+    fn plain_fast_path_flies_the_estimated_ladder_under_use_bc_segments() {
+        let speed_at_1_5_s = |inputs: &BallisticInputs| {
+            let v = inputs.muzzle_velocity;
+            let elev = 0.012_f64;
+            let solution = fast_integrate(
+                inputs,
+                &WindSock::new(vec![]),
+                FastIntegrationParams {
+                    horiz: 1000.0,
+                    vert: 0.0,
+                    initial_state: [0.0, 0.0, 0.0, v * elev.cos(), v * elev.sin(), 0.0],
+                    t_span: (0.0, 5.0),
+                    atmosphere: legacy((0.0, 15.0, 1013.25, 1.0)),
+                    atmo_sock: None,
+                },
+            );
+            assert!(solution.success);
+            let s = solution.sol(&[1.5]);
+            (s[3][0].powi(2) + s[4][0].powi(2) + s[5][0].powi(2)).sqrt()
+        };
+        let scalar = mba1602_308_inputs();
+        let mut flagged = scalar.clone();
+        flagged.use_bc_segments = true;
+        let mut explicit = flagged.clone();
+        explicit.bc_segments_data = flagged.velocity_bc_schedule();
+        assert!(explicit.bc_segments_data.is_some());
+        let (scalar, flagged, explicit) = (
+            speed_at_1_5_s(&scalar),
+            speed_at_1_5_s(&flagged),
+            speed_at_1_5_s(&explicit),
+        );
+        eprintln!("scalar {scalar} m/s, flag only {flagged} m/s, explicit {explicit} m/s");
+        assert_eq!(flagged.to_bits(), explicit.to_bits());
+        assert!((flagged - scalar).abs() > 1.0, "{flagged} vs {scalar}");
     }
 
     #[test]

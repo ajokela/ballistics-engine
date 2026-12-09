@@ -103,8 +103,8 @@ fn a_home_outside_the_temp_dir_is_never_touched() {
 
 /// The original fault: `true-velocity` without `--offline` called the live service, from the
 /// real home, with the saved token. From a home outside the temp dir that has accepted the terms
-/// and holds a token, it now reads neither: it asks for the terms again and is refused the
-/// download, and nothing reaches even a loopback service.
+/// and holds a token, it now reads neither: it finds no acceptance, is refused the terms
+/// download, and so is refused the service; nothing reaches even a loopback service.
 #[cfg(feature = "online")]
 #[test]
 fn the_users_terms_and_token_are_never_read() {
@@ -144,7 +144,9 @@ fn the_users_terms_and_token_are_never_read() {
     assert!(!output.status.success());
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("TERMS OF SERVICE ACCEPTANCE REQUIRED"),
+        stderr.contains(
+            "true-velocity uses the online service, whose Terms of Service must be accepted first"
+        ),
         "{stderr}"
     );
     assert!(stderr.contains(REFUSED_HOST), "{stderr}");

@@ -466,9 +466,6 @@ fn true_velocity(
 
 #[test]
 fn true_velocity_twin() {
-    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
-    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
-    // 3.579461212563624 -> 3.5794611915986017 (-5.9e-09 relative).
     let legacy = calculate_true_velocity_local(
         3.6,
         500.0,
@@ -492,11 +489,19 @@ fn true_velocity_twin() {
         // water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
         // the drop 3.5794611667070355 -> 3.579461212563624 mil (+1.3e-8); the quantized velocity
         // did not move
-        assert_eq!(r.effective_velocity_fps.to_bits(), 0x40a43efbc0000000);
-        assert_eq!(r.calculated_drop_mil.to_bits(), 0x400ca2bc8c99bccb);
+        // re-captured in 0.53.0 (the drop is read exactly at the range, and the search runs
+        // until it reproduces the measurement), old -> new: 2591.49169921875 fps, whose drop
+        // was 3.579461212563624 mil (0.0205 mil short of the 3.6 measured) ->
+        // 2585.44921875 fps, 3.5999629678089664 mil
+        // re-captured again in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048
+        // and the inch of mercury the conventional 33.863 886 403 41 hPa; the old pin held with
+        // the rounded factors), old -> new: the drop 3.5999629678089664 -> 3.5999628796129013 mil
+        // (-2.4e-8); the quantized velocity did not move
+        assert_eq!(r.effective_velocity_fps.to_bits(), 0x40a432e600000000);
+        assert_eq!(r.calculated_drop_mil.to_bits(), 0x400cccb9569602dc);
     }
-    // The bisection stops at the first midpoint within 0.01 mil, so the fitted velocity is
-    // quantized; the supplied air must still move it off the ICAO-air answer.
+    // The bisection stops at a midpoint, so the fitted velocity is quantized; the supplied
+    // air must still move it off the ICAO-air answer.
     let both = true_velocity(68.0, inhg(1013.0), ALT150_FT, BOTH);
     assert_ne!(
         both.effective_velocity_fps.to_bits(),

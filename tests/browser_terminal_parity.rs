@@ -111,6 +111,51 @@ fn the_cli_refuses_every_parity_refusal_in_its_words() {
     }
 }
 
+/// The native half of `SAMPLED_CASES`: the CLI's sampled CSV (`-o csv --full`) holds a row every
+/// `--sample-interval` meters with the drop column the case records, which the browser
+/// terminal's CSV prints too (`src/wasm_tests.rs`).
+#[test]
+fn the_cli_samples_every_sampled_case() {
+    for case in SAMPLED_CASES {
+        let out = Command::new(bin())
+            .args(split(case.command))
+            .args(["-o", "csv", "--full"])
+            .output()
+            .expect("run the CLI");
+        assert!(out.status.success(), "{}", case.command);
+        let stdout = String::from_utf8(out.stdout).expect("utf8");
+        let mut lines = stdout.lines();
+        assert_eq!(
+            lines.next(),
+            Some("distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s,flags")
+        );
+        let rows: Vec<Vec<&str>> = lines.map(|line| line.split(',').collect()).collect();
+        let drops: Vec<&str> = rows.iter().map(|row| row[1]).collect();
+        assert_eq!(drops, case.drops, "{stdout}");
+        let ranges: Vec<f64> = rows.iter().map(|row| row[0].parse().unwrap()).collect();
+        let browser: Vec<f64> = case.ranges.iter().map(|r| r.parse().unwrap()).collect();
+        assert_eq!(ranges.len(), browser.len(), "{stdout}");
+        for (cli, browser) in ranges.iter().zip(&browser) {
+            assert!((cli - browser).abs() < 0.05, "{cli} vs {browser}");
+        }
+    }
+}
+
+/// `--version` and `-V` print the line the browser terminal prints for them
+/// (`src/wasm_tests.rs`).
+#[test]
+fn the_cli_prints_the_version_line_the_browser_prints() {
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin()).arg(flag).output().expect("run the CLI");
+        assert!(out.status.success(), "{flag}");
+        assert_eq!(
+            String::from_utf8(out.stdout).expect("utf8"),
+            format!("ballistics {}\n", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+    }
+}
+
 #[test]
 fn the_cases_cover_every_command_and_format() {
     for command in ["come-ups", "range-table", "compare", "stability"] {

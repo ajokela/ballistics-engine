@@ -40,10 +40,10 @@
 // Re-export the main types and functions
 pub use atmosphere::{
     air_at, resolve_station_conditions_with_presence, AirField, AirRefusal, AirSpelling,
-    AltitudeUnit, AtmoSegment, AtmoSock, AtmosphereError, AtmosphereErrorReason, KernelAtmosphere,
-    LocalAir, RelativeHumidity, StationAir, StationAtmospherePresence, StationOrigin,
-    StationPressureOrigin, StationReading, StationTemperatureOrigin, DEFAULT_HUMIDITY_PERCENT,
-    HUMIDITY_SENSOR_TOLERANCE_PERCENT,
+    AltitudeUnit, AtmoSegment, AtmoSock, AtmosphereError, AtmosphereErrorReason,
+    FlightAboveAtmosphere, KernelAtmosphere, LocalAir, RelativeHumidity, StationAir,
+    StationAtmospherePresence, StationOrigin, StationPressureOrigin, StationReading,
+    StationTemperatureOrigin, DEFAULT_HUMIDITY_PERCENT, HUMIDITY_SENSOR_TOLERANCE_PERCENT,
 };
 pub use cli_api::{
     calculate_zero_angle, calculate_zero_angle_with_conditions,
@@ -131,8 +131,9 @@ pub mod wind_scenarios;
 pub mod reticle;
 // MBA-1440: import Bero's "Ventum" reticle spec into `reticle::ReticleDescription` so a
 // reticle drawn in that tool can be hold-solved by `reticle::hold_point_in_reticle`. Pure
-// transform + serde, no I/O; must compile for wasm32. Deliberately NOT wired into the
-// CLI / solve-json / WASM / FFI surfaces yet (that exposure is held for review).
+// transform + serde, no I/O; must compile for wasm32. Reached through the CLI's
+// `reticle import` and the bridge's `reticle.import`; not through solve-json, the WASM
+// terminal or the C ABI.
 pub mod reticle_import;
 // MBA-1545: named reticles by id — the per-vendor catalog `reticle`'s header defers
 // to, kept in its own module so that module's "no vendor reticle catalog" statement
@@ -142,8 +143,8 @@ pub mod reticle_catalog;
 // `reticle::ReticleDescription`, the sibling of `reticle_import` for a format that is a
 // picture rather than a mark list: its `<bdc>` entries are the holds, its `<elements>`
 // drawing is dropped (and counted, so the rule is visible). Pure transform, no I/O; must
-// compile for wasm32. Deliberately NOT wired into the CLI / solve-json / WASM / FFI
-// surfaces (that exposure is a separate decision).
+// compile for wasm32. Reached only through the bridge's `reticle.import`; not through the
+// CLI, solve-json, the WASM terminal or the C ABI.
 pub mod reticle_document_import;
 // MBA-1343 Phase B: WEZ (`monte-carlo --wez`) sweep core, shared by the CLI and the WASM terminal.
 pub mod wez;
@@ -277,7 +278,7 @@ pub mod card;
 #[cfg(feature = "pdf")]
 pub mod pdf_dope_card;
 
-// Online mode: HTTP client for Flask API (feature-gated)
+// Online mode: HTTP client for online API (feature-gated)
 #[cfg(feature = "online")]
 pub mod api_client;
 
