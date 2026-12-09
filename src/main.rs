@@ -2758,7 +2758,8 @@ enum Commands {
         #[arg(long, default_value = "mil")]
         drop_unit: DropUnit,
 
-        /// Zero distance in global --units
+        /// Zero distance in global --units. Untyped, it is the --zero-set's, else the --profile's
+        /// stored zero (auto_zero, then zero_distance), else 100
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4026,7 +4027,8 @@ enum Commands {
 
         /// Zero distance (yards for imperial, meters for metric). The zero is solved ONCE,
         /// in calm air, and reused by every scenario — a rifle has one zero, and
-        /// re-zeroing per scenario would collapse the very corridor this reports.
+        /// re-zeroing per scenario would collapse the very corridor this reports. Untyped, it is
+        /// the --profile's stored zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4113,7 +4115,8 @@ enum Commands {
         #[arg(long, default_value = "1.0", value_parser = f64_range(0.0001, 1000.0))]
         reference_mag: f64,
 
-        /// Zero distance (yards for imperial, meters for metric)
+        /// Zero distance (yards for imperial, meters for metric); untyped, the --profile's stored
+        /// zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4157,7 +4160,8 @@ enum Commands {
         #[arg(long, value_name = "MIL", default_value = "0.2", value_parser = f64_range(0.0, 100.0))]
         residual_warn: f64,
 
-        /// Zero distance (yards for imperial, meters for metric)
+        /// Zero distance (yards for imperial, meters for metric); untyped, the --profile's stored
+        /// zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4478,7 +4482,8 @@ enum Commands {
         #[command(flatten)]
         load: InverseSolverLoadArgs,
 
-        /// Zero distance (yards for imperial, meters for metric)
+        /// Zero distance (yards for imperial, meters for metric); untyped, the --profile's stored
+        /// zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4596,7 +4601,8 @@ enum ReticleAction {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric); required with --range
+        /// Zero distance (yards for imperial, meters for metric); required with --range. Untyped,
+        /// it is the --profile's stored zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4879,7 +4885,7 @@ impl InverseSolverLoadArgs {
             "--diameter",
         )?;
         let zero_distance = require(
-            zero_distance.or_else(|| profile.as_ref().and_then(|p| p.zero_distance)),
+            zero_distance.or_else(|| profile.as_ref().and_then(ProfileData::stored_zero)),
             "--zero-distance",
         )?;
         if zero_distance <= 0.0 {
@@ -7505,13 +7511,8 @@ struct ZeroSelection {
     windage_bias_mil: f64,
 }
 
-/// A saved profile's stored zero, `trajectory`'s chain: `auto_zero`, then `zero_distance`.
-fn profile_stored_zero(profile: &ProfileData) -> Option<f64> {
-    profile.auto_zero.or(profile.zero_distance)
-}
-
 /// compare's shared zero when `--zero-distance` is untyped (0.53.0; through 0.52.0 it was
-/// required): the stored zero ([`profile_stored_zero`]) of its `--profile` loads, which must
+/// required): the stored zero ([`ProfileData::stored_zero`]) of its `--profile` loads, which must
 /// agree, as `(name, zero)` pairs of the loads that store one. A `--load` spec stores none.
 fn compare_stored_zero(stored: &[(String, f64)], units: UnitSystem) -> Result<f64, String> {
     let Some((_, first)) = stored.first() else {
@@ -7539,7 +7540,7 @@ fn compare_stored_zero(stored: &[(String, f64)], units: UnitSystem) -> Result<f6
 
 /// The zero range-table, come-ups and wind-card fly (0.53.0; through 0.52.0 each demanded
 /// `--zero-distance`): a typed `--zero-distance`, else the selected zero set's, else the
-/// profile's stored zero ([`profile_stored_zero`]), through [`resolve_zero_selection`]. With
+/// profile's stored zero ([`ProfileData::stored_zero`]), through [`resolve_zero_selection`]. With
 /// none of them, an error naming the flag.
 fn card_zero_selection(
     zero_set_name: Option<&str>,
@@ -7551,7 +7552,7 @@ fn card_zero_selection(
         profile,
         None,
         typed_zero,
-        profile.and_then(profile_stored_zero),
+        profile.and_then(ProfileData::stored_zero),
     )?;
     let zero_distance = selection.zero_distance.ok_or_else(|| match profile {
         Some(profile) => format!(
@@ -9791,7 +9792,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 Some(zero_from_csv) => Some(zero_from_csv),
                 None => saved_profile_data
                     .as_ref()
-                    .and_then(|p| p.auto_zero.or(p.zero_distance)),
+                    .and_then(ProfileData::stored_zero),
             };
             let zero_selection = resolve_zero_selection(
                 zero_set.as_deref(),
@@ -13188,17 +13189,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     .map_err(|e| format!("saved profile '{}': {e}", profile.name))?,
                 None => BcReferenceStandard::Icao,
             };
-            // MBA-1360: explicit --zero-distance > selected zero set > the historical
-            // profile zero_distance/auto_zero chain, via the shared resolver (the set's
-            // dial corrections are irrelevant to a truing plan and are ignored here).
+            // MBA-1360: explicit --zero-distance > selected zero set > the profile's stored
+            // zero (`ProfileData::stored_zero`), via the shared resolver (the set's dial
+            // corrections are irrelevant to a truing plan and are ignored here).
             let zero_distance = resolve_zero_selection(
                 zero_set.as_deref(),
                 profile_data.as_ref(),
                 None,
                 zero_distance,
-                profile_data
-                    .as_ref()
-                    .and_then(|profile| profile.zero_distance.or(profile.auto_zero)),
+                profile_data.as_ref().and_then(ProfileData::stored_zero),
             )?
             .zero_distance
             .unwrap_or(100.0);
@@ -13682,7 +13681,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 Some(&profile),
                 None,
                 None,
-                profile.auto_zero.or(profile.zero_distance),
+                profile.stored_zero(),
             )?;
             let result = solve_profile_for_dsf(
                 &profile,
@@ -14571,7 +14570,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let mut stored_zeros: Vec<(String, f64)> = Vec::new();
             for name in &profiles {
                 let p = load_profile_for_units(name, cli.units)?;
-                if let Some(zero) = profile_stored_zero(&p) {
+                if let Some(zero) = p.stored_zero() {
                     stored_zeros.push((name.clone(), zero));
                 }
                 let air = flown_profile_station(&typed_station, Some(name), Some(&p), cli.units)?;
@@ -26134,7 +26133,7 @@ fn handle_hold_corridor(
         "--diameter",
     )?;
     let zero_distance = require(
-        zero_distance.or_else(|| profile_data.as_ref().and_then(|p| p.zero_distance)),
+        zero_distance.or_else(|| profile_data.as_ref().and_then(ProfileData::stored_zero)),
         "--zero-distance",
     )?;
     // Same fallback `trajectory --saved-profile`/`come-ups --profile` use.
@@ -27273,7 +27272,7 @@ fn handle_reticle(
                     )?;
                     let zero_distance = require(
                         zero_distance
-                            .or_else(|| profile_data.as_ref().and_then(|p| p.zero_distance)),
+                            .or_else(|| profile_data.as_ref().and_then(ProfileData::stored_zero)),
                         "--zero-distance",
                     )?;
                     // Same fallback `trajectory --saved-profile`/`come-ups --profile` use.

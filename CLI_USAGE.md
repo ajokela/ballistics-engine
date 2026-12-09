@@ -1347,6 +1347,14 @@ Semantics:
 * A set's `zero_distance` (display units, converted with the profile) feeds the
   auto-zero exactly as the profile's own zero would; **explicit CLI zero flags always
   win** over the set.
+* **One stored zero.** Every command that reads a saved profile's zero takes it in one
+  order: the typed zero flag (`--zero-distance`, or `trajectory`'s `--auto-zero`), then the
+  selected set's zero, then the profile's `auto_zero`, then its `zero_distance`. A profile
+  that stores two different values flies `auto_zero` everywhere, and `profile.export_a7p`
+  writes `auto_zero` into the file's one zero slot, with a warning (0.53.0; through 0.52.0
+  `plan-truing` and the `.a7p` export read `zero_distance` first, and `hold-corridor`,
+  `reticle hold`, `mark-to-range`, `bdc-match` and `adaptive-card` read `zero_distance`
+  alone, so the same profile zeroed at two ranges).
 * `--zero-set NAME` exists on `trajectory`, `come-ups`, `wind-card`, `range-table`,
   `dsf`, and `plan-truing`. The dial corrections reach *total-correction* dial outputs
   (come-ups Drop and Wind, wind-card drift, range-table Drop/Wind, the PDF dope card's

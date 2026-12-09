@@ -11,6 +11,9 @@
 //! under a typed `--bc`; and only `trajectory` and come-ups scaled the drop by a profile's DSF
 //! table (under a typed `--bc` too).
 //!
+//! Each also zeroes the profile at its one stored zero, `auto_zero`, then `zero_distance`;
+//! through 0.52.0 plan-truing read `zero_distance` first and six others read it alone.
+//!
 //! Hermetic: every run gets a private `HOME` holding the profiles.
 
 #![cfg(feature = "cli")]
@@ -76,6 +79,23 @@ const DSF_PROFILES: &[(&str, &str)] = &[
 /// observations an MV/BC truing reduces against the unscaled flight.
 const DSF_INERT: &[&str] = &["wind-card", "lead", "plan-truing"];
 
+/// Subcommands whose output no zero moves: lead (from the time of flight), mpbr and
+/// optimal-zero (which find their own zero), and the two that fly nothing.
+const ZERO_INERT: &[&str] = &["lead", "mpbr", "optimal-zero", "stability", "dial-plan"];
+
+/// `pg7` storing two zeros, and its twin storing the one every command flies (`auto_zero`, then
+/// `zero_distance`): `pzz` keeps the shared `zero_distance` of 100 yd beside an `auto_zero` of
+/// 200 yd, `pz200` stores 200 yd as its `zero_distance` alone.
+fn zero_profiles() -> [(&'static str, String); 2] {
+    [
+        ("pzz", format!(r#"{BASE}, "auto_zero": 200.0"#)),
+        (
+            "pz200",
+            BASE.replace(r#""zero_distance": 100.0"#, r#""zero_distance": 200.0"#),
+        ),
+    ]
+}
+
 fn scratch() -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -92,12 +112,16 @@ fn scratch() -> PathBuf {
 fn write_profiles(home: &Path) {
     let fast = PROFILES.iter().map(|(name, extra)| (name, extra, FAST));
     let slow = DSF_PROFILES.iter().map(|(name, extra)| (name, extra, SLOW));
-    for (name, extra, velocity) in fast.chain(slow) {
+    let shared = fast
+        .chain(slow)
+        .map(|(name, extra, velocity)| (*name, format!(r#"{BASE}, {extra}"#), velocity));
+    let zeros = zero_profiles()
+        .into_iter()
+        .map(|(name, load)| (name, format!(r#"{load}, "drag_model": "G7""#), FAST));
+    for (name, load, velocity) in shared.chain(zeros) {
         std::fs::write(
             home.join(format!(".ballistics/profiles/{name}.json")),
-            format!(
-                r#"{{"name": "{name}", "velocity": {velocity:.1}, {BASE}, {extra}, "created": "0"}}"#
-            ),
+            format!(r#"{{"name": "{name}", "velocity": {velocity:.1}, {load}, "created": "0"}}"#),
         )
         .expect("write profile");
     }
@@ -364,10 +388,21 @@ impl Walk {
     /// The run's stdout with the profile's name replaced, so two profiles compare by their
     /// numbers; `Err` carries a refusal's stderr.
     fn out(&self, home: &Path, profile: &str, extra: &[&str]) -> Result<String, String> {
+        self.out_with(home, profile, self.rest, extra)
+    }
+
+    /// [`Walk::out`] with `rest` in place of the walk's own.
+    fn out_with(
+        &self,
+        home: &Path,
+        profile: &str,
+        rest: &[&str],
+        extra: &[&str],
+    ) -> Result<String, String> {
         write_profiles(home);
         let mut args: Vec<&str> = self.command.to_vec();
         args.extend([self.profile_flag, profile]);
-        args.extend(self.rest);
+        args.extend(rest);
         args.extend(extra);
         let output = run(home, &args);
         if output.status.success() {
@@ -421,29 +456,40 @@ fn the_walk_covers_every_subcommand_that_reads_a_profile() {
     );
 }
 
+/// Runs `check` on every walk entry at once, each in its own thread and its own HOME (a run
+/// rewrites its HOME's profiles). A failing entry panics with its own message, and the test
+/// fails once every entry has finished.
+fn each_walk(check: impl Fn(&Walk, &Path) + Sync) {
+    std::thread::scope(|scope| {
+        for walk in WALK {
+            let check = &check;
+            scope.spawn(move || check(walk, &home()));
+        }
+    });
+}
+
 #[test]
 fn every_subcommand_flies_a_profiles_drag_description_with_its_bc() {
-    let home = home();
-    for walk in WALK {
+    each_walk(|walk, home| {
         let name = walk.name();
         let scalar = walk
-            .out(&home, "pg7", &[])
+            .out(home, "pg7", &[])
             .unwrap_or_else(|e| panic!("{name} --profile pg7 failed: {e}"));
         if !walk.flies {
             // Reads no drag from a profile: every profile's drag description is inert here.
             for profile in DESCRIBED {
                 assert_eq!(
-                    walk.out(&home, profile, &[]).as_ref(),
+                    walk.out(home, profile, &[]).as_ref(),
                     Ok(&scalar),
                     "{name}: {profile}'s drag description changed a command that flies none"
                 );
             }
-            continue;
+            return;
         }
 
         // The profile's model flies with its BC.
         assert_ne!(
-            walk.out(&home, "pg1", &[]).as_ref(),
+            walk.out(home, "pg1", &[]).as_ref(),
             Ok(&scalar),
             "{name}: a G7 profile flew as its G1 twin"
         );
@@ -451,7 +497,7 @@ fn every_subcommand_flies_a_profiles_drag_description_with_its_bc() {
         // Each piece of drag description flies, or plan-truing refuses a ladder or curve it
         // cannot reduce to the scalar BC it plans for.
         for profile in DESCRIBED {
-            match walk.out(&home, profile, &[]) {
+            match walk.out(home, profile, &[]) {
                 Ok(described) => assert_ne!(
                     described, scalar,
                     "{name}: {profile}'s drag description did not fly"
@@ -469,30 +515,32 @@ fn every_subcommand_flies_a_profiles_drag_description_with_its_bc() {
         if walk.typed_bc {
             let typed = ["--bc", "0.326", "--drag-model", "g7"];
             let typed_scalar = walk
-                .out(&home, "pg7", &typed)
+                .out(home, "pg7", &typed)
                 .unwrap_or_else(|e| panic!("{name} --profile pg7 --bc failed: {e}"));
             assert_eq!(typed_scalar, scalar, "{name}: typing pg7's own BC moved it");
             for profile in DESCRIBED {
                 assert_eq!(
-                    walk.out(&home, profile, &typed).as_ref(),
+                    walk.out(home, profile, &typed).as_ref(),
                     Ok(&scalar),
                     "{name}: {profile}'s drag description flew under a typed --bc"
                 );
             }
         }
-    }
+    });
 }
 
 /// A profile's DSF table scales the drop on every subcommand that flies the profile and prints
 /// one (through 0.52.0 only `trajectory` and come-ups did), and travels with its BC.
 #[test]
 fn every_subcommand_that_prints_a_drop_scales_it_by_a_profiles_dsf_table() {
-    let home = home();
-    // dsf builds the table, fitting each point against the unscaled flight.
-    for walk in WALK.iter().filter(|walk| walk.name() != "dsf") {
+    each_walk(|walk, home| {
         let name = walk.name();
+        // dsf builds the table, fitting each point against the unscaled flight.
+        if name == "dsf" {
+            return;
+        }
         let out = |profile: &str, extra: &[&str]| {
-            walk.out(&home, profile, extra)
+            walk.out(home, profile, extra)
                 .unwrap_or_else(|e| panic!("{name} --profile {profile} {extra:?} failed: {e}"))
         };
         let plain = out("pslow", &[]);
@@ -518,7 +566,45 @@ fn every_subcommand_that_prints_a_drop_scales_it_by_a_profiles_dsf_table() {
                 "{name}: the profile's DSF table flew under a typed --bc"
             );
         }
-    }
+    });
+}
+
+/// Every subcommand zeroes a profile that stores two zeros at the one `trajectory` flies,
+/// `auto_zero`, then `zero_distance`, when no zero is typed. Through 0.52.0 plan-truing read
+/// `zero_distance` first, and the four inverse solvers, hold-corridor and `reticle hold` read
+/// `zero_distance` alone, so `pzz` zeroed at 100 yd there and at 200 yd everywhere else.
+#[test]
+fn every_subcommand_zeroes_a_profile_at_its_one_stored_zero() {
+    each_walk(|walk, home| {
+        let name = walk.name();
+        let out = |profile: &str| {
+            // The walk's typed zero dropped, and compare's second load the first.
+            let mut rest: Vec<&str> = Vec::new();
+            let mut args = walk.rest.iter();
+            while let Some(arg) = args.next() {
+                match *arg {
+                    "--zero-distance" | "--auto-zero" => {
+                        args.next();
+                    }
+                    "other" => rest.push(profile),
+                    _ => rest.push(arg),
+                }
+            }
+            walk.out_with(home, profile, &rest, &[])
+                .unwrap_or_else(|e| panic!("{name} --profile {profile} failed: {e}"))
+        };
+        let both = out("pzz");
+        assert_eq!(
+            both,
+            out("pz200"),
+            "{name}: auto_zero 200 beside zero_distance 100 did not zero at 200 yd"
+        );
+        if ZERO_INERT.contains(&name.as_str()) {
+            assert_eq!(both, out("pg7"), "{name}: the stored zero moved it");
+        } else {
+            assert_ne!(both, out("pg7"), "{name}: the stored zero did not fly");
+        }
+    });
 }
 
 /// stdout of a run that must succeed.

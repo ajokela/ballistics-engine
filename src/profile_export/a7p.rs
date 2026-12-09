@@ -217,7 +217,8 @@ pub struct NotCarried {
 /// every other value is read on the way out, and the file itself is written in
 /// the format's own fixed units. `auto_zero` is in here because it shares the
 /// file's single zero distance with `zero_distance`; when the two disagree there
-/// is only one slot, `zero_distance` wins, and the export warns.
+/// is only one slot, the zero every command flies ([`ProfileData::stored_zero`],
+/// `auto_zero` first) wins, and the export warns.
 pub const CARRIED_FIELDS: &[&str] = &[
     "name",
     "velocity",
@@ -504,7 +505,8 @@ pub fn export_a7p(profile: &ProfileData) -> Result<A7pExport, A7pExportError> {
             })
         }
     };
-    let zero_distance_m = profile.zero_distance.map(|v| match units {
+    // The zero every command flies for this profile (`auto_zero`, then `zero_distance`).
+    let zero_distance_m = profile.stored_zero().map(|v| match units {
         UnitSystem::Metric => v,
         UnitSystem::Imperial => v * METERS_PER_YARD,
     });
@@ -646,12 +648,13 @@ pub fn export_a7p(profile: &ProfileData) -> Result<A7pExport, A7pExportError> {
         BOUND_DISTANCE,
     )?];
     // `auto_zero` shares the file's single zero distance with `zero_distance`.
-    // When they disagree there is only one slot, and `zero_distance` wins.
+    // When they disagree there is only one slot, and the zero every command flies,
+    // `auto_zero`, wins (0.53.0; through 0.52.0 `zero_distance` was written).
     if let (Some(auto), Some(zero)) = (profile.auto_zero, profile.zero_distance) {
         if (auto - zero).abs() > 1e-9 {
             lossy.warnings.push(format!(
-                "auto_zero: {auto} differs from zero_distance {zero}; .a7p stores one zero \
-                 distance, and zero_distance is what was written"
+                "zero_distance: {zero} differs from auto_zero {auto}; .a7p stores one zero \
+                 distance, and auto_zero, the zero every command flies, is what was written"
             ));
         }
     }
@@ -1731,6 +1734,32 @@ mod tests {
         }
     }
 
+    /// The file's one zero is the zero every command flies for the profile: `auto_zero`, then
+    /// `zero_distance` (0.53.0; through 0.52.0 `zero_distance` was written when the two
+    /// differed, and a profile storing only `auto_zero` was refused).
+    #[test]
+    fn the_file_carries_the_zero_every_command_flies() {
+        let mut differing = carryable_profile();
+        differing.auto_zero = Some(200.0);
+        differing.zero_distance = Some(100.0);
+        let export = export_a7p(&differing).expect("export");
+        close(reimport(&export).zero_distance.unwrap(), 200.0, "zero");
+        assert!(
+            export.warnings.iter().any(|w| w.starts_with(
+                "zero_distance: 100 differs from auto_zero 200; .a7p stores one zero distance, \
+                 and auto_zero, the zero every command flies, is what was written"
+            )),
+            "{:?}",
+            export.warnings
+        );
+
+        let mut auto_only = carryable_profile();
+        auto_only.auto_zero = Some(150.0);
+        auto_only.zero_distance = None;
+        let export = export_a7p(&auto_only).expect("an auto_zero alone is a zero");
+        close(reimport(&export).zero_distance.unwrap(), 150.0, "zero");
+    }
+
     /// The three fields `ProfileData` leaves optional that this export refuses to
     /// write without. Refused by name rather than filled in: each would otherwise
     /// reach the recipient as a number they cannot tell from a measurement — a
@@ -1746,7 +1775,10 @@ mod tests {
             ),
             (
                 "zero_distance",
-                Box::new(|p: &mut ProfileData| p.zero_distance = None),
+                Box::new(|p: &mut ProfileData| {
+                    p.zero_distance = None;
+                    p.auto_zero = None;
+                }),
             ),
             (
                 "sight_height",
@@ -1814,7 +1846,10 @@ mod tests {
             ),
             (
                 "zero_distance",
-                Box::new(|p: &mut ProfileData| p.zero_distance = Some(5000.0)),
+                Box::new(|p: &mut ProfileData| {
+                    p.zero_distance = Some(5000.0);
+                    p.auto_zero = Some(5000.0);
+                }),
             ),
             (
                 "sight_height",
