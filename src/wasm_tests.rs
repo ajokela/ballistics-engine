@@ -1119,6 +1119,28 @@ mod tests {
         assert!(result.contains("Trajectory Calculation Results"));
     }
 
+    /// A sampled table flags the sample nearest each line-of-sight crossing found on the dense
+    /// trajectory and prints the exact crossings under it, as the CLI does; the CSV carries
+    /// the flags and no negative zero.
+    #[wasm_bindgen_test]
+    fn sampled_table_prints_the_exact_crossings_and_flags_the_zero_row() {
+        let wasm = WasmBallistics::new();
+        let command = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --auto-zero 100 \
+                       --max-range 300 --sample-trajectory --sample-interval 91.44";
+        let table = wasm.run_command(command).unwrap();
+        let row = table
+            .lines()
+            .find(|line| line.starts_with("100 yd"))
+            .expect("the 100 yd row");
+        assert!(row.ends_with("Zero,Apex"), "{table}");
+        assert!(
+            table.contains("\nLine-of-sight crossings (exact): 77."),
+            "{table}"
+        );
+        let csv = wasm.run_command(&format!("{command} -o csv")).unwrap();
+        assert!(!csv.contains("-0.00"), "{csv}");
+    }
+
     #[wasm_bindgen_test]
     fn test_integration_methods() {
         let wasm = WasmBallistics::new();
@@ -1148,8 +1170,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             thrown,
-            "No data provided. Use --data \"dist,drop;...\" and/or --velocity-data \
-             \"dist,vel;...\".\nExample: --data \"300,29.0;500,89.9;700,204.6\""
+            crate::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL
         );
     }
 

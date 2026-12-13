@@ -1019,8 +1019,9 @@ pub(crate) fn compute_derivatives_with_gravity(
 ///
 /// A velocity-keyed `bc_segments_data` ladder is flown when `use_bc_segments` is on
 /// (MBA-1602). With the flag on and no ladder (None or empty) and no Mach `bc_segments`, this
-/// RK45 path auto-estimates a ladder from diameter, mass and BC, unlike `TrajectorySolver` and
-/// [`fast_integrate`], which fly the scalar BC.
+/// RK45 path auto-estimates a ladder from diameter, mass and BC, and so do `TrajectorySolver`
+/// and [`fast_integrate`] (0.53.0: up to 0.52.0 they flew the scalar BC there, so a caller's
+/// flight depended on the path).
 pub fn fast_integrate_with_segments(
     inputs: &BallisticInputs,
     wind_segments: Vec<crate::wind::WindSegment>,

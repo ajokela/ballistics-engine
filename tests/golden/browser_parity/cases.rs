@@ -231,7 +231,7 @@ pub const PARITY_CASES: &[ParityCase] = &[
         name: "monte_carlo_compass_json",
         command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50 --seed 3 --wind-speed 10 --wind-direction 45 --wind-ref compass --shot-direction 90 --wind-vertical 2 --bc-reference army-standard-metro --target-distance 300 -o json",
         stdout: include_str!("monte_carlo_compass_json.txt"),
-        stderr: include_str!("monte_carlo_compass_json.stderr.txt"),
+        stderr: "",
         stderr_first: true,
     },
     ParityCase {
@@ -245,7 +245,7 @@ pub const PARITY_CASES: &[ParityCase] = &[
         name: "monte_carlo_adaptive_json",
         command: "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --adaptive --seed 5 --target-distance 300 --target-ci-half-width 0.08 --min-samples 100 --max-samples 1000 --mc-batch-size 100 --confidence 99 -o json",
         stdout: include_str!("monte_carlo_adaptive_json.txt"),
-        stderr: include_str!("monte_carlo_adaptive_json.stderr.txt"),
+        stderr: "",
         stderr_first: true,
     },
     ParityCase {

@@ -480,7 +480,8 @@ pub(crate) fn calculate_drop_at_velocity(
     // interpolated between the samples that bracket it, so it is a smooth function of the
     // velocity the search below can converge on. (Read at the first sample past the range, as
     // it was up to 0.52.0, it moved in steps of one integration step's travel: a whole band of
-    // velocities gave the same drop and the search stopped up to ~0.05 MIL and ~11 fps away.)
+    // velocities gave the same drop and the search stopped up to ~0.05 MIL away: 11 fps or
+    // more, with no tighter bound than that, since the fps a MIL step is worth depends on the load.)
     // The default environment (MBA-1392) is the calm/no-spin/no-Coriolis model this path has
     // always used.
     let (drop_m, downrange_m) = solve_trajectory_drop(

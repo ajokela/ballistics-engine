@@ -1078,6 +1078,7 @@ mod tests {
             termination: TrajectoryTermination::MaxRange,
             points,
             sampled_points: None,
+            line_of_sight_crossings_m: Vec::new(),
             min_pitch_damping: None,
             max_pitch_damping: None,
             transonic_mach: None,

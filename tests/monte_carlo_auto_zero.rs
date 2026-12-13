@@ -51,7 +51,7 @@ fn auto_zero_brings_the_shots_to_the_target() {
     assert_eq!(
         level_note,
         "note: 96.7 % of the shots fell short of --target-distance: the bore is held at --angle \
-         0 degrees from 1.5 m above the ground, with no zero solved; --auto-zero 600 zeroes the \
+         0 degrees from 4.9 ft above the ground, with no zero solved; --auto-zero 600 zeroes the \
          rifle at the target first, as trajectory --auto-zero does\n"
     );
 
