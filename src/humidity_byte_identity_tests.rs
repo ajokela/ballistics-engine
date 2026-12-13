@@ -298,6 +298,7 @@ fn trajectory_params(atmos_params: (f64, f64, f64, f64)) -> TrajectoryParams {
         shooting_angle: 0.0,
         bullet_diameter: DIAMETER_M,
         bullet_length: 0.031,
+        plastic_tip_length: 0.0,
         twist_rate: 10.0,
         custom_drag_table: None,
         cd_scale: 1.0,

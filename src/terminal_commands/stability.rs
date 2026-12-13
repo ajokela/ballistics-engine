@@ -73,6 +73,8 @@ pub fn stability(
         UnitSystem::Imperial => "in",
         UnitSystem::Metric => "mm",
     };
+    // A length no bullet has is refused, not flown as a Miller Sg of 0 or below (0.54.0).
+    super::check_bullet_length(length, units, "--length")?;
     if let Some(reason) = crate::stability::plastic_tip_length_refusal(plastic_tip_length, length) {
         return Err(format!(
             "--plastic-tip-length = {plastic_tip_length} {length_unit} with --length = {length} \

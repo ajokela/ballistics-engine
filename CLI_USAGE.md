@@ -735,9 +735,28 @@ and 1:14.3 (Sg 1.0). The output names the tip (a `Plastic Tip` line, a `plastic_
 a `plastic_tip_length` CSV column) only when one is given, so a run without one prints what it
 always did. On `trajectory` the tip moves the reported Sg, Litz spin drift, the aerodynamic jump
 and the Magnus yaw of repose; it needs a stated `--bullet-length` (or a `--profile` CSV's
-`BULLET_LENGTH`), since an estimated length is a metal bullet's. The browser terminal takes the
-same flags, and solve-json and the bridge take `projectile.plastic_tip_length_m`. The online API
-does not take a tip, so `--online` refuses one.
+`BULLET_LENGTH`, or a saved profile's), since an estimated length is a metal bullet's. The browser
+terminal takes the same flags, and solve-json and the bridge take `projectile.plastic_tip_length_m`.
+`profile save --plastic-tip-length` stores a tip beside the saved `--bullet-length` (which it
+needs), `trajectory --saved-profile` flies it, and the bridge's `profile.validate` and
+`profile.normalize` keep it; a profile saved before 0.54.0 has none. The `.a7p` format has no tip
+field, so an `.a7p` export lists `plastic_tip_length` among the fields it did not carry, and the
+file's length flies the uncorrected rule. The library's raw integrator takes the tip as
+`TrajectoryParams::plastic_tip_length`. The online API does not take a tip, so `--online` refuses
+one.
+
+**A bullet length is a finite length above 0 (0.54.0).** `trajectory --bullet-length`,
+`stability --length`, `true-velocity --bullet-length`, `profile save --bullet-length` and the
+browser terminal's refuse 0, a negative and a non-finite length, in the flag's own words:
+`--bullet-length = 0 in: the bullet length must be greater than 0`. Through 0.53.0 such a length
+gave a Miller Sg of 0 or below: `trajectory` reported no stability factor and dropped the
+aerodynamic jump (5.0 in of drop at 1000 yd for a 175 gr .308 at 2650 ft/s in a 10 mph
+crosswind) while its spin drift quietly used an estimated length, `stability` printed `0.0`
+`UNSTABLE` (and -2.42 for -1.24 in), and `profile save` stored the 0 for later runs to fly. Omit the flag to have the length estimated from the mass and diameter. In a
+stored document a 0 still means no length: a profile CSV's `BULLET_LENGTH` of 0 (as it always
+has) and a saved profile's `bullet_length` of 0 (which flew Sg 0 through 0.53.0) fly the estimate.
+A negative stored length, or a non-finite one, is refused naming its column or field
+(`profile field bullet_length = -1.4 in: the bullet length must not be negative`).
 
 #### Temperature: one rule on every command (0.50.0)
 
@@ -1081,9 +1100,12 @@ or `LENGTH`) and plastic tip length, in the run's length unit (inches imperial, 
 length is the one the flight's stability factor, spin drift and aerodynamic jump use; the tip
 applies the Courtney & Miller correction (see `--plastic-tip-length` under
 [Humidity: units, defaults and validation](#humidity-units-defaults-and-validation)) and needs
-the row's or the flag's length. A typed `--bullet-length` or `--plastic-tip-length` wins over the
-row. Through 0.53.0 `BULLET_LENGTH` reached only the BC5D table lookup, and `PLASTIC_TIP_LENGTH`
-was recognized and never read.
+the row's, the flag's or the saved profile's length. A typed `--bullet-length` or
+`--plastic-tip-length` wins over the row, and the row over a saved profile. A `BULLET_LENGTH` of 0
+is no length, as it always was (the saved profile's or the estimate flies); a negative one is
+refused naming the column (0.54.0; through 0.53.0 it was skipped as silently as a 0). Through
+0.53.0 `BULLET_LENGTH` reached only the BC5D table lookup, and `PLASTIC_TIP_LENGTH` was recognized
+and never read.
 
 **Which drag model flies (0.53.0).** A typed `--drag-model` wins. Otherwise the model travels
 with the BC it qualifies: the CSV row's `DRAG_MODEL`/`BC_TYPE` when the CSV's `BC` flies, a
@@ -3558,7 +3580,7 @@ Find the effective muzzle velocity that produces a measured drop at a known rang
 | --chrono-distance | Distance `--chrono-velocity` was measured at, downrange of the muzzle (ft/m). Nonzero back-solves the true muzzle velocity via the real forward drag model (secant iteration); zero/absent is an exact no-op. Valid range 1-98 ft / 0.3-30 m (100 ft is out of range); requires `--chrono-velocity` | None (no-op) |
 | --zero-range | Zero range | 100 yd/m |
 | --sight-height | Sight height above bore | 2.0 in/50mm |
-| --bullet-length | Bullet length (for BC5D lookup) | Auto-calculated |
+| --bullet-length | Bullet length in inches, plastic tip included, above 0. Only reported, as the user's length, beside a BC5D correction: the tables do not look length up, and the drop-only fit flies no effect that reads it | Auto-calculated |
 | --offline | Force offline mode (local calculation) | false |
 | --offline-fallback | Fall back to local if API fails | false |
 | --bc-table-dir | Directory with BC5D tables | None |
@@ -5458,8 +5480,8 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --enable-coriolis | Enable Coriolis effect; needs --latitude (refused without one), --shot-direction defaults to 0 (north) | false | - | - |
 | --enable-spin-drift | Enable empirical Litz spin drift | false | - | - |
 | --enable-aerodynamic-jump | Apply the crosswind aerodynamic jump to the launch angle: Litz's estimator, `(0.01 Sg - 0.0024 L + 0.032)` MOA per mph of muzzle crosswind, on the engine's Miller Sg and the bullet length in calibers. EXPERIMENTAL (a regression best near Sg 1.75). The library's `calculate_aerodynamic_jump` gives the same jump since 0.54.0 | false | - | - |
-| --bullet-length | Bullet length, plastic tip included: the length the Miller Sg, Litz spin drift, the aerodynamic jump and the BC5D lookup use | the `--profile` CSV's `BULLET_LENGTH`, else the saved profile's, else estimated from mass and diameter | inches | mm |
-| --plastic-tip-length | Plastic tip length, part of `--bullet-length` and shorter than it: the Courtney & Miller correction to the Sg (0.54.0) | the `--profile` CSV's `PLASTIC_TIP_LENGTH`, else none | inches | mm |
+| --bullet-length | Bullet length, plastic tip included, above 0 (0.54.0): the length the Miller Sg, Litz spin drift, the aerodynamic jump and the BC5D lookup use | the `--profile` CSV's `BULLET_LENGTH`, else the saved profile's (a 0 in either is none), else estimated from mass and diameter | inches | mm |
+| --plastic-tip-length | Plastic tip length, part of `--bullet-length` and shorter than it: the Courtney & Miller correction to the Sg (0.54.0) | the `--profile` CSV's `PLASTIC_TIP_LENGTH`, else the saved profile's, else none | inches | mm |
 | --twist-rate | Barrel twist rate | 12 | inches/turn | inches/turn |
 | --twist-right | Right-hand twist | false | - | - |
 | --latitude | Latitude for Coriolis/weather | None | degrees | degrees |
@@ -5643,7 +5665,7 @@ BC5D (5-Dimensional BC Correction) tables provide ML-derived corrections for imp
 | --chrono-distance | Screen distance from the muzzle for `--chrono-velocity`; nonzero back-solves true muzzle velocity (requires `--chrono-velocity`; range 1-98 / 0.3-30) | None (no-op) | feet | meters |
 | --zero-range | Zero range | 100 | yards | meters |
 | --sight-height | Sight height above bore | 2.0 | inches | mm |
-| --bullet-length | Bullet length (for BC5D lookup) | auto | inches | mm |
+| --bullet-length | Bullet length, plastic tip included, above 0. Only reported, as the user's length, beside a BC5D correction: the tables do not look length up, and the drop-only fit flies no effect that reads it | auto | inches | inches (always) |
 | --temperature | Temperature | omitted: ICAO standard at --altitude (59 °F / 15 °C at sea level) | °F | °C |
 | --pressure | Station pressure (or a QNH with --pressure-type qnh) | omitted: ICAO standard at --altitude (29.92 inHg / 1013.25 hPa at sea level) | inHg | hPa |
 | --humidity | Relative humidity | 50 | % | % |

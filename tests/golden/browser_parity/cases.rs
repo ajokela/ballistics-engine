@@ -802,7 +802,7 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
     },
     RefusalCase {
         command: "trajectory -v 2650 -b 0.5 -m 178 -d 0.308 --plastic-tip-length 0.12",
-        message: "--plastic-tip-length = 0.12 in: a plastic tip length needs the bullet's whole length, tip included: give --bullet-length (or a --profile CSV's BULLET_LENGTH)",
+        message: "--plastic-tip-length = 0.12 in: a plastic tip length needs the bullet's whole length, tip included: give --bullet-length (or a --profile CSV's BULLET_LENGTH, or a saved profile's bullet_length)",
         browser_message: Some("--plastic-tip-length = 0.12 in: a plastic tip length needs the bullet's whole length, tip included: give --bullet-length"),
     },
     RefusalCase {
@@ -813,6 +813,33 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
     RefusalCase {
         command: "--units metric trajectory -v 808 -b 0.5 -m 11.53 -d 7.82 --bullet-length 35.56 --plastic-tip-length=-1",
         message: "--plastic-tip-length = -1 mm with a bullet length of 35.56 mm: the plastic tip length must not be negative",
+        browser_message: None,
+    },
+    // 0.54.0: a bullet length must be a finite length above 0; a 0 or negative one flew a
+    // Miller Sg of 0 or below through 0.53.0 (omitting the flag asks for the estimate).
+    RefusalCase {
+        command: "trajectory -v 2650 -b 0.5 -m 178 -d 0.308 --bullet-length 0",
+        message: "--bullet-length = 0 in: the bullet length must be greater than 0",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2650 -b 0.5 -m 178 -d 0.308 --bullet-length=-1.24",
+        message: "--bullet-length = -1.24 in: the bullet length must not be negative",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "--units metric trajectory -v 808 -b 0.5 -m 11.53 -d 7.82 --bullet-length inf",
+        message: "--bullet-length = inf mm: the bullet length must be a finite number",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "stability -m 178 -d 0.308 -l 0 -t 10",
+        message: "--length = 0 in: the bullet length must be greater than 0",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "stability -m 178 -d 0.308 --length=-1.4 -t 10",
+        message: "--length = -1.4 in: the bullet length must not be negative",
         browser_message: None,
     },
     RefusalCase {

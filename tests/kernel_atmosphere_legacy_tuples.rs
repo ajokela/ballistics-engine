@@ -335,6 +335,7 @@ fn a_vacuum_flight_is_the_closed_form() {
         shooting_angle: 0.0,
         bullet_diameter: 0.007_823_2,
         bullet_length: 0.031_496,
+        plastic_tip_length: 0.0,
         twist_rate: 10.0,
         custom_drag_table: None,
         cd_scale: 1.0,

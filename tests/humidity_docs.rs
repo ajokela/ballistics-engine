@@ -588,7 +588,8 @@ fn params(atmosphere: KernelAtmosphere) -> TrajectoryParams {
         ballistics_engine,
         atmosphere,
         latitude_deg: None,
-        wind_layers: Vec::new()
+        wind_layers: Vec::new(),
+        plastic_tip_length: 0.0
     )
 }
 

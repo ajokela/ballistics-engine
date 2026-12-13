@@ -42,6 +42,64 @@ pub enum KernelInputError {
     /// flew RK45.
     #[error("unknown integration method {0:?}: the kernel flies \"RK4\" or \"RK45\"")]
     UnknownMethod(String),
+    /// A [`TrajectoryParams::plastic_tip_length`] that cannot be flown on its `bullet_length`
+    /// (0.54.0), for the reason [`crate::stability::plastic_tip_length_refusal`] gives.
+    #[error(
+        "plastic_tip_length = {plastic_tip_length_m} m with bullet_length = {bullet_length_m} m: {reason}"
+    )]
+    PlasticTip {
+        /// The tip, in metres.
+        plastic_tip_length_m: f64,
+        /// The bullet's whole length, in metres.
+        bullet_length_m: f64,
+        /// Why it cannot be flown.
+        reason: &'static str,
+    },
+}
+
+/// The refusal of `params`' plastic tip, if it cannot be flown on its bullet length.
+fn plastic_tip_refusal(params: &TrajectoryParams) -> Option<KernelInputError> {
+    crate::stability::plastic_tip_length_refusal(params.plastic_tip_length, params.bullet_length)
+        .map(|reason| KernelInputError::PlasticTip {
+            plastic_tip_length_m: params.plastic_tip_length,
+            bullet_length_m: params.bullet_length,
+            reason,
+        })
+}
+
+/// The launch-state Miller Sg the Litz spin drift of a flight from `initial_state` reads, when
+/// `params` asks for spin drift: the bullet's geometry and tip, the launch speed and the station's
+/// temperature and pressure, through [`crate::spin_drift::effective_sg_from_inputs`] exactly as
+/// `fast_integrate_with_segments` forms it.
+fn litz_spin_drift_sg(params: &TrajectoryParams, initial_state: &[f64; 6]) -> Option<f64> {
+    if !params.enable_spin_drift {
+        return None;
+    }
+    let launch_speed = Vector3::new(initial_state[3], initial_state[4], initial_state[5]).norm();
+    let inputs = build_inputs(params, launch_speed);
+    let (temperature_c, pressure_hpa) =
+        crate::fast_trajectory::spin_drift_station(&params.atmosphere);
+    Some(crate::spin_drift::effective_sg_from_inputs(
+        &inputs,
+        temperature_c,
+        pressure_hpa,
+    ))
+}
+
+/// Add the Litz spin drift for `sg` to the lateral position of every state, at its time since
+/// `launch_time`.
+fn add_litz_spin_drift(
+    trajectory: &mut [(f64, Vector6<f64>)],
+    launch_time: f64,
+    sg: f64,
+    is_twist_right: bool,
+) {
+    for (t, state) in trajectory.iter_mut() {
+        let time_of_flight = *t - launch_time;
+        if time_of_flight > 0.0 {
+            state[2] += crate::spin_drift::litz_drift_meters(sg, time_of_flight, is_twist_right);
+        }
+    }
 }
 
 /// The integration method a kernel caller names: `"RK4"` (fixed 1 ms steps) or `"RK45"`
@@ -355,6 +413,14 @@ pub struct TrajectoryParams {
     /// Earth rotation in level downrange/up/lateral axes. The derivative kernel projects it into
     /// the inclined shot frame using `shooting_angle` before applying Coriolis acceleration.
     pub omega_vector: Option<Vector3<f64>>,
+    /// Litz spin drift (0.54.0): [`try_integrate_trajectory`] and [`integrate_trajectory`] add
+    /// `1.25 (Sg + 1.2) t^1.83` inches to every state's lateral position, `t` the time since the
+    /// launch state, with the launch-state Miller Sg of this bullet (its geometry, its
+    /// `plastic_tip_length`, the launch speed held at the 1120 ft/s floor, and the station's
+    /// temperature and pressure), as every solver applies it. As there, the flight then flies no
+    /// Magnus force even with `enable_magnus`: the empirical drift already includes the lateral
+    /// throw Magnus and the yaw of repose produce, so flying both would count it twice. Up to
+    /// 0.53.0 this switch added no drift on these two entry points and only turned Magnus off.
     pub enable_spin_drift: bool,
     pub enable_magnus: bool,
     pub enable_coriolis: bool,
@@ -382,9 +448,17 @@ pub struct TrajectoryParams {
     pub shooting_angle: f64,  // uphill/downhill angle in radians
     // MBA-717: real bullet geometry so spin-drift / Magnus / stability on this fast/MC
     // path use the actual bullet instead of hardcoded .308 / 1.24in / 10-twist placeholders.
-    pub bullet_diameter: f64,                              // meters
-    pub bullet_length: f64, // meters (0.0 -> derivatives falls back to the 4.5-caliber heuristic)
-    pub twist_rate: f64,    // inches per turn
+    pub bullet_diameter: f64, // meters
+    pub bullet_length: f64,   // meters (0.0 -> derivatives falls back to the 4.5-caliber heuristic)
+    /// The plastic tip's length in metres, part of `bullet_length` (0.54.0); 0.0 is no tip. The
+    /// Miller Sg of the Magnus yaw of repose and of the Litz spin drift take the Courtney & Miller
+    /// metal length, as [`crate::BallisticInputs::plastic_tip_length`] does on every solver. A tip
+    /// that [`crate::stability::plastic_tip_length_refusal`] refuses (negative, non-finite, or not
+    /// shorter than a positive `bullet_length`) is refused by [`try_integrate_trajectory`]
+    /// ([`KernelInputError::PlasticTip`]) and flies only the launch state on
+    /// [`integrate_trajectory`].
+    pub plastic_tip_length: f64,
+    pub twist_rate: f64,                                   // inches per turn
     pub custom_drag_table: Option<crate::drag::DragTable>, // Custom Drag Model (CDM) data
     /// MBA-1356: whole-curve scale for the custom deck (1.0 = neutral). Threaded so the
     /// binding entry point (fast_integrate_with_segments) cannot silently drop it.
@@ -458,10 +532,8 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         muzzle_velocity: muzzle_velocity_mps,
         bullet_diameter: params.bullet_diameter, // MBA-717: real geometry, not placeholders
         bullet_length: params.bullet_length,
-        // `TrajectoryParams` carries no plastic tip, so this kernel's in-flight Magnus Sg is
-        // the uncorrected rule's. The Sg-driven corrections its callers apply around it (Litz
-        // spin drift, the aerodynamic jump) read the caller's own inputs, tip included.
-        plastic_tip_length: 0.0,
+        // The tip the in-flight Magnus Sg and the Litz spin drift's Sg take the metal length for.
+        plastic_tip_length: params.plastic_tip_length,
         twist_rate: params.twist_rate,
         is_twist_right: params.is_twist_right,
         enable_advanced_effects: params.enable_spin_drift
@@ -694,6 +766,10 @@ fn interpolate_target_crossing(
 /// `ekman_spiral` without a latitude at least 5 degrees from the equator, `custom_layers`
 /// without valid layers or beside a wind segment with a nonzero speed, or layers with another
 /// model. [`integrate_trajectory`], unchecked, returns only the launch state for such shear.
+/// So is a plastic tip that cannot be flown ([`KernelInputError::PlasticTip`], 0.54.0).
+///
+/// With `enable_spin_drift`, every state carries the Litz spin drift (see
+/// [`TrajectoryParams::enable_spin_drift`]; 0.54.0).
 ///
 /// A flight that reaches air that cannot exist aloft (the station's, or a zone's, lapse takes
 /// it to absolute zero at a height the flight gets to) is refused too, at the step that gets
@@ -721,6 +797,11 @@ pub fn try_integrate_trajectory(
     if let Some(sock) = &params.atmo_sock {
         sock.validate()?;
     }
+    if let Some(refusal) = plastic_tip_refusal(&params) {
+        return Err(refusal);
+    }
+    let spin_drift =
+        litz_spin_drift_sg(&params, &initial_state).map(|sg| (sg, params.is_twist_right));
     let flight = integrate_trajectory_flight(
         initial_state,
         t_span,
@@ -734,7 +815,13 @@ pub fn try_integrate_trajectory(
     match flight.refusal {
         Some(AloftRefusal::Air(refusal)) => Err(KernelInputError::Atmosphere(refusal)),
         Some(AloftRefusal::Flight(flight)) => Err(KernelInputError::FlightAboveAtmosphere(flight)),
-        None => Ok(flight.trajectory),
+        None => {
+            let mut trajectory = flight.trajectory;
+            if let Some((sg, is_twist_right)) = spin_drift {
+                add_litz_spin_drift(&mut trajectory, t_span.0, sg, is_twist_right);
+            }
+            Ok(trajectory)
+        }
     }
 }
 
@@ -753,7 +840,10 @@ pub fn try_integrate_trajectory(
 /// Wind shear that cannot be flown (see [`try_integrate_trajectory`], which says why) is never
 /// flown as some other shear or as none: the trajectory is the launch state alone. So is a
 /// `method` other than `"RK4"` or `"RK45"` (in any ASCII case) since 0.53.0, which up to 0.52.0
-/// silently flew RK45.
+/// silently flew RK45, and a plastic tip that cannot be flown (0.54.0).
+///
+/// With `enable_spin_drift`, every state carries the Litz spin drift (see
+/// [`TrajectoryParams::enable_spin_drift`]; 0.54.0).
 pub fn integrate_trajectory(
     initial_state: [f64; 6],
     t_span: (f64, f64),
@@ -815,7 +905,11 @@ pub(crate) fn integrate_trajectory_from_muzzle_height(
     gravity: Gravity,
     muzzle_height_m: f64,
 ) -> Vec<(f64, Vector6<f64>)> {
-    integrate_trajectory_flight(
+    // The Litz spin drift `enable_spin_drift` asks for. `integrate_trajectory_flight` never adds
+    // it: `fast_integrate_with_segments` flies it and adds its own, from its caller's inputs.
+    let spin_drift =
+        litz_spin_drift_sg(&params, &initial_state).map(|sg| (sg, params.is_twist_right));
+    let mut trajectory = integrate_trajectory_flight(
         initial_state,
         t_span,
         params,
@@ -825,7 +919,11 @@ pub(crate) fn integrate_trajectory_from_muzzle_height(
         gravity,
         muzzle_height_m,
     )
-    .trajectory
+    .trajectory;
+    if let Some((sg, is_twist_right)) = spin_drift {
+        add_litz_spin_drift(&mut trajectory, t_span.0, sg, is_twist_right);
+    }
+    trajectory
 }
 
 /// A flight from [`integrate_trajectory_flight`]: the trajectory it flew, and how it ended when a
@@ -903,6 +1001,14 @@ pub(crate) fn integrate_trajectory_flight(
         };
     };
     let shear = shear.as_ref();
+    // Nor is a plastic tip that cannot be flown flown as no tip.
+    if plastic_tip_refusal(&params).is_some() {
+        return Flight {
+            trajectory,
+            failed_step: true,
+            refusal: None,
+        };
+    }
     if state[0] >= params.target_distance_m {
         return Flight {
             trajectory,
@@ -1202,6 +1308,10 @@ pub fn try_solve_trajectory_rust(
 /// **Legacy/unchecked entry point** (MBA-1338): consumes wind segments without
 /// validation, and flies a `method` other than `"RK4"` or `"RK45"` (any ASCII case) as the
 /// launch state alone (0.53.0; it flew RK45). Prefer [`try_solve_trajectory_rust`].
+///
+/// It takes no bullet geometry, so it flies a 0.308 in bullet 1.24 in long with no tip, on a
+/// 1:10 right-hand twist, at `mass_kg`. Since 0.54.0 `enable_spin_drift` adds that bullet's Litz
+/// spin drift (see [`TrajectoryParams::enable_spin_drift`]); up to 0.53.0 it added none.
 #[allow(clippy::too_many_arguments)] // Binding compatibility API; grouping would be breaking.
 pub fn solve_trajectory_rust(
     initial_state: [f64; 6],
@@ -1244,6 +1354,7 @@ pub fn solve_trajectory_rust(
         // behavior is unchanged (callers needing real geometry use fast_integrate_with_segments).
         bullet_diameter: 0.0078232,
         bullet_length: 0.031496,
+        plastic_tip_length: 0.0,
         twist_rate: 10.0,
         custom_drag_table: None, // No CDM for test function
         cd_scale: 1.0,
@@ -1431,6 +1542,7 @@ mod tests {
             bc: 0.442,
             bullet_diameter: 0.0078232, // .308 in
             bullet_length: 0.031496,    // 1.24 in
+            plastic_tip_length: 0.0,
             twist_rate: 10.0,
             drag_model: DragModel::G7,
             wind_segments: vec![],
@@ -2097,6 +2209,7 @@ mod tests {
             bc: 0.442,
             bullet_diameter: 0.0078232, // .308 in
             bullet_length: 0.031496,    // 1.24 in
+            plastic_tip_length: 0.0,
             twist_rate: 10.0,
             drag_model: DragModel::G7,
             wind_segments: vec![WindSegment::new(0.0, 90.0, 914.4)],
@@ -2381,6 +2494,274 @@ mod tests {
 
         // Both should reach approximately the same downrange distance
         assert!((final_right[2] - final_left[2]).abs() < 10.0);
+    }
+
+    /// A 2650 fps launch 0.006 rad up, flown to 900 m by the spin-drift tests.
+    const LAUNCH_2650: [f64; 6] = [0.0, 0.0, 0.0, 807.72, 807.72 * 0.006, 0.0];
+
+    /// The launch Miller Sg of `params`' bullet, from its geometry and tip at the 15 C,
+    /// 1013.25 hPa station `create_test_params` flies, formed apart from the kernel.
+    fn launch_sg(params: &TrajectoryParams, launch: &[f64; 6]) -> f64 {
+        let inputs = BallisticInputs {
+            bullet_mass: params.mass_kg,
+            bullet_diameter: params.bullet_diameter,
+            bullet_length: params.bullet_length,
+            plastic_tip_length: params.plastic_tip_length,
+            twist_rate: params.twist_rate,
+            muzzle_velocity: Vector3::new(launch[3], launch[4], launch[5]).norm(),
+            ..BallisticInputs::default()
+        };
+        crate::stability::compute_stability_coefficient(&inputs, (0.0, 15.0, 1013.25, 1.0))
+    }
+
+    /// `enable_spin_drift` adds the Litz drift for the launch Sg to the lateral position of every
+    /// state of the raw entry points, right for a right-hand twist and left for a left-hand one,
+    /// on both methods, checked and unchecked, and on the legacy `solve_trajectory_rust`; nothing
+    /// else moves. Up to 0.53.0 it added none (it only turned Magnus off): this fixture's 900 m
+    /// shot of a 175 gr .308 at 2650 fps drifted 0 where Litz gives 0.206 m.
+    #[test]
+    fn enable_spin_drift_adds_the_litz_drift_on_the_raw_entry_points() {
+        for method in ["RK4", "RK45"] {
+            for is_twist_right in [true, false] {
+                let params = |enable_spin_drift| {
+                    let mut params = create_test_params(900.0);
+                    params.enable_spin_drift = enable_spin_drift;
+                    params.is_twist_right = is_twist_right;
+                    params
+                };
+                let sg = launch_sg(&params(true), &LAUNCH_2650);
+                assert!((sg - 2.415).abs() < 0.001, "{sg}");
+                let fly = |enable_spin_drift| {
+                    try_integrate_trajectory(
+                        LAUNCH_2650,
+                        (0.0, 5.0),
+                        params(enable_spin_drift),
+                        method,
+                        1e-6,
+                        0.01,
+                    )
+                    .unwrap()
+                };
+                let (plain, drifted) = (fly(false), fly(true));
+                let unchecked =
+                    integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params(true), method, 1e-6, 0.01);
+                assert_eq!(drifted, unchecked, "{method}");
+                assert_eq!(plain.len(), drifted.len(), "{method}");
+                for ((t, without), (t_drifted, with)) in plain.iter().zip(&drifted) {
+                    assert_eq!(t, t_drifted);
+                    let litz = crate::spin_drift::litz_drift_meters(sg, *t, is_twist_right);
+                    assert!(
+                        (with[2] - without[2] - litz).abs() < 1e-12,
+                        "{method} t={t}: {} vs {litz}",
+                        with[2] - without[2]
+                    );
+                    for axis in [0, 1, 3, 4, 5] {
+                        assert_eq!(with[axis], without[axis], "{method} t={t} axis {axis}");
+                    }
+                }
+                let (_, last) = drifted.last().unwrap();
+                assert_eq!(last[0], 900.0);
+                assert!(
+                    (last[2].abs() - 0.2063).abs() < 0.0005,
+                    "{method}: {}",
+                    last[2]
+                );
+                assert_eq!(last[2] > 0.0, is_twist_right, "{method}: {}", last[2]);
+                if method == "RK45" && is_twist_right {
+                    let legacy = solve_trajectory_rust(
+                        LAUNCH_2650,
+                        (0.0, 5.0),
+                        0.01134,
+                        0.442,
+                        DragModel::G7,
+                        vec![],
+                        legacy((0.0, 15.0, 1013.25, 1.0)),
+                        None,
+                        true,
+                        false,
+                        false,
+                        "RK45".to_string(),
+                        1e-6,
+                        0.01,
+                        900.0,
+                    );
+                    assert_eq!(legacy.last().unwrap()["z"], last[2]);
+                }
+            }
+        }
+    }
+
+    /// The raw entry points add the drift `fast_integrate_with_segments` adds around the same
+    /// kernel flight (it calls `integrate_trajectory_flight`, which adds none, and adds its own),
+    /// so a shot flown both ways lands on the same lateral offset, plastic tip and all; and the
+    /// launch Sg holds the 1120 ft/s Miller floor below that speed.
+    #[test]
+    fn the_raw_spin_drift_is_the_fast_paths_and_holds_the_subsonic_floor() {
+        let mut params = create_test_params(900.0);
+        params.enable_spin_drift = true;
+        params.plastic_tip_length = 0.1 * 0.0254;
+        let raw =
+            try_integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params, "RK45", 1e-6, 0.01).unwrap();
+        let inputs = BallisticInputs {
+            bc_value: 0.442,
+            bc_type: DragModel::G7,
+            bullet_mass: 0.01134,
+            bullet_diameter: 0.0078232,
+            bullet_length: 0.031496,
+            plastic_tip_length: 0.1 * 0.0254,
+            twist_rate: 10.0,
+            muzzle_velocity: Vector3::new(LAUNCH_2650[3], LAUNCH_2650[4], LAUNCH_2650[5]).norm(),
+            use_enhanced_spin_drift: true,
+            ..BallisticInputs::default()
+        };
+        let fast = crate::fast_trajectory::fast_integrate_with_segments(
+            &inputs,
+            vec![],
+            crate::fast_trajectory::FastIntegrationParams {
+                horiz: 900.0,
+                vert: 0.0,
+                initial_state: LAUNCH_2650,
+                t_span: (0.0, 5.0),
+                atmosphere: legacy((0.0, 15.0, 1013.25, 1.0)),
+                atmo_sock: None,
+            },
+        );
+        assert!(fast.success);
+        let (_, last) = raw.last().unwrap();
+        assert_eq!(fast.y[2].last().copied(), Some(last[2]));
+        assert_eq!(fast.y[0].last().copied(), Some(900.0));
+
+        let params = create_test_params(900.0);
+        let at = |fps: f64| {
+            let mut spin = create_test_params(900.0);
+            spin.enable_spin_drift = true;
+            litz_spin_drift_sg(&spin, &[0.0, 0.0, 0.0, fps * 0.3048, 0.0, 0.0]).unwrap()
+        };
+        assert_eq!(at(1000.0), at(1120.0));
+        assert!(at(1500.0) > at(1120.0));
+        assert_eq!(litz_spin_drift_sg(&params, &LAUNCH_2650), None);
+    }
+
+    /// `TrajectoryParams::plastic_tip_length` reaches the kernel (0.54.0): the Litz drift takes
+    /// the tipped bullet's higher Sg, the Magnus Sg takes it too, and a tip that cannot be flown
+    /// is refused by the checked entry and flies the launch state alone on the unchecked one.
+    #[test]
+    fn a_plastic_tip_reaches_the_raw_kernel() {
+        let tip_m = 0.2 * 0.0254;
+        let tipped = |mut params: TrajectoryParams| {
+            params.plastic_tip_length = tip_m;
+            params
+        };
+        assert_eq!(
+            build_inputs(&tipped(create_test_params(900.0)), 800.0).plastic_tip_length,
+            tip_m
+        );
+
+        let spin = || {
+            let mut params = create_test_params(900.0);
+            params.enable_spin_drift = true;
+            params
+        };
+        let sg = launch_sg(&spin(), &LAUNCH_2650);
+        let sg_tipped = launch_sg(&tipped(spin()), &LAUNCH_2650);
+        assert!(sg_tipped > sg * 1.05, "{sg} -> {sg_tipped}");
+        // The lateral offset spin drift adds at 900 m, for the params `make` builds.
+        let drift = |make: &dyn Fn() -> TrajectoryParams| {
+            let lateral = |enable_spin_drift| {
+                let mut params = make();
+                params.enable_spin_drift = enable_spin_drift;
+                try_integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params, "RK4", 1e-6, 0.01)
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .1[2]
+            };
+            lateral(true) - lateral(false)
+        };
+        let ratio = drift(&|| tipped(spin())) / drift(&spin);
+        assert!(
+            (ratio - (sg_tipped + 1.2) / (sg + 1.2)).abs() < 1e-12,
+            "{ratio} vs {}",
+            (sg_tipped + 1.2) / (sg + 1.2)
+        );
+
+        let magnus = || {
+            let mut params = create_test_params(900.0);
+            params.enable_magnus = true;
+            params
+        };
+        let flown = |params| {
+            try_integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params, "RK4", 1e-6, 0.01)
+                .unwrap()
+                .last()
+                .unwrap()
+                .1
+        };
+        assert_ne!(flown(magnus()), flown(tipped(magnus())));
+
+        for (tip, length, reason) in [
+            (
+                0.031496,
+                0.031496,
+                "the plastic tip must be shorter than the bullet (its length includes the tip)",
+            ),
+            (
+                -0.001,
+                0.031496,
+                "the plastic tip length must not be negative",
+            ),
+            (
+                f64::NAN,
+                0.031496,
+                "the plastic tip length must be a finite number",
+            ),
+            (
+                0.002,
+                0.0,
+                "a plastic tip length needs the bullet's whole length, tip included",
+            ),
+        ] {
+            let refused = || {
+                let mut params = spin();
+                params.plastic_tip_length = tip;
+                params.bullet_length = length;
+                params
+            };
+            for method in ["RK4", "RK45"] {
+                let err = try_integrate_trajectory(
+                    LAUNCH_2650,
+                    (0.0, 5.0),
+                    refused(),
+                    method,
+                    1e-6,
+                    0.01,
+                )
+                .unwrap_err();
+                match &err {
+                    KernelInputError::PlasticTip {
+                        reason: refused_for,
+                        ..
+                    } => assert_eq!(*refused_for, reason),
+                    other => panic!("{other:?}"),
+                }
+                assert!(err.to_string().ends_with(reason), "{err}");
+                let launch_only =
+                    integrate_trajectory(LAUNCH_2650, (0.0, 5.0), refused(), method, 1e-6, 0.01);
+                assert_eq!(launch_only.len(), 1, "{method} {tip} {length}");
+                assert_eq!(launch_only[0].0, 0.0);
+            }
+        }
+        assert_eq!(
+            KernelInputError::PlasticTip {
+                plastic_tip_length_m: 0.04,
+                bullet_length_m: 0.03,
+                reason:
+                    "the plastic tip must be shorter than the bullet (its length includes the tip)",
+            }
+            .to_string(),
+            "plastic_tip_length = 0.04 m with bullet_length = 0.03 m: the plastic tip must be \
+             shorter than the bullet (its length includes the tip)"
+        );
     }
 
     /// Shear caps the RK45 step, so it may only lower the caller's `max_step`. It raised a

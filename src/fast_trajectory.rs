@@ -144,7 +144,7 @@ fn stability_atmosphere_params(atmosphere: &KernelAtmosphere) -> (f64, f64, f64,
 
 /// The station temperature and pressure the muzzle Litz spin drift's Miller Sg reads, or the
 /// sea-level standard for uniform air (whose Sg density correction is then a no-op).
-fn spin_drift_station(atmosphere: &KernelAtmosphere) -> (f64, f64) {
+pub(crate) fn spin_drift_station(atmosphere: &KernelAtmosphere) -> (f64, f64) {
     match atmosphere {
         KernelAtmosphere::Station(station) => (station.temperature_c(), station.pressure_hpa()),
         KernelAtmosphere::Uniform { .. } => (15.0, 1013.25),
@@ -1120,6 +1120,8 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
         wind_segments,
         atmosphere: params.atmosphere,
         omega_vector,
+        // Suppresses Magnus in the kernel; integrate_trajectory_flight adds no Litz drift (only
+        // the public raw entry points do), so the post-process below adds it exactly once.
         enable_spin_drift: inputs.use_enhanced_spin_drift,
         enable_magnus: inputs.enable_magnus,
         enable_coriolis: inputs.enable_coriolis,
@@ -1134,6 +1136,8 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
         // MBA-717: carry the real bullet geometry so spin-drift / Magnus use it.
         bullet_diameter: inputs.bullet_diameter,
         bullet_length: inputs.bullet_length,
+        // Refused above when it cannot be flown, so the kernel's Magnus Sg takes it as given.
+        plastic_tip_length: inputs.plastic_tip_length,
         twist_rate: inputs.twist_rate,
         cd_scale: inputs.cd_scale,
         custom_drag_reference: inputs.custom_drag_reference,

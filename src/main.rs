@@ -165,14 +165,14 @@ use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirecti
 // converter, the flown station and the card helpers live there with them.
 use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
-    card_truncation_json, check_click_value_flags, check_compare_loads, check_twist_rate, come_ups,
-    come_ups_wind_column, compare, default_sight_height, dsf_table_summary,
-    parse_compare_load_spec, range_table, resolve_click_values, resolve_plastic_tip_length_m,
-    resolve_tracking_cf, resolve_windage_unit, short_flight, sight_offset_display_to_metric,
-    stability, trajectory_default_velocity, windage_click_value_noop_warning,
-    zero_poi_display_to_metric, ComeUpsRequest, CommandFormat, CommandOutput, CompareLoad,
-    CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause, StabilityRequest,
-    UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
+    card_truncation_json, check_bullet_length, check_click_value_flags, check_compare_loads,
+    check_twist_rate, come_ups, come_ups_wind_column, compare, default_sight_height,
+    dsf_table_summary, parse_compare_load_spec, range_table, resolve_click_values,
+    resolve_plastic_tip_length_m, resolve_tracking_cf, resolve_windage_unit, short_flight,
+    sight_offset_display_to_metric, stability, trajectory_default_velocity,
+    windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
+    CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause,
+    StabilityRequest, UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
 };
 // `monte-carlo`: the run and every byte it prints, shared with the browser terminal.
 use ballistics_engine::terminal_commands::monte_carlo::{
@@ -1506,18 +1506,18 @@ enum Commands {
         #[arg(long, help = "Force re-download even if cached")]
         bc_table_refresh: bool,
 
-        /// Bullet length, plastic tip included (inches for imperial, mm for metric): the length
-        /// the Miller stability factor, spin drift, aerodynamic jump and BC table lookups use.
-        /// Omitted: a --profile CSV's BULLET_LENGTH, else a saved profile's, else estimated from
-        /// mass and diameter
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric), greater than
+        /// 0: the length the Miller stability factor, spin drift, aerodynamic jump and BC table
+        /// lookups use. Omitted: a --profile CSV's BULLET_LENGTH, else a saved profile's (a 0 in
+        /// either is none), else estimated from mass and diameter
         #[arg(long)]
         bullet_length: Option<f64>,
 
         /// Plastic tip length (inches for imperial, mm for metric), part of the bullet length:
         /// applies the Courtney & Miller plastic-tip correction to the stability factor, and so to
-        /// spin drift and aerodynamic jump. Needs a bullet length (--bullet-length or a --profile
-        /// CSV's BULLET_LENGTH), and must be shorter than it. Omitted: a --profile CSV's
-        /// PLASTIC_TIP_LENGTH, else no tip
+        /// spin drift and aerodynamic jump. Needs a bullet length (--bullet-length, a --profile
+        /// CSV's BULLET_LENGTH or a saved profile's), and must be shorter than it. Omitted: a
+        /// --profile CSV's PLASTIC_TIP_LENGTH, else a saved profile's, else no tip
         #[arg(long)]
         plastic_tip_length: Option<f64>,
 
@@ -2577,7 +2577,10 @@ enum Commands {
         #[arg(long, default_value = "10")]
         api_timeout: u64,
 
-        /// Bullet length in inches (for BC table lookup; estimated from diameter if not provided)
+        /// Bullet length in inches, plastic tip included, greater than 0. Only reported, as the
+        /// user's length, beside a BC5D table correction (--bc-table-dir): the tables do not look
+        /// length up, and this drop-only fit flies no effect that reads it (no spin drift,
+        /// aerodynamic jump or Magnus). Omitted, the report shows the mass-based estimate
         #[arg(long)]
         bullet_length: Option<f64>,
 
@@ -3621,7 +3624,8 @@ enum Commands {
         #[arg(short = 'd', long)]
         diameter: Option<f64>,
 
-        /// Bullet length, plastic tip included (inches for imperial, mm for metric)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric), greater
+        /// than 0
         #[arg(short = 'l', long)]
         length: f64,
 
@@ -5126,9 +5130,19 @@ enum ProfileAction {
         #[arg(long)]
         use_bc_segments: Option<bool>,
 
-        /// Bullet length (inches for imperial, mm for metric; used for BC table lookup)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric), greater
+        /// than 0: `trajectory --saved-profile` flies it for the stability factor, spin drift and
+        /// aerodynamic jump, and an .a7p export requires it. Omitted, a run estimates it from the
+        /// mass and diameter
         #[arg(long)]
         bullet_length: Option<f64>,
+
+        /// Plastic tip length (inches for imperial, mm for metric), part of --bullet-length,
+        /// which it needs: `trajectory --saved-profile` flies the Courtney & Miller plastic-tip
+        /// correction with it. At least 0 and shorter than --bullet-length; omitted, no tip. An
+        /// .a7p export cannot carry it
+        #[arg(long)]
+        plastic_tip_length: Option<f64>,
 
         /// Turret elevation click graduation for `--adjustment-unit clicks` (MBA-1355), e.g. 0.1mil
         /// or 0.25moa. Validated at save time so a profile can't store garbage. Without
@@ -6161,6 +6175,13 @@ impl ProfileDataUnitExt for ProfileData {
                 target,
             )
         });
+        // The tip is part of the bullet length, in its unit (0.54.0).
+        self.plastic_tip_length = self.plastic_tip_length.map(|value| {
+            UnitConverter::diameter_from_metric(
+                UnitConverter::diameter_to_metric(value, source),
+                target,
+            )
+        });
         // MBA-1360: a zero set's zero_distance shares the profile zero_distance convention
         // above, so it rescales identically. The poi_*_mil dial corrections are angular
         // (unit-invariant) and stay untouched, like elevation_click/windage_click below.
@@ -6549,6 +6570,25 @@ fn csv_drag_model(
     Ok(found.map(|(_, model)| model))
 }
 
+/// A `--profile` CSV row's BULLET_LENGTH (or LENGTH) cell: [`csv_number`], with a 0 kept as
+/// no length (the reader has always skipped it) and a negative length refused by the engine's
+/// one rule, naming the column (0.54.0; up to 0.53.0 it was skipped as silently as a 0).
+fn csv_bullet_length(row: &HashMap<String, String>, source: &str) -> Result<Option<f64>, String> {
+    const COLUMNS: [&str; 2] = ["BULLET_LENGTH", "LENGTH"];
+    let length = csv_number(row, &COLUMNS, source)?;
+    if let Some(length) = length.filter(|length| *length != 0.0) {
+        if let Some(reason) = ballistics_engine::stability::bullet_length_refusal(length) {
+            let column = COLUMNS
+                .into_iter()
+                .find(|column| row.contains_key(*column))
+                .unwrap_or(COLUMNS[0]);
+            let cell = row.get(column).map(String::as_str).unwrap_or_default();
+            return Err(format!("{source} CSV column {column} = '{cell}': {reason}"));
+        }
+    }
+    Ok(length)
+}
+
 impl ProfileCsvNumbers {
     fn read(row: &HashMap<String, String>) -> Result<Self, String> {
         const SOURCE: &str = "--profile";
@@ -6563,7 +6603,7 @@ impl ProfileCsvNumbers {
             zero_range: number(&["ZERO_RANGE", "ZERO_DISTANCE", "ZERO"])?,
             poi_up_mil: number(&["V_OFFSET_MIL"])?,
             poi_right_mil: number(&["H_OFFSET_MIL"])?,
-            bullet_length: number(&["BULLET_LENGTH", "LENGTH"])?,
+            bullet_length: csv_bullet_length(row, SOURCE)?,
             plastic_tip_length: number(&["PLASTIC_TIP_LENGTH"])?,
             drag_model: csv_drag_model(row, SOURCE)?,
             zero_temperature_column: csv_column(row, &["ZERO_TEMP"], SOURCE),
@@ -9858,12 +9898,25 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     .unwrap_or(0.0)
             };
             // The flag, else the --profile CSV row's BULLET_LENGTH (through 0.53.0 that cell
-            // reached only the BC tables, never the flight), else the saved profile's.
-            let bullet_length = bullet_length
-                .or_else(|| profile_csv.bullet_length.filter(|length| *length > 0.0))
-                .or_else(|| saved_profile_data.as_ref().and_then(|p| p.bullet_length));
-            // A plastic tip, in metres: the flag, else the CSV row's PLASTIC_TIP_LENGTH. It is
-            // part of the stated bullet length, so it needs one and must be shorter than it.
+            // reached only the BC tables, never the flight), else the saved profile's. A typed
+            // length must be a finite length above 0 (omitting the flag asks for the estimate);
+            // a stored 0, in the CSV row or the saved profile, is no length. Up to 0.53.0 a typed
+            // or saved 0 or negative length flew a Miller Sg of 0 or below (0.54.0).
+            let bullet_length = match bullet_length {
+                Some(length) => Some(check_bullet_length(length, cli.units, "--bullet-length")?),
+                // The CSV reader refused a negative cell.
+                None => match profile_csv.bullet_length.filter(|length| *length > 0.0) {
+                    Some(length) => Some(length),
+                    None => saved_profile_data
+                        .as_ref()
+                        .map(ProfileData::stored_bullet_length)
+                        .transpose()?
+                        .flatten(),
+                },
+            };
+            // A plastic tip, in metres: the flag, else the CSV row's PLASTIC_TIP_LENGTH, else
+            // the saved profile's. It is part of the stated bullet length, so it needs one and
+            // must be shorter than it.
             let plastic_tip_length_metric = resolve_plastic_tip_length_m(
                 plastic_tip_length
                     .map(|tip| (tip, "--plastic-tip-length"))
@@ -9871,10 +9924,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         profile_csv
                             .plastic_tip_length
                             .map(|tip| (tip, "--profile CSV column PLASTIC_TIP_LENGTH"))
+                    })
+                    .or_else(|| {
+                        saved_profile_data
+                            .as_ref()
+                            .and_then(|p| p.plastic_tip_length)
+                            .map(|tip| (tip, "--saved-profile field plastic_tip_length"))
                     }),
                 bullet_length,
                 cli.units,
-                "--bullet-length (or a --profile CSV's BULLET_LENGTH)",
+                "--bullet-length (or a --profile CSV's BULLET_LENGTH, or a saved profile's \
+                 bullet_length)",
             )?;
             let sight_height =
                 sight_height.or_else(|| saved_profile_data.as_ref().and_then(|p| p.sight_height));
@@ -12113,6 +12173,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // Dial-unit report values are converted back to scope units (÷CF) at
             // display time, so tables echo what the shooter actually dialed.
             let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")?;
+            // A length no bullet has is refused (0.54.0); it is always inches here.
+            if let Some(length) = bullet_length {
+                check_bullet_length(length, UnitSystem::Imperial, "--bullet-length")?;
+            }
             let observation_cf = if observed.is_empty() || drop_unit != DropUnit::In {
                 elevation_cf
             } else {
@@ -14413,6 +14477,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     twist_right,
                     use_bc_segments,
                     bullet_length,
+                    plastic_tip_length,
                     elevation_click,
                     windage_click,
                     clear_click,
@@ -14467,6 +14532,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         UnitSystem::Imperial => "imperial",
                         UnitSystem::Metric => "metric",
                     };
+                    // The bullet length and its plastic tip, held to the rules a flight of
+                    // them holds them to, so a saved profile never stores one a run refuses
+                    // (0.54.0; a stored 0 length used to fly a Miller Sg of 0).
+                    if let Some(length) = bullet_length {
+                        check_bullet_length(length, cli.units, "--bullet-length")?;
+                    }
+                    resolve_plastic_tip_length_m(
+                        plastic_tip_length.map(|tip| (tip, "--plastic-tip-length")),
+                        bullet_length,
+                        cli.units,
+                        "--bullet-length",
+                    )?;
 
                     // MBA-1357: `profile save` re-saving an existing profile is otherwise a
                     // full overwrite from the given flags (see `bc_segments`/`drag_curve`
@@ -14724,6 +14801,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         twist_right,
                         use_bc_segments,
                         bullet_length,
+                        plastic_tip_length,
                         elevation_click,
                         windage_click,
                         // `profile save` only accepts a scalar BC/drag-model today; a full
@@ -15019,6 +15097,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         summary_box.line(format!(
                             "  Bullet length: {:>10.3} {:<10}",
                             bl,
+                            if profile.units == "metric" {
+                                "mm"
+                            } else {
+                                "in"
+                            }
+                        ));
+                    }
+                    if let Some(tip) = profile.plastic_tip_length {
+                        summary_box.line(format!(
+                            "  Plastic tip:   {:>10.3} {:<10}",
+                            tip,
                             if profile.units == "metric" {
                                 "mm"
                             } else {
@@ -22347,6 +22436,7 @@ mod profile_unit_tests {
             twist_right: Some(false),
             use_bc_segments: Some(true),
             bullet_length: Some(30.48),
+            plastic_tip_length: None,
             elevation_click: None,
             windage_click: None,
             bc_segments: None,
@@ -23994,6 +24084,7 @@ mod adjustment_unit_tests {
                 twist_right: None,
                 use_bc_segments: None,
                 bullet_length: None,
+                plastic_tip_length: None,
                 elevation_click: None,
                 windage_click: None,
                 bc_segments: None,

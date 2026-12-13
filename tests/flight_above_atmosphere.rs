@@ -181,6 +181,7 @@ fn the_library_says_which_flight_left() {
         shooting_angle: 0.0,
         bullet_diameter: 0.00782,
         bullet_length: 0.0,
+        plastic_tip_length: 0.0,
         twist_rate: 10.0,
         custom_drag_table: None,
         cd_scale: 1.0,

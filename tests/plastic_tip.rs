@@ -347,3 +347,315 @@ mod cli {
         );
     }
 }
+
+/// A bullet length is a finite length above 0 on every surface that takes one (0.54.0), and a
+/// saved profile keeps a plastic tip beside its length.
+#[cfg(feature = "cli")]
+mod bullet_length {
+    use std::path::PathBuf;
+    use std::process::{Command, Output, Stdio};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const BIN: &str = env!("CARGO_BIN_EXE_ballistics");
+
+    /// A private scratch directory (also the run's HOME), removed when the test drops it.
+    struct PrivateDir(PathBuf);
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn private_dir() -> PrivateDir {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "bx-bullet-length-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(dir.join(".ballistics/profiles")).unwrap();
+        PrivateDir(dir)
+    }
+
+    fn run(dir: &PrivateDir, args: &[&str]) -> Output {
+        Command::new(BIN)
+            .env("HOME", &dir.0)
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .expect("run the CLI")
+    }
+
+    /// The tipped 178 gr .308 of this file's other tests, 2650 ft/s, 1:10.
+    const LOAD: &[&str] = &[
+        "-v",
+        "2650",
+        "-b",
+        "0.5",
+        "-m",
+        "178",
+        "-d",
+        "0.308",
+        "--twist-rate",
+        "10",
+    ];
+
+    fn with<'a>(head: &[&'a str], tail: &[&'a str]) -> Vec<&'a str> {
+        head.iter().chain(tail).copied().collect()
+    }
+
+    fn sg(dir: &PrivateDir, extra: &[&str]) -> f64 {
+        let args = with(
+            &with(&["trajectory"], LOAD),
+            &with(&["--max-range", "300", "-o", "json"], extra),
+        );
+        let out = run(dir, &args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let sg = doc["stability_coefficient"].as_f64().unwrap();
+        (sg * 100.0).round() / 100.0
+    }
+
+    fn refused(dir: &PrivateDir, args: &[&str], words: &str) {
+        let out = run(dir, args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(stderr.contains(words), "{args:?}: {stderr}");
+    }
+
+    fn csv(dir: &PrivateDir, header: &str, cells: &str) -> String {
+        let path = dir.0.join("gun.csv");
+        std::fs::write(&path, format!("NAME,{header}\nS1,{cells}\n")).unwrap();
+        path.display().to_string()
+    }
+
+    /// Up to 0.53.0 every one of these ran: a typed 0 or negative length gave a Miller Sg of 0
+    /// or below (`trajectory` reported no stability factor and dropped the aerodynamic jump),
+    /// `stability -l 0` read "0.0 UNSTABLE", `profile save` stored the 0 for later runs to fly,
+    /// and a negative CSV cell fell to the estimate as silently as a 0.
+    #[test]
+    fn a_length_no_bullet_has_is_refused_on_every_cli_surface() {
+        let dir = private_dir();
+        for (length, reason) in [
+            (
+                "0",
+                "--bullet-length = 0 in: the bullet length must be greater than 0",
+            ),
+            (
+                "-1.24",
+                "--bullet-length = -1.24 in: the bullet length must not be negative",
+            ),
+            (
+                "nan",
+                "--bullet-length = NaN in: the bullet length must be a finite number",
+            ),
+            (
+                "inf",
+                "--bullet-length = inf in: the bullet length must be a finite number",
+            ),
+        ] {
+            let flag = format!("--bullet-length={length}");
+            refused(&dir, &with(&with(&["trajectory"], LOAD), &[&flag]), reason);
+            refused(
+                &dir,
+                &with(
+                    &with(&["profile", "save", "bad"], LOAD),
+                    &[&flag, "--plastic-tip-length", "0"],
+                ),
+                reason,
+            );
+            refused(
+                &dir,
+                &[
+                    "true-velocity",
+                    "--measured-drop",
+                    "5.0",
+                    "--range",
+                    "600",
+                    "-b",
+                    "0.262",
+                    "-m",
+                    "175",
+                    "-d",
+                    "0.308",
+                    "--offline",
+                    &flag,
+                ],
+                reason,
+            );
+            let length_flag = format!("--length={length}");
+            refused(
+                &dir,
+                &[
+                    "stability",
+                    "-m",
+                    "178",
+                    "-d",
+                    "0.308",
+                    "-t",
+                    "10",
+                    &length_flag,
+                ],
+                &reason.replace("--bullet-length", "--length"),
+            );
+        }
+        assert!(!dir.0.join(".ballistics/profiles/bad.json").exists());
+        refused(
+            &dir,
+            &with(
+                &with(&["--units", "metric", "trajectory"], LOAD),
+                &["--bullet-length", "0"],
+            ),
+            "--bullet-length = 0 mm: the bullet length must be greater than 0",
+        );
+
+        // A CSV cell of 0 is still no length: the estimate flies, as with no cell.
+        let estimated = sg(&dir, &[]);
+        let zero = csv(&dir, "BULLET_LENGTH", "0");
+        assert_eq!(
+            sg(&dir, &["--profile", &zero, "--profile-row", "S1"]),
+            estimated
+        );
+        for (column, words) in [
+            (
+                "BULLET_LENGTH",
+                "--profile CSV column BULLET_LENGTH = '-1.4': the bullet length must not be \
+                 negative",
+            ),
+            (
+                "LENGTH",
+                "--profile CSV column LENGTH = '-1.4': the bullet length must not be negative",
+            ),
+        ] {
+            let negative = csv(&dir, column, "-1.4");
+            refused(
+                &dir,
+                &with(
+                    &with(&["trajectory"], LOAD),
+                    &["--profile", &negative, "--profile-row", "S1"],
+                ),
+                words,
+            );
+        }
+    }
+
+    fn write_profile(dir: &PrivateDir, name: &str, fields: &str) {
+        std::fs::write(
+            dir.0.join(format!(".ballistics/profiles/{name}.json")),
+            format!(
+                r#"{{"name": "{name}", "velocity": 2650.0, "bc": 0.5, "mass": 178.0,
+                    "diameter": 0.308, "drag_model": "G1", "twist_rate": 10.0{fields}}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    /// `profile save --plastic-tip-length` stores the tip beside the length and `trajectory
+    /// --saved-profile` flies it, in either unit system; a profile without the field (every one
+    /// saved before 0.54.0) has no tip; a stored length of 0 is no length (it flew Sg 0 up to
+    /// 0.53.0); and a stored length or tip no bullet has is refused naming the field.
+    #[test]
+    fn a_saved_profile_keeps_the_tip_beside_its_length() {
+        let dir = private_dir();
+        let save = run(
+            &dir,
+            &with(
+                &with(&["profile", "save", "tipped"], LOAD),
+                &["--bullet-length", "1.40", "--plastic-tip-length", "0.12"],
+            ),
+        );
+        assert!(
+            save.status.success(),
+            "{}",
+            String::from_utf8_lossy(&save.stderr)
+        );
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.0.join(".ballistics/profiles/tipped.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["bullet_length"], 1.40);
+        assert_eq!(stored["plastic_tip_length"], 0.12);
+        assert_eq!(sg(&dir, &["--saved-profile", "tipped"]), 2.05);
+        let metric = run(
+            &dir,
+            &[
+                "--units",
+                "metric",
+                "trajectory",
+                "--saved-profile",
+                "tipped",
+                "--max-range",
+                "300",
+                "-o",
+                "json",
+            ],
+        );
+        assert!(
+            metric.status.success(),
+            "{}",
+            String::from_utf8_lossy(&metric.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&metric.stdout).unwrap();
+        let metric_sg = doc["stability_coefficient"].as_f64().unwrap();
+        assert_eq!((metric_sg * 100.0).round() / 100.0, 2.05);
+        // A typed tip, 0 included, wins over the stored one.
+        assert_eq!(
+            sg(
+                &dir,
+                &["--saved-profile", "tipped", "--plastic-tip-length", "0"]
+            ),
+            1.73
+        );
+        let show = run(&dir, &["profile", "show", "tipped"]);
+        assert!(
+            String::from_utf8_lossy(&show.stdout).contains("Plastic tip:        0.120 in"),
+            "{}",
+            String::from_utf8_lossy(&show.stdout)
+        );
+
+        write_profile(&dir, "old", r#", "bullet_length": 1.40"#);
+        assert_eq!(sg(&dir, &["--saved-profile", "old"]), 1.73);
+        write_profile(&dir, "zero", r#", "bullet_length": 0.0"#);
+        let estimated = sg(&dir, &[]);
+        assert!(estimated > 1.0);
+        assert_eq!(sg(&dir, &["--saved-profile", "zero"]), estimated);
+
+        for (fields, words) in [
+            (
+                r#", "bullet_length": -1.40"#,
+                "profile field bullet_length = -1.4 in: the bullet length must not be negative",
+            ),
+            (
+                r#", "bullet_length": 1.40, "plastic_tip_length": 1.40"#,
+                "--saved-profile field plastic_tip_length = 1.4 in with a bullet length of 1.4 \
+                 in: the plastic tip must be shorter than the bullet",
+            ),
+            (
+                r#", "plastic_tip_length": 0.12"#,
+                "--saved-profile field plastic_tip_length = 0.12 in: a plastic tip length needs \
+                 the bullet's whole length",
+            ),
+        ] {
+            write_profile(&dir, "bad", fields);
+            refused(
+                &dir,
+                &["trajectory", "--saved-profile", "bad", "--max-range", "300"],
+                words,
+            );
+        }
+        refused(
+            &dir,
+            &with(
+                &with(&["profile", "save", "untipped"], LOAD),
+                &["--plastic-tip-length", "0.12"],
+            ),
+            "--plastic-tip-length = 0.12 in: a plastic tip length needs the bullet's whole \
+             length, tip included: give --bullet-length",
+        );
+    }
+}
