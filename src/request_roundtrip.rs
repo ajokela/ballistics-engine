@@ -41,6 +41,7 @@ impl From<&ResolvedSolveRequestV1> for SolveRequestV1 {
                 mass_kg: r.projectile.mass_kg,
                 diameter_m: r.projectile.diameter_m,
                 length_m: r.projectile.length_m,
+                plastic_tip_length_m: r.projectile.plastic_tip_length_m,
                 drag_model: r.projectile.drag_model,
                 ballistic_coefficient: r.projectile.ballistic_coefficient,
                 drag_table: r.projectile.drag_table.clone(),

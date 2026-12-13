@@ -1,4 +1,4 @@
-use crate::constants::{AIR_DENSITY_SEA_LEVEL, SPEED_OF_SOUND_MPS};
+use crate::constants::AIR_DENSITY_SEA_LEVEL;
 
 /// Components of aerodynamic jump calculation
 #[derive(Debug, Clone, Copy)]
@@ -39,161 +39,176 @@ pub fn litz_crosswind_jump_moa(
     hand * y_per_mph * crosswind_from_right_mph
 }
 
-/// Legacy heuristic aerodynamic-jump model. NOTE: the trajectory solver uses the
-/// validated [`litz_crosswind_jump_moa`] estimator instead; this self-calibrated
-/// model (with a hand-tuned `magnus_enhancement` factor and a known horizontal-sign
-/// quirk) is retained only for backward compatibility with external callers.
+/// The aerodynamic jump the solvers fly, as components: the Litz estimator
+/// ([`litz_crosswind_jump_moa`]) for Miller Sg `sg`, a bullet `length_calibers` long and a
+/// crosswind from the right of `crosswind_from_right_mph`. `None` when the jump is not finite.
 ///
-/// Calculate aerodynamic jump for a spinning projectile.
+/// The estimator is a vertical jump only, so `horizontal_jump_moa`, `magnus_component_moa` and
+/// `yaw_component_moa` are 0; `jump_angle_rad` is the vertical jump's size in radians and
+/// `stabilization_factor` is `Sg / 1.5` clamped to `[0, 1]`. `TrajectorySolver` applies exactly
+/// these components; the fast path applies the same vertical jump.
+pub(crate) fn litz_jump_components(
+    sg: f64,
+    length_calibers: f64,
+    crosswind_from_right_mph: f64,
+    is_right_twist: bool,
+) -> Option<AerodynamicJumpComponents> {
+    let vertical_jump_moa = litz_crosswind_jump_moa(
+        sg,
+        length_calibers,
+        crosswind_from_right_mph,
+        is_right_twist,
+    );
+    if !vertical_jump_moa.is_finite() {
+        return None;
+    }
+    Some(AerodynamicJumpComponents {
+        vertical_jump_moa,
+        // Aerodynamic jump is a vertical effect; the Litz estimator has no horizontal term.
+        horizontal_jump_moa: 0.0,
+        jump_angle_rad: vertical_jump_moa.abs() / MOA_PER_RADIAN,
+        magnus_component_moa: 0.0,
+        yaw_component_moa: 0.0,
+        stabilization_factor: (sg / 1.5).clamp(0.0, 1.0),
+    })
+}
+
+/// Radians to MOA, the factor the solvers convert the jump with.
+const MOA_PER_RADIAN: f64 = 3437.7467707849;
+
+/// No jump: what the helpers return for inputs they cannot compute a jump from.
+const NO_JUMP: AerodynamicJumpComponents = AerodynamicJumpComponents {
+    vertical_jump_moa: 0.0,
+    horizontal_jump_moa: 0.0,
+    jump_angle_rad: 0.0,
+    magnus_component_moa: 0.0,
+    yaw_component_moa: 0.0,
+    stabilization_factor: 0.0,
+};
+
+/// The aerodynamic jump a crosswind gives a bullet at the muzzle, as the trajectory solvers fly
+/// it with `enable_aerodynamic_jump` (0.54.0): Litz's estimator ([`litz_crosswind_jump_moa`])
+/// on the bullet's Miller Sg ([`crate::stability::compute_stability_coefficient`], subsonic
+/// floor and plastic-tip correction included). For the same bullet, twist, velocity and air the
+/// vertical jump equals what the solver adds to the launch angle.
 ///
-/// Aerodynamic jump is the displacement of the projectile's trajectory
-/// as it transitions from constrained motion in the barrel to free flight.
-#[allow(clippy::too_many_arguments)] // Public compatibility API; callers already supply scalars.
-pub fn calculate_aerodynamic_jump(
+/// * `crosswind_mps` - crosswind at the muzzle, m/s, positive FROM THE RIGHT. A right-hand twist
+///   jumps up in a wind from the right and down in one from the left; a left-hand twist the
+///   other way.
+/// * `bullet_length_m` - the bullet's whole length, plastic tip included. `0.0` estimates it from
+///   mass and caliber ([`crate::stability::estimate_bullet_length_m`]), the length a solve uses
+///   when none is given.
+/// * `plastic_tip_length_m` - the plastic tip's length, `0.0` for none. A tip needs a stated
+///   `bullet_length_m`, and must be shorter than it.
+/// * `twist_rate_calibers` - barrel twist in calibers per turn; `is_right_twist` its hand.
+/// * `air_density_kg_m3` - the air's density. Miller's correction `rho_0 / rho` uses
+///   `rho_0` = 1.225 kg/m^3, the density of the 15 °C, 1013.25 hPa air his correction is
+///   referenced to, so this equals the solver's temperature-and-pressure correction for the same
+///   dry air.
+///
+/// Returns zero components for a non-positive or non-finite velocity, caliber, mass, twist or
+/// density, and for a refused plastic tip
+/// ([`crate::stability::plastic_tip_length_refusal`]).
+#[allow(clippy::too_many_arguments)] // Flat scalars, like the helper it extends.
+pub fn calculate_aerodynamic_jump_for_bullet(
     muzzle_velocity_mps: f64,
-    spin_rate_rad_s: f64,
     crosswind_mps: f64,
     caliber_m: f64,
     mass_kg: f64,
-    barrel_length_m: f64,
+    bullet_length_m: f64,
+    plastic_tip_length_m: f64,
     twist_rate_calibers: f64,
     is_right_twist: bool,
-    initial_yaw_rad: f64,
     air_density_kg_m3: f64,
 ) -> AerodynamicJumpComponents {
-    if muzzle_velocity_mps <= 0.0
-        || caliber_m <= 0.0
-        || mass_kg <= 0.0
-        || twist_rate_calibers <= 0.0
+    let positive = |value: f64| value.is_finite() && value > 0.0;
+    if !(positive(muzzle_velocity_mps)
+        && positive(caliber_m)
+        && positive(mass_kg)
+        && positive(twist_rate_calibers)
+        && positive(air_density_kg_m3)
+        && crosswind_mps.is_finite()
+        && bullet_length_m.is_finite()
+        && bullet_length_m >= 0.0)
     {
-        return AerodynamicJumpComponents {
-            vertical_jump_moa: 0.0,
-            horizontal_jump_moa: 0.0,
-            jump_angle_rad: 0.0,
-            magnus_component_moa: 0.0,
-            yaw_component_moa: 0.0,
-            stabilization_factor: 0.0,
-        };
+        return NO_JUMP;
     }
-
-    // Calculate Magnus force coefficient
-    let mach = muzzle_velocity_mps / SPEED_OF_SOUND_MPS;
-    let magnus_coeff = if mach < 0.8 {
-        0.25
-    } else if mach < 1.2 {
-        0.15 // Reduced in transonic
+    let length_m = if bullet_length_m > 0.0 {
+        bullet_length_m
     } else {
-        0.20
+        crate::stability::estimate_bullet_length_m(caliber_m, mass_kg)
     };
-
-    // Spin parameter (non-dimensional)
-    let spin_param = (spin_rate_rad_s * caliber_m / 2.0) / muzzle_velocity_mps;
-
-    // Effective yaw angle during muzzle exit
-    let crosswind_yaw = if crosswind_mps != 0.0 {
-        (crosswind_mps / muzzle_velocity_mps).atan()
-    } else {
-        0.0
-    };
-
-    let total_yaw_rad = crosswind_yaw + initial_yaw_rad;
-
-    // Magnus force during barrel exit
-    let area = std::f64::consts::PI * (caliber_m / 2.0).powi(2);
-    let magnus_force = 0.5
-        * air_density_kg_m3
-        * muzzle_velocity_mps.powi(2)
-        * area
-        * magnus_coeff
-        * spin_param
-        * total_yaw_rad.sin();
-
-    // Time for projectile to clear muzzle
-    let exit_time = 2.0 * barrel_length_m / muzzle_velocity_mps;
-
-    // Stabilization distance
-    let stabilization_calibers = 20.0 / (twist_rate_calibers / 10.0).sqrt();
-    let stabilization_distance = stabilization_calibers * caliber_m;
-    let stabilization_time = stabilization_distance / muzzle_velocity_mps;
-
-    // Total effective time
-    let effective_time = exit_time + stabilization_time;
-
-    // Calculate jump displacement. Direction comes from the crosswind, falling back to the yaw
-    // direction when there is no crosswind — signum(0.0) == +1.0 would otherwise impose a phantom
-    // positive direction for pure-yaw (no-wind) inputs.
-    let dir_sign = if crosswind_mps != 0.0 {
-        crosswind_mps.signum()
-    } else {
-        total_yaw_rad.signum()
-    };
-    let vertical_sign = if is_right_twist { dir_sign } else { -dir_sign };
-
-    // Magnus acceleration
-    let magnus_accel = magnus_force / mass_kg;
-
-    // Enhanced calculation accounting for barrel exit dynamics
-    let lever_factor = (barrel_length_m / caliber_m) * 0.1;
-    let magnus_enhancement = 50.0; // Calibrated to match empirical data
-
-    // Vertical displacement
-    let mut vertical_jump_m = magnus_enhancement
-        * lever_factor
-        * vertical_sign
-        * magnus_accel.abs()
-        * effective_time.powi(2);
-
-    // Add yaw-induced component
-    if total_yaw_rad != 0.0 {
-        let yaw_contribution = total_yaw_rad.abs() * barrel_length_m * 0.5;
-        vertical_jump_m += vertical_sign * yaw_contribution;
+    if crate::stability::plastic_tip_length_refusal(plastic_tip_length_m, bullet_length_m).is_some()
+    {
+        return NO_JUMP;
     }
-
-    // Horizontal component (smaller effect)
-    let horizontal_jump_m = 0.25 * vertical_jump_m * (2.0 * total_yaw_rad).sin();
-
-    // Convert to MOA at 100 yards
-    const YARDS_TO_M: f64 = 0.9144;
-    const MOA_PER_RADIAN: f64 = 3437.7467707849; // 1 / 0.0002908882
-
-    let range_100y = 100.0 * YARDS_TO_M;
-    let vertical_angle_rad = vertical_jump_m / range_100y;
-    let horizontal_angle_rad = horizontal_jump_m / range_100y;
-
-    let vertical_jump_moa = vertical_angle_rad * MOA_PER_RADIAN;
-    let horizontal_jump_moa = horizontal_angle_rad * MOA_PER_RADIAN;
-
-    // Total jump angle
-    let total_jump_rad = (vertical_angle_rad.powi(2) + horizontal_angle_rad.powi(2)).sqrt();
-
-    // Component breakdown
-    let magnus_component_moa = vertical_jump_moa.abs() * 0.8;
-    let yaw_component_moa = vertical_jump_moa.abs() * 0.2;
-
-    // Stabilization factor
-    let caliber_in = caliber_m / 0.0254;
-    let mass_grains = mass_kg * 15432.358;
-    // This backward-compatible signature predates a bullet-length argument, so use the engine's
-    // canonical mass/caliber estimate rather than dropping Miller's length term entirely.
-    let length_m = crate::stability::estimate_bullet_length_m(caliber_m, mass_kg);
-    let length_calibers = length_m / caliber_m;
-    let length_term = length_calibers * (1.0 + length_calibers.powi(2));
-    let denominator = twist_rate_calibers.powi(2) * caliber_in.powi(3) * length_term;
-    let sg_approx = if denominator > 0.0 {
-        30.0 * mass_grains / denominator
-    } else {
-        0.0
+    let inputs = crate::InternalBallisticInputs {
+        muzzle_velocity: muzzle_velocity_mps,
+        bullet_mass: mass_kg,
+        bullet_diameter: caliber_m,
+        bullet_length: length_m,
+        plastic_tip_length: plastic_tip_length_m,
+        twist_rate: twist_rate_calibers * caliber_m / crate::constants::METERS_PER_INCH,
+        is_twist_right: is_right_twist,
+        ..Default::default()
     };
-    let stabilization_factor = (sg_approx / 1.5).clamp(0.0, 1.0);
-
-    AerodynamicJumpComponents {
-        vertical_jump_moa,
-        horizontal_jump_moa,
-        jump_angle_rad: total_jump_rad,
-        magnus_component_moa,
-        yaw_component_moa,
-        stabilization_factor,
+    let Some(standard_sg) = crate::stability::miller_sg_at_standard_air(&inputs) else {
+        return NO_JUMP;
+    };
+    let sg = standard_sg * (AIR_DENSITY_SEA_LEVEL / air_density_kg_m3);
+    if !(sg.is_finite() && sg > 0.0) {
+        return NO_JUMP;
     }
+    litz_jump_components(
+        sg,
+        length_m / caliber_m,
+        crosswind_mps * crate::constants::MPH_PER_MPS,
+        is_right_twist,
+    )
+    .unwrap_or(NO_JUMP)
+}
+
+/// Calculate aerodynamic jump for a spinning projectile: the solvers' model, with the bullet's
+/// length estimated from its mass and caliber.
+///
+/// Since 0.54.0 this is [`calculate_aerodynamic_jump_for_bullet`] with
+/// `bullet_length_m = 0.0` (estimated, as a solve without a length does) and no plastic tip, so
+/// it gives the jump the trajectory solvers fly (Litz's estimator on the Miller Sg). Through
+/// 0.53.0 it ran a self-calibrated heuristic no solver used: 0.070 MOA for a .308 175 gr at
+/// 2650 fps, 1:10, in a 10 mph crosswind, where the solver flies 0.465 MOA (4.87 in at 1000 yd)
+/// for its stated 1.24 in, and almost no change with twist (0.072 MOA at 1:8, 0.068 at 1:14).
+/// It now gives 0.477 MOA there, for the 1.222 in it estimates (0.618 at 1:8, 0.353 at 1:14).
+/// Give the bullet's length through [`calculate_aerodynamic_jump_for_bullet`] to match a solve
+/// that states it.
+///
+/// Three arguments no longer change the result, kept so the signature does not break:
+/// `spin_rate_rad_s` (the twist and velocity set the spin), `barrel_length_m` and
+/// `initial_yaw_rad` (Litz's estimator is a crosswind regression with neither term; a solve
+/// models tip-off yaw separately). `crosswind_mps` is positive from the right.
+#[allow(clippy::too_many_arguments)] // Public compatibility API; callers already supply scalars.
+pub fn calculate_aerodynamic_jump(
+    muzzle_velocity_mps: f64,
+    _spin_rate_rad_s: f64,
+    crosswind_mps: f64,
+    caliber_m: f64,
+    mass_kg: f64,
+    _barrel_length_m: f64,
+    twist_rate_calibers: f64,
+    is_right_twist: bool,
+    _initial_yaw_rad: f64,
+    air_density_kg_m3: f64,
+) -> AerodynamicJumpComponents {
+    calculate_aerodynamic_jump_for_bullet(
+        muzzle_velocity_mps,
+        crosswind_mps,
+        caliber_m,
+        mass_kg,
+        0.0,
+        0.0,
+        twist_rate_calibers,
+        is_right_twist,
+        air_density_kg_m3,
+    )
 }
 
 /// Calculate sight corrections needed to compensate for aerodynamic jump
@@ -217,32 +232,63 @@ pub fn calculate_sight_correction_for_jump(
     )
 }
 
-/// Calculate sensitivity to crosswind for aerodynamic jump (MOA per mph)
+/// Calculate sensitivity to crosswind for aerodynamic jump (MOA per mph): the size of the jump
+/// the solvers fly for 1 mph of crosswind, with the bullet's length estimated from its mass and
+/// caliber, in sea-level standard air (1.225 kg/m^3).
+///
+/// Since 0.54.0 this is [`calculate_crosswind_jump_sensitivity_for_bullet`] with an estimated
+/// length, no plastic tip and that air; through 0.53.0 it ran the heuristic
+/// [`calculate_aerodynamic_jump`] used to: 0.0069 MOA per mph for a .308 175 gr at 2650 fps,
+/// 1:10, where it now gives 0.0477 (0.0465 for a stated 1.24 in, the solver's).
+/// `spin_rate_rad_s` no longer changes the result.
 pub fn calculate_crosswind_jump_sensitivity(
     muzzle_velocity_mps: f64,
-    spin_rate_rad_s: f64,
+    _spin_rate_rad_s: f64,
     caliber_m: f64,
     mass_kg: f64,
     twist_rate_calibers: f64,
     is_right_twist: bool,
 ) -> f64 {
-    const MPH_TO_MPS: f64 = 0.44704;
-    let crosswind_1mph = MPH_TO_MPS;
-
-    let jump = calculate_aerodynamic_jump(
+    calculate_crosswind_jump_sensitivity_for_bullet(
         muzzle_velocity_mps,
-        spin_rate_rad_s,
-        crosswind_1mph,
         caliber_m,
         mass_kg,
-        0.6, // Typical 24" barrel
+        0.0,
+        0.0,
         twist_rate_calibers,
         is_right_twist,
-        0.0, // No initial yaw
         AIR_DENSITY_SEA_LEVEL,
-    );
+    )
+}
 
-    jump.vertical_jump_moa.abs()
+/// The size of the aerodynamic jump per mph of crosswind (MOA per mph) the solvers fly for this
+/// bullet: [`calculate_aerodynamic_jump_for_bullet`] at 1 mph, as a magnitude. Its direction is
+/// up for a right-hand twist in a wind from the right (see that function), unless Litz's
+/// regression turns negative for a long, marginally stable bullet. Arguments as there.
+#[allow(clippy::too_many_arguments)] // Flat scalars, like the helper it extends.
+pub fn calculate_crosswind_jump_sensitivity_for_bullet(
+    muzzle_velocity_mps: f64,
+    caliber_m: f64,
+    mass_kg: f64,
+    bullet_length_m: f64,
+    plastic_tip_length_m: f64,
+    twist_rate_calibers: f64,
+    is_right_twist: bool,
+    air_density_kg_m3: f64,
+) -> f64 {
+    calculate_aerodynamic_jump_for_bullet(
+        muzzle_velocity_mps,
+        crate::constants::MPS_PER_MPH,
+        caliber_m,
+        mass_kg,
+        bullet_length_m,
+        plastic_tip_length_m,
+        twist_rate_calibers,
+        is_right_twist,
+        air_density_kg_m3,
+    )
+    .vertical_jump_moa
+    .abs()
 }
 
 #[cfg(test)]
@@ -319,17 +365,166 @@ mod tests {
             marginal.stabilization_factor
         );
 
+        // The factor is the solver's: the engine's Miller Sg (velocity factor included) / 1.5.
         let caliber_m = 0.00782;
         let mass_kg = 0.01134;
-        let length_calibers =
-            crate::stability::estimate_bullet_length_m(caliber_m, mass_kg) / caliber_m;
-        let expected_sg = 30.0 * mass_kg * 15432.358
-            / (marginal_twist_calibers.powi(2)
-                * (caliber_m / 0.0254).powi(3)
-                * length_calibers
-                * (1.0 + length_calibers.powi(2)));
+        let inputs = crate::InternalBallisticInputs {
+            muzzle_velocity: 800.0,
+            bullet_mass: mass_kg,
+            bullet_diameter: caliber_m,
+            bullet_length: crate::stability::estimate_bullet_length_m(caliber_m, mass_kg),
+            twist_rate: marginal_twist_calibers * caliber_m / 0.0254,
+            ..Default::default()
+        };
+        let expected_sg =
+            crate::stability::compute_stability_coefficient(&inputs, (0.0, 15.0, 1013.25, 0.0));
         let expected_factor = (expected_sg / 1.5).clamp(0.0, 1.0);
         assert!((marginal.stabilization_factor - expected_factor).abs() < 1e-12);
+    }
+
+    /// The public helpers run the solvers' model since 0.54.0: Litz's estimator on the engine's
+    /// Miller Sg. Through 0.53.0 they ran a heuristic that gave 0.070 MOA here (0.072 at 1:8,
+    /// 0.068 at 1:14) where the solver flies 0.465 MOA.
+    #[test]
+    fn the_helpers_give_the_litz_jump_on_the_engine_sg() {
+        let mv = 2650.0 * 0.3048;
+        let caliber_m = 0.308 * 0.0254;
+        let mass_kg = 175.0 * crate::constants::GRAINS_TO_KG;
+        let length_m = 1.24 * 0.0254;
+        let jump = |twist_in: f64| {
+            calculate_aerodynamic_jump_for_bullet(
+                mv,
+                4.4704, // 10 mph from the right
+                caliber_m,
+                mass_kg,
+                length_m,
+                0.0,
+                twist_in / 0.308,
+                true,
+                1.225,
+            )
+        };
+        for (twist_in, expected_moa) in [(8.0, 0.600814), (10.0, 0.464936), (14.0, 0.346621)] {
+            let inputs = crate::InternalBallisticInputs {
+                muzzle_velocity: mv,
+                bullet_mass: mass_kg,
+                bullet_diameter: caliber_m,
+                bullet_length: length_m,
+                twist_rate: twist_in,
+                ..Default::default()
+            };
+            let sg =
+                crate::stability::compute_stability_coefficient(&inputs, (0.0, 15.0, 1013.25, 0.0));
+            let litz = litz_crosswind_jump_moa(sg, length_m / caliber_m, 10.0, true);
+            let got = jump(twist_in);
+            assert!(
+                (got.vertical_jump_moa - litz).abs() < 1e-12,
+                "1:{twist_in}: {} vs Litz {litz}",
+                got.vertical_jump_moa
+            );
+            assert!(
+                (got.vertical_jump_moa - expected_moa).abs() < 5e-7,
+                "1:{twist_in}"
+            );
+            assert_eq!(got.horizontal_jump_moa, 0.0);
+            assert!((got.stabilization_factor - (sg / 1.5).clamp(0.0, 1.0)).abs() < 1e-12);
+        }
+        // The legacy signature estimates the length and ignores spin, barrel and initial yaw.
+        let legacy = calculate_aerodynamic_jump(
+            mv,
+            1.0,
+            4.4704,
+            caliber_m,
+            mass_kg,
+            0.3,
+            10.0 / 0.308,
+            true,
+            0.05,
+            1.225,
+        );
+        let estimated = calculate_aerodynamic_jump_for_bullet(
+            mv,
+            4.4704,
+            caliber_m,
+            mass_kg,
+            crate::stability::estimate_bullet_length_m(caliber_m, mass_kg),
+            0.0,
+            10.0 / 0.308,
+            true,
+            1.225,
+        );
+        assert_eq!(
+            legacy.vertical_jump_moa.to_bits(),
+            estimated.vertical_jump_moa.to_bits()
+        );
+        // Thinner air raises Sg by rho_0 / rho, exactly as the solver's T/P correction does.
+        let thin = calculate_aerodynamic_jump_for_bullet(
+            mv,
+            4.4704,
+            caliber_m,
+            mass_kg,
+            length_m,
+            0.0,
+            10.0 / 0.308,
+            true,
+            1.0,
+        );
+        assert!(thin.vertical_jump_moa > jump(10.0).vertical_jump_moa);
+    }
+
+    #[test]
+    fn the_sensitivity_is_the_jump_for_one_mph() {
+        let (mv, caliber_m, mass_kg, length_m) = (807.72, 0.00782, 0.01134, 0.0315);
+        let per_mph = calculate_crosswind_jump_sensitivity_for_bullet(
+            mv, caliber_m, mass_kg, length_m, 0.0, 32.47, true, 1.225,
+        );
+        let ten = calculate_aerodynamic_jump_for_bullet(
+            mv, 4.4704, caliber_m, mass_kg, length_m, 0.0, 32.47, true, 1.225,
+        );
+        assert!((10.0 * per_mph - ten.vertical_jump_moa).abs() < 1e-12);
+        let legacy = calculate_crosswind_jump_sensitivity(mv, 0.0, caliber_m, mass_kg, 32.47, true);
+        let estimated = calculate_crosswind_jump_sensitivity_for_bullet(
+            mv, caliber_m, mass_kg, 0.0, 0.0, 32.47, true, 1.225,
+        );
+        assert_eq!(legacy.to_bits(), estimated.to_bits());
+    }
+
+    #[test]
+    fn a_plastic_tip_raises_the_jump_and_a_refused_one_gives_none() {
+        let jump = |tip_m: f64| {
+            calculate_aerodynamic_jump_for_bullet(
+                807.72,
+                4.4704,
+                0.00782,
+                0.01153,
+                1.40 * 0.0254,
+                tip_m,
+                10.0 / 0.308,
+                true,
+                1.225,
+            )
+            .vertical_jump_moa
+        };
+        let untipped = jump(0.0);
+        let tipped = jump(0.12 * 0.0254);
+        // Sg rises by (1 + L^2) / (1 + L_m^2) = 1.1857, and Litz's jump with it.
+        assert!(tipped > untipped, "{tipped} <= {untipped}");
+        for refused in [-0.001, 1.40 * 0.0254, 2.0 * 0.0254, f64::NAN] {
+            assert_eq!(jump(refused), 0.0, "tip {refused}");
+        }
+        // A tip needs a stated length.
+        let estimated_with_tip = calculate_aerodynamic_jump_for_bullet(
+            807.72,
+            4.4704,
+            0.00782,
+            0.01153,
+            0.0,
+            0.003,
+            10.0 / 0.308,
+            true,
+            1.225,
+        );
+        assert_eq!(estimated_with_tip.vertical_jump_moa, 0.0);
     }
 
     #[test]

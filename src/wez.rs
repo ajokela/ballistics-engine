@@ -245,6 +245,9 @@ pub(crate) fn wez_resolved_request(
             mass_kg: base_inputs.bullet_mass,
             diameter_m: base_inputs.bullet_diameter,
             length_m: Some(base_inputs.bullet_length),
+            // The attribution re-solves fly the WEZ's own bullet, plastic tip included.
+            plastic_tip_length_m: (base_inputs.plastic_tip_length != 0.0)
+                .then_some(base_inputs.plastic_tip_length),
             drag_model,
             ballistic_coefficient: base_inputs.bc_value,
             // Unreachable with a table: this function returns `None` for one above.

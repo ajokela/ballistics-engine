@@ -705,6 +705,40 @@ typed. Before 0.53.0 an omitted reading was the sea-level 59 °F / 29.92 inHg at
 --twist-rate 10 --velocity 2700 --altitude 10000` printed Sg 2.47, the sea-level number, where
 `trajectory` at 10000 ft reports 3.35. It now prints 3.35.
 
+**A subsonic load keeps the velocity factor of the speed of sound** (0.54.0). Miller's velocity
+factor `(V / 2800 ft/s)^(1/3)` holds its 1120 ft/s value for every slower launch, as Miller (2005)
+and Courtney & Miller (2012) publish the rule: the factor is a function of the velocity alone,
+like the 2800 ft/s it is referenced to, and the air enters through the separate
+temperature/pressure term. It applies wherever the engine computes a Miller Sg: `stability`, the
+reported Sg, Litz spin drift, the aerodynamic jump, the twist assumed when `--twist-rate` is
+omitted, the in-flight Sg behind `--enable-magnus`, the browser terminal and the JSON bridge.
+Through 0.53.0 the factor kept falling below the speed of sound. A 300 BLK 220 gr bullet (1.5 in,
+1:8) at 1000 ft/s: `stability -m 220 -d 0.308 -l 1.5 -t 8 -v 1000` printed Sg 1.97 and minimum
+twists 1:9.18 (Sg 1.5) and 1:11.24 (Sg 1.0); it now prints 2.05, 1:9.35 and 1:11.45. Its spin drift
+at 200 yd moves from 1.65 to 1.69 in, and its jump in a 10 mph crosswind from 0.84 to 0.85 in.
+A supersonic launch prints exactly what it did.
+
+**Plastic tips (`--plastic-tip-length`, 0.54.0).** A light plastic tip adds length without the
+moment of inertia of metal, so Miller's rule under-reports a tipped bullet's stability. With
+`--plastic-tip-length` (inches imperial, mm metric) the Courtney & Miller (2012) correction
+applies: the inertia term `(1 + L^2)` takes the metal length while the leading `L` stays the
+whole length. `--length` (`--bullet-length` on `trajectory`) is the whole length, tip included,
+and the tip must be at least 0 and shorter than it; any other tip is refused. A tipped 178 gr
+.308, 1.40 in with a 0.12 in tip, at 2650 ft/s in a 1:10 twist:
+
+```bash
+ballistics stability -m 178 -d 0.308 -l 1.40 --plastic-tip-length 0.12 -t 10 -v 2650
+```
+
+prints Sg 2.05, where the same bullet as all metal reads 1.73, and minimum twists 1:11.7 (Sg 1.5)
+and 1:14.3 (Sg 1.0). The output names the tip (a `Plastic Tip` line, a `plastic_tip_length` key,
+a `plastic_tip_length` CSV column) only when one is given, so a run without one prints what it
+always did. On `trajectory` the tip moves the reported Sg, Litz spin drift, the aerodynamic jump
+and the Magnus yaw of repose; it needs a stated `--bullet-length` (or a `--profile` CSV's
+`BULLET_LENGTH`), since an estimated length is a metal bullet's. The browser terminal takes the
+same flags, and solve-json and the bridge take `projectile.plastic_tip_length_m`. The online API
+does not take a tip, so `--online` refuses one.
+
 #### Temperature: one rule on every command (0.50.0)
 
 A station temperature is held to one rule wherever it comes from: `--temperature`,
@@ -1042,6 +1076,15 @@ drag model stops the run. Through 0.52.0 both columns were recognized and never 
 `R700_65CM` row flew its G7 BC on G1. `BULLET_WEIGHT` and `CALIBER` are recognized but not read;
 give `-m`/`-d` as below.
 
+**`BULLET_LENGTH` and `PLASTIC_TIP_LENGTH` (0.54.0).** The row's bullet length (`BULLET_LENGTH`,
+or `LENGTH`) and plastic tip length, in the run's length unit (inches imperial, mm metric). The
+length is the one the flight's stability factor, spin drift and aerodynamic jump use; the tip
+applies the Courtney & Miller correction (see `--plastic-tip-length` under
+[Humidity: units, defaults and validation](#humidity-units-defaults-and-validation)) and needs
+the row's or the flag's length. A typed `--bullet-length` or `--plastic-tip-length` wins over the
+row. Through 0.53.0 `BULLET_LENGTH` reached only the BC5D table lookup, and `PLASTIC_TIP_LENGTH`
+was recognized and never read.
+
 **Which drag model flies (0.53.0).** A typed `--drag-model` wins. Otherwise the model travels
 with the BC it qualifies: the CSV row's `DRAG_MODEL`/`BC_TYPE` when the CSV's `BC` flies, a
 `--saved-profile`'s model when the saved profile's BC flies, and G1 for a BC typed with `--bc`
@@ -1070,7 +1113,7 @@ A `DA` or `DENSITY_ALTITUDE` column is also recognized (MBA-1366) and, when pres
 
 Note which flag wins here: an explicit `--density-altitude` overrides the CSV `DA` column (CLI beats CSV, as everywhere else), but `--altitude` and `--pressure` do **not** — density altitude supersedes altitude and pressure whichever source it came from, because it is the stronger specification. A run combining a CSV `DA` row with `--altitude`/`--pressure` prints a note saying so.
 
-**Every numeric cell is read one way (0.50.0).** A cell is trimmed, so ` 70` is 70, as it is on a flag. An empty cell, or one holding only spaces, is absent, and the value falls back to the next source (a saved profile, then the default). Any other cell that is not a finite number stops the run with an error naming the column and quoting the cell. Before 0.50.0 such a cell was read as absent, so `65%` in a `HUMIDITY` column silently flew 50 %. The rule covers every numeric column `trajectory` reads: `TARGET_TEMP`/`TEMPERATURE`/`TEMP`, `PRESSURE`, `ALTITUDE`/`ALT`, `HUMIDITY`, `DA`/`DENSITY_ALTITUDE` and `WIND_DIR`/`WIND_DIRECTION` in a location row; `VELOCITY`/`MV`/`MUZZLE_VELOCITY`, `VELOCITY_ADJ`/`VEL_ADJ`, `BC`, `BC_ADJ`/`BC_ADJUSTMENT`, `ZERO_TEMP`, `ZERO_ALT`, `ZERO_RANGE`/`ZERO_DISTANCE`/`ZERO`, `V_OFFSET_MIL`, `H_OFFSET_MIL` and `BULLET_LENGTH` in a profile row. Every cell is read before any is used, so a bad cell stops the run even when a flag overrides its column. A `HUMIDITY` cell goes through the humidity rule below, and the stderr `Effective values` line reports the humidity the run flies:
+**Every numeric cell is read one way (0.50.0).** A cell is trimmed, so ` 70` is 70, as it is on a flag. An empty cell, or one holding only spaces, is absent, and the value falls back to the next source (a saved profile, then the default). Any other cell that is not a finite number stops the run with an error naming the column and quoting the cell. Before 0.50.0 such a cell was read as absent, so `65%` in a `HUMIDITY` column silently flew 50 %. The rule covers every numeric column `trajectory` reads: `TARGET_TEMP`/`TEMPERATURE`/`TEMP`, `PRESSURE`, `ALTITUDE`/`ALT`, `HUMIDITY`, `DA`/`DENSITY_ALTITUDE` and `WIND_DIR`/`WIND_DIRECTION` in a location row; `VELOCITY`/`MV`/`MUZZLE_VELOCITY`, `VELOCITY_ADJ`/`VEL_ADJ`, `BC`, `BC_ADJ`/`BC_ADJUSTMENT`, `ZERO_TEMP`, `ZERO_ALT`, `ZERO_RANGE`/`ZERO_DISTANCE`/`ZERO`, `V_OFFSET_MIL`, `H_OFFSET_MIL`, `BULLET_LENGTH` and `PLASTIC_TIP_LENGTH` in a profile row. Every cell is read before any is used, so a bad cell stops the run even when a flag overrides its column. A `HUMIDITY` cell goes through the humidity rule below, and the stderr `Effective values` line reports the humidity the run flies:
 
 ```
 $ ballistics trajectory -v 2822 -b 0.270 --drag-model g7 -m 140 -d 0.264 --max-range 1000 --location locations.csv --site Home_Range
@@ -5390,6 +5433,9 @@ Generate a printable dope card with two-column layout, color-coded values, and a
 | --enable-magnus | Enable Magnus effect | false | - | - |
 | --enable-coriolis | Enable Coriolis effect; needs --latitude (refused without one), --shot-direction defaults to 0 (north) | false | - | - |
 | --enable-spin-drift | Enable empirical Litz spin drift | false | - | - |
+| --enable-aerodynamic-jump | Apply the crosswind aerodynamic jump to the launch angle: Litz's estimator, `(0.01 Sg - 0.0024 L + 0.032)` MOA per mph of muzzle crosswind, on the engine's Miller Sg and the bullet length in calibers. EXPERIMENTAL (a regression best near Sg 1.75). The library's `calculate_aerodynamic_jump` gives the same jump since 0.54.0 | false | - | - |
+| --bullet-length | Bullet length, plastic tip included: the length the Miller Sg, Litz spin drift, the aerodynamic jump and the BC5D lookup use | the `--profile` CSV's `BULLET_LENGTH`, else the saved profile's, else estimated from mass and diameter | inches | mm |
+| --plastic-tip-length | Plastic tip length, part of `--bullet-length` and shorter than it: the Courtney & Miller correction to the Sg (0.54.0) | the `--profile` CSV's `PLASTIC_TIP_LENGTH`, else none | inches | mm |
 | --twist-rate | Barrel twist rate | 12 | inches/turn | inches/turn |
 | --twist-right | Right-hand twist | false | - | - |
 | --latitude | Latitude for Coriolis/weather | None | degrees | degrees |
@@ -5501,7 +5547,9 @@ online API, a separate HTTP service that is **G1/G7 only** — a wider drag mode
 is treated as G1 for that remote request, same as `true-velocity`/`plan-truing`.
 
 The request describes the rifle the local solve flies: its `--sight-height` (omitted from the
-request, the service would use a default of its own) and a typed `--bullet-length`. The service
+request, the service would use a default of its own) and a stated bullet length (`--bullet-length`,
+a `--profile` CSV's `BULLET_LENGTH` or a saved profile's). A plastic tip is not sent: the service
+would fly the untipped bullet, so `--online` refuses one (0.54.0). The service
 zeroes every shot: at the `--auto-zero` range, or at 100 yd (100 m with `--units metric`) when
 none is given, where a local `trajectory` without `--auto-zero` flies the `--angle` it is given (a
 level bore by default). A plain `--online` run without `--auto-zero` says so on stderr:

@@ -321,6 +321,14 @@ Enable advanced gyroscopic and aerodynamic effects:
   --wind-direction 90 \
   --max-range 1000
 
+# A plastic-tipped bullet: the whole length, tip included, and the tip
+./ballistics trajectory \
+  -v 2650 -b 0.5 -m 178 -d 0.308 \
+  --bullet-length 1.40 --plastic-tip-length 0.12 \
+  --twist-rate 10 --enable-spin-drift --enable-aerodynamic-jump \
+  --wind-speed 10 --wind-direction 90 \
+  --max-range 1000
+
 # Coriolis effect for extreme long range
 ./ballistics trajectory \
   -v 3000 -b 0.750 -m 250 -d 0.338 \
@@ -702,6 +710,16 @@ The ballistics engine implements comprehensive physics modeling for accurate tra
 - **Atmospheric Stratification** - Density and sound speed variations with altitude
 
 ### Stability Modeling
+- **Miller Stability Factor** - Miller's twist rule with its published dry atmospheric
+  correction; below 1120 ft/s the velocity factor holds its 1120 ft/s value (Miller 2005,
+  Courtney & Miller 2012), so subsonic loads read their published Sg
+- **Plastic Tips** - The Courtney & Miller (2012) correction for a plastic-tipped bullet
+  (`--plastic-tip-length` on `stability` and `trajectory`, a profile CSV's `PLASTIC_TIP_LENGTH`,
+  solve-json's `projectile.plastic_tip_length_m`): a tipped 178 gr .308 (1.40 in, 0.12 in tip,
+  2650 ft/s, 1:10) reads Sg 2.05 where the all-metal rule reads 1.73
+- **Aerodynamic Jump** - Litz's crosswind estimator on the engine's Miller Sg and bullet length,
+  one model for the solvers (`--enable-aerodynamic-jump`, `effects.aerodynamic_jump`) and the
+  public `aerodynamic_jump::calculate_aerodynamic_jump`
 - **Dynamic Stability** - Gyroscopic and aerodynamic stability calculations
 - **Yaw of Repose** - Gravity/gyroscopic equilibrium yaw; crosswind yaw is a transient handled by aerodynamic jump
 - **Limit Cycle Yaw** - Bounded oscillatory motion analysis

@@ -727,6 +727,7 @@ fn drag_descriptions_differ(a: &ResolvedSolveRequestV1, b: &ResolvedSolveRequest
         mass_kg: _,
         diameter_m: _,
         length_m: _,
+        plastic_tip_length_m: _,
         drag_model: _,
         ballistic_coefficient: _,
         drag_table: _,

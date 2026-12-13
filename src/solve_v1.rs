@@ -685,6 +685,10 @@ pub(crate) fn prepare_request(
         muzzle_velocity: resolved_request.rifle.muzzle_velocity_mps,
         bullet_diameter: resolved_request.projectile.diameter_m,
         bullet_length: bullet_length_m,
+        plastic_tip_length: resolved_request
+            .projectile
+            .plastic_tip_length_m
+            .unwrap_or(0.0),
         muzzle_angle: resolved_request.shot.muzzle_angle_rad,
         target_distance: resolved_request.shot.max_range_m,
         azimuth_angle: resolved_request.shot.aim_azimuth_rad,
@@ -1037,6 +1041,22 @@ fn resolve_projectile(
     if let Some(length_m) = projectile.length_m {
         require_positive("$.projectile.length_m", length_m)?;
     }
+    if let Some(tip_m) = projectile.plastic_tip_length_m {
+        // The tip is part of the bullet's stated length: an estimated length is a metal
+        // bullet's, so no tip can be taken off it (0.54.0, the solvers' one rule).
+        let reason = match projectile.length_m {
+            None if tip_m != 0.0 => Some(
+                "a plastic tip length needs projectile.length_m, the bullet's whole length, \
+                 tip included",
+            ),
+            length_m => {
+                crate::stability::plastic_tip_length_refusal(tip_m, length_m.unwrap_or(0.0))
+            }
+        };
+        if let Some(reason) = reason {
+            return Err(invalid_value("$.projectile.plastic_tip_length_m", reason));
+        }
+    }
     if let Some(drag_table) = &projectile.drag_table {
         crate::solve_json::validate_drag_table_v1(drag_table)?;
     }
@@ -1073,6 +1093,7 @@ fn resolve_projectile(
             mass_kg: projectile.mass_kg,
             diameter_m: projectile.diameter_m,
             length_m: projectile.length_m,
+            plastic_tip_length_m: projectile.plastic_tip_length_m,
             drag_model: projectile.drag_model,
             ballistic_coefficient: projectile.ballistic_coefficient,
             drag_table: projectile.drag_table.clone(),
@@ -2601,6 +2622,7 @@ mod tests {
                 mass_kg: 0.01134,
                 diameter_m: 0.00782,
                 length_m: None,
+                plastic_tip_length_m: None,
                 drag_model: DragModelV1::G7,
                 ballistic_coefficient: 0.243,
                 drag_table: None,

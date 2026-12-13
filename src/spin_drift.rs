@@ -136,7 +136,8 @@ pub(crate) fn calculate_magnus_spin_state(
 /// Calculate current gyroscopic stability from retained spin using the Miller formula.
 ///
 /// The effective twist is back-calculated from the supplied roll rate and current airspeed, then
-/// corrected for current velocity and density. Callers that do not integrate roll should pass the
+/// corrected for current velocity and density. The velocity factor `(v / 2800)^(1/3)` holds its
+/// 1120 ft/s value at slower airspeeds ([`crate::stability::MILLER_SUBSONIC_FLOOR_FPS`], 0.54.0). Callers that do not integrate roll should pass the
 /// muzzle-set spin rate while allowing `velocity_mps` and `air_density_kg_m3` to evolve.
 pub fn calculate_dynamic_stability(
     bullet_mass_grains: f64,
@@ -170,8 +171,9 @@ pub fn calculate_dynamic_stability(
         return 0.0;
     }
 
-    // Velocity correction (compared to standard 2800 fps)
-    let velocity_factor = (velocity_fps / 2800.0).powf(1.0 / 3.0);
+    // Velocity correction (compared to standard 2800 fps), held at its 1120 ft/s value below
+    // that speed (Miller 2005; Courtney & Miller 2012), as for the muzzle Sg.
+    let velocity_factor = crate::stability::miller_velocity_factor_fps(velocity_fps);
 
     // Atmospheric correction (MBA-942): canonical Miller is LINEAR in density ratio
     // (FTP = (T/T0)*(P0/P) = rho0/rho), matching stability.rs and py_ballisticcalc. The

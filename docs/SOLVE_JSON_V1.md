@@ -268,7 +268,8 @@ sources.
 | --- | --- | --- |
 | `mass_kg` | yes | Projectile mass. |
 | `diameter_m` | yes | Projectile diameter. |
-| `length_m` | no | Projectile length; required by effects that need geometry. |
+| `length_m` | no | Projectile length, plastic tip included; required by effects that need geometry. |
+| `plastic_tip_length_m` | no | Plastic tip length, part of `length_m` (0.54.0); see below. |
 | `drag_model` | yes | One of `G1`, `G2`, `G5`, `G6`, `G7`, `G8`, `GI`, `GS`, or `RA4`. Does not drive drag while `drag_table` is present. `bc_segments` band BCs are referenced to it, or to a `drag_table` of kind `reference` when one is sent. |
 | `ballistic_coefficient` | yes | BC for the selected reference drag model, or for `drag_table` when its `kind` is `reference`. Still required beside `bc_segments`, but then it flies only in an interior gap between bands, and blended into the bands within up to 25 fps either side of a gap edge. |
 | `drag_table` | no | A caller-supplied drag curve replacing the built-in model; see below. |
@@ -278,6 +279,23 @@ All nine built-in reference drag models are backed by distinct tables and are ac
 `drag_model` is read in any case (`"g7"`, `"Ra4"`), as the CLI's `--drag-model` reads it, and a
 response writes it in the capitals above; through 0.52.0 it was refused in any other case. Every
 other enum spelling is exact and case-sensitive.
+
+### `projectile.plastic_tip_length_m` (0.54.0)
+
+A light plastic tip adds length without the moment of inertia of metal, so Miller's stability rule
+under-reports a tipped bullet. With this field the Courtney & Miller (2012) correction applies:
+the rule's inertia term `(1 + L^2)` takes the metal length `length_m - plastic_tip_length_m` (in
+calibers) while its leading `L` stays the whole length. It moves `summary.stability_factor`, the
+Litz drift of `effects.enhanced_spin_drift`, `effects.aerodynamic_jump` and the Magnus yaw of
+repose of `effects.magnus`. A tipped 178 gr .308, 1.40 in (0.03556 m) with a 0.12 in tip
+(0.003048 m), at 2650 ft/s in a 1:10 twist, reports a `stability_factor` of 2.05, where the same
+bullet without the field reports 1.73.
+
+The tip is part of a stated `length_m` and must be shorter than it: a tip without `length_m` (an
+estimated length is a metal bullet's), a negative tip, or one at least as long as `length_m` is an
+`invalid_value` at `$.projectile.plastic_tip_length_m`; `null` is refused there too. `0` is no tip.
+The field is echoed in `resolved_request.projectile` as sent, and an omitted one appears nowhere in
+the response, which is then byte-identical to 0.53.0's.
 
 ### `projectile.drag_table` (MBA-1597)
 

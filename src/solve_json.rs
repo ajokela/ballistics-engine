@@ -236,6 +236,17 @@ pub struct ProjectileV1 {
         deserialize_with = "deserialize_present"
     )]
     pub length_m: Option<f64>,
+    /// Length of the bullet's plastic tip, meters, included in `length_m` (0.54.0). It applies
+    /// the Courtney & Miller (2012) plastic-tip correction to the Miller stability factor, and
+    /// through it to `summary.stability_factor`, Litz spin drift and the aerodynamic jump. It
+    /// needs `length_m`, and must be at least 0 and shorter than it; 0 (or omitted) is a bullet
+    /// without one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub plastic_tip_length_m: Option<f64>,
     pub drag_model: DragModelV1,
     pub ballistic_coefficient: f64,
     /// A caller-supplied drag curve replacing `drag_model`'s (MBA-1597). See [`DragTableV1`].
@@ -1196,6 +1207,9 @@ pub struct ResolvedProjectileV1 {
     pub diameter_m: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_m: Option<f64>,
+    /// The request's `plastic_tip_length_m`, omitted when none was supplied (0.54.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic_tip_length_m: Option<f64>,
     pub drag_model: DragModelV1,
     pub ballistic_coefficient: f64,
     /// Verbatim echo of the request's table (MBA-1597). It is carried rather than summarized
@@ -2030,6 +2044,8 @@ fn validate_projectile(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
             "mass_kg",
             "diameter_m",
             "length_m",
+            // 0.54.0: optional plastic-tip length.
+            "plastic_tip_length_m",
             "drag_model",
             "ballistic_coefficient",
             // MBA-1597: optional caller-supplied drag curve.
@@ -2050,6 +2066,7 @@ fn validate_projectile(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
         &["mass_kg", "diameter_m", "ballistic_coefficient"],
     )?;
     validate_optional_number(object, path, "length_m")?;
+    validate_optional_number(object, path, "plastic_tip_length_m")?;
     validate_drag_model_name(
         required_value(object, "drag_model", path)?,
         "$.projectile.drag_model",

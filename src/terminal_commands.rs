@@ -396,6 +396,46 @@ pub fn trajectory_default_velocity(units: UnitSystem) -> f64 {
     }
 }
 
+/// `trajectory`'s plastic tip, typed or read in the run's length unit (inches imperial, mm
+/// metric) with the name of where it came from, checked against the stated `bullet_length`
+/// (same unit) and returned in metres; `0.0` for none (0.54.0). A tip needs a stated bullet
+/// length (an estimated one is a metal bullet's), named to the user by `length_source`, and
+/// must be at least 0 and shorter than it, by the solvers' one rule
+/// ([`crate::stability::plastic_tip_length_refusal`]).
+pub fn resolve_plastic_tip_length_m(
+    tip: Option<(f64, &str)>,
+    bullet_length: Option<f64>,
+    units: UnitSystem,
+    length_source: &str,
+) -> Result<f64, String> {
+    let Some((tip, source)) = tip else {
+        return Ok(0.0);
+    };
+    let unit = match units {
+        UnitSystem::Imperial => "in",
+        UnitSystem::Metric => "mm",
+    };
+    let missing_length = format!(
+        "a plastic tip length needs the bullet's whole length, tip included: give {length_source}"
+    );
+    let reason = match bullet_length {
+        None if tip != 0.0 => Some(missing_length.as_str()),
+        length => crate::stability::plastic_tip_length_refusal(tip, length.unwrap_or(0.0)),
+    };
+    if let Some(reason) = reason {
+        return Err(match bullet_length {
+            Some(length) => {
+                format!("{source} = {tip} {unit} with a bullet length of {length} {unit}: {reason}")
+            }
+            None => format!("{source} = {tip} {unit}: {reason}"),
+        });
+    }
+    Ok(match units {
+        UnitSystem::Imperial => tip * 0.0254,
+        UnitSystem::Metric => tip * 0.001,
+    })
+}
+
 /// `trajectory`'s fallback muzzle velocity, fps.
 pub const TRAJECTORY_DEFAULT_VELOCITY_FPS: f64 = 2800.0;
 

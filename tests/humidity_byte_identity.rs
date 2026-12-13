@@ -50,6 +50,12 @@
 //!   in its `shim::sample_flag_counts` before the comparison, so that comparison still holds
 //!   every other flag and every sampled value to 0.49.0 bit for bit. Nothing else moved.
 //!
+//! - 0.54.0 holds Miller's velocity factor at its 1120 ft/s value below that speed (Miller 2005;
+//!   Courtney & Miller 2012). Of every pinned quantity only the in-flight Sg of the Magnus yaw of
+//!   repose reads a speed that falls below it, so only the sea-level Magnus cases of
+//!   `TS_EFFECTS_DRY` and `TS_EFFECTS_HUMID` moved, each listed old -> new above its group. With
+//!   the floor removed every pin held bit for bit.
+//!
 //! In-crate pins for the `pub(crate)` gravity-aware entry points live in
 //! `src/humidity_byte_identity_tests.rs` under the same rules.
 //!
@@ -3272,6 +3278,18 @@ const TS_LOB_HUMID: Pinned = &[
 /// Digest, pinned before -> pinned now:
 /// - `magnus/rk4/icao-sea-level/rh0`: 0x29cc27772030ac52 -> 0xc0add3acd03d9a3a
 /// - `magnus/rk4/1500m-25C-830hPa/rh0`: 0x3fa30ba1c3b43c38 -> 0x1c1e84443716e972
+///
+/// Re-pinned by 0.54.0's subsonic Miller velocity factor, which holds `(V / 2800 ft/s)^(1/3)` at
+/// its 1120 ft/s value below that speed (Miller 2005; Courtney & Miller 2012). The in-flight Sg of
+/// the Magnus yaw of repose reads the local speed, and only the sea-level Magnus case slows below
+/// 1120 ft/s (it lands at 323 m/s), so only its subsonic tail moved. With the floor removed every
+/// old pin held bit for bit. 11 of 216 values moved. Captured on macOS (aarch64); not yet checked
+/// on Linux glibc. The largest float shift of the moved case, pinned before -> pinned now:
+/// - `magnus/rk4/icao-sea-level/rh0` points[1966].y: -12.14172418814951 -> -12.141724375822431 (-1.88e-07)
+///
+/// Digest, pinned before -> pinned now:
+/// - `magnus/rk4/icao-sea-level/rh0` points: 0x6580564d417ec246 -> 0xc5a72aedc9836b01
+/// - `magnus/rk4/icao-sea-level/rh0` sampled_points: 0xc0add3acd03d9a3a -> 0x25f9d16c2c642613
 #[rustfmt::skip]
 const TS_EFFECTS_DRY: Pinned = &[
     (
@@ -3296,9 +3314,9 @@ const TS_EFFECTS_DRY: Pinned = &[
     (
         "magnus/rk4/icao-sea-level/rh0",
         &[
-            0x408f400000000000, 0x3fc087c6d2d85ec0, 0x3fff7106fcb1d93f, 0x40743327847619e9,
-            0x408282246330d685, 0x407544b4bbbd89be, 0x0000000000000001, 0x40882a05d824fe95,
-            0x0000000000000001, 0x408d3ef25b2b1d40, 0x0000000000000000, 0x0000000000000000,
+            0x408f400000000000, 0x3fc087c6d2d85ec0, 0x3fff7106fcb347ee, 0x4074332784770de8,
+            0x40828224633295a6, 0x407544b4bbbd89be, 0x0000000000000001, 0x40882a05d824fe95,
+            0x0000000000000001, 0x408d3ef25b2b1d3b, 0x0000000000000000, 0x0000000000000000,
             0x0000000000000000, 0x0000000000000000, 0xd34b230aaf8a1446, 0x00000000000007af,
             0x3f50624dd2f1a9fc, 0x3fea53dc397a4132, 0x3f5ae11060bfa4eb, 0xbeb552e2797af961,
             0x4089b3d0ffc60eb1, 0x0000000000000001, 0x3fd30dc640fb6869, 0x3fdf6c8b4395810d,
@@ -3307,9 +3325,9 @@ const TS_EFFECTS_DRY: Pinned = &[
             0xc00612679c5c67a2, 0xbfedbd00ab4b29b6, 0x407e08fcd8df78d3, 0x0000000000000001,
             0x3fd8bf39393b49ec, 0x3ff79999999998b1, 0x4089e85c0fd60789, 0xc01b07e720642873,
             0xbffdee06b3289938, 0x4077fc3984ba7874, 0x0000000000000001, 0x3fdbac6eafd4287a,
-            0x3fff7106fcb1d93f, 0x408f400000000000, 0xc028489012a24f00, 0xc00800350c446a32,
-            0x40743327847619e9, 0x0000000000000001, 0x3fcc72a56b8dd68d, 0x6580564d417ec246,
-            0x0000000000000015, 0xc0add3acd03d9a3a,
+            0x3fff7106fcb347ee, 0x408f400000000000, 0xc028489018ee681e, 0xc00800350c474793,
+            0x4074332784770de8, 0x0000000000000001, 0x3fcc72a56b9e391b, 0xc5a72aedc9836b01,
+            0x0000000000000015, 0x25f9d16c2c642613,
         ],
     ),
     (
@@ -3409,6 +3427,20 @@ const TS_EFFECTS_DRY: Pinned = &[
 /// - `magnus/rk4/icao-sea-level/rh100`: 0x833490d9bd996ff1 -> 0xbbf26da33d74c4b6
 /// - `magnus/rk4/1500m-25C-830hPa/rh50`: 0xae60b5a4035634a7 -> 0xc0163caf865a4089
 /// - `magnus/rk4/1500m-25C-830hPa/rh100`: 0x70cf96e05973e5d8 -> 0xc8ed7d08b91c0357
+///
+/// Re-pinned by 0.54.0's subsonic Miller velocity factor, as `TS_EFFECTS_DRY` is: only the
+/// sea-level Magnus cases slow below 1120 ft/s, so only their subsonic tails moved. With the floor
+/// removed every old pin held bit for bit. 21 of 432 values moved. Captured on macOS (aarch64); not
+/// yet checked on Linux glibc. The largest float shift of each moved case, pinned before -> pinned
+/// now:
+/// - `magnus/rk4/icao-sea-level/rh50` points[1963].y: -12.10972541573428 -> -12.109725581322987 (-1.66e-07)
+/// - `magnus/rk4/icao-sea-level/rh100` points[1960].y: -12.077873517009763 -> -12.07787366231473 (-1.45e-07)
+///
+/// Digest, pinned before -> pinned now:
+/// - `magnus/rk4/icao-sea-level/rh50` points: 0xf23023b45f53cee2 -> 0x83b8642448689e3d
+/// - `magnus/rk4/icao-sea-level/rh50` sampled_points: 0xc5b1538c757c2dcb -> 0xcb94c8238fa70f66
+/// - `magnus/rk4/icao-sea-level/rh100` points: 0xd655b343b57eb431 -> 0x6c1971d3eac7dc87
+/// - `magnus/rk4/icao-sea-level/rh100` sampled_points: 0xbbf26da33d74c4b6 -> 0x97b5ee310566d5c8
 #[rustfmt::skip]
 const TS_EFFECTS_HUMID: Pinned = &[
     (
@@ -3433,9 +3465,9 @@ const TS_EFFECTS_HUMID: Pinned = &[
     (
         "magnus/rk4/icao-sea-level/rh50",
         &[
-            0x408f400000000000, 0x3fc08878098ca22b, 0x3fff64e29a790a18, 0x40743e60ea746ffa,
-            0x408296bbaf42104f, 0x40754bf73b88949e, 0x0000000000000001, 0x40882eb00d4b1a21,
-            0x0000000000000001, 0x408d487a56f48da8, 0x0000000000000000, 0x0000000000000000,
+            0x408f400000000000, 0x3fc08878098ca22b, 0x3fff64e29a7a4ca9, 0x40743e60ea75470b,
+            0x408296bbaf439b48, 0x40754bf73b88949e, 0x0000000000000001, 0x40882eb00d4b1a21,
+            0x0000000000000001, 0x408d487a56f48da6, 0x0000000000000000, 0x0000000000000000,
             0x0000000000000000, 0x0000000000000000, 0xd34b230aaf8a1446, 0x00000000000007ac,
             0x3f50624dd2f1a9fc, 0x3fea53dd9ed48174, 0x3f5ae111cdf6d11c, 0xbeb544fd711dde75,
             0x4089b3d3b9878bdd, 0x0000000000000001, 0x3fd310d7a9b34165, 0x3fdf6c8b4395810d,
@@ -3444,9 +3476,9 @@ const TS_EFFECTS_HUMID: Pinned = &[
             0xc00606560fe0341b, 0xbfeda083406c3a20, 0x407e15e50e5e83f2, 0x0000000000000001,
             0x3fd8bdfb62e059aa, 0x3ff7916872b01fdd, 0x4089e790daf086d3, 0xc01af6dc60697ece,
             0xbffdcf3bc386c90f, 0x40780b5a91e1cd26, 0x0000000000000001, 0x3fdba9b22be4577b,
-            0x3fff64e29a790a18, 0x408f400000000000, 0xc028382dee003ccb, 0xc007e7ec47d2cbee,
-            0x40743e60ea746ffa, 0x0000000000000001, 0x3fccbed6535b97d0, 0xf23023b45f53cee2,
-            0x0000000000000015, 0xc5b1538c757c2dcb,
+            0x3fff64e29a7a4ca9, 0x408f400000000000, 0xc028382df38ea236, 0xc007e7ec47d55119,
+            0x40743e60ea75470b, 0x0000000000000001, 0x3fccbed6536ac8ab, 0x83b8642448689e3d,
+            0x0000000000000015, 0xcb94c8238fa70f66,
         ],
     ),
     (
@@ -3471,8 +3503,8 @@ const TS_EFFECTS_HUMID: Pinned = &[
     (
         "magnus/rk4/icao-sea-level/rh100",
         &[
-            0x408f400000000000, 0x3fc089292d159b48, 0x3fff58c68ac6a669, 0x407449a5538def4d,
-            0x4082ab72adbb6031, 0x40755334ef1fc968, 0x0000000000000001, 0x408836a14b8c6144,
+            0x408f400000000000, 0x3fc089292d159b48, 0x3fff58c68ac7c092, 0x407449a5538eabe2,
+            0x4082ab72adbcbb46, 0x40755334ef1fc968, 0x0000000000000001, 0x408836a14b8c6144,
             0x0000000000000001, 0x408d5206545e0d2d, 0x0000000000000000, 0x0000000000000000,
             0x0000000000000000, 0x0000000000000000, 0xd34b230aaf8a1446, 0x00000000000007a9,
             0x3f50624dd2f1a9fc, 0x3fea53df0408bd94, 0x3f5ae1133b071f6f, 0xbeb53719e3290fe5,
@@ -3482,9 +3514,9 @@ const TS_EFFECTS_HUMID: Pinned = &[
             0xc005eccdbd372dbe, 0xbfed76813cb46fdd, 0x407e26843578d1aa, 0x0000000000000001,
             0x3fd8baff8e41548c, 0x3ff7851eb851ea9f, 0x4089e3aaa239a51b, 0xc01adc0560dc0275,
             0xbffda7c8e3533f13, 0x40781d27f81b5405, 0x0000000000000001, 0x3fdba5dde8d9608a,
-            0x3fff58c68ac6a669, 0x408f400000000000, 0xc02827df09a19018, 0xc007cfb4286e0484,
-            0x407449a5538def4d, 0x0000000000000001, 0x3fcd101f9344b4a2, 0xd655b343b57eb431,
-            0x0000000000000015, 0xbbf26da33d74c4b6,
+            0x3fff58c68ac7c092, 0x408f400000000000, 0xc02827df0e81b918, 0xc007cfb4287038dd,
+            0x407449a5538eabe2, 0x0000000000000001, 0x3fcd101f9352b651, 0x6c1971d3eac7dc87,
+            0x0000000000000015, 0x97b5ee310566d5c8,
         ],
     ),
     (

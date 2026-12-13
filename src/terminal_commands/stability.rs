@@ -20,8 +20,12 @@ pub struct StabilityRequest {
     pub mass: f64,
     /// Bullet diameter, inches / mm.
     pub diameter: f64,
-    /// Bullet length, inches / mm.
+    /// Bullet length, inches / mm, plastic tip included.
     pub length: f64,
+    /// Plastic tip length, inches / mm, part of `length`; `0.0` for none (0.54.0). A tip applies
+    /// the Courtney & Miller (2012) correction; `stability` refuses a negative or non-finite
+    /// one, and one not shorter than `length`.
+    pub plastic_tip_length: f64,
     /// Barrel twist, inches / mm per turn.
     pub twist_rate: f64,
     /// Muzzle velocity, fps / m/s.
@@ -44,6 +48,10 @@ pub struct StabilityRequest {
 /// at Sg 1.5 or more, marginally from 1.0, else unstable) and the slowest twists for Sg 1.5
 /// and 1.0, in `format`. Returns the CLI's stdout. The caller refuses the air first; the
 /// Miller correction is dry.
+///
+/// Below 1120 ft/s the velocity factor holds its 1120 ft/s value (Miller 2005; Courtney &
+/// Miller 2012), and a plastic tip applies the Courtney & Miller correction, which the
+/// output then names; without one the output is what it always was (0.54.0).
 pub fn stability(
     request: StabilityRequest,
     units: UnitSystem,
@@ -53,6 +61,7 @@ pub fn stability(
         mass,
         diameter,
         length,
+        plastic_tip_length,
         twist_rate,
         velocity,
         temperature,
@@ -60,10 +69,22 @@ pub fn stability(
         altitude,
         presence,
     } = request;
+    let length_unit = match units {
+        UnitSystem::Imperial => "in",
+        UnitSystem::Metric => "mm",
+    };
+    if let Some(reason) = crate::stability::plastic_tip_length_refusal(plastic_tip_length, length) {
+        return Err(format!(
+            "--plastic-tip-length = {plastic_tip_length} {length_unit} with --length = {length} \
+             {length_unit}: {reason}"
+        )
+        .into());
+    }
     // Convert to metric (SI) for the stability calculation
     let mass_kg = UnitConverter::mass_to_metric(mass, units);
     let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
     let length_m = UnitConverter::sight_height_to_metric(length, units); // inches/mm to meters
+    let plastic_tip_length_m = UnitConverter::sight_height_to_metric(plastic_tip_length, units);
     let velocity_m = UnitConverter::velocity_to_metric(velocity, units);
     let altitude_m = UnitConverter::altitude_to_metric(altitude, units);
     // The air `trajectory` flies at this station: a reading as given, an omitted one the ICAO
@@ -88,10 +109,12 @@ pub fn stability(
         bullet_mass: mass_kg,
         bullet_diameter: diameter_m,
         bullet_length: length_m,
+        plastic_tip_length: plastic_tip_length_m,
         muzzle_velocity: velocity_m,
         twist_rate: twist_rate_inches,
         ..Default::default()
     };
+    let tipped = plastic_tip_length != 0.0;
 
     let atmo_params = (altitude_m, temperature_c, pressure_hpa, 1.0);
 
@@ -141,7 +164,7 @@ pub fn stability(
     let mut out = String::new();
     match format {
         CommandFormat::Json => {
-            let json = serde_json::json!({
+            let mut json = serde_json::json!({
                 "stability_factor": (sg * 100.0).round() / 100.0,
                 "status": status,
                 "twist_rate": twist_rate,
@@ -154,17 +177,25 @@ pub fn stability(
                 "muzzle_velocity": velocity,
                 "units": if units == UnitSystem::Imperial { "imperial" } else { "metric" },
             });
+            if tipped {
+                json["plastic_tip_length"] = serde_json::json!(plastic_tip_length);
+            }
             writeln!(out, "{}", serde_json::to_string_pretty(&json)?)?;
         }
         CommandFormat::Csv => {
+            let (tip_header, tip_cell) = if tipped {
+                (",plastic_tip_length", format!(",{plastic_tip_length:.3}"))
+            } else {
+                ("", String::new())
+            };
             writeln!(
                 out,
-                "sg,status,twist_rate,min_twist_sg1.5,min_twist_sg1.0,length,velocity"
+                "sg,status,twist_rate,min_twist_sg1.5,min_twist_sg1.0,length,velocity{tip_header}"
             )?;
             writeln!(
                 out,
-                "{:.2},{},{:.1},{:.1},{:.1},{:.3},{:.0}",
-                sg, status, twist_rate, min15_out, min10_out, length, velocity
+                "{:.2},{},{:.1},{:.1},{:.1},{:.3},{:.0}{}",
+                sg, status, twist_rate, min15_out, min10_out, length, velocity, tip_cell
             )?;
         }
         CommandFormat::Table | CommandFormat::Pdf => {
@@ -182,11 +213,17 @@ pub fn stability(
                 .line(format!(
                     " Bullet Length:     {:>14.3}{:>4}",
                     length, len_unit
-                ))
-                .line(format!(
-                    " Muzzle Velocity:     {:>12.0} {:<3}",
-                    velocity, vel_unit
                 ));
+            if tipped {
+                summary.line(format!(
+                    " Plastic Tip:       {:>14.3}{:>4}",
+                    plastic_tip_length, len_unit
+                ));
+            }
+            summary.line(format!(
+                " Muzzle Velocity:     {:>12.0} {:<3}",
+                velocity, vel_unit
+            ));
             out.push_str(&summary.render());
         }
     }

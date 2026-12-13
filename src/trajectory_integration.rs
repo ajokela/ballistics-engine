@@ -458,6 +458,10 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         muzzle_velocity: muzzle_velocity_mps,
         bullet_diameter: params.bullet_diameter, // MBA-717: real geometry, not placeholders
         bullet_length: params.bullet_length,
+        // `TrajectoryParams` carries no plastic tip, so this kernel's in-flight Magnus Sg is
+        // the uncorrected rule's. The Sg-driven corrections its callers apply around it (Litz
+        // spin drift, the aerodynamic jump) read the caller's own inputs, tip included.
+        plastic_tip_length: 0.0,
         twist_rate: params.twist_rate,
         is_twist_right: params.is_twist_right,
         enable_advanced_effects: params.enable_spin_drift

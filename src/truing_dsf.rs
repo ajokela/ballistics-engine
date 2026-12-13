@@ -769,6 +769,7 @@ pub(crate) fn dsf_flight(inputs: &DsfSolveInputs, max_range_m: f64) -> DsfFlight
         muzzle_velocity: velocity_m,
         bullet_diameter: diameter_m,
         bullet_length: bullet_length_m,
+        plastic_tip_length: 0.0,
 
         muzzle_angle: 0.0,
         target_distance: max_range_m,

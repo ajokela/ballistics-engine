@@ -26,6 +26,22 @@ use crate::InternalBallisticInputs as BallisticInputs;
 /// The in-flight dynamic stability (Magnus yaw of repose) is not this function: it reads each
 /// step's local, humid density.
 ///
+/// # Subsonic launch (0.54.0)
+///
+/// Miller's velocity factor `(V / 2800)^(1/3)` holds its value at the speed of sound for every
+/// slower launch ([`MILLER_SUBSONIC_FLOOR_FPS`], 1120 ft/s; Miller 2005, Courtney & Miller
+/// 2012). Through 0.53.0 it kept falling with the velocity, so a subsonic load's Sg, spin drift,
+/// aerodynamic jump and twist recommendation were too low.
+///
+/// # Plastic tips (0.54.0)
+///
+/// A `plastic_tip_length` greater than zero and shorter than `bullet_length` applies the
+/// Courtney & Miller (2012, arXiv 1410.5340) correction: the inertia term `(1 + L^2)` takes the
+/// metal length `L_m = (bullet_length - plastic_tip_length) / d` while the leading `L` stays the
+/// whole length. A light plastic tip adds length without the moment of inertia of metal, so the
+/// uncorrected rule under-reports the bullet's stability. Any other tip leaves Sg uncorrected
+/// here; the solvers and every front end refuse it first ([`plastic_tip_length_refusal`]).
+///
 /// # Arguments
 /// * `inputs` - Ballistic input parameters
 /// * `atmo_params` - Atmospheric parameters (altitude, temp_c, pressure_hpa, density_ratio)
@@ -36,21 +52,48 @@ pub fn compute_stability_coefficient(
     inputs: &BallisticInputs,
     atmo_params: (f64, f64, f64, f64),
 ) -> f64 {
-    // Check for required parameters
-    if inputs.twist_rate == 0.0 || inputs.bullet_length == 0.0 || inputs.bullet_diameter == 0.0 {
-        return 0.0;
-    }
-
-    // Pre-calculated constants for efficiency
-    const MILLER_CONST: f64 = 30.0;
     const TEMP_REF_K: f64 = 288.15; // 15°C
     const PRESS_REF_HPA: f64 = 1013.25;
+
+    let Some(standard_sg) = miller_sg_at_standard_air(inputs) else {
+        return 0.0;
+    };
+
+    // Extract atmospheric parameters
+    let (_, temp_c, current_press_hpa, _) = atmo_params;
+    let temp_k = temp_c + 273.15;
+
+    // Atmospheric density correction factor
+    // Ratio of reference density to current density
+    let density_correction = (temp_k / TEMP_REF_K) * (PRESS_REF_HPA / current_press_hpa);
+
+    // Final stability calculation
+    standard_sg * density_correction
+}
+
+/// Miller Sg in Miller's standard air: [`compute_stability_coefficient`] before its density
+/// correction, which callers multiply on (`None` when twist, length or diameter is zero, or the
+/// geometry term is). Shared with the standalone aerodynamic-jump helpers, which take an air
+/// density rather than a temperature and pressure, so both compute one Sg.
+pub(crate) fn miller_sg_at_standard_air(inputs: &BallisticInputs) -> Option<f64> {
+    // Check for required parameters
+    if inputs.twist_rate == 0.0 || inputs.bullet_length == 0.0 || inputs.bullet_diameter == 0.0 {
+        return None;
+    }
+
+    const MILLER_CONST: f64 = 30.0;
 
     // Calculate intermediate values
     // Convert twist rate from inches to meters for consistency
     let twist_rate_m = inputs.twist_rate.abs() * 0.0254; // inches to meters
     let twist_calibers = twist_rate_m / inputs.bullet_diameter;
     let length_calibers = inputs.bullet_length / inputs.bullet_diameter;
+    // Courtney & Miller: the inertia term reads the metal length of a plastic-tipped bullet.
+    let inertia_length_calibers =
+        match metal_length_m(inputs.bullet_length, inputs.plastic_tip_length) {
+            Some(metal_length) => metal_length / inputs.bullet_diameter,
+            None => length_calibers,
+        };
 
     // Convert units for Miller formula
     let mass_grains = inputs.bullet_mass / crate::constants::GRAINS_TO_KG; // kg to grains
@@ -61,26 +104,69 @@ pub fn compute_stability_coefficient(
     let geom_term = twist_calibers.powi(2)
         * diameter_inches.powi(3)
         * length_calibers
-        * (1.0 + length_calibers.powi(2));
+        * (1.0 + inertia_length_calibers.powi(2));
 
     if geom_term == 0.0 {
-        return 0.0;
+        return None;
     }
-
-    // Extract atmospheric parameters
-    let (_, temp_c, current_press_hpa, _) = atmo_params;
-    let temp_k = temp_c + 273.15;
-
-    // Atmospheric density correction factor
-    // Ratio of reference density to current density
-    let density_correction = (temp_k / TEMP_REF_K) * (PRESS_REF_HPA / current_press_hpa);
 
     // Velocity correction factor
     let velocity_correction = miller_velocity_correction(inputs.muzzle_velocity);
 
-    // Final stability calculation
+    Some((mass_term / geom_term) * velocity_correction)
+}
 
-    (mass_term / geom_term) * velocity_correction * density_correction
+/// The metal length of a plastic-tipped bullet, `bullet_length - plastic_tip_length` (any one
+/// length unit), or `None` when there is no tip to correct for: a tip of zero, or one that
+/// [`plastic_tip_length_refusal`] refuses.
+fn metal_length_m(bullet_length: f64, plastic_tip_length: f64) -> Option<f64> {
+    (plastic_tip_length != 0.0
+        && plastic_tip_length_refusal(plastic_tip_length, bullet_length).is_none())
+    .then_some(bullet_length - plastic_tip_length)
+}
+
+/// Why a plastic tip of `plastic_tip_length` cannot be flown on a bullet `bullet_length` long
+/// (both in one length unit), or `None` when it can. A tip of zero is no tip and is always
+/// accepted. Otherwise the tip must be a finite length of at least zero and shorter than a
+/// finite, positive bullet length: the Courtney & Miller correction takes the metal length
+/// `bullet_length - plastic_tip_length`, which must be positive.
+///
+/// Every front end refuses through this one rule, naming its own field and unit: the CLI's
+/// `--plastic-tip-length`, the browser terminal's, a profile CSV's `PLASTIC_TIP_LENGTH`,
+/// solve-json's `projectile.plastic_tip_length_m` and the solver's
+/// `BallisticInputs::plastic_tip_length`.
+pub fn plastic_tip_length_refusal(
+    plastic_tip_length: f64,
+    bullet_length: f64,
+) -> Option<&'static str> {
+    if plastic_tip_length == 0.0 {
+        None
+    } else if !plastic_tip_length.is_finite() {
+        Some("the plastic tip length must be a finite number")
+    } else if plastic_tip_length < 0.0 {
+        Some("the plastic tip length must not be negative")
+    } else if !(bullet_length.is_finite() && bullet_length > 0.0) {
+        Some("a plastic tip length needs the bullet's whole length, tip included")
+    } else if plastic_tip_length >= bullet_length {
+        Some("the plastic tip must be shorter than the bullet (its length includes the tip)")
+    } else {
+        None
+    }
+}
+
+/// The Courtney & Miller plastic-tip factor `(1 + L^2) / (1 + L_m^2)` (lengths in calibers) by
+/// which a plastic-tipped bullet's Miller Sg exceeds the uncorrected rule's, or `1.0` without a
+/// tip. The in-flight Sg of the Magnus yaw of repose multiplies it on, as
+/// [`compute_stability_coefficient`] builds it in.
+pub(crate) fn plastic_tip_stability_factor(inputs: &BallisticInputs, length_m: f64) -> f64 {
+    match metal_length_m(length_m, inputs.plastic_tip_length) {
+        Some(metal_length) if inputs.bullet_diameter > 0.0 => {
+            let total = length_m / inputs.bullet_diameter;
+            let metal = metal_length / inputs.bullet_diameter;
+            (1.0 + total * total) / (1.0 + metal * metal)
+        }
+        _ => 1.0,
+    }
 }
 
 /// Effective density (kg/m^3) used by the mass-based bullet-length estimate.
@@ -110,12 +196,35 @@ const GRAINS_PER_KG: f64 = 1.0 / crate::constants::GRAINS_TO_KG;
 const METERS_PER_INCH: f64 = 0.0254;
 const MILLER_VEL_REF_FPS: f64 = 2800.0;
 
-/// Miller's cube-root launch-velocity correction relative to 2800 ft/s.
+/// The speed below which Miller's velocity factor stops falling, ft/s: the speed of sound of
+/// his rule, 1120 ft/s (Mach 1.0). Miller (2005, "A New Rule for Estimating Rifling Twist") gives
+/// `f_v = (v / 2800)^(1/3)` with "below 1120 ft/sec, use value for 1120", and Courtney & Miller
+/// (2012, arXiv 1410.5340) restate it: the factor "for all velocities below the velocity of
+/// sound has the value at the velocity of sound". It is a constant of the rule, like the 2800
+/// ft/s reference, not the air's sound speed: the factor is a function of the velocity alone,
+/// and the rule's air correction is its separate temperature-and-pressure term.
+pub const MILLER_SUBSONIC_FLOOR_FPS: f64 = 1120.0;
+
+/// Miller's cube-root launch-velocity correction relative to 2800 ft/s, held at its
+/// [`MILLER_SUBSONIC_FLOOR_FPS`] value for any slower positive velocity.
 ///
 /// Gyroscopic stability is a launch property, so callers must pass muzzle velocity rather than
 /// re-evaluating this term from the decaying downrange airspeed.
 pub(crate) fn miller_velocity_correction(muzzle_velocity_mps: f64) -> f64 {
-    (muzzle_velocity_mps * crate::constants::MPS_TO_FPS / MILLER_VEL_REF_FPS).powf(1.0 / 3.0)
+    miller_velocity_factor_fps(muzzle_velocity_mps * crate::constants::MPS_TO_FPS)
+}
+
+/// Miller's velocity factor `(v / 2800)^(1/3)` for a velocity in ft/s, with `v` held at
+/// [`MILLER_SUBSONIC_FLOOR_FPS`] for any positive velocity below it. Zero, negative and
+/// non-finite velocities are no launch and go through the cube root unchanged, as they always
+/// did. Every Miller Sg in the crate takes its velocity factor here.
+pub(crate) fn miller_velocity_factor_fps(velocity_fps: f64) -> f64 {
+    let held = if velocity_fps > 0.0 && velocity_fps < MILLER_SUBSONIC_FLOOR_FPS {
+        MILLER_SUBSONIC_FLOOR_FPS
+    } else {
+        velocity_fps
+    };
+    (held / MILLER_VEL_REF_FPS).powf(1.0 / 3.0)
 }
 
 /// Estimate a bullet's length (meters) from its diameter and mass using a constant-effective-density
@@ -151,7 +260,8 @@ pub fn estimate_bullet_length_m(diameter_m: f64, mass_kg: f64) -> f64 {
 /// This replaces the mass-blind fixed `1:12"` fallback: heavier / longer bullets correctly demand a
 /// faster twist. The bullet length is taken from [`estimate_bullet_length_m`] (so the whole default
 /// is caliber + weight aware), the velocity term is `(v_fps / 2800)^(1/3)` at the supplied muzzle
-/// velocity, and the density correction is `1.0` (sea-level ICAO standard).
+/// velocity (held at its 1120 ft/s value below that speed, [`MILLER_SUBSONIC_FLOOR_FPS`]), and
+/// the density correction is `1.0` (sea-level ICAO standard).
 ///
 /// Inverting `Sg = 30 m_gr * vel_corr / (t_cal^2 * d_in^3 * L_cal * (1 + L_cal^2))`:
 ///
@@ -590,6 +700,129 @@ mod tests {
             println!(".{d}/{m}gr @ {v}fps -> SG1.5: 1:{t15:.2}\"  SG2.0: 1:{t20:.2}\"");
         }
         println!();
+    }
+
+    /// Miller (2005) and Courtney & Miller (2012): a subsonic launch keeps the velocity
+    /// factor's 1120 ft/s value. Through 0.53.0 a 155 gr .308 (1.2 in, 1:13) read Sg 1.01 at
+    /// 1000 ft/s and 0.97 at 900 ft/s against 1.04 at 1120 ft/s.
+    #[test]
+    fn a_subsonic_launch_holds_the_1120_fps_velocity_factor() {
+        let sg_at = |fps: f64| {
+            let inputs = BallisticInputs {
+                muzzle_velocity: fps / crate::constants::MPS_TO_FPS,
+                bullet_mass: 155.0 * GR_TO_KG,
+                bullet_diameter: 0.308 * IN_TO_M,
+                bullet_length: 1.2 * IN_TO_M,
+                twist_rate: 13.0,
+                ..Default::default()
+            };
+            compute_stability_coefficient(&inputs, (0.0, 15.0, 1013.25, 1.0))
+        };
+        let floor = sg_at(MILLER_SUBSONIC_FLOOR_FPS);
+        assert_eq!((floor * 100.0).round() / 100.0, 1.04);
+        for fps in [1119.9, 1000.0, 900.0, 600.0] {
+            let sg = sg_at(fps);
+            assert!(
+                (sg - floor).abs() <= floor * 1e-12,
+                "{fps} fps: {sg} vs {floor}"
+            );
+        }
+        // Supersonic launches keep the cube root, unchanged.
+        assert!((sg_at(2800.0) / sg_at(1400.0) - 2.0_f64.cbrt()).abs() < 1e-12);
+        assert!(sg_at(1125.0) > floor);
+        // The factor itself: no launch (zero, negative, NaN) goes through the cube root as before.
+        assert_eq!(miller_velocity_factor_fps(0.0), 0.0);
+        assert!(miller_velocity_factor_fps(-500.0).is_nan());
+        assert!(miller_velocity_factor_fps(f64::NAN).is_nan());
+        assert_eq!(
+            miller_velocity_factor_fps(1500.0).to_bits(),
+            (1500.0_f64 / 2800.0).powf(1.0 / 3.0).to_bits()
+        );
+    }
+
+    /// The twist recommendation reads the same factor: a subsonic load is recommended the twist
+    /// it gets at 1120 ft/s (300 BLK 220 gr at 1000 ft/s: 1:7.8, 1:7.7 through 0.53.0).
+    #[test]
+    fn a_subsonic_twist_recommendation_holds_the_1120_fps_factor() {
+        let at_floor = twist_in(0.308, 220.0, MILLER_SUBSONIC_FLOOR_FPS);
+        for fps in [1000.0, 900.0] {
+            assert!(
+                (twist_in(0.308, 220.0, fps) - at_floor).abs() < 1e-12,
+                "{fps} fps"
+            );
+        }
+        assert!((at_floor - 7.82).abs() < 0.005, "{at_floor}");
+        // Faster supersonic launches stabilize more, so they are recommended a slower twist.
+        assert!(twist_in(0.308, 220.0, 1200.0) > at_floor);
+    }
+
+    fn tipped_sg(tip_in: f64) -> f64 {
+        let inputs = BallisticInputs {
+            muzzle_velocity: 2650.0 / crate::constants::MPS_TO_FPS,
+            bullet_mass: 178.0 * GR_TO_KG,
+            bullet_diameter: 0.308 * IN_TO_M,
+            bullet_length: 1.40 * IN_TO_M,
+            plastic_tip_length: tip_in * IN_TO_M,
+            twist_rate: 10.0,
+            ..Default::default()
+        };
+        compute_stability_coefficient(&inputs, (0.0, 15.0, 1013.25, 1.0))
+    }
+
+    /// Courtney & Miller (2012): the inertia term of a plastic-tipped bullet reads the metal
+    /// length. A 178 gr .308, 1.40 in with a 0.12 in tip, at 2650 ft/s in a 1:10 twist reads
+    /// Sg 1.73 as an all-metal bullet and 2.05 with its tip, a factor (1 + L^2) / (1 + L_m^2).
+    #[test]
+    fn a_plastic_tip_takes_the_metal_length_for_the_inertia_term() {
+        let untipped = tipped_sg(0.0);
+        let tipped = tipped_sg(0.12);
+        let (l, lm) = (1.40 / 0.308, 1.28 / 0.308);
+        let factor = (1.0 + l * l) / (1.0 + lm * lm);
+        assert!(
+            (tipped / untipped - factor).abs() < 1e-12,
+            "{tipped} / {untipped}"
+        );
+        assert_eq!((untipped * 100.0).round() / 100.0, 1.73);
+        assert_eq!((tipped * 100.0).round() / 100.0, 2.05);
+        // The same factor as the advanced module's published helper, which moves that module's
+        // hunting boat-tail Sg for this bullet from 1.59 to 1.89.
+        let published = crate::stability_advanced::apply_courtney_miller_plastic_tip_correction(
+            untipped, 0.308, 1.40, 0.12,
+        );
+        assert!((tipped - published).abs() < 1e-12);
+        // A refused tip corrects nothing here; the solvers and front ends refuse it first.
+        for refused in [-0.01, 1.40, 1.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                tipped_sg(refused).to_bits(),
+                untipped.to_bits(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plastic_tip_must_be_at_least_zero_and_shorter_than_the_bullet() {
+        assert_eq!(plastic_tip_length_refusal(0.0, 0.0), None);
+        assert_eq!(plastic_tip_length_refusal(0.0, 0.035), None);
+        assert_eq!(plastic_tip_length_refusal(0.003, 0.035), None);
+        assert!(plastic_tip_length_refusal(-0.001, 0.035)
+            .unwrap()
+            .contains("must not be negative"));
+        assert!(plastic_tip_length_refusal(f64::NAN, 0.035)
+            .unwrap()
+            .contains("finite"));
+        assert!(plastic_tip_length_refusal(0.035, 0.035)
+            .unwrap()
+            .contains("shorter than the bullet"));
+        assert!(plastic_tip_length_refusal(0.04, 0.035)
+            .unwrap()
+            .contains("shorter than the bullet"));
+        assert!(plastic_tip_length_refusal(0.003, 0.0)
+            .unwrap()
+            .contains("whole length"));
+        assert!(plastic_tip_length_refusal(0.003, f64::NAN)
+            .unwrap()
+            .contains("whole length"));
     }
 
     #[test]
