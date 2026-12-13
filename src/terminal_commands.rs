@@ -821,6 +821,10 @@ pub const TWIST_RATE_REFUSAL: &str = "twist rate must be positive and finite";
 /// is a real input whenever either is in play.
 pub const MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE: &str = "note: --sight-height changes nothing on a level shot without --auto-zero or --wez: monte-carlo then solves no zero, so it moves only a canted shot or the --wez target box";
 
+/// What `estimate-bc` refuses with when it was given no drop data and no velocity data, on both
+/// terminals.
+pub const ESTIMATE_BC_NO_DATA_REFUSAL: &str = "No data provided. Supply drop data (--data \"d,drop;...\" or --distance1/--drop1/--distance2/--drop2) and/or velocity data (--velocity-data \"d,vel;...\").";
+
 /// `monte-carlo --auto-zero`: the bore angle, degrees, that zeroes the command's rifle at
 /// `zero_range_m`, the angle every shot then disperses about, as `trajectory --auto-zero`
 /// zeroes: `inputs` is the command's unperturbed shot (its bore height above the ground, its

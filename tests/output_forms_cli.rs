@@ -451,3 +451,34 @@ fn no_help_names_a_click_value_flag_its_command_lacks() {
         }
     }
 }
+
+/// `monte-carlo --help` says a sight height and a sight offset matter once a zero is solved:
+/// "solves no zero" held only before `--auto-zero` (0.53.0), and the help said it flatly.
+#[test]
+fn monte_carlo_help_says_no_zero_only_without_auto_zero() {
+    let text = help("monte-carlo");
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!flat.contains(". monte-carlo solves no zero"), "{flat}");
+    assert_eq!(
+        flat.matches("Without --auto-zero monte-carlo solves no zero")
+            .count(),
+        2,
+        "{flat}"
+    );
+}
+
+/// `estimate-bc` with no data says the same thing in the browser terminal and the CLI.
+#[test]
+fn estimate_bc_without_data_names_the_two_point_flags() {
+    let output = Command::new(BIN)
+        .args(["estimate-bc", "-v", "2700", "-m", "168", "-d", "0.308"])
+        .env("HOME", home())
+        .output()
+        .expect("run the CLI");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(ballistics_engine::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL),
+        "{stderr}"
+    );
+}

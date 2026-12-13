@@ -1968,9 +1968,15 @@ impl WasmBallistics {
         self.drag_table.borrow_mut().take().is_some()
     }
 
-    /// Run a command and return the output
+    /// Run a command and return the output. No reply carries a negative zero (`-0.00`), as no
+    /// line the CLI prints does.
     #[wasm_bindgen(js_name = runCommand)]
     pub fn run_command(&self, command: &str) -> Result<String, JsValue> {
+        self.run_command_text(command)
+            .map(|text| crate::terminal_commands::boxes::unsign_zero(&text).into_owned())
+    }
+
+    fn run_command_text(&self, command: &str) -> Result<String, JsValue> {
         // Handle quoted arguments properly
         let mut args: Vec<String> = Vec::new();
         let mut current_arg = String::new();
@@ -6555,6 +6561,9 @@ impl WasmBallistics {
         let mut diameter = default_diameter;
         let mut data_points: Vec<(f64, f64)> = Vec::new();
         let mut vel_points: Vec<(f64, f64)> = Vec::new();
+        // The CLI's two-point drop input: --distance1/--drop1/--distance2/--drop2, which
+        // stand in for --data when all four are given.
+        let mut legacy_drop = [None::<f64>; 4];
         let mut drag_model_str = String::from("both");
         let mut zero_range: Option<f64> = None;
         let mut sight_height: Option<f64> = None;
@@ -6624,6 +6633,21 @@ impl WasmBallistics {
                 "--data" => {
                     // Drop data: distance,drop pairs.
                     data_points = parse_pairs(require_value("estimate-bc", args, i)?)?;
+                    i += 1;
+                }
+                flag @ ("--distance1" | "--drop1" | "--distance2" | "--drop2") => {
+                    let slot = match flag {
+                        "--distance1" => 0,
+                        "--drop1" => 1,
+                        "--distance2" => 2,
+                        _ => 3,
+                    };
+                    require_value("estimate-bc", args, i)?;
+                    legacy_drop[slot] = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str(&format!("Invalid {}", &flag[2..])))?,
+                    );
                     i += 1;
                 }
                 "--velocity-data" => {
@@ -6731,10 +6755,14 @@ impl WasmBallistics {
 
         // Refused, as the CLI refuses it, and thrown without a prefix like every refusal here
         // (it was returned as "Error: ..." text, which read as a success).
+        if data_points.is_empty() {
+            if let [Some(d1), Some(dr1), Some(d2), Some(dr2)] = legacy_drop {
+                data_points = vec![(d1, dr1), (d2, dr2)];
+            }
+        }
         if data_points.is_empty() && vel_points.is_empty() {
             return Err(JsValue::from_str(
-                "No data provided. Use --data \"dist,drop;...\" and/or \
-                 --velocity-data \"dist,vel;...\".\nExample: --data \"300,29.0;500,89.9;700,204.6\"",
+                crate::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL,
             ));
         }
 
@@ -7200,6 +7228,16 @@ impl WasmBallistics {
                     }
                 }
             }
+        }
+
+        // A sampled table says where the line of sight is crossed, exactly, as the CLI does.
+        if sampled.is_some() {
+            output.push('\n');
+            output.push_str(&crate::terminal_commands::boxes::crossings_line(
+                &result.line_of_sight_crossings_m,
+                units == UnitSystem::Imperial,
+            ));
+            output.push('\n');
         }
 
         // Add summary
@@ -8182,7 +8220,7 @@ impl WasmBallistics {
                 match ring_mil {
                     // MBA-1358: dialed quantity — divided by the windage CF
                     // (/1.0 exact).
-                    Some(mil) => line.push_str(&format!(",{:.3}", mil / ring_windage_cf)),
+                    Some(mil) => line.push_str(&format!(",{}", fixed(mil / ring_windage_cf, 3))),
                     None => line.push(','),
                 }
             }
@@ -8200,22 +8238,22 @@ impl WasmBallistics {
             for sample in samples {
                 let row = match units {
                     UnitSystem::Imperial => format!(
-                        "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                        sample.distance_m * crate::constants::YARDS_PER_METER,
-                        sample.drop_m * crate::constants::INCHES_PER_METER,
-                        sample.wind_drift_m * crate::constants::INCHES_PER_METER,
-                        sample.velocity_mps * crate::constants::MPS_TO_FPS,
-                        sample.energy_j * crate::constants::FOOT_POUNDS_PER_JOULE,
-                        sample.time_s
+                        "{},{},{},{},{},{}",
+                        fixed(sample.distance_m * crate::constants::YARDS_PER_METER, 1),
+                        fixed(sample.drop_m * crate::constants::INCHES_PER_METER, 2),
+                        fixed(sample.wind_drift_m * crate::constants::INCHES_PER_METER, 2),
+                        fixed(sample.velocity_mps * crate::constants::MPS_TO_FPS, 0),
+                        fixed(sample.energy_j * crate::constants::FOOT_POUNDS_PER_JOULE, 0),
+                        fixed(sample.time_s, 3)
                     ),
                     UnitSystem::Metric => format!(
-                        "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                        sample.distance_m,
-                        sample.drop_m * 100.0,
-                        sample.wind_drift_m * 100.0,
-                        sample.velocity_mps,
-                        sample.energy_j,
-                        sample.time_s
+                        "{},{},{},{},{},{}",
+                        fixed(sample.distance_m, 1),
+                        fixed(sample.drop_m * 100.0, 2),
+                        fixed(sample.wind_drift_m * 100.0, 2),
+                        fixed(sample.velocity_mps, 0),
+                        fixed(sample.energy_j, 0),
+                        fixed(sample.time_s, 3)
                     ),
                 };
                 let flags: Vec<String> = sample.flags.iter().map(|flag| flag.to_string()).collect();
@@ -8266,23 +8304,31 @@ impl WasmBallistics {
                         let energy_ftlb =
                             point.kinetic_energy * crate::constants::FOOT_POUNDS_PER_JOULE;
                         format!(
-                            "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                            range_display,
-                            drop * crate::constants::INCHES_PER_METER,
-                            point.position.z * crate::constants::INCHES_PER_METER, // Z is lateral (windage, McCoy)
-                            point.velocity_magnitude * crate::constants::MPS_TO_FPS,
-                            energy_ftlb,
-                            point.time
+                            "{},{},{},{},{},{}",
+                            fixed(range_display, 1),
+                            fixed(drop * crate::constants::INCHES_PER_METER, 2),
+                            fixed(point.position.z * crate::constants::INCHES_PER_METER, 2),
+                            fixed(
+                                // Z is lateral (windage, McCoy)
+                                point.velocity_magnitude * crate::constants::MPS_TO_FPS,
+                                0
+                            ),
+                            fixed(energy_ftlb, 0),
+                            fixed(point.time, 3)
                         )
                     }
                     UnitSystem::Metric => format!(
-                        "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                        range_display,
-                        drop * 100.0,
-                        point.position.z * 100.0, // Z is lateral (windage, McCoy)
-                        point.velocity_magnitude,
-                        point.kinetic_energy,
-                        point.time
+                        "{},{},{},{},{},{}",
+                        fixed(range_display, 1),
+                        fixed(drop * 100.0, 2),
+                        fixed(point.position.z * 100.0, 2),
+                        fixed(
+                            // Z is lateral (windage, McCoy)
+                            point.velocity_magnitude,
+                            0
+                        ),
+                        fixed(point.kinetic_energy, 0),
+                        fixed(point.time, 3)
                     ),
                 };
                 // Downrange is position.x (McCoy frame) regardless of the CSV's
@@ -10484,9 +10530,9 @@ Monte Carlo Command:
   Options:
     -v, --velocity <VEL>         Base velocity (fps/m/s) [required]
     -a, --angle <ANGLE>          Launch angle (degrees): the bore held level by
-                                 default, 1.5 m above the ground, so a far
-                                 --target-distance falls short. --auto-zero
-                                 overrides it [default: 0]
+                                 default, 1.5 m (4.9 ft) above the ground, so
+                                 a far --target-distance falls short.
+                                 --auto-zero overrides it [default: 0]
     --auto-zero <RANGE>          Zero the rifle at this range first (yd/m), as
                                  trajectory --auto-zero does: every shot and the
                                  --wez sweep disperse about that bore angle.
@@ -10721,6 +10767,10 @@ Estimate BC Command:
     -m, --mass <MASS>            Mass (grains/grams) [required]
     -d, --diameter <DIA>         Diameter (inches/mm) [required]
     --data <PAIRS>               Drop data: "dist,drop;..." (yd,in / m,m)
+    --distance1 <DIST>           Two-point alternative to --data: first distance (yd/m)
+    --drop1 <DROP>               Drop at distance 1 (in/m)
+    --distance2 <DIST>           Second distance (yd/m)
+    --drop2 <DROP>               Drop at distance 2 (in/m)
     --velocity-data <PAIRS>      Velocity data: "dist,vel;..." (yd,fps / m,m/s)
     --drag-model <MODEL>         g1, g7, both, or any single family (g2/g5/g6/g8/gi/gs/ra4) [default: both]
     --zero-range <DIST>          Zero range of the drop data (yd/m). Dope cards are

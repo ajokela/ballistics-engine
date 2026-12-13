@@ -15,6 +15,31 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod mcp_command;
 mod solve_json_command;
+
+/// `println!` and `print!` for everything the CLI's commands print from here on: the line goes through
+/// [`ballistics_engine::terminal_commands::boxes::unsign_zero`], so no table, CSV or JSON line
+/// reads `-0.00` whichever writer formatted it. (The two modules above write protocol
+/// envelopes byte for byte and keep the standard macro.)
+macro_rules! println {
+    () => {
+        ::std::println!()
+    };
+    ($($arg:tt)*) => {
+        ::std::println!(
+            "{}",
+            ballistics_engine::terminal_commands::boxes::unsign_zero(&::std::format!($($arg)*))
+        )
+    };
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {
+        ::std::print!(
+            "{}",
+            ballistics_engine::terminal_commands::boxes::unsign_zero(&::std::format!($($arg)*))
+        )
+    };
+}
 // MBA-1355: parse_click_value/clicks_for/ClickValue power the CLI's click-graduation
 // flags (--elevation-click-value/--windage-click-value) and profile fields.
 // The PDF dope card alone (and its tests) formats a dial value with `adjustment_display`.
@@ -159,6 +184,7 @@ use ballistics_engine::terminal_commands::boxes::{
     column_width, fixed, grid_row, grid_rule, SummaryBox,
 };
 // Only the online comparison box pads its lines by hand.
+use ballistics_engine::terminal_commands::boxes::crossings_line;
 #[cfg(feature = "online")]
 use ballistics_engine::terminal_commands::boxes::pad_right;
 // An online flight ends at the ground in the client, and says so as a local one does.
@@ -1774,7 +1800,7 @@ enum Commands {
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
         velocity: f64,
 
-        /// Launch angle (degrees): the bore held level by default, 1.5 m above the ground, so
+        /// Launch angle (degrees): the bore held level by default, 1.5 m (4.9 ft) above the ground, so
         /// a far --target-distance falls short. --auto-zero overrides it
         #[arg(short = 'a', long, default_value = "0.0")]
         angle: f64,
@@ -1907,18 +1933,19 @@ enum Commands {
         cant: f64,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
-        /// positive = sight RIGHT of bore, MBA-1396). monte-carlo solves no zero, so only
-        /// the constant physical displacement applies (shifts every sample's lateral
-        /// start, and therefore the dispersion center), mirroring --cant's fire-time-only
-        /// role here.
+        /// positive = sight RIGHT of bore, MBA-1396). Without --auto-zero monte-carlo solves no
+        /// zero, so only the constant physical displacement applies (shifts every sample's
+        /// lateral start, and therefore the dispersion center), mirroring --cant's
+        /// fire-time-only role here.
         #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric) [default: 2 in / 50 mm,
-        /// as every command's]. monte-carlo solves no zero, so a level shot's dispersion does not
-        /// move with it: it acts through --cant (the rifle turns about the line of sight,
-        /// carrying the bore around it) and, under --wez, through the line of sight the target
-        /// box is centered on
+        /// as every command's]. Without --auto-zero monte-carlo solves no zero, so a level shot's
+        /// dispersion does not move with it: it acts through --cant (the rifle turns about the
+        /// line of sight, carrying the bore around it) and, under --wez, through the line of
+        /// sight the target box is centered on. With --auto-zero it is the sight height the
+        /// zero is solved with
         #[arg(long)]
         sight_height: Option<f64>,
 
@@ -5639,6 +5666,12 @@ struct SampledTrajectoryJson {
     /// the target plane, `--drops-reference target`).
     drop_reference: String,
     units: SampledTrajectoryUnits,
+    /// The exact distances, in the run's distance unit, where the path crosses the line of sight,
+    /// found on the solver's dense trajectory. A `zero_crossing` flag sits on the row nearest
+    /// each; with a coarse sample interval two crossings can fall between the same two rows,
+    /// so these are the distances to quote.
+    #[serde(default)]
+    line_of_sight_crossings: Vec<f64>,
     rows: Vec<SampledTrajectoryRow>,
 }
 
@@ -10265,8 +10298,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // silently thins the air over the whole flight (a 25 km "muzzle" flies in
             // ~2% density) or blows up the integrator. Warn — never clamp.
             if bore_height_metric > 1000.0 {
+                let bore_height_shown = match cli.units {
+                    UnitSystem::Imperial => format!(
+                        "{:.0} ft",
+                        bore_height_metric * ballistics_engine::constants::FEET_PER_METER
+                    ),
+                    UnitSystem::Metric => format!("{bore_height_metric:.0} m"),
+                };
                 eprintln!(
-                    "warning: --bore-height puts the bore {bore_height_metric:.0} m above ground; \
+                    "warning: --bore-height puts the bore {bore_height_shown} above ground; \
                      air density is computed at trajectory altitude, so this thins the air for \
                      the entire flight. If you meant site elevation use --altitude; to disable \
                      ground-impact truncation use --ignore-ground-impact."
@@ -11770,10 +11810,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
             if drop_raw.is_empty() && vel_raw.is_empty() {
                 return Err(
-                    "No data provided. Supply drop data (--data \"d,drop;...\" or \
-                     --distance1/--drop1/--distance2/--drop2) and/or velocity data \
-                     (--velocity-data \"d,vel;...\")."
-                        .into(),
+                    ballistics_engine::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL.into(),
                 );
             }
 
@@ -16282,6 +16319,11 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                             energy: energy.to_string(),
                             time: "s".to_string(),
                         },
+                        line_of_sight_crossings: result
+                            .line_of_sight_crossings_m
+                            .iter()
+                            .map(|&m| UnitConverter::distance_from_metric(m, units))
+                            .collect(),
                         rows: sampled_trajectory_rows(
                             samples,
                             units,
@@ -16335,13 +16377,19 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     ring_enabled.then_some((target_speed_mps, windage_cf)),
                 );
                 for r in rows {
+                    // `fixed`: a value that rounds to zero prints unsigned, never -0.00.
                     let mut row = format!(
-                        "{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
-                        r.distance, r.drop, r.drift, r.velocity, r.energy, r.time
+                        "{},{},{},{},{},{}",
+                        fixed(r.distance, 2),
+                        fixed(r.drop, 2),
+                        fixed(r.drift, 2),
+                        fixed(r.velocity, 2),
+                        fixed(r.energy, 2),
+                        fixed(r.time, 4)
                     );
                     if ring_enabled {
                         match r.ring_mil {
-                            Some(mil) => row.push_str(&format!(",{mil:.3}")),
+                            Some(mil) => row.push_str(&format!(",{}", fixed(mil, 3))),
                             None => row.push(','),
                         }
                     }
@@ -16369,8 +16417,13 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     let vel = UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
                     let energy = UnitConverter::energy_from_metric(p.kinetic_energy, units);
                     let row = format!(
-                        "{:.4},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                        p.time, x, y, z, vel, energy
+                        "{},{},{},{},{},{}",
+                        fixed(p.time, 4),
+                        fixed(x, 2),
+                        fixed(y, 2),
+                        fixed(z, 2),
+                        fixed(vel, 2),
+                        fixed(energy, 2)
                     );
                     if ring_enabled {
                         // Downrange is position.x (McCoy frame) regardless of the CSV's
@@ -16380,7 +16433,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                         match ring_mil {
                             // MBA-1358: dialed quantity — divided by the windage
                             // CF (scope units; /1.0 is exact).
-                            Some(mil) => println!("{},{:.3}", row, mil / windage_cf),
+                            Some(mil) => println!("{},{}", row, fixed(mil / windage_cf, 3)),
                             None => println!("{},", row),
                         }
                     } else {
@@ -16822,6 +16875,13 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     }
 
                     println!("{}", grid_rule('└', '┴', '┘', &widths));
+                    println!(
+                        "{}",
+                        crossings_line(
+                            &result.line_of_sight_crossings_m,
+                            units == UnitSystem::Imperial
+                        )
+                    );
                 }
             }
 
@@ -24952,6 +25012,7 @@ mod dsf_cli_tests {
             termination: ballistics_engine::trajectory_observation::TrajectoryTermination::MaxRange,
             points,
             sampled_points: None,
+            line_of_sight_crossings_m: Vec::new(),
             min_pitch_damping: None,
             max_pitch_damping: None,
             transonic_mach: None,
@@ -27740,26 +27801,26 @@ fn render_dial_plan_table(report: &DialPlanReportV1) -> String {
             };
             let _ = writeln!(
                 out,
-                "  {axis_label}: dial {dir_word} {} clicks{revolution}; hold {:.3} mil",
+                "  {axis_label}: dial {dir_word} {} clicks{revolution}; hold {} mil",
                 instr.delta_clicks.abs(),
-                instr.hold_mil
+                fixed(instr.hold_mil, 3)
             );
         }
 
         let _ = writeln!(
             out,
-            "  residual: elevation {:.3} mil, windage {:.3} mil -> {:.3} m at {:.3} m",
-            plan.instructions[0].residual_mil,
-            plan.instructions[1].residual_mil,
-            plan.residual_linear_at_range_m,
-            report.range_m
+            "  residual: elevation {} mil, windage {} mil -> {} m at {} m",
+            fixed(plan.instructions[0].residual_mil, 3),
+            fixed(plan.instructions[1].residual_mil, 3),
+            fixed(plan.residual_linear_at_range_m, 3),
+            fixed(report.range_m, 3)
         );
 
         for v in &plan.limits_hit {
             let axis_label = dial_plan_axis_label(v.axis);
             let kind = dial_plan_limit_kind_label(v.kind);
             let available = match v.available_mil {
-                Some(a) => format!("available {a:.3} mil"),
+                Some(a) => format!("available {} mil", fixed(a, 3)),
                 None => "no data declared for this axis".to_string(),
             };
             let _ = writeln!(
@@ -28038,15 +28099,15 @@ fn format_adaptive_card_range(range: f64) -> String {
 /// construction, not by proof -- `range-table` never calls this function at all.
 fn adaptive_card_row_line(r: &CardRow) -> String {
     format!(
-        "│{:>6} │{:>8.1} │{:>8.3} │{:>8.1} │{:>8.2} │{:>8.0} │{:>8.0} │{:>6.2} │",
+        "│{:>6} │{:>8} │{:>8} │{:>8} │{:>8} │{:>8} │{:>8} │{:>6} │",
         format_adaptive_card_range(r.range),
-        r.drop_linear.unwrap(),
-        r.drop_adj.unwrap(),
-        r.wind_linear.unwrap(),
-        r.wind_adj.unwrap(),
-        r.velocity.unwrap(),
-        r.energy.unwrap(),
-        r.time.unwrap()
+        fixed(r.drop_linear.unwrap(), 1),
+        fixed(r.drop_adj.unwrap(), 3),
+        fixed(r.wind_linear.unwrap(), 1),
+        fixed(r.wind_adj.unwrap(), 2),
+        fixed(r.velocity.unwrap(), 0),
+        fixed(r.energy.unwrap(), 0),
+        fixed(r.time.unwrap(), 2)
     )
 }
 

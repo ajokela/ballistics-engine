@@ -567,8 +567,17 @@ struct MonteCarloReporting {
     zeroed: bool,
 }
 
-/// What `monte-carlo` says on stderr when shots fall short of `--target-distance` and no zero
-/// was solved: `shortfall` is the fraction that fell short, `angle_deg` the bore angle held.
+/// The share of shots that must fall short of `--target-distance` before `monte-carlo` says why
+/// on stderr: more than half, which is "most shots fall short" (the 0.53.0 changelog's words;
+/// the code printed the note at any shortfall, 0.9 % included). A smaller shortfall is a few
+/// shots striking the ground early, and the summary already prints it as its Target Shortfall
+/// line; only when most shots fall short is the missing zero the thing to say.
+pub const MONTE_CARLO_SHORTFALL_NOTE_ABOVE: f64 = 0.5;
+
+/// What `monte-carlo` says on stderr when most shots fall short of `--target-distance` (more
+/// than [`MONTE_CARLO_SHORTFALL_NOTE_ABOVE`]) and no zero was solved: `shortfall` is the
+/// fraction that fell short, `angle_deg` the bore angle held. Distances are in the run's
+/// `units`, the bore height included (1.5 m is 4.9 ft in an imperial run).
 fn monte_carlo_shortfall_note(
     shortfall: f64,
     angle_deg: f64,
@@ -581,10 +590,17 @@ fn monte_carlo_shortfall_note(
     } else {
         format!("{target:.1}")
     };
-    (shortfall > 0.0).then(|| {
+    let bore_height = match units {
+        UnitSystem::Imperial => format!(
+            "{:.1} ft",
+            MONTE_CARLO_BORE_HEIGHT_M * crate::constants::FEET_PER_METER
+        ),
+        UnitSystem::Metric => format!("{MONTE_CARLO_BORE_HEIGHT_M} m"),
+    };
+    (shortfall > MONTE_CARLO_SHORTFALL_NOTE_ABOVE).then(|| {
         format!(
             "note: {:.1} % of the shots fell short of --target-distance: the bore is held at \
-             --angle {angle_deg} degrees from {MONTE_CARLO_BORE_HEIGHT_M} m above the ground, \
+             --angle {angle_deg} degrees from {bore_height} above the ground, \
              with no zero solved; --auto-zero {target} zeroes the rifle at the target first, as \
              trajectory --auto-zero does",
             shortfall * 100.0
@@ -1259,9 +1275,34 @@ mod tests {
         assert!(notes[0].ends_with(
             "--auto-zero 800 zeroes the rifle at the target first, as trajectory --auto-zero does"
         ));
+        assert!(
+            notes[0].contains("from 4.9 ft above the ground"),
+            "an imperial run says feet: {notes:?}"
+        );
+        let metric = monte_carlo_shortfall_note(1.0, 0.0, 800.0, UnitSystem::Metric).unwrap();
+        assert!(metric.contains("from 1.5 m above the ground"), "{metric}");
         request.auto_zero = Some(800.0);
         let (_, notes) = run(request, UnitSystem::Imperial);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The note is for "most shots fall short": a shortfall of half or less (0.9 %, 6.3 % and
+    /// 1.2 % were seen at 0.53.0, which noted any) prints only in the summary.
+    #[test]
+    fn the_shortfall_note_needs_most_shots_short() {
+        for shortfall in [0.0, 0.009, 0.063, 0.5] {
+            assert_eq!(
+                monte_carlo_shortfall_note(shortfall, 0.0, 800.0, UnitSystem::Imperial),
+                None,
+                "{shortfall}"
+            );
+        }
+        for shortfall in [0.501, 0.9, 1.0] {
+            assert!(
+                monte_carlo_shortfall_note(shortfall, 0.0, 800.0, UnitSystem::Imperial).is_some(),
+                "{shortfall}"
+            );
+        }
     }
 
     /// `--seed` and `--confidence` change nothing under `--wez`, and say so, in that order.

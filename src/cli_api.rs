@@ -13,7 +13,8 @@ use crate::precession_nutation::{
 };
 use crate::trajectory_observation::{bracket_param, Bracket, TrajectoryTermination};
 use crate::trajectory_sampling::{
-    projected_sample_count, sample_trajectory, TrajectoryData, TrajectoryOutputs, TrajectorySample,
+    projected_sample_count, sample_trajectory_with_crossings, TrajectoryData, TrajectoryOutputs,
+    TrajectorySample,
 };
 use crate::wind_shear::WindShearModel;
 use crate::DragModel;
@@ -1308,6 +1309,12 @@ pub struct TrajectoryResult {
     pub termination: TrajectoryTermination,
     pub points: Vec<TrajectoryPoint>,
     pub sampled_points: Option<Vec<TrajectorySample>>, // Trajectory samples at regular intervals
+    /// With `enable_trajectory_sampling`: the exact downrange distances (m, ascending) where the
+    /// path crosses the line of sight, found on the solver's dense trajectory (0.54.0). The
+    /// sampled rows flag the sample nearest each; a coarse `sample_interval` can put two
+    /// crossings between the same two samples, so these are the distances to quote. Empty
+    /// without sampling and when the path never crosses the line.
+    pub line_of_sight_crossings_m: Vec<f64>,
     /// The most negative (most damped) pitch-damping coefficient met in flight, with
     /// `enable_pitch_damping`. It says how strongly the flight was damped at best, not whether
     /// it stayed damped: see `max_pitch_damping` for that.
@@ -3116,7 +3123,7 @@ impl TrajectorySolver {
     /// Shared post-integration sampling used by all three integrators (MBA-1403).
     ///
     /// Builds the `TrajectoryData`/`TrajectoryOutputs` pair and runs
-    /// [`sample_trajectory`] when `enable_trajectory_sampling` is set. This is the
+    /// [`sample_trajectory_with_crossings`] when `enable_trajectory_sampling` is set. This is the
     /// single place the sampler's LOS datum (`target_vertical_height_m`) is chosen,
     /// replacing three per-integrator copies that had to be edited in parallel.
     fn build_sampled_points(
@@ -3125,9 +3132,9 @@ impl TrajectorySolver {
         max_height: f64,
         transonic_distances: Vec<f64>,
         mach_transitions: &MachTransitionTracker,
-    ) -> Result<Option<Vec<TrajectorySample>>, BallisticsError> {
+    ) -> Result<(Option<Vec<TrajectorySample>>, Vec<f64>), BallisticsError> {
         if !self.inputs.enable_trajectory_sampling {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
 
         let last_point = points.last().ok_or("No trajectory points generated")?;
@@ -3173,7 +3180,7 @@ impl TrajectorySolver {
         };
 
         // Sample at specified intervals
-        let mut samples = sample_trajectory(
+        let (mut samples, crossings) = sample_trajectory_with_crossings(
             &trajectory_data,
             &outputs,
             self.inputs.sample_interval,
@@ -3192,7 +3199,7 @@ impl TrajectorySolver {
                 sample.drop_m /= cos_theta;
             }
         }
-        Ok(Some(samples))
+        Ok((Some(samples), crossings))
     }
 
     fn solve_euler(&self) -> Result<TrajectoryResult, BallisticsError> {
@@ -3407,7 +3414,7 @@ impl TrajectorySolver {
         let last_point = points.last().ok_or("No trajectory points generated")?;
 
         // Create trajectory sampling data if enabled (shared helper, MBA-1403)
-        let sampled_points =
+        let (sampled_points, line_of_sight_crossings_m) =
             self.build_sampled_points(&points, max_height, transonic_distances, &mach_transitions)?;
 
         Ok(TrajectoryResult {
@@ -3422,6 +3429,7 @@ impl TrajectorySolver {
             termination,
             points,
             sampled_points,
+            line_of_sight_crossings_m,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
             } else {
@@ -3676,7 +3684,7 @@ impl TrajectorySolver {
         let last_point = points.last().ok_or("No trajectory points generated")?;
 
         // Create trajectory sampling data if enabled (shared helper, MBA-1403)
-        let sampled_points =
+        let (sampled_points, line_of_sight_crossings_m) =
             self.build_sampled_points(&points, max_height, transonic_distances, &mach_transitions)?;
 
         Ok(TrajectoryResult {
@@ -3691,6 +3699,7 @@ impl TrajectorySolver {
             termination,
             points,
             sampled_points,
+            line_of_sight_crossings_m,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
             } else {
@@ -3926,7 +3935,7 @@ impl TrajectorySolver {
         let last_point = points.last().unwrap();
 
         // Generate sampled trajectory points if enabled (shared helper, MBA-1403)
-        let sampled_points =
+        let (sampled_points, line_of_sight_crossings_m) =
             self.build_sampled_points(&points, max_height, transonic_distances, &mach_transitions)?;
 
         Ok(TrajectoryResult {
@@ -3941,6 +3950,7 @@ impl TrajectorySolver {
             termination,
             points,
             sampled_points,
+            line_of_sight_crossings_m,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
             } else {
@@ -6763,6 +6773,7 @@ mod result_sanity_tests {
             termination: TrajectoryTermination::MaxRange,
             points: vec![],
             sampled_points: None,
+            line_of_sight_crossings_m: Vec::new(),
             min_pitch_damping: None,
             max_pitch_damping: None,
             transonic_mach: None,

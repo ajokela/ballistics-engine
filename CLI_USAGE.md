@@ -1470,7 +1470,7 @@ each row's flags, the ones the table's Flags column shows):
 ```
 distance_yd,drop_in,drift_in,velocity_fps,energy_ft-lb,time_s,flags
 0.00,2.00,0.00,2700.00,2718.96,0.0000,
-100.00,0.00,0.00,2519.55,2367.68,0.1150,apex
+100.00,0.00,0.00,2519.54,2367.66,0.1150,zero_crossing;apex
 200.00,3.48,0.00,2346.19,2053.06,0.2384,
 300.00,13.29,0.00,2179.61,1771.88,0.3711,
 400.00,30.43,0.00,2019.83,1521.62,0.5141,
@@ -2311,8 +2311,8 @@ Calm baseline:
 
 ```
 distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s,flags
-0.00,0.05,0.00,823.00,3691.44,0.0000,
-100.00,-0.30,0.00,792.49,3422.84,0.1238,zero_crossing
+0.00,0.05,0.00,823.00,3691.44,0.0000,zero_crossing
+100.00,-0.30,0.00,792.49,3422.84,0.1238,
 200.00,-0.49,0.00,762.61,3169.54,0.2525,
 300.00,-0.51,0.00,733.35,2931.05,0.3862,apex
 400.00,-0.36,0.00,704.75,2706.89,0.5253,
@@ -2325,13 +2325,13 @@ impact sits about 8 cm higher than the calm run (`0.49` vs `0.57`):
 
 ```
 distance_m,drop_m,drift_m,velocity_m/s,energy_J,time_s,flags
-0.00,0.05,0.00,823.00,3691.44,0.0000,
-100.00,-0.25,0.00,792.49,3422.85,0.1238,zero_crossing
+0.00,0.05,0.00,823.00,3691.44,0.0000,zero_crossing
+100.00,-0.25,0.00,792.49,3422.85,0.1238,
 200.00,-0.41,0.00,762.61,3169.55,0.2525,
 300.00,-0.44,0.00,733.35,2931.06,0.3862,apex
 400.00,-0.30,0.00,704.75,2706.89,0.5253,
-500.00,-0.00,0.00,676.82,2496.56,0.6701,
-600.00,0.49,0.00,649.57,2299.55,0.8209,zero_crossing
+500.00,0.00,0.00,676.82,2496.56,0.6701,zero_crossing
+600.00,0.49,0.00,649.57,2299.55,0.8209,
 ```
 
 ### Wind Shear Models
@@ -2879,15 +2879,18 @@ note: --sight-height changes nothing on a level shot without --auto-zero or --we
 height, 1.5 m bore height and wind) on the line of sight at that range, which every shot then
 disperses about. It overrides `--angle`, and reaches the fixed-count run, `--adaptive` and `--wez`,
 on the CLI and in the browser terminal. Without it the command holds the bore at `--angle`, level
-by default, 1.5 m above the ground, so a far `--target-distance` is mostly short. Up to 0.52.0
+by default, 1.5 m (4.9 ft) above the ground, so a far `--target-distance` is mostly short. Up to 0.52.0
 there was no zero and nothing said so: `-v 2700 -b 0.462 -m 168 -d 0.308 --target-distance 600
 -n 300 --seed 7` reports a 96.7 % shortfall and a 0.0 % hit probability. Such a run now prints
-this to stderr (stdout, JSON included, stays the results alone), and with `--auto-zero 600` the
+this to stderr when more than half the shots fall short (stdout, JSON included, stays the
+results alone; a smaller shortfall is only the summary's Target Shortfall line), and with `--auto-zero 600` the
 shortfall is 6.0 % (the default 0.1 degree angle spread's low shots) and the hit probability 9.0 %:
 
 ```
-note: 96.7 % of the shots fell short of --target-distance: the bore is held at --angle 0 degrees from 1.5 m above the ground, with no zero solved; --auto-zero 600 zeroes the rifle at the target first, as trajectory --auto-zero does
+note: 96.7 % of the shots fell short of --target-distance: the bore is held at --angle 0 degrees from 4.9 ft above the ground, with no zero solved; --auto-zero 600 zeroes the rifle at the target first, as trajectory --auto-zero does
 ```
+
+The bore height is written in the run's units (`1.5 m` under `--units metric`).
 
 **The summary is in `--units`** (0.53.0): yards and fps under imperial, metres and m/s under
 metric, as `--target-distance` and `--target-radius` are read; the CEP is in yards or metres. Up
@@ -5263,7 +5266,15 @@ part of the contract:
   with a `ring_mil` column before `flags` when `--target-speed` is set. `flags` holds the row's
   flags, the ones the table's Flags column shows (`zero_crossing`, `mach_transition`, `apex`),
   joined by `;`, and is empty for a row with none. Through 0.52.0 these rows needed `--full`
-  (without it `--sample-trajectory` printed the summary) and carried no flags.
+  (without it `--sample-trajectory` printed the summary) and carried no flags. A
+  `zero_crossing` flag sits on the row NEAREST each crossing of the line of sight, the crossings
+  found on the solver's own dense trajectory (0.54.0; through 0.53.0 they were found by a sign
+  change between neighbouring rows, which cannot see two crossings between the same two rows: a
+  100 yd zero sampled every 100 yd read 0.00 in at 100 yd and flagged no `Zero`). A coarse
+  `--sample-interval` can still put a crossing nearer a row than it is, so the exact distances
+  are printed too: the table ends with `Line-of-sight crossings (exact): 77.46 yd, 99.66 yd`,
+  and the JSON carries them as `sampled_trajectory.line_of_sight_crossings` (in the run's
+  distance unit). The CSV has the flags only.
 - **Point table** (`--full` without `--sample-trajectory`): one row per integration step,
   under a column header. There is no summary row in either table; adding one would break every
   parser reading them as uniform tables.

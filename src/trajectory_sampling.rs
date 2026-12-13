@@ -65,10 +65,13 @@ pub(crate) fn projected_sample_count(max_dist: f64, step_m: f64) -> Result<usize
 /// Trajectory flags for notable events
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TrajectoryFlag {
-    /// The sample nearest a crossing of the line of sight (where the drop changes sign), the
-    /// crossing placed by linear interpolation between the two samples that bracket it, or a
-    /// sample on the line within 1e-6 m. Up to 0.52.0 it marked the first sample past each
-    /// crossing instead, which could be most of a sample interval beyond it.
+    /// The sample nearest a crossing of the line of sight, the crossing found on the solver's
+    /// dense trajectory (so two crossings inside one sample interval are both found, each at
+    /// its own distance), or a sample on the line within 1e-6 m. The exact crossing distances
+    /// are in [`sample_trajectory_with_crossings`]'s second return value and in
+    /// [`crate::cli_api::TrajectoryResult::line_of_sight_crossings_m`]. Up to 0.53.0 the
+    /// crossing was found from a sign change between neighbouring samples, which missed two
+    /// crossings in one interval; up to 0.52.0 it marked the first sample past each crossing.
     ZeroCrossing,
     MachTransition,
     Apex,
@@ -157,11 +160,30 @@ pub fn sample_trajectory(
     step_m: f64,
     mass_kg: f64,
 ) -> Result<Vec<TrajectorySample>, BallisticsError> {
+    sample_trajectory_with_crossings(trajectory_data, outputs, step_m, mass_kg)
+        .map(|(samples, _)| samples)
+}
+
+/// [`sample_trajectory`] and the exact distances (m, ascending) where the path crosses the line
+/// of sight, found on the solver's dense trajectory rather than between samples. The flagged
+/// samples are the ones nearest these distances; a coarse sample interval can hide a crossing
+/// (two of them inside one interval read as no sign change between the samples), so a caller
+/// that prints the table should print these too.
+///
+/// # Errors
+///
+/// As [`sample_trajectory`].
+pub fn sample_trajectory_with_crossings(
+    trajectory_data: &TrajectoryData,
+    outputs: &TrajectoryOutputs,
+    step_m: f64,
+    mass_kg: f64,
+) -> Result<(Vec<TrajectorySample>, Vec<f64>), BallisticsError> {
     // Use the input target distance as the limit for sampling
     let max_dist = outputs.target_distance_horiz_m;
     let num_steps = projected_sample_count(max_dist, step_m)?;
     if num_steps == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let step_size = step_m.max(0.1);
 
@@ -225,9 +247,48 @@ pub fn sample_trajectory(
     }
 
     // Add flags using vectorized detection
-    add_trajectory_flags(&mut samples, &trajectory_data.transonic_distances, max_dist);
+    let crossings = line_of_sight_crossings(trajectory_data, outputs, max_dist);
+    add_trajectory_flags(
+        &mut samples,
+        &trajectory_data.transonic_distances,
+        &crossings,
+        max_dist,
+    );
 
-    Ok(samples)
+    Ok((samples, crossings))
+}
+
+/// The distances (m, ascending) within `max_dist` where the dense trajectory crosses the line
+/// of sight, each placed by linear interpolation between the two adjacent integration knots
+/// that bracket it (the knots are a few centimetres to a few metres apart, so the straight
+/// line is exact to far below a print digit). A knot on the line counts once.
+fn line_of_sight_crossings(
+    trajectory_data: &TrajectoryData,
+    outputs: &TrajectoryOutputs,
+    max_dist: f64,
+) -> Vec<f64> {
+    let tolerance = ZERO_CROSSING_TOLERANCE_M;
+    let los = |x: f64| {
+        outputs.sight_height_m
+            + (outputs.target_vertical_height_m - outputs.sight_height_m) * x / max_dist
+    };
+    let knots: Vec<(f64, f64)> = trajectory_data
+        .positions
+        .iter()
+        .filter(|p| p.x <= max_dist)
+        .map(|p| (p.x, los(p.x) - p.y))
+        .collect();
+    let mut crossings = Vec::new();
+    for pair in knots.windows(2) {
+        let ((x0, current), (x1, next)) = (pair[0], pair[1]);
+        let crosses_zero = (current < -tolerance && next >= -tolerance)
+            || (current > tolerance && next <= tolerance);
+        if crosses_zero {
+            let fraction = (current / (current - next)).clamp(0.0, 1.0);
+            crossings.push(x0 + (x1 - x0) * fraction);
+        }
+    }
+    crossings
 }
 
 /// Linear interpolation function optimized for trajectory data
@@ -254,12 +315,11 @@ fn interpolate(x_vals: &[f64], y_vals: &[f64], x: f64) -> f64 {
 fn add_trajectory_flags(
     samples: &mut [TrajectorySample],
     transonic_distances: &[f64],
+    crossings_m: &[f64],
     target_distance_input_m: f64,
 ) {
-    let tolerance = ZERO_CROSSING_TOLERANCE_M;
-
-    // 1. Zero crossings - vectorized detection
-    detect_zero_crossings(samples, tolerance);
+    // 1. Zero crossings: the sample nearest each exact crossing
+    flag_zero_crossings(samples, crossings_m, ZERO_CROSSING_TOLERANCE_M);
 
     // 2. Mach transitions
     for &transonic_dist in transonic_distances {
@@ -301,44 +361,27 @@ fn add_trajectory_flags(
 }
 
 /// The drop within which a sample is on the line of sight, metres: the tolerance
-/// [`add_trajectory_flags`] detects zero crossings with.
+/// [`add_trajectory_flags`] flags a sample on the line with.
 const ZERO_CROSSING_TOLERANCE_M: f64 = 1e-6;
 
-/// Flag the samples where the path crosses the line of sight (its drop changes sign, or a
-/// sample lies on it within `tolerance`): each crossing flags the sample NEAREST it, the
-/// crossing placed by linear interpolation between the two samples that bracket it (a crossing
-/// exactly halfway flags the earlier one), so a reader takes the flagged sample for the zero.
-/// Up to 0.52.0 a crossing flagged the first sample past it: a 200 yd zero sampled every 100 yd
-/// read -0.00 in at 200 yd, unflagged, and flagged 300 yd, 8.25 in low.
-fn detect_zero_crossings(samples: &mut [TrajectorySample], tolerance: f64) {
-    if samples.len() < 2 {
-        return;
-    }
-
-    let drops: Vec<f64> = samples.iter().map(|s| s.drop_m).collect();
-
-    // Find crossing indices where drop changes sign
-    for i in 0..(drops.len() - 1) {
-        let current = drops[i];
-        let next = drops[i + 1];
-
-        // Check for sign change crossings
-        let crosses_zero = (current < -tolerance && next >= -tolerance)
-            || (current > tolerance && next <= tolerance);
-
-        if crosses_zero {
-            // How far from sample i to sample i + 1 the drop reaches 0. The bracket changes
-            // sign, so `current - next` is nonzero.
-            let fraction = current / (current - next);
-            let nearest = if fraction <= 0.5 { i } else { i + 1 };
+/// Flag the sample NEAREST each exact crossing of the line of sight (`crossings_m`, from the
+/// dense trajectory; a crossing exactly halfway between two samples flags the earlier one), and
+/// any sample lying on the line within `tolerance`, so a reader takes the flagged sample for
+/// the zero. Up to 0.53.0 the crossings were found between neighbouring samples, which cannot
+/// see two crossings inside one interval, and the straight line between two samples misplaced a
+/// crossing on a curved path. Up to 0.52.0 a crossing flagged the first sample past it: a 200 yd
+/// zero sampled every 100 yd read -0.00 in at 200 yd, unflagged, and flagged 300 yd, 8.25 in low.
+fn flag_zero_crossings(samples: &mut [TrajectorySample], crossings_m: &[f64], tolerance: f64) {
+    for &crossing in crossings_m {
+        if let Some(nearest) = find_closest_sample_index(samples, crossing) {
             samples[nearest].flags.push(TrajectoryFlag::ZeroCrossing);
         }
     }
 
     // Find points very close to zero
-    for (i, &drop) in drops.iter().enumerate() {
-        if drop.abs() <= tolerance {
-            samples[i].flags.push(TrajectoryFlag::ZeroCrossing);
+    for sample in samples.iter_mut() {
+        if sample.drop_m.abs() <= tolerance {
+            sample.flags.push(TrajectoryFlag::ZeroCrossing);
         }
     }
 
@@ -574,92 +617,73 @@ mod tests {
         assert_eq!(find_closest_sample_index(&samples, 18.0), Some(2));
     }
 
-    #[test]
-    fn test_detect_zero_crossings() {
-        let mut samples = vec![
-            TrajectorySample {
-                distance_m: 0.0,
-                drop_m: 1.0, // Positive
-                wind_drift_m: 0.0,
-                velocity_mps: 100.0,
-                energy_j: 1000.0,
-                time_s: 0.0,
-                flags: Vec::new(),
-            },
-            TrajectorySample {
-                distance_m: 10.0,
-                drop_m: -0.5, // Negative - crossing here
-                wind_drift_m: 0.1,
-                velocity_mps: 95.0,
-                energy_j: 950.0,
-                time_s: 0.1,
-                flags: Vec::new(),
-            },
-            TrajectorySample {
-                distance_m: 20.0,
-                drop_m: -2.0, // Still negative
-                wind_drift_m: 0.2,
-                velocity_mps: 90.0,
-                energy_j: 900.0,
-                time_s: 0.2,
-                flags: Vec::new(),
-            },
-        ];
-
-        detect_zero_crossings(&mut samples, 1e-6);
-
-        // The drop crosses 0 two thirds of the way from index 0 to 1: index 1 is nearest.
-        assert!(!samples[0].flags.contains(&TrajectoryFlag::ZeroCrossing));
-        assert!(samples[1].flags.contains(&TrajectoryFlag::ZeroCrossing));
-        assert!(!samples[2].flags.contains(&TrajectoryFlag::ZeroCrossing));
+    /// A sampler over a hand-made dense path: the knots every 1 m, the bore `rise(x)` above the
+    /// line of sight (sight height 0, level line), samples every `step_m` out to `range_m`.
+    fn sampled(
+        rise: impl Fn(f64) -> f64,
+        range_m: f64,
+        step_m: f64,
+    ) -> (Vec<TrajectorySample>, Vec<f64>) {
+        let knots: Vec<f64> = (0..=range_m as usize).map(|i| i as f64).collect();
+        let data = TrajectoryData {
+            times: knots.iter().map(|x| x / 800.0).collect(),
+            positions: knots
+                .iter()
+                .map(|&x| Vector3::new(x, rise(x), 0.0))
+                .collect(),
+            velocities: knots
+                .iter()
+                .map(|_| Vector3::new(800.0, 0.0, 0.0))
+                .collect(),
+            transonic_distances: vec![],
+            mach_1_2_distance_m: None,
+            mach_1_0_distance_m: None,
+            mach_0_9_distance_m: None,
+        };
+        let outputs = TrajectoryOutputs {
+            target_distance_horiz_m: range_m,
+            target_vertical_height_m: 0.0,
+            time_of_flight_s: range_m / 800.0,
+            max_ord_dist_horiz_m: 0.0,
+            sight_height_m: 0.0,
+        };
+        sample_trajectory_with_crossings(&data, &outputs, step_m, 0.01).expect("samples")
     }
 
-    /// A crossing flags the sample nearest it, not the first one after it: a 200 yd zero
-    /// sampled every 100 yd reads -0.00 at 200 yd and 8.25 in at 300 yd, and the 200 yd sample
-    /// is the zero (0.52.0 flagged the 300 yd one). A crossing exactly halfway flags the earlier
-    /// sample.
+    fn flagged(samples: &[TrajectorySample]) -> Vec<f64> {
+        samples
+            .iter()
+            .filter(|s| s.flags.contains(&TrajectoryFlag::ZeroCrossing))
+            .map(|s| s.distance_m)
+            .collect()
+    }
+
+    /// Two crossings between the same two samples (the path is above the line for 40 m and
+    /// the samples are 100 m apart): the sign of the drop is the same at both samples, so a
+    /// sign change between samples sees neither. 0.53.0 flagged no sample for the 100 yd zero
+    /// of a rifle sighted 2 in above the bore.
+    #[test]
+    fn two_crossings_in_one_sample_interval_are_both_found() {
+        // Rises through the line at 30 m, back through it at 70 m; samples at 0, 100, 200.
+        let (samples, crossings) = sampled(|x| (x - 30.0) * (70.0 - x) * 0.001, 200.0, 100.0);
+        // rise = (x-30)(70-x)/1000 is positive between 30 and 70, so the drop is negative there.
+        assert_eq!(crossings.len(), 2, "{crossings:?}");
+        assert!((crossings[0] - 30.0).abs() < 1e-9 && (crossings[1] - 70.0).abs() < 1e-9);
+        // 30 m is nearer the muzzle sample, 70 m nearer the 100 m sample.
+        assert_eq!(flagged(&samples), [0.0, 100.0], "{samples:?}");
+    }
+
+    /// A crossing flags the sample nearest it, not the first one after it, and the exact
+    /// distance comes back with it; one exactly halfway flags the earlier sample.
     #[test]
     fn a_zero_crossing_flags_the_sample_nearest_it() {
-        let flagged = |drops: &[f64]| -> Vec<usize> {
-            let mut samples: Vec<TrajectorySample> = drops
-                .iter()
-                .enumerate()
-                .map(|(i, &drop_m)| TrajectorySample {
-                    distance_m: 91.44 * i as f64,
-                    drop_m,
-                    wind_drift_m: 0.0,
-                    velocity_mps: 800.0,
-                    energy_j: 3000.0,
-                    time_s: 91.44 * i as f64 / 800.0,
-                    flags: Vec::new(),
-                })
-                .collect();
-            detect_zero_crossings(&mut samples, ZERO_CROSSING_TOLERANCE_M);
-            samples
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.flags.contains(&TrajectoryFlag::ZeroCrossing))
-                .map(|(i, _)| i)
-                .collect()
-        };
-        // Muzzle 2 in below the sight line, through it near 53 yd (nearer 100 than 0), back
-        // through it just past 200 yd (-0.00 there), 8.25 in low at 300 yd.
-        let inch = 0.0254;
-        assert_eq!(
-            flagged(&[
-                2.0 * inch,
-                -1.77 * inch,
-                -0.00004,
-                8.25 * inch,
-                24.12 * inch
-            ]),
-            vec![1, 2]
-        );
-        // A crossing nearer the earlier sample flags it, one nearer the later flags that one.
-        assert_eq!(flagged(&[-0.1, 1.0, 2.0]), vec![0]);
-        assert_eq!(flagged(&[-1.0, 0.1, 2.0]), vec![1]);
-        // Halfway is the earlier sample.
-        assert_eq!(flagged(&[-1.0, 1.0, 2.0]), vec![0]);
+        let (samples, crossings) = sampled(|x| 30.0 - x, 100.0, 50.0);
+        assert!((crossings[0] - 30.0).abs() < 1e-9, "{crossings:?}");
+        assert_eq!(flagged(&samples), [50.0]);
+        let (samples, _) = sampled(|x| 20.0 - x, 100.0, 50.0);
+        assert_eq!(flagged(&samples), [0.0]);
+        let (samples, _) = sampled(|x| 25.0 - x, 100.0, 50.0);
+        assert_eq!(flagged(&samples), [0.0], "halfway is the earlier sample");
     }
 
     #[test]
