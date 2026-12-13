@@ -89,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     prints the same line.
   - With a 200 yd zero and a 2 in sight, the flags move from the 100 yd row to the muzzle row
     (crossings at 37.30 and 200.00 yd).
+  - A zero at the very end of the flight is found. When the maximum range equals the zero
+    distance, the flight ends within the zero search's 0.1 mm of the line of sight, so whether a
+    change of sign showed was chance. The last point now counts as a crossing when it is within
+    that tolerance (`cli_api::ZERO_HEIGHT_TOLERANCE_M`). This also applies to
+    `cli_api::ZeroCrossings`. Example: a .338 zeroed at 2500 yd and sampled every 2286 m reported
+    only `1.33 yd` without wind shear. It now reports `1.33 yd, 2500.00 yd` and flags the 2500 yd
+    row, with and without shear.
 - **No output prints a negative zero.** The 0.53.0 entry's "Tables and CSV never print -0.00"
   was wrong: the sampled CSV (`200.00,-0.00,...`), the `dial-plan` hold and residual lines
   (`-0.000 mil`) and the `bdc-match` drop column still printed it. Every CLI and browser
