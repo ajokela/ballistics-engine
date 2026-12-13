@@ -6257,18 +6257,10 @@ const KNOWN_COLUMNS: &[&str] = &[
     "TWIST",
     "VELOCITY_ADJ",
     "VEL_ADJ",
-    "RANGE_MIN",
     "RANGE_MAX",
-    "RANGE_INCR",
-    "GUN_MPH",
-    "COA",
     "POWDER_NAME",
-    "POWDER_CHARGE",
     "PLASTIC_TIP_LENGTH",
-    "JBM_BULLET_ID",
     "SPIN_DRIFT",
-    "CHART_TYPE",
-    "REGENERATE",
     "V_OFFSET_MIL",
     "H_OFFSET_MIL",
     "LATITUDE",
@@ -6288,6 +6280,21 @@ const KNOWN_COLUMNS: &[&str] = &[
     "DENSITY_ALTITUDE",
     "WIND_DIR",
     "WIND_DIRECTION",
+];
+
+/// Columns of the old gun-profile format that no flag of this CLI corresponds to. They stopped
+/// being "recognized" in 0.54.0: through 0.53.0 they were accepted and never read, so a row
+/// carrying one looked supported. A row that gives one a value now says on stderr that it is
+/// ignored. They are never fuzzy-matched either (`RANGE_MIN` is two letters from `RANGE_MAX`).
+const IGNORED_COLUMNS: &[&str] = &[
+    "RANGE_MIN",
+    "RANGE_INCR",
+    "GUN_MPH",
+    "COA",
+    "POWDER_CHARGE",
+    "JBM_BULLET_ID",
+    "CHART_TYPE",
+    "REGENERATE",
 ];
 
 /// Find the closest matching known column name using Levenshtein distance
@@ -6320,6 +6327,10 @@ fn find_closest_column(unknown: &str, max_distance: usize) -> Option<(&'static s
 /// Returns (normalized_name, was_corrected, original_name)
 fn normalize_column_header(header: &str) -> (String, bool, String) {
     let upper = header.trim().to_uppercase();
+
+    if IGNORED_COLUMNS.contains(&upper.as_str()) {
+        return (upper, false, header.to_string());
+    }
 
     // Check if it's a known column or close match
     if let Some((known, dist)) = find_closest_column(&upper, 2) {
@@ -6407,6 +6418,12 @@ fn load_csv_row(path: &PathBuf, row_name: &str) -> Result<HashMap<String, String
                     if let Some(val) = record.get(i) {
                         let val = val.trim();
                         if !val.is_empty() {
+                            if IGNORED_COLUMNS.contains(&header.as_str()) {
+                                eprintln!(
+                                    "Warning: CSV column {header} is not read by any command \
+                                     and is ignored (row '{row_name}')"
+                                );
+                            }
                             map.insert(header.clone(), val.to_string());
                         }
                     }
@@ -6533,6 +6550,32 @@ struct ProfileCsvNumbers {
     /// cell, in any case (`G7`, `g7`). Through 0.52.0 both columns were recognized and never
     /// read, so a G7 row flew its BC on G1.
     drag_model: Option<DragModel>,
+    /// The row's TWIST (BARREL_TWIST, TWIST_RATE or TWIST), in the run's twist unit (inches per
+    /// turn imperial, mm per turn metric), as `--twist-rate` reads it. Through 0.53.0 the three
+    /// names were recognized and never read, so the flight used the synthesized 1:12 twist.
+    twist_rate: Option<f64>,
+    /// The row's BULLET_WEIGHT, in the run's mass unit (grains imperial, grams metric).
+    mass: Option<f64>,
+    /// The row's CALIBER, the bullet diameter in the run's diameter unit (inches imperial, mm
+    /// metric).
+    diameter: Option<f64>,
+    /// The row's SIGHT_HEIGHT, in the run's sight-height unit (inches imperial, mm metric).
+    sight_height: Option<f64>,
+    /// The row's WIND_SPEED, in the run's wind unit (mph imperial, m/s metric).
+    wind_speed: Option<f64>,
+    /// The row's WIND_ANGLE, degrees, read as `--wind-direction` reads a number of degrees.
+    wind_angle: Option<f64>,
+    /// The row's TARGET_SPEED, in the run's target-speed unit (mph imperial, m/s metric).
+    target_speed: Option<f64>,
+    /// The row's LATITUDE, degrees, -90 to 90.
+    latitude: Option<f64>,
+    /// The row's LONGITUDE, degrees, -180 to 180.
+    longitude: Option<f64>,
+    /// The row's RANGE_MAX, the maximum range in the run's distance unit.
+    max_range: Option<f64>,
+    /// The row's SPIN_DRIFT: 1/true/yes/on enables the Litz spin drift, 0/false/no/off leaves it
+    /// to `--enable-spin-drift`.
+    spin_drift: Option<bool>,
     /// The columns `zero_temperature` and `zero_altitude` were read from, to name them.
     zero_temperature_column: Option<CsvColumn>,
     zero_altitude_column: Option<CsvColumn>,
@@ -6589,6 +6632,69 @@ fn csv_bullet_length(row: &HashMap<String, String>, source: &str) -> Result<Opti
     Ok(length)
 }
 
+/// The twist column's accepted names, in precedence order.
+const TWIST_COLUMNS: [&str; 3] = ["BARREL_TWIST", "TWIST_RATE", "TWIST"];
+
+/// [`csv_number`], then `check` on the number: a number `check` refuses stops the run naming the
+/// column and quoting the cell, with `check`'s reason (0.54.0).
+fn csv_number_checked(
+    row: &HashMap<String, String>,
+    keys: &[&str],
+    source: &str,
+    check: impl Fn(f64) -> Result<(), String>,
+) -> Result<Option<f64>, String> {
+    let value = csv_number(row, keys, source)?;
+    if let Some(value) = value {
+        if let Err(reason) = check(value) {
+            let column = keys
+                .iter()
+                .find(|key| row.contains_key(**key))
+                .copied()
+                .unwrap_or(keys[0]);
+            let cell = row.get(column).map(String::as_str).unwrap_or_default();
+            return Err(format!("{source} CSV column {column} = '{cell}': {reason}"));
+        }
+    }
+    Ok(value)
+}
+
+/// [`csv_number_checked`] with the range `min..=max` the flag of the same quantity accepts.
+fn csv_number_in(
+    row: &HashMap<String, String>,
+    keys: &[&str],
+    source: &str,
+    min: f64,
+    max: f64,
+) -> Result<Option<f64>, String> {
+    csv_number_checked(row, keys, source, |value| {
+        if (min..=max).contains(&value) {
+            Ok(())
+        } else {
+            Err(format!("must be from {min} to {max}"))
+        }
+    })
+}
+
+/// A yes/no cell: `1`, `true`, `yes` or `on` is yes; `0`, `false`, `no` or `off` is no, in any
+/// case. `None` for no cell; any other cell stops the run naming the column.
+fn csv_bool(
+    row: &HashMap<String, String>,
+    column: &str,
+    source: &str,
+) -> Result<Option<bool>, String> {
+    let Some(cell) = row.get(column) else {
+        return Ok(None);
+    };
+    match cell.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(format!(
+            "{source} CSV column {column} = '{cell}': not a yes/no value (1, 0, true, false, \
+             yes, no, on or off)"
+        )),
+    }
+}
+
 impl ProfileCsvNumbers {
     fn read(row: &HashMap<String, String>) -> Result<Self, String> {
         const SOURCE: &str = "--profile";
@@ -6605,6 +6711,25 @@ impl ProfileCsvNumbers {
             poi_right_mil: number(&["H_OFFSET_MIL"])?,
             bullet_length: csv_bullet_length(row, SOURCE)?,
             plastic_tip_length: number(&["PLASTIC_TIP_LENGTH"])?,
+            twist_rate: csv_number_checked(row, &TWIST_COLUMNS, SOURCE, |value| {
+                ballistics_engine::terminal_commands::check_twist_rate(value).map(drop)
+            })?,
+            mass: csv_number_in(row, &["BULLET_WEIGHT"], SOURCE, 0.1, 2000.0)?,
+            diameter: csv_number_in(row, &["CALIBER"], SOURCE, 0.01, 60.0)?,
+            sight_height: number(&["SIGHT_HEIGHT"])?,
+            wind_speed: number(&["WIND_SPEED"])?,
+            wind_angle: number(&["WIND_ANGLE"])?,
+            target_speed: csv_number_in(row, &["TARGET_SPEED"], SOURCE, 0.0, 300.0)?,
+            latitude: csv_number_in(row, &["LATITUDE"], SOURCE, -90.0, 90.0)?,
+            longitude: csv_number_in(row, &["LONGITUDE"], SOURCE, -180.0, 180.0)?,
+            max_range: csv_number_checked(row, &["RANGE_MAX"], SOURCE, |value| {
+                if value > 0.0 {
+                    Ok(())
+                } else {
+                    Err("the maximum range must be above 0".to_string())
+                }
+            })?,
+            spin_drift: csv_bool(row, "SPIN_DRIFT", SOURCE)?,
             drag_model: csv_drag_model(row, SOURCE)?,
             zero_temperature_column: csv_column(row, &["ZERO_TEMP"], SOURCE),
             zero_altitude_column: csv_column(row, &["ZERO_ALT"], SOURCE),
@@ -9302,6 +9427,84 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let _ = longitude;
             #[cfg(not(feature = "pdf"))]
             let _ = &font_preset;
+            // Load profile from CSV if specified
+            let profile_data: HashMap<String, String> =
+                if let (Some(path), Some(row)) = (&profile, &profile_row) {
+                    match load_csv_row(path, row) {
+                        Ok(data) => {
+                            eprintln!("Loaded profile '{}' from {}", row, path.display());
+                            data
+                        }
+                        // MBA-1425: a supplied profile that cannot be loaded is a hard error.
+                        // The old warn-and-continue ran the shot on defaults the user did not
+                        // choose — a clean-looking answer computed from the wrong gun.
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to load profile row '{row}' from {}: {e}",
+                                path.display()
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    HashMap::new()
+                };
+
+            // Load location from CSV if specified
+            let location_data: HashMap<String, String> =
+                if let (Some(path), Some(site_name)) = (&location, &site) {
+                    match load_csv_row(path, site_name) {
+                        Ok(data) => {
+                            eprintln!("Loaded location '{}' from {}", site_name, path.display());
+                            data
+                        }
+                        // MBA-1425: same rule as the profile CSV above — a supplied location
+                        // that cannot be loaded must stop the run, not silently fall back to
+                        // the default atmosphere. A typo'd site name or path produced a
+                        // plausible trajectory computed against air the user never asked for.
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to load location '{site_name}' from {}: {e}",
+                                path.display()
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    HashMap::new()
+                };
+            // Every numeric cell either CSV row supplies, read once, before any is used;
+            // one that cannot be read stops the run here, naming its column.
+            let profile_csv = ProfileCsvNumbers::read(&profile_data)?;
+            let location_csv = LocationCsvNumbers::read(&location_data)?;
+            // The profile row's columns that stand for a flag fly as that flag when the flag is
+            // not typed (0.54.0; through 0.53.0 they were recognized and never read): a typed
+            // flag, else the --profile CSV row, else (where the flag has one) the saved
+            // profile's value. The row's units are the run's, as for the flag.
+            let mass = mass.or(profile_csv.mass);
+            let diameter = diameter.or(profile_csv.diameter);
+            let sight_height = sight_height.or(profile_csv.sight_height);
+            let twist_rate = twist_rate.or(profile_csv.twist_rate);
+            let latitude = latitude.or(profile_csv.latitude);
+            let longitude = longitude.or(profile_csv.longitude);
+            #[cfg(not(feature = "online"))]
+            let _ = longitude;
+            let max_range = if trajectory_flag_typed(&matches, "max_range") {
+                max_range
+            } else {
+                profile_csv.max_range.unwrap_or(max_range)
+            };
+            let wind_speed = if trajectory_flag_typed(&matches, "wind_speed") {
+                wind_speed
+            } else {
+                profile_csv.wind_speed.unwrap_or(wind_speed)
+            };
+            let target_speed = if trajectory_flag_typed(&matches, "target_speed") {
+                target_speed
+            } else {
+                profile_csv.target_speed.unwrap_or(target_speed)
+            };
+            let enable_spin_drift = enable_spin_drift || profile_csv.spin_drift.unwrap_or(false);
             // Wind shear the solver cannot fly is refused before anything is read or sent, in
             // the words the browser terminal uses.
             ballistics_engine::terminal_commands::check_trajectory_wind_shear(
@@ -9332,29 +9535,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
-            // Load profile from CSV if specified
-            let profile_data: HashMap<String, String> =
-                if let (Some(path), Some(row)) = (&profile, &profile_row) {
-                    match load_csv_row(path, row) {
-                        Ok(data) => {
-                            eprintln!("Loaded profile '{}' from {}", row, path.display());
-                            data
-                        }
-                        // MBA-1425: a supplied profile that cannot be loaded is a hard error.
-                        // The old warn-and-continue ran the shot on defaults the user did not
-                        // choose — a clean-looking answer computed from the wrong gun.
-                        Err(e) => {
-                            return Err(format!(
-                                "failed to load profile row '{row}' from {}: {e}",
-                                path.display()
-                            )
-                            .into());
-                        }
-                    }
-                } else {
-                    HashMap::new()
-                };
-
             // Load saved JSON profile if specified
             let saved_profile_data: Option<ProfileData> = saved_profile.as_ref().map(|name| {
                 load_profile_for_units(name, cli.units).unwrap_or_else(|e| {
@@ -9423,34 +9603,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     (None, None)
                 };
 
-            // Load location from CSV if specified
-            let location_data: HashMap<String, String> =
-                if let (Some(path), Some(site_name)) = (&location, &site) {
-                    match load_csv_row(path, site_name) {
-                        Ok(data) => {
-                            eprintln!("Loaded location '{}' from {}", site_name, path.display());
-                            data
-                        }
-                        // MBA-1425: same rule as the profile CSV above — a supplied location
-                        // that cannot be loaded must stop the run, not silently fall back to
-                        // the default atmosphere. A typo'd site name or path produced a
-                        // plausible trajectory computed against air the user never asked for.
-                        Err(e) => {
-                            return Err(format!(
-                                "failed to load location '{site_name}' from {}: {e}",
-                                path.display()
-                            )
-                            .into());
-                        }
-                    }
-                } else {
-                    HashMap::new()
-                };
-            // Every numeric cell either CSV row supplies, read once, before any is used;
-            // one that cannot be read stops the run here, naming its column.
-            let profile_csv = ProfileCsvNumbers::read(&profile_data)?;
-            let location_csv = LocationCsvNumbers::read(&location_data)?;
-
             // Merge values: CLI args override profile/location, profile/location override defaults
             let final_velocity = velocity
                 .or_else(|| profile_csv.velocity.filter(|v| *v > 0.0))
@@ -9504,13 +9656,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_mass = mass
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.mass))
                 .unwrap_or_else(|| {
-                    eprintln!("Error: --mass is required (or use --saved-profile)");
+                    eprintln!(
+                        "Error: --mass is required (or use --saved-profile, or a --profile CSV BULLET_WEIGHT)"
+                    );
                     std::process::exit(1);
                 });
             let final_diameter = diameter
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.diameter))
                 .unwrap_or_else(|| {
-                    eprintln!("Error: --diameter is required (or use --saved-profile)");
+                    eprintln!(
+                        "Error: --diameter is required (or use --saved-profile, or a --profile CSV CALIBER)"
+                    );
                     std::process::exit(1);
                 });
             let final_max_range = max_range;
@@ -9532,7 +9688,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // let the CSV win; omitted flag + CSV is unchanged.
             let final_wind_direction = match wind_direction {
                 Some(d) => d.degrees,
-                None => location_csv.wind_direction.unwrap_or(0.0),
+                // The location's WIND_DIR, else the profile row's WIND_ANGLE (0.54.0).
+                None => location_csv
+                    .wind_direction
+                    .or(profile_csv.wind_angle)
+                    .unwrap_or(0.0),
             };
             // MBA-1368: compass bearings (from the flag OR the CSV) become
             // shooter-relative HERE — before the zero solve, the per-atmo-segment

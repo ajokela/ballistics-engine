@@ -1092,8 +1092,7 @@ its cell '1115' is a number`).
 qualifies the row's `BC`, so it applies when that BC flies. `DRAG_MODEL` and `BC_TYPE` are the
 same column under two names; a row giving both must give the same model, and a cell naming no
 drag model stops the run. Through 0.52.0 both columns were recognized and never read: the
-`R700_65CM` row flew its G7 BC on G1. `BULLET_WEIGHT` and `CALIBER` are recognized but not read;
-give `-m`/`-d` as below.
+`R700_65CM` row flew its G7 BC on G1.
 
 **`BULLET_LENGTH` and `PLASTIC_TIP_LENGTH` (0.54.0).** The row's bullet length (`BULLET_LENGTH`,
 or `LENGTH`) and plastic tip length, in the run's length unit (inches imperial, mm metric). The
@@ -1106,6 +1105,33 @@ is no length, as it always was (the saved profile's or the estimate flies); a ne
 refused naming the column (0.54.0; through 0.53.0 it was skipped as silently as a 0). Through
 0.53.0 `BULLET_LENGTH` reached only the BC5D table lookup, and `PLASTIC_TIP_LENGTH` was recognized
 and never read.
+
+**Every recognized column is read (0.54.0).** Each flies as the flag of the same quantity, in the
+run's units, and a typed flag wins over the row (the row wins over a saved profile). Through
+0.53.0 the ones marked "was never read" were recognized and ignored: a row with `TWIST_RATE` 10
+flew the synthesized 1:12 twist, and the example row above needed `-m` and `-d` typed.
+
+| Column | Flag it stands for | Unit |
+|---|---|---|
+| `TWIST_RATE`, `BARREL_TWIST`, `TWIST` | `--twist-rate` | inches per turn imperial, mm per turn metric |
+| `BULLET_WEIGHT` | `--mass` | grains imperial, grams metric |
+| `CALIBER` | `--diameter` | inches imperial, mm metric |
+| `SIGHT_HEIGHT` | `--sight-height` | inches imperial, mm metric |
+| `WIND_SPEED` | `--wind-speed` | mph imperial, m/s metric |
+| `WIND_ANGLE` | `--wind-direction` (degrees; a `--location` row's `WIND_DIR` wins over it) | degrees |
+| `TARGET_SPEED` | `--target-speed` | mph imperial, m/s metric |
+| `LATITUDE`, `LONGITUDE` | `--latitude`, `--longitude` | degrees |
+| `RANGE_MAX` | `--max-range` | yards imperial, meters metric |
+| `SPIN_DRIFT` | `--enable-spin-drift` (`1`, `true`, `yes` or `on`; `0`, `false`, `no` or `off` leaves it to the flag) | yes/no |
+
+A cell that cannot be read, or that the flag would refuse (a twist of 0 or less, a latitude past
+90, a `BULLET_WEIGHT` or `CALIBER` outside the flag's range, a `RANGE_MAX` of 0 or less), stops
+the run naming the column, like every other numeric cell. `RANGE_MIN`, `RANGE_INCR`, `GUN_MPH`,
+`COA`, `POWDER_CHARGE`, `JBM_BULLET_ID`, `CHART_TYPE` and `REGENERATE` belong to an older
+profile format with no counterpart here: they are no longer recognized, and a row giving one a
+value prints a warning on stderr that it is ignored. `BULLET_NAME` and `POWDER_NAME` label the
+PDF dope card (`-o pdf`) and fly nothing. The browser terminal has no files, so it reads no CSV
+(`--profile` is refused there).
 
 **Which drag model flies (0.53.0).** A typed `--drag-model` wins. Otherwise the model travels
 with the BC it qualifies: the CSV row's `DRAG_MODEL`/`BC_TYPE` when the CSV's `BC` flies, a
@@ -1135,7 +1161,7 @@ A `DA` or `DENSITY_ALTITUDE` column is also recognized (MBA-1366) and, when pres
 
 Note which flag wins here: an explicit `--density-altitude` overrides the CSV `DA` column (CLI beats CSV, as everywhere else), but `--altitude` and `--pressure` do **not** — density altitude supersedes altitude and pressure whichever source it came from, because it is the stronger specification. A run combining a CSV `DA` row with `--altitude`/`--pressure` prints a note saying so.
 
-**Every numeric cell is read one way (0.50.0).** A cell is trimmed, so ` 70` is 70, as it is on a flag. An empty cell, or one holding only spaces, is absent, and the value falls back to the next source (a saved profile, then the default). Any other cell that is not a finite number stops the run with an error naming the column and quoting the cell. Before 0.50.0 such a cell was read as absent, so `65%` in a `HUMIDITY` column silently flew 50 %. The rule covers every numeric column `trajectory` reads: `TARGET_TEMP`/`TEMPERATURE`/`TEMP`, `PRESSURE`, `ALTITUDE`/`ALT`, `HUMIDITY`, `DA`/`DENSITY_ALTITUDE` and `WIND_DIR`/`WIND_DIRECTION` in a location row; `VELOCITY`/`MV`/`MUZZLE_VELOCITY`, `VELOCITY_ADJ`/`VEL_ADJ`, `BC`, `BC_ADJ`/`BC_ADJUSTMENT`, `ZERO_TEMP`, `ZERO_ALT`, `ZERO_RANGE`/`ZERO_DISTANCE`/`ZERO`, `V_OFFSET_MIL`, `H_OFFSET_MIL`, `BULLET_LENGTH` and `PLASTIC_TIP_LENGTH` in a profile row. Every cell is read before any is used, so a bad cell stops the run even when a flag overrides its column. A `HUMIDITY` cell goes through the humidity rule below, and the stderr `Effective values` line reports the humidity the run flies:
+**Every numeric cell is read one way (0.50.0).** A cell is trimmed, so ` 70` is 70, as it is on a flag. An empty cell, or one holding only spaces, is absent, and the value falls back to the next source (a saved profile, then the default). Any other cell that is not a finite number stops the run with an error naming the column and quoting the cell. Before 0.50.0 such a cell was read as absent, so `65%` in a `HUMIDITY` column silently flew 50 %. The rule covers every numeric column `trajectory` reads: `TARGET_TEMP`/`TEMPERATURE`/`TEMP`, `PRESSURE`, `ALTITUDE`/`ALT`, `HUMIDITY`, `DA`/`DENSITY_ALTITUDE` and `WIND_DIR`/`WIND_DIRECTION` in a location row; `VELOCITY`/`MV`/`MUZZLE_VELOCITY`, `VELOCITY_ADJ`/`VEL_ADJ`, `BC`, `BC_ADJ`/`BC_ADJUSTMENT`, `ZERO_TEMP`, `ZERO_ALT`, `ZERO_RANGE`/`ZERO_DISTANCE`/`ZERO`, `V_OFFSET_MIL`, `H_OFFSET_MIL`, `BULLET_LENGTH`, `PLASTIC_TIP_LENGTH` and the columns of the table above in a profile row. Every cell is read before any is used, so a bad cell stops the run even when a flag overrides its column. A `HUMIDITY` cell goes through the humidity rule below, and the stderr `Effective values` line reports the humidity the run flies:
 
 ```
 $ ballistics trajectory -v 2822 -b 0.270 --drag-model g7 -m 140 -d 0.264 --max-range 1000 --location locations.csv --site Home_Range
