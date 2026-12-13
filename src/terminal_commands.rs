@@ -396,6 +396,23 @@ pub fn trajectory_default_velocity(units: UnitSystem) -> f64 {
     }
 }
 
+/// A bullet's whole length typed or read as `source`, in `units`' length unit (inches imperial,
+/// mm metric), returned unchanged when [`crate::stability::bullet_length_refusal`] accepts it and
+/// otherwise refused in the source's own words: `--bullet-length = -1.24 in: the bullet length
+/// must not be negative` (0.54.0). The CLI and the browser terminal share it.
+pub fn check_bullet_length(length: f64, units: UnitSystem, source: &str) -> Result<f64, String> {
+    match crate::stability::bullet_length_refusal(length) {
+        None => Ok(length),
+        Some(reason) => {
+            let unit = match units {
+                UnitSystem::Imperial => "in",
+                UnitSystem::Metric => "mm",
+            };
+            Err(format!("{source} = {length} {unit}: {reason}"))
+        }
+    }
+}
+
 /// `trajectory`'s plastic tip, typed or read in the run's length unit (inches imperial, mm
 /// metric) with the name of where it came from, checked against the stated `bullet_length`
 /// (same unit) and returned in metres; `0.0` for none (0.54.0). A tip needs a stated bullet

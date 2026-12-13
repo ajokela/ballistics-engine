@@ -3009,6 +3009,18 @@ impl WasmBallistics {
         // mass-based length estimate (mirrors CLI/FFI), which replaced the mass-blind
         // 4.5-caliber heuristic. WASM otherwise left it at the struct default regardless of the
         // supplied caliber/weight, skewing the Miller Sg / Litz spin drift / Magnus.
+        // A typed length must be a finite length above 0, the CLI's rule (0.54.0): up to 0.53.0
+        // a 0 or negative one flew a Miller Sg of 0 or below.
+        let bullet_length = bullet_length
+            .map(|length| {
+                crate::terminal_commands::check_bullet_length(
+                    length,
+                    units.engine(),
+                    "--bullet-length",
+                )
+            })
+            .transpose()
+            .map_err(|e| JsValue::from_str(&e))?;
         inputs.bullet_length = match bullet_length {
             Some(length) => match units {
                 UnitSystem::Imperial => length * 0.0254,
@@ -10386,9 +10398,9 @@ Trajectory Command:
 
   Additional Parameters:
     --twist-rate <RATE>          Barrel twist (inches/turn imperial, mm/turn metric)
-    --bullet-length <LEN>        Bullet length, plastic tip included (inches/mm),
-                                 for stability, spin drift [default: estimated
-                                 from mass and diameter]
+    --bullet-length <LEN>        Bullet length, plastic tip included (inches/mm,
+                                 above 0), for stability and spin drift [default:
+                                 estimated from mass and diameter]
     --plastic-tip-length <LEN>   Plastic tip length (inches/mm): the Courtney &
                                  Miller correction; needs --bullet-length
     --twist-right <BOOL>         Right-hand twist (true/false)
@@ -11113,7 +11125,7 @@ Stability Command:
     -m, --mass <MASS>            Bullet mass (grains/grams) [required]
     -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
     -l, --length <LENGTH>        Bullet length, plastic tip included
-                                 (inches/mm) [required]
+                                 (inches/mm, above 0) [required]
     --plastic-tip-length <LEN>   Plastic tip length (inches/mm), shorter than
                                  --length: the Courtney & Miller correction
     -t, --twist-rate <TWIST>     Barrel twist (inches/mm per turn, positive)

@@ -618,6 +618,7 @@ pub fn map_a7p_to_profile(
         // overloaded by import.
         use_bc_segments: None,
         bullet_length: Some(src.bullet_length_in * IN_TO_MM),
+        plastic_tip_length: None,
         // MBA-1348: populated only when --zero-click supplied a device click size (see
         // the mapping above); otherwise left for `profile save
         // --elevation-click/--windage-click` (or a later edit) to fill in.

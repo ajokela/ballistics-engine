@@ -73,7 +73,16 @@ pub struct ProfileData {
     pub auto_zero: Option<f64>,
     pub twist_right: Option<bool>,
     pub use_bc_segments: Option<bool>,
+    /// The bullet's whole length, plastic tip included: inches imperial, mm metric per `units`.
+    /// A stored 0 is no length, as in a profile CSV ([`Self::stored_bullet_length`]): a run
+    /// estimates one from the mass and diameter, where up to 0.53.0 it flew a Miller Sg of 0. A
+    /// negative or non-finite one is refused where a run flies it.
     pub bullet_length: Option<f64>,
+    /// The plastic tip's length, part of `bullet_length`, in the same unit (0.54.0): a run flies
+    /// the Courtney & Miller plastic-tip correction to the Miller Sg with it
+    /// ([`Self::stored_plastic_tip_length`]). Absent, as in every profile saved before 0.54.0, is
+    /// no tip. The `.a7p` format has no such field, so an export reports it not carried.
+    pub plastic_tip_length: Option<f64>,
     /// Turret elevation click graduation for `--adjustment-unit clicks` (MBA-1355), e.g. "0.1mil" or
     /// "0.25moa" — parsed by `parse_click_value` at both save-time (validation) and
     /// resolve-time (`resolve_click_values`). Unit-invariant (an angular graduation, not a
@@ -399,6 +408,8 @@ struct ProfileDataDef {
     use_bc_segments: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bullet_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plastic_tip_length: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     elevation_click: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1022,10 +1033,63 @@ impl ProfileData {
         ])
     }
 
+    /// The unit `bullet_length` and `plastic_tip_length` are stored in, for a message: `mm` for a
+    /// metric profile, else `in`.
+    fn length_unit(&self) -> &'static str {
+        match self.unit_system() {
+            Ok(UnitSystem::Metric) => "mm",
+            _ => "in",
+        }
+    }
+
+    /// The stored `bullet_length` a run flies (0.54.0): `None` when there is none or it is 0 (no
+    /// length, as in a profile CSV: the run estimates one), the length when it is a finite length
+    /// above 0, and the refusal of a negative or non-finite one by the engine's one rule
+    /// ([`crate::stability::bullet_length_refusal`]), naming the field.
+    pub fn stored_bullet_length(&self) -> Result<Option<f64>, String> {
+        let Some(length) = self.bullet_length.filter(|length| *length != 0.0) else {
+            return Ok(None);
+        };
+        match crate::stability::bullet_length_refusal(length) {
+            None => Ok(Some(length)),
+            Some(reason) => Err(format!(
+                "profile field bullet_length = {length} {}: {reason}",
+                self.length_unit()
+            )),
+        }
+    }
+
+    /// The stored `plastic_tip_length` (0.54.0): `None` when there is none, the tip when the
+    /// stored bullet length ([`Self::stored_bullet_length`]) can carry it, and its refusal by the
+    /// engine's one rule ([`crate::stability::plastic_tip_length_refusal`]) otherwise, naming the
+    /// fields. A run that supplies its own bullet length checks the tip against that instead.
+    pub fn stored_plastic_tip_length(&self) -> Result<Option<f64>, String> {
+        let Some(tip) = self.plastic_tip_length else {
+            return Ok(None);
+        };
+        let unit = self.length_unit();
+        let length = self.stored_bullet_length()?;
+        match crate::stability::plastic_tip_length_refusal(tip, length.unwrap_or(0.0)) {
+            None => Ok(Some(tip)),
+            Some(reason) => Err(match length {
+                Some(length) => format!(
+                    "profile field plastic_tip_length = {tip} {unit} with bullet_length = \
+                     {length} {unit}: {reason}"
+                ),
+                None => format!(
+                    "profile field plastic_tip_length = {tip} {unit}: {reason}; store the \
+                     bullet_length too"
+                ),
+            }),
+        }
+    }
+
     /// The cheap invariants the CLI already applies to a saved profile, collected instead
     /// of short-circuited: the `units` string (`converted_to`'s gate), the stored humidity
     /// ([`Self::validate_humidity`], `load_profile`'s gate) and, when it is one, whether the
-    /// stored air can exist at all ([`Self::air_refusal`], every flight's gate), the MBA-1358
+    /// stored air can exist at all ([`Self::air_refusal`], every flight's gate), the stored
+    /// bullet length and plastic tip ([`Self::stored_bullet_length`] and
+    /// [`Self::stored_plastic_tip_length`], `trajectory`'s gates, 0.54.0), the MBA-1358
     /// tracking-CF band (`load_profile`'s gate), and the MBA-1348 turret/optic assembly +
     /// validation (`profile save`'s gate, including `parse_click_value` on the stored
     /// click graduations). No new physics checks — this is exactly the existing load/save
@@ -1034,6 +1098,12 @@ impl ProfileData {
     pub fn validation_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Err(err) = self.unit_system() {
+            warnings.push(err);
+        }
+        // The tip's check reports a refused length too, so it is reported once.
+        if let Err(err) = self.stored_bullet_length() {
+            warnings.push(err);
+        } else if let Err(err) = self.stored_plastic_tip_length() {
             warnings.push(err);
         }
         if let Err(err) = self.validate_humidity() {
@@ -1104,6 +1174,7 @@ mod tests {
         "twist_right": false,
         "use_bc_segments": true,
         "bullet_length": 30.48,
+        "plastic_tip_length": 2.54,
         "elevation_click": "0.1mil",
         "windage_click": "0.25moa",
         "bc_segments": [
@@ -1198,6 +1269,7 @@ mod tests {
         assert_eq!(second.twist_right, Some(false));
         assert_eq!(second.use_bc_segments, Some(true));
         assert_eq!(second.bullet_length, Some(30.48));
+        assert_eq!(second.plastic_tip_length, Some(2.54));
         assert_eq!(second.elevation_click.as_deref(), Some("0.1mil"));
         assert_eq!(second.windage_click.as_deref(), Some("0.25moa"));
         assert_eq!(
@@ -1377,6 +1449,8 @@ mod tests {
         assert_eq!(profile.humidity.to_bits(), 50.0f64.to_bits());
         assert_eq!(profile.altitude.to_bits(), 0.0f64.to_bits());
         assert!(profile.bc_segments.is_none());
+        // A profile saved before 0.54.0 has no tip.
+        assert!(profile.plastic_tip_length.is_none());
         assert!(profile.zero_sets.is_none());
 
         let out: serde_json::Value =
@@ -1403,6 +1477,66 @@ mod tests {
         ] {
             assert!(out.get(absent).is_none(), "{absent} must stay absent");
         }
+        assert_eq!(profile.validation_warnings(), Vec::<String>::new());
+    }
+
+    /// A stored bullet length of 0 is no length, as in a profile CSV, and a stored tip needs a
+    /// length to be part of; a negative or non-finite length, and a tip its length cannot carry,
+    /// are refused naming the fields, and `validation_warnings` reports each once (0.54.0).
+    #[test]
+    fn the_stored_bullet_length_and_tip_follow_the_engine_rules() {
+        let mut profile: ProfileData = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(profile.stored_bullet_length(), Ok(Some(30.48)));
+        assert_eq!(profile.stored_plastic_tip_length(), Ok(Some(2.54)));
+
+        profile.bullet_length = Some(0.0);
+        assert_eq!(profile.stored_bullet_length(), Ok(None));
+        let needs_length = "profile field plastic_tip_length = 2.54 mm: a plastic tip length \
+                            needs the bullet's whole length, tip included; store the \
+                            bullet_length too";
+        assert_eq!(
+            profile.stored_plastic_tip_length(),
+            Err(needs_length.to_string())
+        );
+        assert_eq!(
+            profile.validation_warnings(),
+            vec![needs_length.to_string()]
+        );
+
+        for (length, refusal) in [
+            (
+                -30.48,
+                "profile field bullet_length = -30.48 mm: the bullet length must not be negative",
+            ),
+            (
+                f64::NAN,
+                "profile field bullet_length = NaN mm: the bullet length must be a finite number",
+            ),
+        ] {
+            profile.bullet_length = Some(length);
+            assert_eq!(profile.stored_bullet_length(), Err(refusal.to_string()));
+            assert_eq!(
+                profile.stored_plastic_tip_length(),
+                Err(refusal.to_string())
+            );
+            assert_eq!(profile.validation_warnings(), vec![refusal.to_string()]);
+        }
+
+        profile.bullet_length = Some(30.48);
+        profile.plastic_tip_length = Some(30.48);
+        let too_long = "profile field plastic_tip_length = 30.48 mm with bullet_length = 30.48 \
+                        mm: the plastic tip must be shorter than the bullet (its length \
+                        includes the tip)";
+        assert_eq!(
+            profile.stored_plastic_tip_length(),
+            Err(too_long.to_string())
+        );
+        assert_eq!(profile.validation_warnings(), vec![too_long.to_string()]);
+
+        profile.plastic_tip_length = None;
+        profile.bullet_length = None;
+        assert_eq!(profile.stored_bullet_length(), Ok(None));
+        assert_eq!(profile.stored_plastic_tip_length(), Ok(None));
         assert_eq!(profile.validation_warnings(), Vec::<String>::new());
     }
 

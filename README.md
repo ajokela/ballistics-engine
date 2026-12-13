@@ -714,9 +714,10 @@ The ballistics engine implements comprehensive physics modeling for accurate tra
   correction; below 1120 ft/s the velocity factor holds its 1120 ft/s value (Miller 2005,
   Courtney & Miller 2012), so subsonic loads read their published Sg
 - **Plastic Tips** - The Courtney & Miller (2012) correction for a plastic-tipped bullet
-  (`--plastic-tip-length` on `stability` and `trajectory`, a profile CSV's `PLASTIC_TIP_LENGTH`,
-  solve-json's `projectile.plastic_tip_length_m`): a tipped 178 gr .308 (1.40 in, 0.12 in tip,
-  2650 ft/s, 1:10) reads Sg 2.05 where the all-metal rule reads 1.73
+  (`--plastic-tip-length` on `stability`, `trajectory` and `profile save`, a profile CSV's
+  `PLASTIC_TIP_LENGTH`, solve-json's `projectile.plastic_tip_length_m`, the raw integrator's
+  `TrajectoryParams::plastic_tip_length`): a tipped 178 gr .308 (1.40 in, 0.12 in tip, 2650 ft/s,
+  1:10) reads Sg 2.05 where the all-metal rule reads 1.73
 - **Aerodynamic Jump** - Litz's crosswind estimator on the engine's Miller Sg and bullet length,
   one model for the solvers (`--enable-aerodynamic-jump`, `effects.aerodynamic_jump`) and the
   public `aerodynamic_jump::calculate_aerodynamic_jump`

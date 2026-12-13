@@ -125,6 +125,25 @@ fn metal_length_m(bullet_length: f64, plastic_tip_length: f64) -> Option<f64> {
     .then_some(bullet_length - plastic_tip_length)
 }
 
+/// Why `bullet_length` cannot be a bullet's whole length, or `None` when it can (0.54.0): it
+/// must be a finite length greater than 0. Every front end that takes a bullet length refuses
+/// through this one rule, naming its own field and unit: the CLI's `trajectory --bullet-length`,
+/// `stability --length`, `true-velocity --bullet-length` and `profile save --bullet-length`, the
+/// browser terminal's, a profile CSV's `BULLET_LENGTH` and a saved profile's `bullet_length`
+/// (where a stored 0 is no length, as it has always been in the CSV). Up to 0.53.0 a typed 0 or
+/// negative length gave a Miller Sg of 0 or below: no reported stability and no aerodynamic jump.
+pub fn bullet_length_refusal(bullet_length: f64) -> Option<&'static str> {
+    if !bullet_length.is_finite() {
+        Some("the bullet length must be a finite number")
+    } else if bullet_length < 0.0 {
+        Some("the bullet length must not be negative")
+    } else if bullet_length == 0.0 {
+        Some("the bullet length must be greater than 0")
+    } else {
+        None
+    }
+}
+
 /// Why a plastic tip of `plastic_tip_length` cannot be flown on a bullet `bullet_length` long
 /// (both in one length unit), or `None` when it can. A tip of zero is no tip and is always
 /// accepted. Otherwise the tip must be a finite length of at least zero and shorter than a
@@ -823,6 +842,25 @@ mod tests {
         assert!(plastic_tip_length_refusal(0.003, f64::NAN)
             .unwrap()
             .contains("whole length"));
+    }
+
+    #[test]
+    fn a_bullet_length_must_be_finite_and_greater_than_zero() {
+        assert_eq!(bullet_length_refusal(0.035), None);
+        assert_eq!(bullet_length_refusal(1e-6), None);
+        for (length, reason) in [
+            (0.0, "the bullet length must be greater than 0"),
+            (-0.0, "the bullet length must be greater than 0"),
+            (-0.035, "the bullet length must not be negative"),
+            (f64::NAN, "the bullet length must be a finite number"),
+            (f64::INFINITY, "the bullet length must be a finite number"),
+            (
+                f64::NEG_INFINITY,
+                "the bullet length must be a finite number",
+            ),
+        ] {
+            assert_eq!(bullet_length_refusal(length), Some(reason), "{length}");
+        }
     }
 
     #[test]

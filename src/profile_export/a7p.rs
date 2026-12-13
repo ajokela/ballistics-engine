@@ -960,6 +960,13 @@ fn not_carried_for(p: &ProfileData) -> Vec<NotCarried> {
          nothing to turn on or off",
     );
     push(
+        "plastic_tip_length",
+        carried_opt(&p.plastic_tip_length),
+        "the format has no plastic-tip field: its b_length is the whole bullet, so the \
+         recipient's stability model flies the uncorrected Miller rule, a lower stability factor \
+         and so less spin drift than this profile's Courtney & Miller tip correction",
+    );
+    push(
         "dsf_points",
         non_empty(&p.dsf_points).map(|v| format!("{} drop-scale-factor point(s)", v.len())),
         "truing results have no place in the format; the recipient gets the untrued load",
@@ -1121,6 +1128,7 @@ mod tests {
         "twist_right": false,
         "use_bc_segments": true,
         "bullet_length": 45.72,
+        "plastic_tip_length": 3.05,
         "elevation_click": "0.1mil",
         "windage_click": "0.25moa",
         "bc_segments": [
@@ -1175,6 +1183,7 @@ mod tests {
         p.wind_direction = None;
         p.shooting_angle = None;
         p.use_bc_segments = None;
+        p.plastic_tip_length = None;
         p.elevation_click = None;
         p.windage_click = None;
         // G7 + a CUSTOM curve is a contradiction the file cannot hold both halves
@@ -1386,6 +1395,7 @@ mod tests {
             twist_rate: Some(10.0),
             sight_height: Some(3.5),
             bullet_length: Some(1.8),
+            plastic_tip_length: None,
             temperature: 59.0,
             pressure: 29.92,
             altitude: 5000.0,
