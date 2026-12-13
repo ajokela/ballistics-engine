@@ -5,6 +5,149 @@ All notable changes to the ballistics-engine project will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Below 1120 ft/s the Miller stability factor keeps its 1120 ft/s velocity term** (Miller
+  2005; Courtney & Miller 2012). Through 0.53.0 the velocity term kept falling below the speed
+  of sound, so a subsonic load read less stable than it is. A 300 BLK 220 gr, 1.5 in, 1:8 at
+  1000 fps went from Sg 1.97 to 2.05 in `stability` (minimum twist 9.18 / 11.24 → 9.35 / 11.45
+  in), and a 155 gr .308 at 900 fps from 0.97 to 1.04. The same Sg feeds Litz spin drift, the
+  aerodynamic jump, the assumed twist and the in-flight Magnus term. For that 300 BLK load, 200
+  yd spin drift goes 1.6529 → 1.6924 in, the jump in a 10 mph crosswind 0.8386 → 0.8545 in, and
+  the twist assumed without `--twist-rate` 1:7.7 → 1:7.8. Supersonic launches are
+  byte-identical, except under `--enable-magnus`, where the subsonic tail of a long flight moves
+  in its last digits (.308 175 gr G7 at 1500 yd: drop 1316.0044 → 1316.0056 in).
+- **The public jump helpers run the solver's jump model.** `calculate_aerodynamic_jump` and
+  `calculate_crosswind_jump_sensitivity` ran a legacy heuristic that the solver does not use. A
+  175 gr .308 at 2650 fps, 1:10, in a 10 mph crosswind read 0.070 MOA where the solver flies
+  0.465 MOA (4.87 in at 1000 yd), and the old figure barely moved with twist. They now run
+  Litz's estimator on the engine's Miller Sg: 0.618 / 0.477 / 0.353 MOA at 1:8 / 1:10 / 1:14,
+  with the length estimated (1.222 in). The sensitivity goes from 0.0069 to 0.0477 MOA per mph.
+  The `_for_bullet` variants take the bullet length and plastic tip and equal the solver to
+  1e-12 (0.4649 MOA at 1:10 with 1.24 in). The old `spin_rate`, `barrel_length` and
+  `initial_yaw` arguments are ignored.
+- **`monte-carlo` prints its shortfall note only when most shots fall short**, as the 0.53.0
+  entry said. It printed at any shortfall (notes at 0.9 %, 1.2 % and 6.3 % were seen). In an
+  imperial run the note gives the bore height as 4.9 ft, and the `--bore-height` warning gives
+  feet (it printed `1270 m`).
+
+### Breaking (Rust API)
+
+- **New public fields** (struct literals must add them):
+  `BallisticInputs::plastic_tip_length` (metres, 0 = none);
+  `terminal_commands::StabilityRequest::plastic_tip_length`;
+  `solve_json::{ProjectileV1, ResolvedProjectileV1}::plastic_tip_length_m`;
+  `cli_api::TrajectoryResult::line_of_sight_crossings_m`;
+  `trajectory_integration::TrajectoryParams::plastic_tip_length` (metres, 0 = none);
+  `profile::ProfileData::plastic_tip_length`;
+  `monte_carlo::RadialDispersion` gains `sigma_confidence`, `rayleigh_sigma_lower` and
+  `rayleigh_sigma_upper`. It is `#[non_exhaustive]`, so only code inside the crate builds it.
+- **Changed behaviour:** `aerodynamic_jump::calculate_aerodynamic_jump` and
+  `calculate_crosswind_jump_sensitivity` return the solver's figures (see Changed), and ignore
+  `spin_rate`, `barrel_length` and `initial_yaw`.
+- **Added:**
+  - `stability::MILLER_SUBSONIC_FLOOR_FPS` and `stability::plastic_tip_length_refusal`;
+  - `aerodynamic_jump::{calculate_aerodynamic_jump_for_bullet,
+    calculate_crosswind_jump_sensitivity_for_bullet}`;
+  - `terminal_commands::resolve_plastic_tip_length_m`;
+  - `trajectory_sampling::sample_trajectory_with_crossings`;
+  - `monte_carlo::RadialDispersion::sigma_interval` and `DEFAULT_SIGMA_CONFIDENCE`;
+  - `monte_carlo::MONTE_CARLO_SHORTFALL_NOTE_ABOVE`;
+  - `special::{gamma_p, chi_square_cdf, chi_square_quantile}`;
+  - `terminal_commands::boxes::{unsign_zero, crossings_line}`;
+  - `terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL`.
+
+### Breaking (CLI)
+
+- **Calls that now exit 1:**
+  - A `--plastic-tip-length` (or CSV `PLASTIC_TIP_LENGTH`) that is negative, not a number, not
+    shorter than the bullet, or given without a bullet length. solve-json answers
+    `invalid_value` at `$.projectile.plastic_tip_length_m`.
+  - `--online` with a plastic tip, because the API would fly the untipped bullet.
+  - A typed bullet length that is 0, negative or not a number, on `trajectory`, `stability`,
+    `true-velocity` and `profile save` (CLI and browser terminal). It flew an Sg of 0 or below:
+    no Sg in the output, and 5.0 in of jump dropped at 1000 yd in a 10 mph crosswind. A negative
+    CSV `BULLET_LENGTH` is refused too, naming the column. A CSV cell or saved profile holding 0
+    still means no length, and now flies the estimate (a saved 0 gave Sg 0).
+  - `profile save --plastic-tip-length` without a bullet length, or with a tip as long as the
+    bullet.
+- **`try_integrate_trajectory`** refuses a bad tip with `KernelInputError::PlasticTip`
+  (`KernelInputError` is `#[non_exhaustive]`).
+
+### Fixed
+
+- **The sampled zero flag finds the crossings on the solver's dense trajectory** and flags the
+  sample nearest each one. It looked for a change of sign between neighbouring samples, which
+  misses two crossings inside one sample interval. Example: a 100 yd zero (`-v 2700 -b 0.475
+  -m 168 -d 0.308`) sampled every 91.44 m:
+  - Before, the 100 yd row read 0.00 in and was flagged `Apex` with no `Zero`.
+  - Now it reads `Zero,Apex`, and the table ends with `Line-of-sight crossings (exact): 77.46
+    yd, 99.66 yd`.
+  - The JSON carries `sampled_trajectory.line_of_sight_crossings`, and the browser terminal
+    prints the same line.
+  - With a 200 yd zero and a 2 in sight, the flags move from the 100 yd row to the muzzle row
+    (crossings at 37.30 and 200.00 yd).
+- **No output prints a negative zero.** The 0.53.0 entry's "Tables and CSV never print -0.00"
+  was wrong: the sampled CSV (`200.00,-0.00,...`), the `dial-plan` hold and residual lines
+  (`-0.000 mil`) and the `bdc-match` drop column still printed it. Every CLI and browser
+  terminal writer now goes through one path. solve-json and the MCP server are byte-for-byte
+  unchanged.
+- **A CSV profile's `PLASTIC_TIP_LENGTH` is read, and its `BULLET_LENGTH` reaches the flight.**
+  The tip column was accepted and ignored. The length reached only the BC tables, so the Sg used
+  an estimated length. For a row with 1.40 in and a 0.12 in tip, Sg goes from 2.44 (estimated
+  length, no tip) to 2.05; the same row untipped reads 1.73.
+- **The browser terminal's `estimate-bc` without data gives the CLI's message**, and the browser
+  now accepts the `--distance1`, `--drop1`, `--distance2` and `--drop2` flags that message
+  names.
+- **`monte-carlo --help`** says a zero is solved only with `--auto-zero`.
+- **`enable_spin_drift` works on the raw integrator.** `try_integrate_trajectory`,
+  `integrate_trajectory`, `try_solve_trajectory_rust` and `solve_trajectory_rust` turned Magnus
+  off and added no drift. They now add the Litz drift for the launch Sg, as every other solver
+  does. A 175 gr .308 at 2650 fps, 1:10, now drifts 0.285 m at 900 m, where it drifted 0. With
+  the switch off, output is unchanged.
+- **Saved profiles keep a plastic tip** (`profile save --plastic-tip-length`; `profile show`
+  prints it; the bridge validates it). A profile without one loads as before. `.a7p` has no tip
+  field, so the export lists it as not carried.
+- **Signed columns print a value that rounds to zero as `+0.000`.** This covers `true-wind`
+  (table and CSV), `estimate-bc`, `true-velocity`, `explain` and the dial lines, which printed
+  `-0.000`.
+- **The `true-velocity --bullet-length` and `profile save --bullet-length` help** said the length
+  was for BC table lookup. `CLI_USAGE.md` said `true-velocity` read it in mm in a metric run; it
+  reads inches.
+- **`trajectory --profile` flies every CSV column it recognises.** It read only some. A row with
+  `TWIST_RATE` 10 (or `BARREL_TWIST`, `TWIST`) flew the assumed 1:12 twist: Sg 2.1078 for a 175
+  gr .308 at 2700 fps, where `--twist-rate 10` gives 2.6714. It now gives 2.6714.
+  - The same holds for `BULLET_WEIGHT` and `CALIBER` (as `-m` and `-d`, so a row can supply the
+    load where it failed with "--mass is required"), and for `SIGHT_HEIGHT`, `WIND_SPEED`,
+    `WIND_ANGLE`, `TARGET_SPEED`, `LATITUDE`, `LONGITUDE`, `RANGE_MAX` and `SPIN_DRIFT`.
+  - `LATITUDE` now satisfies `--enable-coriolis`.
+  - Each column flies as its flag does, in the run's units. A typed flag beats the row, and the
+    row beats a saved profile. A `--location` row's `WIND_DIR` beats a profile's `WIND_ANGLE`.
+  - A row carrying any of these columns now moves results it silently ignored.
+  - A cell that cannot be read, or that the flag would refuse, stops the run and names the
+    column.
+  - `RANGE_MIN`, `RANGE_INCR`, `GUN_MPH`, `COA`, `POWDER_CHARGE`, `JBM_BULLET_ID`, `CHART_TYPE` and
+    `REGENERATE` correspond to no flag. They are no longer recognised, and a row that fills one
+    gets a warning that it is ignored.
+
+### Added
+
+- **`--plastic-tip-length` on `stability` and `trajectory`** (inches, or mm with `--units
+  metric`), in the CLI and the browser terminal, and `projectile.plastic_tip_length_m` in
+  solve-json and the bridge. It applies Courtney & Miller's correction, which uses the metal
+  length for the inertia term (Courtney & Miller 2012). A tipped 178 gr .308, 1.40 in long with a
+  0.12 in tip, at 1:10 and 2650 fps goes from Sg 1.73 to 2.05. In `trajectory` at 1000 yd, with
+  spin drift and jump on in a 10 mph wind, drift goes from −96.3217 to −95.2208 in. The browser
+  terminal's `trajectory` also gains `--bullet-length`, which it always estimated before.
+- **A 90 % confidence interval for sigma.** `monte-carlo` prints `Sigma 90% CI:` under `Sigma:`.
+  This is the chi-square interval for the true sigma, with 2(n−1) degrees of freedom. The JSON
+  `dispersion` object gains `sigma_confidence`, `rayleigh_sigma_lower` and
+  `rayleigh_sigma_upper`. The quantile matches R's `qchisq` to 2e-13 relative, from 2 to 9998
+  degrees of freedom. Example: a 10-shot group with sigma 0.518 in gives 0.403 to 0.707 in at
+  90 %. No existing figure moved.
+
 ## [0.53.0] - 2026-12-09
 
 ### Changed

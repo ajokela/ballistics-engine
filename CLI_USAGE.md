@@ -3020,6 +3020,7 @@ default 1000 simulations), 61 shots fall short and 939 reach the target:
 ║ R95:                   1.79      1.81  ║
 ║ R99:                   2.32*     2.24  ║
 ║ Sigma:                           0.74  ║
+║ Sigma 90% CI:             0.72 - 0.76  ║
 ╚════════════════════════════════════════╝
 * Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
 Hit probability 95% CI: [0.0802, 0.1169] (Wilson, n=1000)
@@ -3135,6 +3136,7 @@ has a companion:
 ║ R95:                   7.38      7.08  ║
 ║ R99:                   9.31*     8.78  ║
 ║ Sigma:                           2.89  ║
+║ Sigma 90% CI:             2.78 - 3.02  ║
 ╚════════════════════════════════════════╝
 * Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
 Hit probability 95% CI: [0.0005, 0.0073] (Wilson, n=1000)
@@ -3181,8 +3183,8 @@ about 0.05% to 0.73% at only 1000 trials -- a better-than-13x range the bare per
     "rayleigh_r95": 6.478510898424011,
     "rayleigh_r99": 8.03242236661512,
     "sigma_confidence": 0.9,
-    "rayleigh_sigma_lower": 2.539108141220021,
-    "rayleigh_sigma_upper": 2.762786169643819,
+    "rayleigh_sigma_lower": 2.5391081412200993,
+    "rayleigh_sigma_upper": 2.7627861696438933,
     "measured_supported": {
       "r50": true,
       "r90": true,
