@@ -914,6 +914,16 @@ pub fn monte_carlo_dispersion_rows(
         row("R95:", percentile(d.r95, 0.95), d.rayleigh_r95),
         row("R99:", percentile(d.r99, 0.99), d.rayleigh_r99),
         row("Sigma:", None, d.rayleigh_sigma),
+        // The chi-square interval for the true sigma, one row under it: "lower - upper".
+        format!(
+            " {:<19}{:>18}",
+            format!("Sigma {:.0}% CI:", d.sigma_confidence * 100.0),
+            format!(
+                "{} - {}",
+                distance(d.rayleigh_sigma_lower),
+                distance(d.rayleigh_sigma_upper)
+            ),
+        ),
     ]
     .into_iter()
     .map(|row| row.trim_end().to_string())
@@ -1275,6 +1285,10 @@ mod tests {
         assert_eq!(marked, [false, false, false, true, true], "{rows:#?}");
         assert!(rows[2].starts_with(" R50:"));
         assert!(rows[7].starts_with(" Sigma:"));
+        assert!(rows[8].starts_with(" Sigma 90% CI:"), "{rows:#?}");
+        assert!(rows[8].contains(" - "), "{rows:#?}");
+        assert!(rows[8].starts_with(" Sigma 90% CI:"), "{rows:#?}");
+        assert!(rows[8].contains(" - "), "{rows:#?}");
         for row in &rows {
             assert!(row.chars().count() <= 39, "{row:?}");
             assert_eq!(row.trim_end(), row);

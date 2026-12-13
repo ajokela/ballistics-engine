@@ -75,6 +75,7 @@ fn a_small_run_marks_the_measured_radii_too_few_shots_support() {
             " R95:                   0.87*     0.85",
             " R99:                   1.15*     1.05",
             " Sigma:                           0.35",
+            " Sigma 90% CI:             0.30 - 0.40",
         ],
         "{out}"
     );
@@ -148,6 +149,8 @@ fn json_carries_the_same_radii_in_metres() {
         "rayleigh_r90",
         "rayleigh_r95",
         "rayleigh_r99",
+        "rayleigh_sigma_lower",
+        "rayleigh_sigma_upper",
     ] {
         assert!(d[key].as_f64().unwrap().is_finite(), "{key}: {d}");
     }
@@ -158,6 +161,11 @@ fn json_carries_the_same_radii_in_metres() {
     let sigma = d["rayleigh_sigma"].as_f64().unwrap();
     let r99 = d["rayleigh_r99"].as_f64().unwrap();
     assert!((r99 / sigma - 3.03485).abs() < 1e-5);
+    // The 90% interval brackets the estimate and the table prints it in yards.
+    assert_eq!(d["sigma_confidence"], 0.9);
+    let lo = d["rayleigh_sigma_lower"].as_f64().unwrap();
+    let hi = d["rayleigh_sigma_upper"].as_f64().unwrap();
+    assert!(lo < sigma && sigma < hi, "{lo} {sigma} {hi}");
 
     // The table's yards are the JSON's metres over 0.9144.
     let yd = |key: &str| format!("{:.2}", d[key].as_f64().unwrap() / 0.9144);
@@ -189,6 +197,18 @@ fn json_carries_the_same_radii_in_metres() {
     assert_eq!(
         metric[7],
         format!(" {:<19}{:>8} {:>9}", "Sigma:", "", m("rayleigh_sigma"))
+    );
+    assert_eq!(
+        metric[8],
+        format!(
+            " {:<19}{:>18}",
+            "Sigma 90% CI:",
+            format!(
+                "{} - {}",
+                m("rayleigh_sigma_lower"),
+                m("rayleigh_sigma_upper")
+            )
+        )
     );
 }
 
