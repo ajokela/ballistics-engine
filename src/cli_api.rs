@@ -1359,6 +1359,12 @@ pub struct TrajectoryResult {
     pub mach_0_9_distance_m: Option<f64>,
 }
 
+/// How far from the line of sight (metres) the zero search accepts a trial: its stop rule is
+/// `|error| < ZERO_HEIGHT_TOLERANCE_M` (MBA-193, 0.1 mm). A flight that ends at the zero distance
+/// ends within this of the line, on either side, so the crossing finders treat such an end point
+/// as a crossing at its own distance.
+pub(crate) const ZERO_HEIGHT_TOLERANCE_M: f64 = 0.0001;
+
 const RK45_TOLERANCE: f64 = 1e-6;
 const RK45_SAFETY_FACTOR: f64 = 0.9;
 const RK45_MAX_DT: f64 = 0.01;
@@ -1850,7 +1856,7 @@ impl TrajectorySolver {
                     let error = height - target_height_m;
                     // MBA-193: height accuracy is the primary convergence criterion. At 0.1 mm,
                     // short-range zero-day atmosphere differences remain observable.
-                    if error.abs() < 0.0001 {
+                    if error.abs() < ZERO_HEIGHT_TOLERANCE_M {
                         return Ok(mid_angle);
                     }
 
@@ -1988,6 +1994,8 @@ impl TrajectorySolver {
         let mut near_crossing: Option<f64> = None;
         let mut far_crossing: Option<f64> = None;
         let mut previous: Option<(f64, f64)> = None; // (downrange_m, height_error_m)
+        let mut prior_x: Option<f64> = None; // the point before `previous`
+        let mut prior_error: Option<f64> = None;
         for point in &result.points {
             let height = crate::atmosphere::shot_frame_altitude(
                 0.0,
@@ -2020,13 +2028,26 @@ impl TrajectorySolver {
                     }
                 }
             }
+            prior_x = previous.map(|(x, _)| x);
+            prior_error = previous.map(|(_, e)| e);
             previous = Some((point.position.x, error));
         }
         // The loop above only resolves a point once a later point makes it `previous`; catch
-        // the trajectory's very last sampled point landing exactly on the line too.
+        // the trajectory's very last point landing on the line too: exactly on it, or within the
+        // zero search's own tolerance (a flight that ends at the zero distance ends within
+        // `ZERO_HEIGHT_TOLERANCE_M` of the line on whichever side the search stopped, so a sign
+        // change in the last interval is a coin flip). Not when that interval already crossed.
         if let Some((last_x, last_error)) = previous {
-            if last_error == 0.0 {
-                if near_crossing.is_none() {
+            let crossed_in_last_interval = prior_x.is_some_and(|x0| {
+                [near_crossing, far_crossing]
+                    .iter()
+                    .flatten()
+                    .any(|&c| c > x0 && c <= last_x)
+            });
+            if last_error == 0.0
+                || (last_error.abs() <= ZERO_HEIGHT_TOLERANCE_M && !crossed_in_last_interval)
+            {
+                if near_crossing.is_none() && prior_error.is_none_or(|e| e < 0.0) {
                     near_crossing = Some(last_x);
                 } else {
                     far_crossing = Some(last_x);

@@ -288,6 +288,17 @@ fn line_of_sight_crossings(
             crossings.push(x0 + (x1 - x0) * fraction);
         }
     }
+    // A flight that ends at its zero distance ends within the zero search's tolerance of the
+    // line of sight, on whichever side the search stopped, so a sign change in the last
+    // interval is a coin flip. The last point counts as a crossing at its own distance when it
+    // is that close and the last interval found none; a flight that ends short of the line,
+    // nowhere near it, gains nothing.
+    if let [.., (x_before, _), (x_last, drop_last)] = knots[..] {
+        let crossed_in_last_interval = crossings.last().is_some_and(|&c| c > x_before);
+        if drop_last.abs() <= crate::cli_api::ZERO_HEIGHT_TOLERANCE_M && !crossed_in_last_interval {
+            crossings.push(x_last);
+        }
+    }
     crossings
 }
 
@@ -684,6 +695,41 @@ mod tests {
         assert_eq!(flagged(&samples), [0.0]);
         let (samples, _) = sampled(|x| 25.0 - x, 100.0, 50.0);
         assert_eq!(flagged(&samples), [0.0], "halfway is the earlier sample");
+    }
+
+    /// A flight that ends at its zero distance ends within the zero search's 0.1 mm of the line
+    /// of sight, on either side: the last point is a crossing at its own distance whether or not
+    /// a sign change shows in the last interval. One that ends short of the line gains none.
+    #[test]
+    fn a_flight_ending_on_the_line_has_a_crossing_at_its_end() {
+        // Descends through the line at 50 m, then rides 0.04 mm to 0.09 mm below it to the end
+        // at 100 m: no sign change in the last interval (both knots are in the band).
+        let ends_on = |end_offset_m: f64| {
+            sampled(
+                move |x| {
+                    if x < 50.0 {
+                        (50.0 - x) * 0.01
+                    } else if x < 99.0 {
+                        0.0
+                    } else {
+                        end_offset_m
+                    }
+                },
+                100.0,
+                50.0,
+            )
+        };
+        for offset in [0.00004, -0.00004, 0.0, -0.00009] {
+            let (samples, crossings) = ends_on(offset);
+            assert_eq!(crossings.last(), Some(&100.0), "{offset}: {crossings:?}");
+            assert_eq!(flagged(&samples).last(), Some(&100.0), "{offset}");
+        }
+        // 1 cm short of the line at the end: not a crossing.
+        let (_, crossings) = ends_on(-0.01);
+        assert!(!crossings.contains(&100.0), "{crossings:?}");
+        // One that crossed in its last interval has that crossing once, not twice.
+        let (_, crossings) = sampled(|x| (99.5 - x) * 0.001, 100.0, 50.0);
+        assert_eq!(crossings.len(), 1, "{crossings:?}");
     }
 
     #[test]

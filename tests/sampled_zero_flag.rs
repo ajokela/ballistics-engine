@@ -266,3 +266,42 @@ fn the_library_result_carries_the_exact_crossings() {
         );
     }
 }
+
+/// A run whose max range is its zero distance ends within the zero search's 0.1 mm of the line
+/// of sight, so the end point is a crossing and its row is flagged `Zero` however the last
+/// interval's sign falls. The handbook's .338 at 2500 yd flagged the 2500 yd row only with
+/// `--wind-shear-model logarithmic` and reported only the 1.33 yd crossing without it.
+#[test]
+fn a_zero_at_the_end_of_the_flight_is_found_with_and_without_shear() {
+    let home = std::env::temp_dir().join(format!("bx-sampled-zero-end-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    for extra in [
+        &[][..],
+        &["--enable-wind-shear", "--wind-shear-model", "logarithmic"][..],
+    ] {
+        let out = Command::new(BIN)
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .args(
+                "trajectory --velocity 2725 --bc 0.421 --mass 300 --diameter 0.338 \
+                 --drag-model g7 --auto-zero 2500 --sight-height 2.0 --max-range 2500 \
+                 --ignore-ground-impact --wind-speed 10 --wind-direction 90 \
+                 --sample-trajectory --sample-interval 2286"
+                    .split_whitespace(),
+            )
+            .args(extra)
+            .output()
+            .expect("run the CLI");
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let row = stdout
+            .lines()
+            .find(|l| l.starts_with('│') && l.contains("2500.0"))
+            .expect("the 2500 yd row");
+        assert!(row.contains("Zero"), "{extra:?}: {stdout}");
+        assert!(
+            stdout.contains("Line-of-sight crossings (exact): 1.33 yd, 2500.00 yd"),
+            "{extra:?}: {stdout}"
+        );
+    }
+}
