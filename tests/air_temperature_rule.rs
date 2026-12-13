@@ -298,6 +298,7 @@ fn lob_params() -> TrajectoryParams {
         shooting_angle: 0.0,
         bullet_diameter: 0.0127,
         bullet_length: 0.0,
+        plastic_tip_length: 0.0,
         twist_rate: 15.0,
         custom_drag_table: None,
         cd_scale: 1.0,

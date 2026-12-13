@@ -364,6 +364,7 @@ fn trajectory_params(atmosphere: KernelAtmosphere) -> TrajectoryParams {
         shooting_angle: 0.0,
         bullet_diameter: 0.00782,
         bullet_length: 0.031,
+        plastic_tip_length: 0.0,
         twist_rate: 10.0,
         custom_drag_table: None,
         cd_scale: 1.0,

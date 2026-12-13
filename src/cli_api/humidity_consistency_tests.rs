@@ -259,6 +259,7 @@ fn trajectory_params(
         shooting_angle: 0.0,
         bullet_diameter: DIAMETER_M,
         bullet_length: LENGTH_M,
+        plastic_tip_length: 0.0,
         twist_rate: TWIST_IN,
         custom_drag_table: None,
         cd_scale: 1.0,
