@@ -178,6 +178,11 @@ pub fn hostile_inputs(u: &mut Unstructured) -> Result<BallisticInputs> {
         if u.int_in_range(0u8..=2)? == 2 {
             inputs.humidity_percent = band_edge_humidity_percent(u)?;
         }
+        // 0.54.0, drawn after it for the same reason: a wild plastic tip, which the solvers
+        // refuse unless it is at least 0 and shorter than the bullet.
+        if u.int_in_range(0u8..=3)? == 3 {
+            inputs.plastic_tip_length = wild(u)?;
+        }
         Ok(inputs)
     })
 }

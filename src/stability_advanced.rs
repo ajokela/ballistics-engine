@@ -191,12 +191,10 @@ fn calculate_miller_refined(
     numerator / denominator
 }
 
-/// Velocity correction using the engine's canonical Miller cube-root approximation.
+/// Velocity correction using the engine's canonical Miller cube-root approximation, held at its
+/// 1120 ft/s value below that speed ([`crate::stability::MILLER_SUBSONIC_FLOOR_FPS`], 0.54.0).
 fn apply_velocity_correction(sg_base: f64, velocity_fps: f64) -> f64 {
-    const VELOCITY_REFERENCE: f64 = 2800.0;
-
-    let velocity_factor = (velocity_fps / VELOCITY_REFERENCE).powf(1.0 / 3.0);
-    sg_base * velocity_factor
+    sg_base * crate::stability::miller_velocity_factor_fps(velocity_fps)
 }
 
 /// Atmospheric correction for non-standard conditions
@@ -500,17 +498,23 @@ mod tests {
         assert!((above - at_boundary).abs() <= 1e-8);
     }
 
+    /// Miller (2005) and Courtney & Miller (2012): below 1120 ft/s the velocity factor keeps
+    /// its 1120 ft/s value. Through 0.53.0 it kept falling, (1050 / 2800)^(1/3) here.
     #[test]
-    fn subsonic_velocity_uses_canonical_miller_cube_root() {
+    fn subsonic_velocity_holds_the_1120_fps_miller_factor() {
         let sg_base = 2.0_f64;
-        let velocity_fps = 1050.0_f64;
-        let expected = sg_base * (velocity_fps / 2800.0).powf(1.0 / 3.0);
-        let actual = apply_velocity_correction(sg_base, velocity_fps);
-
-        assert!(
-            (actual - expected).abs() <= expected * 1e-12,
-            "subsonic correction was {actual}, expected Miller value {expected}"
-        );
+        let at_floor = sg_base * (1120.0_f64 / 2800.0).powf(1.0 / 3.0);
+        for velocity_fps in [1050.0_f64, 1000.0, 900.0, 1119.999] {
+            let actual = apply_velocity_correction(sg_base, velocity_fps);
+            assert!(
+                (actual - at_floor).abs() <= at_floor * 1e-12,
+                "{velocity_fps} fps: correction was {actual}, expected the 1120 fps value \
+                 {at_floor}"
+            );
+        }
+        let above = apply_velocity_correction(sg_base, 1200.0);
+        let canonical = sg_base * (1200.0_f64 / 2800.0).powf(1.0 / 3.0);
+        assert!((above - canonical).abs() <= canonical * 1e-12);
     }
 
     #[test]

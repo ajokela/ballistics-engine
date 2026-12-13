@@ -239,6 +239,13 @@ pub struct BallisticInputs {
     pub muzzle_velocity: f64, // m/s
     pub bullet_diameter: f64, // meters
     pub bullet_length: f64,   // meters
+    /// Length of a plastic tip, meters, included in `bullet_length` (0.54.0). `0.0` (the
+    /// default) is a bullet without one. A tip applies the Courtney & Miller (2012) correction
+    /// to the Miller Sg (see [`crate::stability::compute_stability_coefficient`]), and through
+    /// it to the reported stability, Litz spin drift, the aerodynamic jump and the Magnus yaw of
+    /// repose. A solve refuses a negative or non-finite tip, and one not shorter than
+    /// `bullet_length` ([`crate::stability::plastic_tip_length_refusal`]).
+    pub plastic_tip_length: f64,
 
     // Targeting and positioning
     pub muzzle_angle: f64,    // radians (launch angle)
@@ -397,8 +404,9 @@ pub struct BallisticInputs {
     pub drops_reference: DropsReference,
     pub enable_pitch_damping: bool,
     pub enable_precession_nutation: bool,
-    // MBA-959: apply aerodynamic jump as a muzzle launch-angle perturbation.
-    // EXPERIMENTAL — the underlying model is heuristic and not yet validated; default OFF.
+    // MBA-959: apply aerodynamic jump as a muzzle launch-angle perturbation: Litz's crosswind
+    // estimator on the Miller Sg (crate::aerodynamic_jump). EXPERIMENTAL — a regression best
+    // near Sg 1.75; default OFF.
     pub enable_aerodynamic_jump: bool,
     /// Correct the scalar BC for velocity with the bullet-cluster ladder
     /// ([`crate::cluster_bc`]). The ladder is fitted against G7, so it applies only to a G7
@@ -754,6 +762,7 @@ impl Default for BallisticInputs {
             // default mass/diameter (was a mass-blind 4.5-caliber literal). The twist default below
             // stays a fixed 1:12" per the ticket (a constant is a sensible velocity-agnostic default).
             bullet_length: crate::stability::estimate_bullet_length_m(diameter_m, mass_kg),
+            plastic_tip_length: 0.0,
 
             // Targeting and positioning
             muzzle_angle: muzzle_angle_rad,
@@ -2207,6 +2216,16 @@ impl TrajectorySolver {
         require_positive("bullet_mass", self.inputs.bullet_mass)?;
         require_positive("bullet_diameter", self.inputs.bullet_diameter)?;
         require_positive("muzzle_velocity", self.inputs.muzzle_velocity)?;
+        // 0.54.0: a plastic tip is part of the bullet's length, so it must be shorter than it.
+        if let Some(reason) = crate::stability::plastic_tip_length_refusal(
+            self.inputs.plastic_tip_length,
+            self.inputs.bullet_length,
+        ) {
+            return Err(BallisticsError::from(format!(
+                "plastic_tip_length = {} m with bullet_length = {} m: {reason}",
+                self.inputs.plastic_tip_length, self.inputs.bullet_length
+            )));
+        }
         // MBA-1356: cd_scale multiplies the custom-deck Cd; a non-finite or non-positive value
         // would zero/invert drag or poison integration with NaN. Required unconditionally (not
         // gated on custom_drag_table) since the default (1.0) is always valid and a caller could
@@ -2750,26 +2769,13 @@ impl TrajectorySolver {
         };
         let crosswind_from_right_mph = crosswind_from_right_mps * crate::constants::MPH_PER_MPS;
 
-        let vertical_jump_moa = crate::aerodynamic_jump::litz_crosswind_jump_moa(
+        // The components the public `aerodynamic_jump` helpers return for the same bullet.
+        crate::aerodynamic_jump::litz_jump_components(
             sg,
             length_calibers,
             crosswind_from_right_mph,
             self.inputs.is_twist_right,
-        );
-        if !vertical_jump_moa.is_finite() {
-            return None;
-        }
-
-        const MOA_PER_RAD: f64 = 3437.7467707849;
-        Some(crate::aerodynamic_jump::AerodynamicJumpComponents {
-            vertical_jump_moa,
-            // Aerodynamic jump is a vertical effect; the Litz estimator has no horizontal term.
-            horizontal_jump_moa: 0.0,
-            jump_angle_rad: vertical_jump_moa.abs() / MOA_PER_RAD,
-            magnus_component_moa: 0.0,
-            yaw_component_moa: 0.0,
-            stabilization_factor: (sg / 1.5).clamp(0.0, 1.0),
-        })
+        )
     }
 
     /// Station temperature (°C) and absolute pressure (hPa) after presence resolution.
@@ -4342,6 +4348,9 @@ impl TrajectorySolver {
                 d_in,
                 l_in,
                 air_density,
+            ) * crate::stability::plastic_tip_stability_factor(
+                &self.inputs,
+                self.inputs.bullet_length,
             );
 
             // Yaw of repose (radians); zero for unstable bullets (Sg <= 1).
@@ -10560,7 +10569,11 @@ mod magnus_stability_tests {
         let fast = magnus_acceleration(200.0);
         let slow = magnus_acceleration(100.0);
         let ratio = slow / fast;
-        let expected_ratio = 2.0_f64.powf(5.0 / 3.0);
+        // Both speeds are below 1120 ft/s, where the Miller velocity factor holds its 1120 ft/s
+        // value (0.54.0): Sg goes as (spin / V)^2, so the fixed-spin Magnus acceleration
+        // quadruples when the speed halves. Through 0.53.0 the factor kept falling below the
+        // speed of sound and the ratio was 2^(5/3).
+        let expected_ratio = 4.0;
 
         assert!(fast > 0.0 && slow > 0.0, "fast={fast}, slow={slow}");
         assert!(

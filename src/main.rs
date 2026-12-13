@@ -167,12 +167,12 @@ use ballistics_engine::terminal_commands::{
     apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
     card_truncation_json, check_click_value_flags, check_compare_loads, check_twist_rate, come_ups,
     come_ups_wind_column, compare, default_sight_height, dsf_table_summary,
-    parse_compare_load_spec, range_table, resolve_click_values, resolve_tracking_cf,
-    resolve_windage_unit, short_flight, sight_offset_display_to_metric, stability,
-    trajectory_default_velocity, windage_click_value_noop_warning, zero_poi_display_to_metric,
-    ComeUpsRequest, CommandFormat, CommandOutput, CompareLoad, CompareRequest, FlownStation,
-    RangeTableRequest, ShortFlightCause, StabilityRequest, UnitConverter,
-    LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
+    parse_compare_load_spec, range_table, resolve_click_values, resolve_plastic_tip_length_m,
+    resolve_tracking_cf, resolve_windage_unit, short_flight, sight_offset_display_to_metric,
+    stability, trajectory_default_velocity, windage_click_value_noop_warning,
+    zero_poi_display_to_metric, ComeUpsRequest, CommandFormat, CommandOutput, CompareLoad,
+    CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause, StabilityRequest,
+    UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
 };
 // `monte-carlo`: the run and every byte it prints, shared with the browser terminal.
 use ballistics_engine::terminal_commands::monte_carlo::{
@@ -1428,7 +1428,9 @@ enum Commands {
         #[arg(long)]
         enable_spin_drift: bool,
 
-        /// Apply aerodynamic jump as a muzzle launch-angle perturbation (EXPERIMENTAL — heuristic model, MBA-959)
+        /// Apply aerodynamic jump as a muzzle launch-angle perturbation: Litz's crosswind
+        /// estimator on the Miller stability factor and the bullet length (EXPERIMENTAL; a
+        /// regression best near Sg 1.75, MBA-959)
         #[arg(long)]
         enable_aerodynamic_jump: bool,
 
@@ -1503,9 +1505,20 @@ enum Commands {
         #[arg(long, help = "Force re-download even if cached")]
         bc_table_refresh: bool,
 
-        /// Bullet length in inches (for BC table lookup; estimated from diameter if not provided)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric): the length
+        /// the Miller stability factor, spin drift, aerodynamic jump and BC table lookups use.
+        /// Omitted: a --profile CSV's BULLET_LENGTH, else a saved profile's, else estimated from
+        /// mass and diameter
         #[arg(long)]
         bullet_length: Option<f64>,
+
+        /// Plastic tip length (inches for imperial, mm for metric), part of the bullet length:
+        /// applies the Courtney & Miller plastic-tip correction to the stability factor, and so to
+        /// spin drift and aerodynamic jump. Needs a bullet length (--bullet-length or a --profile
+        /// CSV's BULLET_LENGTH), and must be shorter than it. Omitted: a --profile CSV's
+        /// PLASTIC_TIP_LENGTH, else no tip
+        #[arg(long)]
+        plastic_tip_length: Option<f64>,
 
         /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial 10 = 1:10");
         /// positive
@@ -3607,9 +3620,15 @@ enum Commands {
         #[arg(short = 'd', long)]
         diameter: Option<f64>,
 
-        /// Bullet length (inches for imperial, mm for metric)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric)
         #[arg(short = 'l', long)]
         length: f64,
+
+        /// Plastic tip length (inches for imperial, mm for metric), part of --length: applies the
+        /// Courtney & Miller plastic-tip correction, which takes the metal length for the
+        /// bullet's moment of inertia. At least 0 and shorter than --length; omitted, no tip
+        #[arg(long)]
+        plastic_tip_length: Option<f64>,
 
         /// Barrel twist rate (inches/turn for imperial, mm/turn for metric); positive
         #[arg(short = 't', long, value_parser = parse_twist_rate_arg)]
@@ -5824,6 +5843,8 @@ struct TrajectoryConfig {
     mass: f64,
     diameter: f64,
     bullet_length: f64,
+    // Plastic tip length, metres, part of `bullet_length`; 0 for none (0.54.0).
+    plastic_tip_length: f64,
     drag_model: DragModel,
     max_range: f64,
     time_step: f64,
@@ -6479,7 +6500,13 @@ struct ProfileCsvNumbers {
     zero_range: Option<f64>,
     poi_up_mil: Option<f64>,
     poi_right_mil: Option<f64>,
+    /// The row's BULLET_LENGTH (or LENGTH), in the run's length unit. Since 0.54.0 it is the
+    /// flight's bullet length too, not only the BC tables': the length its PLASTIC_TIP_LENGTH
+    /// is part of.
     bullet_length: Option<f64>,
+    /// The row's PLASTIC_TIP_LENGTH, in the run's length unit (0.54.0). Through 0.53.0 the
+    /// column was recognized and never read.
+    plastic_tip_length: Option<f64>,
     /// The drag model the row's BC is referenced to: its `DRAG_MODEL` cell, else its `BC_TYPE`
     /// cell, in any case (`G7`, `g7`). Through 0.52.0 both columns were recognized and never
     /// read, so a G7 row flew its BC on G1.
@@ -6536,6 +6563,7 @@ impl ProfileCsvNumbers {
             poi_up_mil: number(&["V_OFFSET_MIL"])?,
             poi_right_mil: number(&["H_OFFSET_MIL"])?,
             bullet_length: number(&["BULLET_LENGTH", "LENGTH"])?,
+            plastic_tip_length: number(&["PLASTIC_TIP_LENGTH"])?,
             drag_model: csv_drag_model(row, SOURCE)?,
             zero_temperature_column: csv_column(row, &["ZERO_TEMP"], SOURCE),
             zero_altitude_column: csv_column(row, &["ZERO_ALT"], SOURCE),
@@ -9173,6 +9201,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             #[cfg(feature = "online")]
             bc_table_refresh,
             bullet_length,
+            plastic_tip_length,
             twist_rate,
             twist_right,
             latitude,
@@ -9827,8 +9856,25 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     .and_then(|p| p.shooting_angle)
                     .unwrap_or(0.0)
             };
-            let bullet_length =
-                bullet_length.or_else(|| saved_profile_data.as_ref().and_then(|p| p.bullet_length));
+            // The flag, else the --profile CSV row's BULLET_LENGTH (through 0.53.0 that cell
+            // reached only the BC tables, never the flight), else the saved profile's.
+            let bullet_length = bullet_length
+                .or_else(|| profile_csv.bullet_length.filter(|length| *length > 0.0))
+                .or_else(|| saved_profile_data.as_ref().and_then(|p| p.bullet_length));
+            // A plastic tip, in metres: the flag, else the CSV row's PLASTIC_TIP_LENGTH. It is
+            // part of the stated bullet length, so it needs one and must be shorter than it.
+            let plastic_tip_length_metric = resolve_plastic_tip_length_m(
+                plastic_tip_length
+                    .map(|tip| (tip, "--plastic-tip-length"))
+                    .or_else(|| {
+                        profile_csv
+                            .plastic_tip_length
+                            .map(|tip| (tip, "--profile CSV column PLASTIC_TIP_LENGTH"))
+                    }),
+                bullet_length,
+                cli.units,
+                "--bullet-length (or a --profile CSV's BULLET_LENGTH)",
+            )?;
             let sight_height =
                 sight_height.or_else(|| saved_profile_data.as_ref().and_then(|p| p.sight_height));
             // MBA-1359: deliberate POI offset at the zero range. The CLI flags (inches
@@ -10767,6 +10813,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             UnitSystem::Metric => l * 0.001,
                         })
                         .unwrap_or_else(|| fallback_bullet_length_m(diameter_metric, mass_metric)),
+                    plastic_tip_length: plastic_tip_length_metric,
                     sight_height: sight_height_metric,
                     muzzle_height: bore_height_metric,
                     // Same ground as the flight (run_trajectory): with a bore at ground level
@@ -10921,6 +10968,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         UnitSystem::Metric => l * 0.001,
                     })
                     .unwrap_or_else(|| fallback_bullet_length_m(diameter_metric, mass_metric)),
+                plastic_tip_length: plastic_tip_length_metric,
                 drag_model,
                 max_range: max_range_metric,
                 time_step,
@@ -11013,6 +11061,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     if !wind_layers.is_empty() {
                         return Err(format!(
                             "--wind-layer is not sent to the online API: solve it without {}",
+                            online_use.what
+                        )
+                        .into());
+                    }
+                    // Nor a plastic tip: the API's stability, spin drift and jump would be
+                    // the untipped bullet's.
+                    if plastic_tip_length_metric != 0.0 {
+                        return Err(format!(
+                            "a plastic tip length (--plastic-tip-length or a --profile CSV's \
+                             PLASTIC_TIP_LENGTH) is not sent to the online API: solve it \
+                             without {}",
                             online_use.what
                         )
                         .into());
@@ -11167,6 +11226,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                         .unwrap_or_else(|| {
                                             fallback_bullet_length_m(diameter_metric, mass_metric)
                                         }),
+                                    plastic_tip_length: plastic_tip_length_metric,
                                     muzzle_angle: muzzle_angle.to_radians(),
                                     target_distance: max_range_metric,
                                     azimuth_angle: 0.0,
@@ -13927,6 +13987,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             mass,
             diameter,
             length,
+            plastic_tip_length,
             twist_rate,
             velocity,
             temperature: _,
@@ -13988,6 +14049,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     mass: final_mass,
                     diameter: final_diameter,
                     length,
+                    plastic_tip_length: plastic_tip_length.unwrap_or(0.0),
                     twist_rate,
                     velocity: final_velocity,
                     temperature,
@@ -15762,6 +15824,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         mass,
         diameter,
         bullet_length,
+        plastic_tip_length,
         drag_model,
         max_range,
         time_step,
@@ -15911,6 +15974,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         muzzle_velocity: velocity,
         bullet_diameter: diameter,
         bullet_length,
+        plastic_tip_length,
 
         // Targeting and positioning
         muzzle_angle: angle.to_radians(),

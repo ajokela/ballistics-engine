@@ -308,6 +308,15 @@ fn resolve_fast_shear(
     Ok(shear)
 }
 
+/// Whether `inputs` carry a plastic tip no solve flies: negative, not finite, or not shorter
+/// than the bullet ([`crate::stability::plastic_tip_length_refusal`]). The fast entry points
+/// return the degenerate solution for it, as for malformed wind; `TrajectorySolver` refuses it
+/// with the reason.
+fn plastic_tip_is_refused(inputs: &BallisticInputs) -> bool {
+    crate::stability::plastic_tip_length_refusal(inputs.plastic_tip_length, inputs.bullet_length)
+        .is_some()
+}
+
 /// Fast fixed-step integration for longer trajectories.
 ///
 /// Wind shear that cannot be flown ([`crate::wind_shear::validate_wind_shear_inputs`] refuses
@@ -346,7 +355,11 @@ pub(crate) fn fast_integrate_flight(
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
     // station is valid by construction (KernelAtmosphere). Shear that cannot be flown is never
     // flown as other shear or as none.
-    if wind_sock.validate_segments().is_err() || !atmo_sock_is_valid(params.atmo_sock.as_ref()) {
+    // So would a plastic tip that is no part of the bullet (0.54.0, the solvers' one rule).
+    if wind_sock.validate_segments().is_err()
+        || !atmo_sock_is_valid(params.atmo_sock.as_ref())
+        || plastic_tip_is_refused(inputs)
+    {
         return (FastSolution::degenerate(&params.initial_state), None);
     }
     let Ok(wind_shear) = resolve_fast_shear(inputs, wind_sock.segments()) else {
@@ -752,7 +765,7 @@ fn fast_magnus_acceleration(
         d_in,
         l_in,
         air_density,
-    );
+    ) * crate::stability::plastic_tip_stability_factor(inputs, inputs.bullet_length);
     let (yaw_rad, _) = crate::spin_drift::calculate_yaw_of_repose_with_gravity(
         sg,
         speed_air,
@@ -1045,6 +1058,7 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
     if crate::wind::validate_wind_segments(&wind_segments).is_err()
         || !atmo_sock_is_valid(params.atmo_sock.as_ref())
         || resolve_fast_shear(inputs, &wind_segments).is_err()
+        || plastic_tip_is_refused(inputs)
     {
         return FastSolution::degenerate(&params.initial_state);
     }

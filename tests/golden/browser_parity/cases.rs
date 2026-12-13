@@ -353,6 +353,37 @@ pub const PARITY_CASES: &[ParityCase] = &[
         stderr: "",
         stderr_first: false,
     },
+    // 0.54.0: a plastic tip (Courtney & Miller) moves Sg from 1.73 to 2.05 and is named.
+    ParityCase {
+        name: "stability_plastic_tip_table",
+        command: "stability -m 178 -d 0.308 -l 1.40 --plastic-tip-length 0.12 -t 10 -v 2650",
+        stdout: include_str!("stability_plastic_tip_table.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "stability_plastic_tip_json",
+        command: "stability -m 178 -d 0.308 -l 1.40 --plastic-tip-length 0.12 -t 10 -v 2650 -o json",
+        stdout: include_str!("stability_plastic_tip_json.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    ParityCase {
+        name: "stability_metric_plastic_tip_csv",
+        command: "--units metric stability -m 11.53 -d 7.82 -l 35.56 --plastic-tip-length 3.05 -t 254 -v 808 -o csv",
+        stdout: include_str!("stability_metric_plastic_tip_csv.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
+    // 0.54.0: below 1120 ft/s the Miller velocity factor holds its 1120 ft/s value (Sg 2.05;
+    // 1.97 through 0.53.0).
+    ParityCase {
+        name: "stability_subsonic_json",
+        command: "stability -m 220 -d 0.308 -l 1.5 -t 8 -v 1000 -o json",
+        stdout: include_str!("stability_subsonic_json.txt"),
+        stderr: "",
+        stderr_first: false,
+    },
     ParityCase {
         name: "come_ups_metric_table",
         command: "--units metric come-ups -v 823 -m 10.9 -d 7.82 -b 0.475 --zero-distance 100 --end 800 --step 100",
@@ -758,6 +789,31 @@ pub const REFUSAL_CASES: &[RefusalCase] = &[
         command: "stability -d 0.308 -l 1.215 -t 10",
         message: "--mass is required (or use --profile)",
         browser_message: Some("--mass is required"),
+    },
+    RefusalCase {
+        command: "stability -m 178 -d 0.308 -l 1.40 --plastic-tip-length 1.40 -t 10",
+        message: "--plastic-tip-length = 1.4 in with --length = 1.4 in: the plastic tip must be shorter than the bullet (its length includes the tip)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "stability -m 178 -d 0.308 -l 1.40 --plastic-tip-length=-0.1 -t 10",
+        message: "--plastic-tip-length = -0.1 in with --length = 1.4 in: the plastic tip length must not be negative",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "trajectory -v 2650 -b 0.5 -m 178 -d 0.308 --plastic-tip-length 0.12",
+        message: "--plastic-tip-length = 0.12 in: a plastic tip length needs the bullet's whole length, tip included: give --bullet-length (or a --profile CSV's BULLET_LENGTH)",
+        browser_message: Some("--plastic-tip-length = 0.12 in: a plastic tip length needs the bullet's whole length, tip included: give --bullet-length"),
+    },
+    RefusalCase {
+        command: "trajectory -v 2650 -b 0.5 -m 178 -d 0.308 --bullet-length 1.4 --plastic-tip-length 1.5",
+        message: "--plastic-tip-length = 1.5 in with a bullet length of 1.4 in: the plastic tip must be shorter than the bullet (its length includes the tip)",
+        browser_message: None,
+    },
+    RefusalCase {
+        command: "--units metric trajectory -v 808 -b 0.5 -m 11.53 -d 7.82 --bullet-length 35.56 --plastic-tip-length=-1",
+        message: "--plastic-tip-length = -1 mm with a bullet length of 35.56 mm: the plastic tip length must not be negative",
+        browser_message: None,
     },
     RefusalCase {
         command: "lead --target-speed 5",
@@ -1281,7 +1337,7 @@ pub const USAGE_CASES: &[UsageCase] = &[
 pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     (
         "trajectory",
-        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-layer --wind-ref --wind-segment --wind-shear-model --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
+        "--adjustment-unit --altitude --angle --auto-zero --bc --bc-reference --bc-segment --bore-height --bullet-length --cant --cant-angle --cd-scale --density-altitude --diameter --drag-model --drops-reference --elevation-cf --elevation-click-value --humidity --latitude --mass --max-range --muzzle-height --output --plastic-tip-length --powder-temp --powder-temp-curve --powder-temp-sensitivity --pressure --pressure-type --sample-interval --shooting-angle --shot-direction --sight-height --sight-offset --target-speed --temperature --time-step --twist-rate --velocity --wind-direction --wind-layer --wind-ref --wind-segment --wind-shear-model --wind-speed --wind-vertical --windage-cf --windage-click-value --zero-altitude --zero-density-altitude --zero-humidity --zero-poi-right --zero-poi-up --zero-powder-temp --zero-pressure --zero-pressure-type --zero-temperature --zero-velocity -a -b -d -m -o -v",
     ),
     (
         "zero",
@@ -1337,7 +1393,7 @@ pub const VALUE_OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "stability",
-        "--altitude --diameter --length --mass --output --pressure --pressure-type --temperature --twist-rate --velocity -d -l -m -o -t -v",
+        "--altitude --diameter --length --mass --output --plastic-tip-length --pressure --pressure-type --temperature --twist-rate --velocity -d -l -m -o -t -v",
     ),
     (
         "reticle generate mil-grid",

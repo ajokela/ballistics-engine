@@ -430,6 +430,8 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
             mass_kg: ranged(u, 0.002, 0.030)?,
             diameter_m: ranged(u, 0.004, 0.012)?,
             length_m: maybe_ranged(u, 0.010, 0.060)?,
+            // Drawn last, below, beside a stated length, for the same reason as the table.
+            plastic_tip_length_m: None,
             drag_model: drag_model(u)?,
             ballistic_coefficient: ranged(u, 0.1, 1.2)?,
             // Drawn last, below, so adding it left every earlier draw where it was.
@@ -558,6 +560,13 @@ pub fn valid_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV1> {
             };
         }
         _ => {}
+    }
+    // 0.54.0, drawn last for the same reason: a plastic tip is part of a stated length and
+    // shorter than it, so one is drawn only beside a length.
+    if let Some(length) = request.projectile.length_m {
+        if u.arbitrary()? {
+            request.projectile.plastic_tip_length_m = Some(ranged(u, 0.0, 0.3 * length)?);
+        }
     }
     Ok(request)
 }
@@ -712,6 +721,11 @@ pub fn bounded_hostile_request(u: &mut Unstructured<'_>) -> Result<SolveRequestV
             }
         }
     }
+    // 0.54.0, drawn after the mutations so every earlier draw decodes as it did: a wild
+    // plastic tip (negative, NaN, as long as the bullet, or without a length) must be refused.
+    if u.int_in_range(0u8..=3)? == 3 {
+        request.projectile.plastic_tip_length_m = maybe_wild(u)?;
+    }
     Ok(request)
 }
 
@@ -745,6 +759,10 @@ pub fn assert_finite_success(success: &SolveSuccessV1) {
     assert_optional_finite(
         "resolved_request.projectile.length_m",
         request.projectile.length_m,
+    );
+    assert_optional_finite(
+        "resolved_request.projectile.plastic_tip_length_m",
+        request.projectile.plastic_tip_length_m,
     );
     assert_finite(
         "resolved_request.projectile.ballistic_coefficient",

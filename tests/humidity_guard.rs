@@ -469,13 +469,11 @@ fn fixed_sound_speeds_appear_only_at_their_documented_sites() {
     // A fixed sound speed (the literals 340.29 and 343.0, or the ICAO constant
     // `SPEED_OF_SOUND_MPS`) has no air behind it, so it must never stand in for a flight's local
     // sound speed. These production sites are the documented exceptions, none of which flies a
-    // trajectory: the constant's definition (constants.rs); the legacy
-    // `aerodynamic_jump::calculate_aerodynamic_jump` estimator, which no solver calls (they fly
-    // the Litz jump); `angle_calculations::quick_drop_estimate`; the bc-convert default sound
+    // trajectory: the constant's definition (constants.rs);
+    // `angle_calculations::quick_drop_estimate`; the bc-convert default sound
     // speed (main.rs, wasm.rs) and the WASM BC-segment table's Mach labels (wasm.rs, two); and
     // the deprecated MBA-1134 spin-drift helpers (spin_drift.rs, three).
     let allowed: BTreeMap<&str, usize> = BTreeMap::from([
-        ("src/aerodynamic_jump.rs", 1),
         ("src/angle_calculations.rs", 1),
         ("src/constants.rs", 1),
         ("src/main.rs", 1),

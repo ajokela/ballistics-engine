@@ -91,6 +91,7 @@ fn resolved_request_for(request: &SolveRequestV1) -> ResolvedSolveRequestV1 {
             mass_kg: request.projectile.mass_kg,
             diameter_m: request.projectile.diameter_m,
             length_m: request.projectile.length_m,
+            plastic_tip_length_m: request.projectile.plastic_tip_length_m,
             drag_model: request.projectile.drag_model,
             ballistic_coefficient: request.projectile.ballistic_coefficient,
             drag_table: request.projectile.drag_table.clone(),

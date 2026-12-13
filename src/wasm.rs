@@ -2283,6 +2283,9 @@ impl WasmBallistics {
         let mut windage_click_value: Option<&str> = None;
 
         // Additional parameters
+        // Bullet length and plastic tip, inches / mm as typed (the CLI's flags, 0.54.0).
+        let mut bullet_length: Option<f64> = None;
+        let mut plastic_tip_length: Option<f64> = None;
         let mut twist_rate: Option<f64> = None;
         let mut twist_right = true;
         let mut latitude: Option<f64> = None;
@@ -2699,6 +2702,24 @@ impl WasmBallistics {
                     twist_rate = Some(twist_rate_value(args[i + 1])?);
                     i += 1;
                 }
+                "--bullet-length" => {
+                    require_value("trajectory", args, i)?;
+                    bullet_length = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid bullet length"))?,
+                    );
+                    i += 1;
+                }
+                "--plastic-tip-length" => {
+                    require_value("trajectory", args, i)?;
+                    plastic_tip_length = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid plastic tip length"))?,
+                    );
+                    i += 1;
+                }
                 // Like the CLI's, the value is optional: a bare `--twist-right` is right-hand.
                 "--twist-right" => match args.get(i + 1) {
                     Some(value) if !value.starts_with('-') => {
@@ -2990,14 +3011,35 @@ impl WasmBallistics {
                 UnitSystem::Metric => v * 0.001,    // millimeters to meters
             };
         }
-        // MBA-1135: mass-based length estimate (mirrors CLI/FFI), replacing the mass-blind
+        // The typed --bullet-length (inches / mm, as the CLI reads it), else the MBA-1135
+        // mass-based length estimate (mirrors CLI/FFI), which replaced the mass-blind
         // 4.5-caliber heuristic. WASM otherwise left it at the struct default regardless of the
         // supplied caliber/weight, skewing the Miller Sg / Litz spin drift / Magnus.
-        inputs.bullet_length =
-            crate::stability::estimate_bullet_length_m(inputs.bullet_diameter, inputs.bullet_mass);
-        if inputs.bullet_length <= 0.0 {
-            inputs.bullet_length = inputs.bullet_diameter * 4.5;
-        }
+        inputs.bullet_length = match bullet_length {
+            Some(length) => match units {
+                UnitSystem::Imperial => length * 0.0254,
+                UnitSystem::Metric => length * 0.001,
+            },
+            None => {
+                let estimated = crate::stability::estimate_bullet_length_m(
+                    inputs.bullet_diameter,
+                    inputs.bullet_mass,
+                );
+                if estimated > 0.0 {
+                    estimated
+                } else {
+                    inputs.bullet_diameter * 4.5
+                }
+            }
+        };
+        // A plastic tip is part of the typed length and shorter than it (the CLI's rule).
+        inputs.plastic_tip_length = crate::terminal_commands::resolve_plastic_tip_length_m(
+            plastic_tip_length.map(|tip| (tip, "--plastic-tip-length")),
+            bullet_length,
+            units.engine(),
+            "--bullet-length",
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
 
         inputs.bc_value = bc;
         inputs.bc_reference_standard = bc_reference_standard;
@@ -10015,6 +10057,7 @@ impl WasmBallistics {
         let mut mass: Option<f64> = None;
         let mut diameter: Option<f64> = None;
         let mut length: Option<f64> = None;
+        let mut plastic_tip_length: Option<f64> = None;
         let mut twist_rate: Option<f64> = None;
         let mut velocity: Option<f64> = None;
         let mut air = TypedAirFlags::default();
@@ -10036,6 +10079,10 @@ impl WasmBallistics {
                 }
                 "-l" | "--length" => {
                     length = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "--plastic-tip-length" => {
+                    plastic_tip_length = Some(number("stability", args, i)?);
                     i += 1;
                 }
                 "-t" | "--twist-rate" => {
@@ -10106,6 +10153,7 @@ impl WasmBallistics {
                 mass,
                 diameter,
                 length,
+                plastic_tip_length: plastic_tip_length.unwrap_or(0.0),
                 twist_rate,
                 velocity,
                 temperature: station.temperature,
@@ -10384,6 +10432,11 @@ Trajectory Command:
 
   Additional Parameters:
     --twist-rate <RATE>          Barrel twist (inches/turn imperial, mm/turn metric)
+    --bullet-length <LEN>        Bullet length, plastic tip included (inches/mm),
+                                 for stability, spin drift [default: estimated
+                                 from mass and diameter]
+    --plastic-tip-length <LEN>   Plastic tip length (inches/mm): the Courtney &
+                                 Miller correction; needs --bullet-length
     --twist-right <BOOL>         Right-hand twist (true/false)
     --latitude <LAT>             Latitude for Coriolis and ekman_spiral (degrees)
     --shot-direction <DEG>       Compass bearing of the shot for Coriolis (0=N, 90=E)
@@ -11109,7 +11162,10 @@ Stability Command:
   Options:
     -m, --mass <MASS>            Bullet mass (grains/grams) [required]
     -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
-    -l, --length <LENGTH>        Bullet length (inches/mm) [required]
+    -l, --length <LENGTH>        Bullet length, plastic tip included
+                                 (inches/mm) [required]
+    --plastic-tip-length <LEN>   Plastic tip length (inches/mm), shorter than
+                                 --length: the Courtney & Miller correction
     -t, --twist-rate <TWIST>     Barrel twist (inches/mm per turn, positive)
                                  [required]
     -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2700 fps /
