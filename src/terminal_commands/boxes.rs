@@ -134,6 +134,24 @@ pub fn crossings_line(crossings_m: &[f64], imperial: bool) -> String {
     format!("Line-of-sight crossings (exact): {}", places.join(", "))
 }
 
+/// [`fixed`] for a column that always carries its sign: `value` to `decimals` places as
+/// `{value:+.decimals$}` prints it, except that a value that rounds to zero prints as `+0.000`
+/// (never `-0.000`), the same as a positive zero, so the column stays signed and aligned.
+pub fn signed_fixed(value: f64, decimals: usize) -> String {
+    let text = format!("{value:+.decimals$}");
+    match text.strip_prefix('-') {
+        Some(magnitude) if magnitude.bytes().all(|b| b == b'0' || b == b'.') => {
+            format!("+{magnitude}")
+        }
+        _ => text,
+    }
+}
+
+/// [`signed_fixed`] right-aligned in `width` columns, as `{value:>+width$.decimals$}` aligns.
+pub fn signed_fixed_w(value: f64, width: usize, decimals: usize) -> String {
+    format!("{:>width$}", signed_fixed(value, decimals))
+}
+
 /// The width a column needs: `minimum`, or its widest cell, whichever is larger.
 pub fn column_width<'a>(minimum: usize, cells: impl IntoIterator<Item = &'a str>) -> usize {
     cells
@@ -362,6 +380,28 @@ mod tests {
         assert_eq!(misaligned_boxes(row_off).len(), 1);
         let unopened = "╔═════╗\n║title║\n╠═════╣\n║ab│cd║\n╚══╧══╝\n";
         assert_eq!(misaligned_boxes(unopened).len(), 1);
+    }
+
+    /// A signed column prints a value that rounds to zero as `+0.000`; everything else is
+    /// `{:+.N}` byte for byte.
+    #[test]
+    fn signed_fixed_never_prints_a_negative_zero() {
+        assert_eq!(signed_fixed(-0.0004, 3), "+0.000");
+        assert_eq!(signed_fixed(-0.0, 2), "+0.00");
+        assert_eq!(signed_fixed(0.0, 3), "+0.000");
+        assert_eq!(signed_fixed_w(-0.0004, 9, 3), "   +0.000");
+        for v in [
+            -0.0006,
+            0.0006,
+            -12.345,
+            7.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert_eq!(signed_fixed(v, 3), format!("{v:+.3}"), "{v}");
+            assert_eq!(signed_fixed_w(v, 11, 3), format!("{v:>+11.3}"), "{v}");
+        }
     }
 
     /// A negative zero loses its sign wherever a writer printed it; a value, a hyphen between

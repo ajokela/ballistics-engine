@@ -27,7 +27,7 @@ use crate::moving_target::mover_ring;
 use crate::power_factor::{evaluate_all as pf_evaluate_all, scored_power_factor};
 #[cfg(feature = "wasm-recoil")]
 use crate::recoil::{free_recoil, FirearmType, FreeRecoilInputs, GasVelocityModel, POUNDS_TO_KG};
-use crate::terminal_commands::boxes::fixed;
+use crate::terminal_commands::boxes::{fixed, signed_fixed, signed_fixed_w};
 #[cfg(any(
     feature = "wasm-come-ups",
     feature = "wasm-range-table",
@@ -1573,11 +1573,11 @@ fn format_multi_truing_result(
             ));
             for (i, o) in report.observations.iter().enumerate() {
                 out.push_str(&format!(
-                    "{:.1},{:.4},{:.4},{:+.4}\n",
+                    "{:.1},{:.4},{:.4},{}\n",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed(report.residuals[i], 4)
                 ));
             }
             out.push('\n');
@@ -1622,11 +1622,15 @@ fn format_multi_truing_result(
             }
             if let Some(adj) = adj_display {
                 out.push_str(&format!(
-                    "  Adjustment from chrono: {:>+9.1} {}\n",
-                    adj, vel_unit
+                    "  Adjustment from chrono: {} {}\n",
+                    signed_fixed_w(adj, 9, 1),
+                    vel_unit
                 ));
                 if let Some(pct) = adj_pct {
-                    out.push_str(&format!("  Adjustment percentage:  {:>+9.2}%\n", pct));
+                    out.push_str(&format!(
+                        "  Adjustment percentage:  {}%\n",
+                        signed_fixed_w(pct, 9, 2)
+                    ));
                 }
             }
             out.push('\n');
@@ -1640,11 +1644,11 @@ fn format_multi_truing_result(
             out.push_str(&format!("  {}\n", "-".repeat(56)));
             for (i, o) in report.observations.iter().enumerate() {
                 out.push_str(&format!(
-                    "  {:>10.1}  {:>14.3}  {:>14.3}  {:>+12.3}\n",
+                    "  {:>10.1}  {:>14.3}  {:>14.3}  {}\n",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed_w(report.residuals[i], 12, 3)
                 ));
             }
             out.push_str(&format!("  {}\n", "-".repeat(56)));
@@ -8739,8 +8743,10 @@ impl WasmBallistics {
                     ));
                     match r.shift_display {
                         Some(s) => out.push_str(&format!(
-                            "  Resolved velocity:  {:.1} {}  ({:+.1})\n",
-                            r.velocity_display, vel_unit, s
+                            "  Resolved velocity:  {:.1} {}  ({})\n",
+                            r.velocity_display,
+                            vel_unit,
+                            signed_fixed(s, 1)
                         )),
                         None => out.push_str(&format!(
                             "  Resolved velocity:  {:.1} {}\n",
