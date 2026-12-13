@@ -487,3 +487,34 @@ fn existing_drop_truing_output_is_unchanged_by_the_forward_model_extension() {
         485.13469193342127
     );
 }
+
+/// The shared formatter itself, not CLI stdout (which a print-path scrub would clean), prints
+/// no negative zero: every signed column holds a value that rounds to -0 and reads `+0.000`
+/// (and its width) instead.
+#[test]
+fn the_shared_formatter_prints_no_negative_zero() {
+    use ballistics_engine::terminal_commands::boxes::unsign_zero;
+    let mut request = library_request(&["500:14.0:0.75", "700:29.5:0.75"]);
+    request.called_crosswind_mph = Some(9.0);
+    let mut report = solve_wind_truing(&request).expect("solve");
+    for solution in &mut report.solutions {
+        solution.observed_miss_right_m = -1.0e-6;
+        solution.no_wind_lateral_m = -1.0e-6;
+        solution.solved_crosswind_mph = -1.0e-6;
+        solution.residual_m = -1.0e-6;
+    }
+    report.mean_crosswind_mph = -1.0e-6;
+    report.called_crosswind_mph = Some(-1.0e-6);
+    for units in [UnitSystem::Imperial, UnitSystem::Metric] {
+        for kind in [WindTruingOutput::Table, WindTruingOutput::Csv] {
+            let text = format_wind_truing_report(&report, units, kind);
+            assert_eq!(unsign_zero(&text), text, "{kind:?} {units:?}:\n{text}");
+        }
+    }
+    let table = format_wind_truing_report(&report, UnitSystem::Imperial, WindTruingOutput::Table);
+    assert!(table.contains("+0.000"), "{table}");
+    assert!(
+        table.contains("  Effective crosswind:    +0.00 mph"),
+        "{table}"
+    );
+}

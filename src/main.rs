@@ -187,6 +187,7 @@ use ballistics_engine::terminal_commands::boxes::{
 use ballistics_engine::terminal_commands::boxes::crossings_line;
 #[cfg(feature = "online")]
 use ballistics_engine::terminal_commands::boxes::pad_right;
+use ballistics_engine::terminal_commands::boxes::{signed_fixed, signed_fixed_w};
 // An online flight ends at the ground in the client, and says so as a local one does.
 use ballistics_engine::terminal_commands::range_table_unit_line;
 #[cfg(feature = "online")]
@@ -15154,10 +15155,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 // the list says "dial": a bare "right +0.10" could be read
                                 // as the impact.
                                 if let Some(up) = s.poi_up_mil {
-                                    parts.push(format!("dial up {up:+.2} mil"));
+                                    parts.push(format!("dial up {} mil", signed_fixed(up, 2)));
                                 }
                                 if let Some(right) = s.poi_right_mil {
-                                    parts.push(format!("dial right {right:+.2} mil"));
+                                    parts
+                                        .push(format!("dial right {} mil", signed_fixed(right, 2)));
                                 }
                                 if parts.is_empty() {
                                     parts.push("(empty)".to_string());
@@ -17128,17 +17130,6 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// `value` to `decimals` places with its sign always shown, as a difference column prints it,
-/// and a value that rounds to zero as `+0.00`, never `-0.00` ([`fixed`]).
-fn signed_fixed(value: f64, decimals: usize) -> String {
-    let text = fixed(value, decimals);
-    if text.starts_with('-') {
-        text
-    } else {
-        format!("+{text}")
-    }
-}
-
 /// Display trajectory results from API response. `short` is the ground the flight ended at,
 /// short of the requested range ([`TrajectoryResponse::end_at_ground`]), said as a local
 /// trajectory says it: the table's closing line, a stderr warning and the JSON's `truncated`
@@ -19049,11 +19040,11 @@ fn display_multi_truing_result(
             println!("range_{range_unit},observed_drop_{drop_label},predicted_drop_{drop_label},residual_{drop_label}");
             for (i, o) in report.observations.iter().enumerate() {
                 println!(
-                    "{:.1},{:.4},{:.4},{:+.4}",
+                    "{:.1},{:.4},{:.4},{}",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed(report.residuals[i], 4)
                 );
             }
             println!();
@@ -19092,9 +19083,13 @@ fn display_multi_truing_result(
                 );
             }
             if let Some(adj) = adj_display {
-                println!("  Adjustment from chrono: {:>+9.1} {}", adj, vel_unit);
+                println!(
+                    "  Adjustment from chrono: {} {}",
+                    signed_fixed_w(adj, 9, 1),
+                    vel_unit
+                );
                 if let Some(pct) = adj_pct {
-                    println!("  Adjustment percentage:  {:>+9.2}%", pct);
+                    println!("  Adjustment percentage:  {}%", signed_fixed_w(pct, 9, 2));
                 }
             }
             println!();
@@ -19108,11 +19103,11 @@ fn display_multi_truing_result(
             println!("  {}", "-".repeat(56));
             for (i, o) in report.observations.iter().enumerate() {
                 println!(
-                    "  {:>10.1}  {:>14.3}  {:>14.3}  {:>+12.3}",
+                    "  {:>10.1}  {:>14.3}  {:>14.3}  {}",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed_w(report.residuals[i], 12, 3)
                 );
             }
             println!("  {}", "-".repeat(56));
@@ -19819,8 +19814,8 @@ fn display_uncertainty_truing_result(
                         bc.lower, bc.upper, bc.standard_deviation
                     );
                     println!(
-                        "  MV/BC correlation: {:+.5}",
-                        approximation.mv_bc_correlation
+                        "  MV/BC correlation: {}",
+                        signed_fixed(approximation.mv_bc_correlation, 5)
                     );
                 }
                 TruingApproximationV1::Unavailable(failure) => {
@@ -19842,12 +19837,12 @@ fn display_uncertainty_truing_result(
             );
             for observation in &report.observations {
                 println!(
-                    "  {:>10.1}  {:>12.4}  {:>9.4}  {:>12.4}  {:>+10.3}",
+                    "  {:>10.1}  {:>12.4}  {:>9.4}  {:>12.4}  {}",
                     range(observation.range_yd),
                     observation.observed_drop,
                     observation.sigma,
                     observation.predicted_drop,
-                    observation.standardized_residual,
+                    signed_fixed_w(observation.standardized_residual, 10, 3),
                 );
             }
             println!();
@@ -20635,8 +20630,10 @@ fn handle_powder(
                 println!("  {:<20}{:.1} {}", temp_label, r.temp_display, temp_unit);
                 match r.shift_display {
                     Some(s) => println!(
-                        "  Resolved velocity:  {:.1} {}  ({:+.1})",
-                        r.velocity_display, vel_unit, s
+                        "  Resolved velocity:  {:.1} {}  ({})",
+                        r.velocity_display,
+                        vel_unit,
+                        signed_fixed(s, 1)
                     ),
                     None => println!(
                         "  Resolved velocity:  {:.1} {}",
@@ -26875,8 +26872,11 @@ fn parse_sigma_arg(s: &str) -> Result<(InputAxis, f64), String> {
 /// the total, and the interaction remainder so the four numbers line up down the table.
 fn format_delta(d: &DeltaV1) -> String {
     format!(
-        "drop {:+9.6} m   windage {:+9.6} m   time {:+9.6} s   velocity {:+9.4} m/s",
-        d.drop_m, d.windage_m, d.time_s, d.velocity_mps
+        "drop {} m   windage {} m   time {} s   velocity {} m/s",
+        signed_fixed_w(d.drop_m, 9, 6),
+        signed_fixed_w(d.windage_m, 9, 6),
+        signed_fixed_w(d.time_s, 9, 6),
+        signed_fixed_w(d.velocity_mps, 9, 4)
     )
 }
 
