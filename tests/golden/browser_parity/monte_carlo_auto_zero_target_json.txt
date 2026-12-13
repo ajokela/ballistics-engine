@@ -28,6 +28,9 @@
     "rayleigh_r90": 0.8346085240405038,
     "rayleigh_r95": 0.9519770325123895,
     "rayleigh_r99": 1.180314693970272,
+    "sigma_confidence": 0.9,
+    "rayleigh_sigma_lower": 0.35897167582673956,
+    "rayleigh_sigma_upper": 0.4236533177092576,
     "measured_supported": {
       "r50": true,
       "r90": true,

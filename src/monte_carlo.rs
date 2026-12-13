@@ -332,9 +332,45 @@ pub struct RadialDispersion {
     pub rayleigh_r95: f64,
     /// Rayleigh R99, `rayleigh_sigma * sqrt(2 ln 100)`.
     pub rayleigh_r99: f64,
+    /// The confidence level of [`Self::rayleigh_sigma_lower`] and [`Self::rayleigh_sigma_upper`]:
+    /// [`DEFAULT_SIGMA_CONFIDENCE`] (0.90). [`Self::sigma_interval`] takes any other level.
+    pub sigma_confidence: f64,
+    /// Lower bound of the two-sided [`Self::sigma_confidence`] interval for the true sigma; see
+    /// [`RadialDispersion::sigma_interval`].
+    pub rayleigh_sigma_lower: f64,
+    /// Upper bound of the two-sided [`Self::sigma_confidence`] interval for the true sigma.
+    pub rayleigh_sigma_upper: f64,
+    /// Sum of the squared radii about the center, `sum(r_i^2)`: what the interval is built from.
+    /// Not in the JSON.
+    #[serde(skip)]
+    pub sum_squared_radii: f64,
 }
 
+/// The confidence level of the interval a [`RadialDispersion`] carries: 90% two-sided.
+pub const DEFAULT_SIGMA_CONFIDENCE: f64 = 0.90;
+
 impl RadialDispersion {
+    /// The two-sided `confidence` interval `(lower, upper)` for the true circular normal sigma, in
+    /// the units of the coordinates; `None` unless `0 < confidence < 1`.
+    ///
+    /// With `S = sum(r_i^2)` the sum of squared radii about the sample center, `S / sigma^2` has a
+    /// chi-square distribution with `2(n - 1)` degrees of freedom (the center costs one
+    /// degree of freedom per axis), so
+    ///
+    /// ```text
+    /// sigma in [ sqrt(S / chi2_upper), sqrt(S / chi2_lower) ]
+    /// chi2_lower, chi2_upper = the (1 - c) / 2 and (1 + c) / 2 quantiles of chi-square(2(n - 1))
+    /// ```
+    ///
+    /// the closed form of Ballistipedia's "Confidence Intervals" in
+    /// <https://dbookstaber.github.io/ballistipedia/closed-form-precision/>. The point estimate
+    /// [`Self::rayleigh_sigma`] carries the Gaussian correction `c_G` and so is not the midpoint:
+    /// it can sit slightly off the middle of the interval. A small group's interval is wide: ten
+    /// shots give roughly 0.78 to 1.37 times the estimate at 90%.
+    pub fn sigma_interval(&self, confidence: f64) -> Option<(f64, f64)> {
+        sigma_interval_from_sum(self.sum_squared_radii, self.n, confidence)
+    }
+
     /// Whether the measured `p` radius percentile of this group is well supported: at least
     /// [`MEASURED_PERCENTILE_MIN_SHOTS_BEYOND`] (10) shots lie beyond it, `n * (1 - p) >= 10`.
     ///
@@ -378,6 +414,10 @@ impl RadialDispersion {
 /// `Gamma(k + 1) / Gamma(k + 3/2) = Gamma(k) / Gamma(k + 1/2) * k / (k + 1/2)` from
 /// `Gamma(1) / Gamma(3/2) = 2 / sqrt(pi)`: plain IEEE arithmetic, so every platform gets the
 /// same bits.
+///
+/// The result also carries the 90% confidence interval for the true sigma
+/// ([`RadialDispersion::rayleigh_sigma_lower`], [`RadialDispersion::rayleigh_sigma_upper`]);
+/// [`RadialDispersion::sigma_interval`] gives it at any other level.
 pub fn radial_dispersion(x: &[f64], y: &[f64]) -> Option<RadialDispersion> {
     if !radial_input_is_valid(x, y) {
         return None;
@@ -408,6 +448,8 @@ pub fn radial_dispersion(x: &[f64], y: &[f64]) -> Option<RadialDispersion> {
     let k99 = (4.0 * std::f64::consts::LN_10).sqrt();
     let k_mean = std::f64::consts::FRAC_PI_2.sqrt();
 
+    let (sigma_lower, sigma_upper) = sigma_interval_from_sum(sum_r2, n, DEFAULT_SIGMA_CONFIDENCE)
+        .unwrap_or((f64::NAN, f64::NAN));
     let dispersion = RadialDispersion {
         n,
         center_x,
@@ -423,6 +465,10 @@ pub fn radial_dispersion(x: &[f64], y: &[f64]) -> Option<RadialDispersion> {
         rayleigh_r90: sigma * k90,
         rayleigh_r95: sigma * k95,
         rayleigh_r99: sigma * k99,
+        sigma_confidence: DEFAULT_SIGMA_CONFIDENCE,
+        rayleigh_sigma_lower: sigma_lower,
+        rayleigh_sigma_upper: sigma_upper,
+        sum_squared_radii: sum_r2,
     };
     let all_finite = [
         dispersion.center_x,
@@ -430,6 +476,8 @@ pub fn radial_dispersion(x: &[f64], y: &[f64]) -> Option<RadialDispersion> {
         dispersion.mean_radius,
         dispersion.r99,
         dispersion.rayleigh_r99,
+        dispersion.rayleigh_sigma_lower,
+        dispersion.rayleigh_sigma_upper,
     ]
     .iter()
     .all(|v| v.is_finite());
@@ -452,6 +500,19 @@ pub fn radial_percentile(x: &[f64], y: &[f64], p: f64) -> Option<f64> {
     }
     let (_, _, radii) = sorted_radii_about_mean(x, y);
     Some(percentile(&radii, p)).filter(|r| r.is_finite())
+}
+
+/// The chi-square interval for sigma from `S = sum_r2` over `n` points: see
+/// [`RadialDispersion::sigma_interval`]. `None` for `n < 2` or a `confidence` outside `(0, 1)`.
+fn sigma_interval_from_sum(sum_r2: f64, n: usize, confidence: f64) -> Option<(f64, f64)> {
+    if n < 2 || !(confidence > 0.0 && confidence < 1.0) {
+        return None;
+    }
+    let df = 2.0 * (n - 1) as f64;
+    let tail = (1.0 - confidence) / 2.0;
+    let chi2_lower = crate::special::chi_square_quantile(tail, df);
+    let chi2_upper = crate::special::chi_square_quantile(1.0 - tail, df);
+    Some(((sum_r2 / chi2_upper).sqrt(), (sum_r2 / chi2_lower).sqrt()))
 }
 
 /// Equal lengths, at least 2 points, every coordinate finite.
@@ -896,6 +957,54 @@ mod tests {
     /// Ballistipedia's claim for the estimator: unbiased for sigma once the Gaussian correction
     /// is applied, and low by the factor 1 / c_G(2n - 1) = c_4(2n - 1) without it. Checked over
     /// 200,000 five-shot groups (c_4(9) = 0.96931).
+    /// The 10-shot group (inches) of the 0.54.0 notes. Reference: R,
+    /// `S <- sum(r^2); sqrt(S / qchisq(c(0.95, 0.05), 18))`.
+    #[test]
+    fn sigma_interval_matches_an_independent_r_computation() {
+        let x = [0.4, -0.3, 0.9, -0.6, 0.1, 0.5, -0.2, -0.8, 0.3, 0.0];
+        let y = [-0.2, 0.6, 0.1, -0.5, 0.9, -0.7, 0.3, 0.2, -0.4, -0.1];
+        let d = radial_dispersion(&x, &y).unwrap();
+        assert_eq!(d.sigma_confidence, 0.90);
+        assert_eq!(
+            (d.rayleigh_sigma_lower, d.rayleigh_sigma_upper),
+            d.sigma_interval(0.90).unwrap()
+        );
+        let (lo, hi) = d.sigma_interval(0.90).unwrap();
+        // R: sqrt(S / qchisq(c(0.95, 0.05), 18)) with S = 4.697.
+        const R_LOWER: f64 = 0.403_359_377_031_607_5;
+        const R_UPPER: f64 = 0.707_240_235_845_633;
+        assert!((lo - R_LOWER).abs() < 1e-9, "{lo}");
+        assert!((hi - R_UPPER).abs() < 1e-9, "{hi}");
+        // R: cG * sqrt(S / (2 * 9)), cG = sqrt(9) * gamma(9) / gamma(9.5).
+        assert!((d.rayleigh_sigma - 0.517_967_849_728_744_9).abs() < 1e-12);
+        assert!(lo < d.rayleigh_sigma && d.rayleigh_sigma < hi);
+        // A higher level is wider; a level outside (0, 1) has no interval.
+        let (lo99, hi99) = d.sigma_interval(0.99).unwrap();
+        assert!(lo99 < lo && hi < hi99);
+        for bad in [0.0, 1.0, -0.5, 1.5, f64::NAN] {
+            assert_eq!(d.sigma_interval(bad), None);
+        }
+    }
+
+    /// The interval covers the true sigma about 90% of the time over simulated 10-shot groups.
+    #[test]
+    fn sigma_interval_covers_the_true_sigma_at_its_level() {
+        let mut rng = StdRng::seed_from_u64(54);
+        let normal = Normal::new(0.0, 1.7).unwrap();
+        let trials = 20_000;
+        let mut covered = 0;
+        for _ in 0..trials {
+            let x: Vec<f64> = (0..10).map(|_| normal.sample(&mut rng)).collect();
+            let y: Vec<f64> = (0..10).map(|_| normal.sample(&mut rng)).collect();
+            let d = radial_dispersion(&x, &y).unwrap();
+            if d.rayleigh_sigma_lower <= 1.7 && 1.7 <= d.rayleigh_sigma_upper {
+                covered += 1;
+            }
+        }
+        let rate = covered as f64 / trials as f64;
+        assert!((rate - 0.90).abs() < 0.01, "coverage {rate}");
+    }
+
     #[test]
     fn sigma_estimator_is_unbiased_over_five_shot_groups() {
         let groups = 200_000usize;

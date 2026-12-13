@@ -2954,12 +2954,22 @@ says `Radii about mean point of impact:  N/A`. `-o json` gains the same figures 
 `dispersion` object (`null` with fewer than two shots at the target): `n`, the center
 `center_x` (lateral, positive right) and `center_y` (vertical, positive up) relative to the
 unperturbed shot, `mean_radius`, `r50`, `r90`, `r95`, `r99`, `rayleigh_sigma`,
-`rayleigh_mean_radius`, `rayleigh_r50` to `rayleigh_r99`, and `measured_supported`, the rule above
-for each of `r50` to `r99`. `-o statistics`, `--adaptive` (which keeps no impact positions) and
+`rayleigh_mean_radius`, `rayleigh_r50` to `rayleigh_r99`, `sigma_confidence` (0.9) with
+`rayleigh_sigma_lower` and `rayleigh_sigma_upper` (the two-sided 90% chi-square interval for the
+true sigma), and `measured_supported`, the rule above for each of `r50` to `r99`. `-o statistics`, `--adaptive` (which keeps no impact positions) and
 `--wez` print what they printed before. The browser terminal prints the same box, byte for byte
 (see [The browser terminal](#the-browser-terminal)). The library functions are
 `monte_carlo::radial_dispersion(x, y)`, `monte_carlo::radial_percentile(x, y, p)`,
-`RadialDispersion::measured_is_supported(p)` and `MonteCarloResults::target_plane_dispersion()`.
+`RadialDispersion::measured_is_supported(p)`, `RadialDispersion::sigma_interval(confidence)` (the
+interval at any level from 0 to 1, exclusive) and `MonteCarloResults::target_plane_dispersion()`.
+
+The box's `Sigma 90% CI:` row is that interval, `lower - upper`. With `S` the sum of squared radii
+about the mean point of impact, `S / sigma^2` is chi-square with `2(n - 1)` degrees of freedom, so
+sigma lies in `[sqrt(S / chi2_upper), sqrt(S / chi2_lower)]`, the 95th and 5th percentiles of that
+distribution for 90%
+([closed-form precision](https://dbookstaber.github.io/ballistipedia/closed-form-precision/)). A
+small group's interval is wide: for 10 shots it runs from about 0.78 to 1.37 times the estimate.
+The estimate carries the Gaussian correction, so it is not exactly the middle of the interval.
 
 ### Confidence-Controlled Sampling (`--adaptive`) — MBA-1352
 
@@ -3076,6 +3086,9 @@ about 0.05% to 0.73% at only 1000 trials -- a better-than-13x range the bare per
     "rayleigh_r90": 5.679780324788048,
     "rayleigh_r95": 6.478510898424011,
     "rayleigh_r99": 8.03242236661512,
+    "sigma_confidence": 0.9,
+    "rayleigh_sigma_lower": 2.539108141220021,
+    "rayleigh_sigma_upper": 2.762786169643819,
     "measured_supported": {
       "r50": true,
       "r90": true,

@@ -18,6 +18,7 @@
 ║ R95:                   0.99*     1.04  ║
 ║ R99:                   1.19*     1.29  ║
 ║ Sigma:                           0.43  ║
+║ Sigma 90% CI:             0.39 - 0.46  ║
 ╚════════════════════════════════════════╝
 * Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
 Hit probability 95% CI: [0.2101, 0.3854] (Wilson, n=100)

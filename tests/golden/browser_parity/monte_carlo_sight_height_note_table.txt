@@ -17,5 +17,6 @@
 ║ R95:                   0.67*     0.85  ║
 ║ R99:                   0.72*     1.05  ║
 ║ Sigma:                           0.35  ║
+║ Sigma 90% CI:             0.28 - 0.46  ║
 ╚════════════════════════════════════════╝
 * Rests on fewer than 10 shots beyond it: the Rayleigh figure is the better estimate.
