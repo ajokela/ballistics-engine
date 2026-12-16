@@ -1,0 +1,2 @@
+sg,status,twist_rate,min_twist_sg1.5,min_twist_sg1.0,length,velocity,plastic_tip_length
+2.05,Fully Stable,254.0,296.8,363.5,35.560,808,3.050

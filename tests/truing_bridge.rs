@@ -52,17 +52,14 @@ fn model() -> Value {
 /// Same bullet as `model()`, but a 900 yd zero rather than 100 yd — DELIBERATELY NOT
 /// `model()` itself (`true.fit`'s tests depend on that one staying at a 100 yd zero).
 ///
-/// The `dsf` solve path runs with ground-impact detection unconditionally on, terminating
-/// the trajectory once it has dropped ~60 in below the muzzle line (a fixed historical
-/// default — saved profiles predate the CLI's unified `--bore-height` flag and never
-/// stored one). With `model()`'s 100 yd zero, the bore is barely angled up, so the
-/// trajectory sinks through that ground plane at ~516 yd — while still Mach 1.6+, well
-/// short of the Mach <= 1.2 transonic band `dsf` requires. Swept every reachable range for
-/// that fixture and confirmed there is no way to land in-band with it (see the task-10
-/// report). A long zero angles the bore up substantially, keeping the projectile above the
-/// ground plane far enough downrange to actually go transonic before impact; 900 yd was
-/// chosen empirically (swept 700/800/900/1000/1100 yd zeros) as the one that lands
-/// squarely mid-band rather than hugging an edge. Do not "simplify" this back to `model()`.
+/// Why: the `dsf` flight used to end where the bullet had dropped ~60 in below the muzzle
+/// line (the ground under the default bore height). With `model()`'s 100 yd zero the
+/// trajectory sank through that plane at ~516 yd, still Mach 1.6+, so no observation could
+/// land in the Mach <= 1.2 band `dsf` requires; a 900 yd zero angled the bore up enough to
+/// go transonic first. The flight no longer stops at the ground (see
+/// `true_dsf_reaches_past_the_old_ground_stop_and_matches_cli`), so `model()` would now
+/// reach the band too, but this fixture stays as it is: the tests below pin values read off
+/// it.
 fn dsf_model() -> Value {
     json!({
         "muzzle_velocity_fps": 2700.0, "ballistic_coefficient": 0.243,
@@ -294,6 +291,112 @@ fn true_dsf_derives_a_point_without_touching_a_profile() {
     // catches a unit error or an inverted ratio, which `> 0.0` would not.
     assert!(dsf > 0.5 && dsf < 2.0, "dsf was {dsf}");
     assert!(v["result"]["warnings"].is_array());
+}
+
+/// The load the `dsf` ground stop was reported against: 2800 fps .308 (G7 0.25, 175 gr), 1.5 in
+/// sight, 100 yd zero. Its flight used to end where it fell 60 in below the bore, 527 yd, so
+/// `dsf` refused every transonic range as out of reach. It no longer stops at the ground.
+fn ground_stop_model() -> Value {
+    json!({
+        "muzzle_velocity_fps": 2800.0, "ballistic_coefficient": 0.25,
+        "drag_model": "g7", "mass_gr": 175.0, "diameter_in": 0.308,
+        "zero_distance_yd": 100.0, "sight_height_in": 1.5,
+        "temperature_f": 59.0, "pressure_inhg": 29.92,
+        "humidity_pct": 50.0, "altitude_ft": 0.0
+    })
+}
+
+#[test]
+fn true_dsf_reaches_past_the_old_ground_stop_and_matches_cli() {
+    // 600 and 900 yd are reached and refused only as supersonic (true-velocity's job).
+    for range_yd in [600.0, 900.0] {
+        let v = call(
+            "true.dsf",
+            json!({"model": ground_stop_model(), "range_yd": range_yd,
+                   "observed_drop": 100.0, "drop_unit": "in"}),
+        );
+        assert_eq!(v["ok"], false, "{range_yd} yd: {v}");
+        assert_eq!(
+            v["error"]["details"]["reason"], "supersonic",
+            "{range_yd} yd: {v}"
+        );
+    }
+
+    // 1100 yd is transonic and derives a point, the same one the CLI saves.
+    let home = temp_home_dir("dsf-ground");
+    let name = "ground";
+    let save_out = cli()
+        .env("HOME", &home)
+        .args([
+            "profile",
+            "save",
+            name,
+            "-v",
+            "2800",
+            "-b",
+            "0.25",
+            "-m",
+            "175",
+            "-d",
+            "0.308",
+            "--drag-model",
+            "g7",
+            "--zero-distance",
+            "100",
+            "--sight-height",
+            "1.5",
+            "--temperature",
+            "59",
+            "--pressure",
+            "29.92",
+            "--humidity",
+            "50",
+            "--altitude",
+            "0",
+        ])
+        .output()
+        .expect("spawn profile save");
+    assert!(
+        save_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    let dsf_out = cli()
+        .env("HOME", &home)
+        .args(["dsf", "--saved-profile", name, "--range", "1100"])
+        .arg("--observed-drop=480in")
+        .output()
+        .expect("spawn dsf");
+    assert!(
+        dsf_out.status.success(),
+        "dsf failed: {}",
+        String::from_utf8_lossy(&dsf_out.stderr)
+    );
+    let profile: Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            home.join(".ballistics")
+                .join("profiles")
+                .join(format!("{name}.json")),
+        )
+        .expect("read saved profile"),
+    )
+    .expect("saved profile is valid JSON");
+    let point = &profile["dsf_points"][0];
+
+    let v = call(
+        "true.dsf",
+        json!({"model": ground_stop_model(), "range_yd": 1100.0,
+               "observed_drop": 480.0, "drop_unit": "in"}),
+    );
+    assert_eq!(v["ok"], true, "bridge true.dsf failed: {v}");
+    let mach = v["result"]["mach"].as_f64().unwrap();
+    let dsf = v["result"]["dsf"].as_f64().unwrap();
+    assert!(mach > 0.9 && mach <= 1.2, "mach was {mach}");
+    assert!(dsf > 0.5 && dsf < 2.0, "dsf was {dsf}");
+    assert_close_f64("mach", point["mach"].as_f64().unwrap(), mach);
+    assert_close_f64("dsf", point["dsf"].as_f64().unwrap(), dsf);
+
+    let _ = std::fs::remove_dir_all(&home);
 }
 
 #[test]
@@ -1017,6 +1120,10 @@ fn true_dial_plan_matches_cli() {
 /// omitted one is what ab4eb0c returned.
 #[test]
 fn true_wind_flies_a_sent_pressure_and_omits_an_absent_one() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 2 pins moved, by +8.0e-08 to +5.4e-07 relative; the largest 5.053689066860352 ->
+    // 5.053691803684942.
     let request = |pressure: Option<f64>| {
         let mut r = json!({
             "observations": [{"range_m": 457.2, "miss_right_m": 0.315, "sigma_m": null}],
@@ -1043,11 +1150,11 @@ fn true_wind_flies_a_sent_pressure_and_omits_an_absent_one() {
     // 6.197366125416333 mph (+1.1e-7).
     assert_eq!(
         mean(request(Some(29.92))).to_bits(),
-        5.053689066860352_f64.to_bits()
+        5.053691803684942_f64.to_bits()
     );
     assert_eq!(
         mean(request(None)).to_bits(),
-        6.197366125416333_f64.to_bits()
+        6.197366621111351_f64.to_bits()
     );
 }
 
@@ -1090,6 +1197,10 @@ fn true_fit_omitted_readings_fly_icao_air_and_sent_ones_fly_as_sent() {
 /// ICAO air at 500 ft, which is what sending 29.92 gave before 0.49.0.
 #[test]
 fn true_dsf_flies_a_sent_pressure_at_its_zero_too() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 3 pins moved, by -3.8e-06 to +3.8e-06 relative; the largest 1.0756190648333037 ->
+    // 1.0756231135016239.
     let request = |pressure: Option<f64>| {
         let mut model = json!({
             "muzzle_velocity_fps": 2700.0, "ballistic_coefficient": 0.243, "drag_model": "g7",
@@ -1118,16 +1229,19 @@ fn true_dsf_flies_a_sent_pressure_at_its_zero_too() {
     // 0.9084290895996207 (+1.9e-5). The DSF fit reaches the transonic, where the drag curve is
     // steepest.
     let (predicted, dsf) = result(Some(29.92));
-    assert_eq!(predicted.to_bits(), 0.9296971694667545_f64.to_bits());
-    assert_eq!(dsf.to_bits(), 1.0756190648333037_f64.to_bits());
+    assert_eq!(predicted.to_bits(), 0.9296936700667973_f64.to_bits());
+    assert_eq!(dsf.to_bits(), 1.0756231135016239_f64.to_bits());
     let (predicted, _) = result(None);
-    assert_eq!(predicted.to_bits(), 0.9084290895996207_f64.to_bits());
+    assert_eq!(predicted.to_bits(), 0.9084286274152154_f64.to_bits());
 }
 
 /// A `null` reading on `true.*` is the same as leaving the field out, as on `card.*`, so an
 /// app with nullable fields (kotlinx `explicitNulls`, `NSNull`) can send "no reading".
 #[test]
 fn true_star_reads_a_null_reading_as_omitted() {
+    // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch of
+    // mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded factors):
+    // 6.197366125416333 -> 6.197366621111351 (+8.0e-08 relative).
     let request = |pressure: Value, temperature: Value| {
         let mut r = json!({
             "observations": [{"range_m": 457.2, "miss_right_m": 0.315, "sigma_m": null}],
@@ -1161,6 +1275,6 @@ fn true_star_reads_a_null_reading_as_omitted() {
     // re-captured with it for the aloft change (6.197365422146237 -> 6.197366125416333).
     assert_eq!(
         mean(request(Value::Null, json!(68.0))).to_bits(),
-        6.197366125416333_f64.to_bits()
+        6.197366621111351_f64.to_bits()
     );
 }

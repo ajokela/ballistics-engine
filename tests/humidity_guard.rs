@@ -469,13 +469,11 @@ fn fixed_sound_speeds_appear_only_at_their_documented_sites() {
     // A fixed sound speed (the literals 340.29 and 343.0, or the ICAO constant
     // `SPEED_OF_SOUND_MPS`) has no air behind it, so it must never stand in for a flight's local
     // sound speed. These production sites are the documented exceptions, none of which flies a
-    // trajectory: the constant's definition (constants.rs); the legacy
-    // `aerodynamic_jump::calculate_aerodynamic_jump` estimator, which no solver calls (they fly
-    // the Litz jump); `angle_calculations::quick_drop_estimate`; the bc-convert default sound
+    // trajectory: the constant's definition (constants.rs);
+    // `angle_calculations::quick_drop_estimate`; the bc-convert default sound
     // speed (main.rs, wasm.rs) and the WASM BC-segment table's Mach labels (wasm.rs, two); and
     // the deprecated MBA-1134 spin-drift helpers (spin_drift.rs, three).
     let allowed: BTreeMap<&str, usize> = BTreeMap::from([
-        ("src/aerodynamic_jump.rs", 1),
         ("src/angle_calculations.rs", 1),
         ("src/constants.rs", 1),
         ("src/main.rs", 1),
@@ -1121,7 +1119,9 @@ fn every_wasm_terminal_humidity_flag_goes_through_the_one_validator() {
     // 0.49.0's browser terminal range-checked `--humidity` only in true-velocity
     // and true-wind; every other command flew 150 % clamped. Every `--humidity`-family arm in
     // src/wasm.rs must parse its value with `humidity_value`, the terminal's wrapper over
-    // `atmosphere::parse_humidity_percent_arg` (the one validator, natively tested).
+    // `atmosphere::parse_humidity_percent_arg` (the one validator, natively tested), or, where
+    // the arm refuses in the CLI parser's words (`monte-carlo`), with
+    // `atmosphere::parse_humidity_percent_text`, the CLI parser's own way into it.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let text = fs::read_to_string(root.join("src/wasm.rs")).expect("read src/wasm.rs");
     let lines: Vec<&str> = text.lines().collect();
@@ -1140,7 +1140,9 @@ fn every_wasm_terminal_humidity_flag_goes_through_the_one_validator() {
         let arm_end = body[1..]
             .find("\n                \"-")
             .map_or(body.len(), |n| n + 1);
-        if !body[..arm_end].contains("humidity_value(") {
+        if !body[..arm_end].contains("humidity_value(")
+            && !body[..arm_end].contains("parse_humidity_percent_text(")
+        {
             offenders.push(format!("src/wasm.rs:{}: {}", index + 1, trimmed));
         }
     }

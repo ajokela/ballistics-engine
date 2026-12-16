@@ -342,15 +342,16 @@ fn csv_sampled_points_also_gains_ring_mil_column() {
     let out = run(&args);
     let mut lines = out.lines();
     let header = lines.next().expect("header line");
+    // 0.53.0: the sampled rows end with their flags, after the ring.
     assert!(
-        header.ends_with(",ring_mil"),
-        "sampled CSV header should also end with ,ring_mil: {header}"
+        header.ends_with(",ring_mil,flags"),
+        "sampled CSV header should also carry ,ring_mil (then ,flags): {header}"
     );
     let row = lines.next().expect("at least one sampled row");
     assert_eq!(
         row.split(',').count(),
-        7,
-        "expected 7 columns in sampled CSV row: {row}"
+        8,
+        "expected 8 columns in sampled CSV row (6 base + ring_mil + flags): {row}"
     );
 }
 
@@ -379,9 +380,14 @@ fn no_flag_table_has_no_ring_column() {
         !out.contains("Ring"),
         "Ring column must not appear without --target-speed"
     );
-    // The original 5-column border must be exactly preserved (byte-identical width).
-    assert!(out.contains("┌──────────┬──────────┬──────────┬──────────┬──────────┐"));
-    assert!(!out.contains("┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐"));
+    // The table keeps its original five columns. (The Energy column is as wide as its
+    // "Energy(ft-lb)" header, 13, so its border is no longer five 10-wide columns.)
+    assert!(out.contains("┌──────────┬──────────┬──────────┬──────────┬─────────────┐"));
+    let top = out
+        .lines()
+        .find(|l| l.starts_with('┌'))
+        .expect("a Trajectory Points table");
+    assert_eq!(top.matches('┬').count(), 4, "{top}");
 }
 
 #[test]

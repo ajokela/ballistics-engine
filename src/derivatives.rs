@@ -458,14 +458,15 @@ pub(crate) fn compute_derivatives_with_gravity(
             // twist from fixed spin and current airspeed lets gyroscopic stability (and therefore
             // yaw of repose) grow as translational velocity decays; local density supplies the
             // canonical Miller atmospheric correction.
-            let sg = crate::spin_drift::calculate_dynamic_stability(
-                m_gr,
-                speed_air,
-                spin_rate_rad_s,
-                d_in,
-                l_in,
-                air_density,
-            );
+            let sg =
+                crate::spin_drift::calculate_dynamic_stability(
+                    m_gr,
+                    speed_air,
+                    spin_rate_rad_s,
+                    d_in,
+                    l_in,
+                    air_density,
+                ) * crate::stability::plastic_tip_stability_factor(inputs, inputs.bullet_length);
             let (yaw_rad, _) = crate::spin_drift::calculate_yaw_of_repose_with_gravity(
                 sg,
                 speed_air,
@@ -1424,7 +1425,11 @@ mod tests {
         let fast = magnus_acceleration(200.0);
         let slow = magnus_acceleration(100.0);
         let ratio = slow / fast;
-        let expected_ratio = 2.0_f64.powf(5.0 / 3.0);
+        // Both speeds are below 1120 ft/s, where the Miller velocity factor holds its 1120 ft/s
+        // value (0.54.0): Sg goes as (spin / V)^2, so the fixed-spin Magnus acceleration
+        // quadruples when the speed halves. Through 0.53.0 the factor kept falling below the
+        // speed of sound and the ratio was 2^(5/3).
+        let expected_ratio = 4.0;
 
         assert!(fast > 0.0 && slow > 0.0, "fast={fast}, slow={slow}");
         assert!(

@@ -91,6 +91,7 @@ fn resolved_request_for(request: &SolveRequestV1) -> ResolvedSolveRequestV1 {
             mass_kg: request.projectile.mass_kg,
             diameter_m: request.projectile.diameter_m,
             length_m: request.projectile.length_m,
+            plastic_tip_length_m: request.projectile.plastic_tip_length_m,
             drag_model: request.projectile.drag_model,
             ballistic_coefficient: request.projectile.ballistic_coefficient,
             drag_table: request.projectile.drag_table.clone(),
@@ -117,6 +118,7 @@ fn resolved_request_for(request: &SolveRequestV1) -> ResolvedSolveRequestV1 {
             zero_poi_up_m: request.shot.zero_poi_up_m,
             zero_poi_right_m: request.shot.zero_poi_right_m,
             drops_reference: request.shot.drops_reference,
+            zero_frame: request.shot.zero_frame,
         },
         atmosphere: ResolvedAtmosphereV1 {
             altitude_m: request.atmosphere.altitude_m.unwrap_or(0.0),
@@ -674,7 +676,7 @@ fn explicit_null_is_not_treated_as_field_omission() {
 fn invalid_enum_values_have_stable_paths() {
     for (section, field, invalid, expected_path) in [
         ("projectile", "drag_model", "G9", "$.projectile.drag_model"),
-        ("projectile", "drag_model", "g2", "$.projectile.drag_model"),
+        ("projectile", "drag_model", "G7X", "$.projectile.drag_model"),
         (
             "rifle",
             "twist_direction",
@@ -689,6 +691,30 @@ fn invalid_enum_values_have_stable_paths() {
         let error = decode(&value).expect_err("invalid enum must fail");
         assert_eq!(error.error.code, SolveErrorCodeV1::InvalidValue);
         assert_eq!(error.error.path(), Some(expected_path));
+    }
+}
+
+/// A drag model is read in any case, as the CLI's `--drag-model` and the card requests read
+/// it (through 0.52.0 `"g7"` was refused), and written back in capitals.
+#[test]
+fn a_drag_model_is_read_in_any_case() {
+    for spelling in ["G7", "g7"] {
+        let mut value = request_value();
+        value["projectile"]["drag_model"] = json!(spelling);
+        let request = decode(&value).expect("any case decodes");
+        assert_eq!(request.projectile.drag_model, DragModelV1::G7, "{spelling}");
+        assert_eq!(
+            serde_json::to_value(request.projectile.drag_model).unwrap(),
+            json!("G7")
+        );
+        // Direct serde reads it the same way.
+        let direct: SolveRequestV1 = serde_json::from_value(value).expect("direct serde");
+        assert_eq!(direct.projectile.drag_model, DragModelV1::G7);
+    }
+    for (spelling, model) in [("ra4", DragModelV1::RA4), ("Gi", DragModelV1::GI)] {
+        let mut value = request_value();
+        value["projectile"]["drag_model"] = json!(spelling);
+        assert_eq!(decode(&value).unwrap().projectile.drag_model, model);
     }
 }
 

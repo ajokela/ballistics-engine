@@ -144,7 +144,7 @@ fn stability_atmosphere_params(atmosphere: &KernelAtmosphere) -> (f64, f64, f64,
 
 /// The station temperature and pressure the muzzle Litz spin drift's Miller Sg reads, or the
 /// sea-level standard for uniform air (whose Sg density correction is then a no-op).
-fn spin_drift_station(atmosphere: &KernelAtmosphere) -> (f64, f64) {
+pub(crate) fn spin_drift_station(atmosphere: &KernelAtmosphere) -> (f64, f64) {
     match atmosphere {
         KernelAtmosphere::Station(station) => (station.temperature_c(), station.pressure_hpa()),
         KernelAtmosphere::Uniform { .. } => (15.0, 1013.25),
@@ -237,8 +237,7 @@ fn aerodynamic_jump_launch_offset_for_crosswind_rad(
         return 0.0;
     }
     let length_cal = inputs.bullet_length / diameter;
-    const MS_TO_MPH: f64 = 2.236_936_292_054_4;
-    let crosswind_from_right_mph = crosswind_from_right_mps * MS_TO_MPH;
+    let crosswind_from_right_mph = crosswind_from_right_mps * crate::constants::MPH_PER_MPS;
     let vertical_moa = crate::aerodynamic_jump::litz_crosswind_jump_moa(
         sg,
         length_cal,
@@ -287,7 +286,42 @@ fn launch_state_with_aerodynamic_jump(
     initial_state
 }
 
-/// Fast fixed-step integration for longer trajectories
+/// The wind shear `inputs` ask for, resolved once per flight ([`crate::wind_shear::KernelShear`]),
+/// or why it cannot be flown: custom layers are refused beside a nonzero `wind_speed` or any
+/// wind segment with a nonzero speed (the layers are the wind).
+fn resolve_fast_shear(
+    inputs: &BallisticInputs,
+    wind_segments: &[crate::wind::WindSegment],
+) -> Result<Option<crate::wind_shear::KernelShear>, crate::wind_shear::WindShearError> {
+    crate::wind_shear::validate_wind_shear_inputs(inputs)?;
+    let shear = crate::wind_shear::KernelShear::resolve(
+        inputs.enable_wind_shear,
+        &inputs.wind_shear_model,
+        inputs.latitude,
+        &inputs.wind_layers,
+    )?;
+    if matches!(shear, Some(crate::wind_shear::KernelShear::Layers(_)))
+        && wind_segments.iter().any(|segment| segment.speed_kmh != 0.0)
+    {
+        return Err(crate::wind_shear::WindShearError::LayersWithEnteredWind);
+    }
+    Ok(shear)
+}
+
+/// Whether `inputs` carry a plastic tip no solve flies: negative, not finite, or not shorter
+/// than the bullet ([`crate::stability::plastic_tip_length_refusal`]). The fast entry points
+/// return the degenerate solution for it, as for malformed wind; `TrajectorySolver` refuses it
+/// with the reason.
+fn plastic_tip_is_refused(inputs: &BallisticInputs) -> bool {
+    crate::stability::plastic_tip_length_refusal(inputs.plastic_tip_length, inputs.bullet_length)
+        .is_some()
+}
+
+/// Fast fixed-step integration for longer trajectories.
+///
+/// Wind shear that cannot be flown ([`crate::wind_shear::validate_wind_shear_inputs`] refuses
+/// it, and custom layers beside a wind segment with a nonzero speed) is never flown as other
+/// shear or as none: the solution is the degenerate one, as for malformed wind segments.
 pub fn fast_integrate(
     inputs: &BallisticInputs,
     wind_sock: &WindSock,
@@ -309,19 +343,28 @@ pub(crate) fn fast_integrate_with_gravity(
 /// why the flight failed: a step that fails to a non-finite state ends the flight there, as a
 /// failed solution (`success = false`) holding the states before it, never a NaN state; when the
 /// air within that step's reach falls to absolute zero
-/// ([`crate::atmosphere::air_aloft_refusal`]), the refusal says so. The lean Monte Carlo
-/// reports it; the public entry points report the failed solution.
+/// ([`crate::atmosphere::air_aloft_refusal`]), the refusal says so: the air's, or, past the
+/// modelled atmosphere, the flight's. The lean Monte Carlo reports it; the public entry points
+/// report the failed solution.
 pub(crate) fn fast_integrate_flight(
     inputs: &BallisticInputs,
     wind_sock: &WindSock,
     params: FastIntegrationParams,
     gravity: Gravity,
-) -> (FastSolution, Option<crate::atmosphere::AtmosphereError>) {
+) -> (FastSolution, Option<crate::atmosphere::AloftRefusal>) {
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
-    // station is valid by construction (KernelAtmosphere).
-    if wind_sock.validate_segments().is_err() || !atmo_sock_is_valid(params.atmo_sock.as_ref()) {
+    // station is valid by construction (KernelAtmosphere). Shear that cannot be flown is never
+    // flown as other shear or as none.
+    // So would a plastic tip that is no part of the bullet (0.54.0, the solvers' one rule).
+    if wind_sock.validate_segments().is_err()
+        || !atmo_sock_is_valid(params.atmo_sock.as_ref())
+        || plastic_tip_is_refused(inputs)
+    {
         return (FastSolution::degenerate(&params.initial_state), None);
     }
+    let Ok(wind_shear) = resolve_fast_shear(inputs, wind_sock.segments()) else {
+        return (FastSolution::degenerate(&params.initial_state), None);
+    };
     let mut effective_inputs = inputs.clone();
     // MBA-1415: this is a public entry point that external bindings call directly, bypassing
     // TrajectorySolver::new. It must therefore carry every input-conditioning step itself, or a
@@ -457,13 +500,8 @@ pub(crate) fn fast_integrate_flight(
         }
         _ => None,
     };
-    // Parse the string model once; the derivative kernel is called four times per RK4 step.
-    let wind_shear_model = if inputs.enable_wind_shear {
-        let model = crate::wind_shear::boundary_layer_model_from_name(&inputs.wind_shear_model);
-        (model != crate::wind_shear::WindShearModel::None).then_some(model)
-    } else {
-        None
-    };
+    // The shear, resolved once above; the derivative kernel is called four times per RK4 step.
+    let wind_shear_model = wind_shear.as_ref();
 
     // Integration loop
     let mut hit_target = false;
@@ -588,6 +626,13 @@ pub(crate) fn fast_integrate_flight(
         if !new_state.iter().all(|value| value.is_finite()) {
             failed = true;
             let speed = (state[3] * state[3] + state[4] * state[4] + state[5] * state[5]).sqrt();
+            // The flight's speeds, which a flight out of the atmosphere is refused on: the
+            // launch speed and the fastest wind any segment or layer blows.
+            let wind_speed_mps = inputs
+                .wind_layers
+                .iter()
+                .map(|layer| layer.speed_mps.abs())
+                .fold(wind_sock.max_speed_mps(), f64::max);
             refusal = crate::atmosphere::air_aloft_refusal(
                 atmosphere,
                 atmo_sock,
@@ -599,6 +644,8 @@ pub(crate) fn fast_integrate_flight(
                     inputs.shooting_angle,
                 ),
                 2.0 * dt * (speed + 10.0),
+                inputs.muzzle_velocity,
+                wind_speed_mps,
             );
             break;
         }
@@ -718,7 +765,7 @@ fn fast_magnus_acceleration(
         d_in,
         l_in,
         air_density,
-    );
+    ) * crate::stability::plastic_tip_stability_factor(inputs, inputs.bullet_length);
     let (yaw_rad, _) = crate::spin_drift::calculate_yaw_of_repose_with_gravity(
         sg,
         speed_air,
@@ -840,7 +887,7 @@ pub(crate) fn compute_derivatives_with_gravity(
     has_bc_segments: bool,
     has_bc_segments_data: bool,
     omega: Option<Vector3<f64>>,
-    wind_shear_model: Option<crate::wind_shear::WindShearModel>,
+    wind_shear_model: Option<&crate::wind_shear::KernelShear>,
     // MBA-1137: optional downrange-segmented atmosphere (zone base swapped by pos.x before lapse).
     atmo_sock: Option<&AtmoSock>,
     gravity: Gravity,
@@ -855,9 +902,9 @@ pub(crate) fn compute_derivatives_with_gravity(
     // line of sight, so the shooting angle does not enter. Site elevation is MSL and
     // intentionally does not enter shear.
     let level_wind = wind_sock.vector_for_range_stateless(pos.x);
-    let level_wind = if let Some(model) = wind_shear_model {
+    let level_wind = if let Some(shear) = wind_shear_model {
         let height_agl = crate::wind_shear::shear_height_agl_m(pos.y, inputs.muzzle_height);
-        crate::wind_shear::apply_boundary_layer_shear_agl(level_wind, height_agl, model)
+        shear.apply(level_wind, height_agl)
     } else {
         level_wind
     };
@@ -980,10 +1027,14 @@ pub(crate) fn compute_derivatives_with_gravity(
 /// Fast integration with explicit wind segments using RK45
 /// MBA-155: Upstreamed from ballistics_rust
 ///
+/// Shear is applied to each segment's wind, an Ekman spiral for each segment's own speed; shear
+/// that cannot be flown gives the degenerate solution, as for [`fast_integrate`].
+///
 /// A velocity-keyed `bc_segments_data` ladder is flown when `use_bc_segments` is on
 /// (MBA-1602). With the flag on and no ladder (None or empty) and no Mach `bc_segments`, this
-/// RK45 path auto-estimates a ladder from diameter, mass and BC, unlike `TrajectorySolver` and
-/// [`fast_integrate`], which fly the scalar BC.
+/// RK45 path auto-estimates a ladder from diameter, mass and BC, and so do `TrajectorySolver`
+/// and [`fast_integrate`] (0.53.0: up to 0.52.0 they flew the scalar BC there, so a caller's
+/// flight depended on the path).
 pub fn fast_integrate_with_segments(
     inputs: &BallisticInputs,
     wind_segments: Vec<crate::wind::WindSegment>,
@@ -1002,9 +1053,12 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
     use crate::trajectory_integration::{integrate_trajectory_flight, TrajectoryParams};
 
     // Malformed wind or invalid zones would otherwise silently stub or poison the run. The
-    // station is valid by construction (KernelAtmosphere).
+    // station is valid by construction (KernelAtmosphere). So would shear that cannot be
+    // flown (fast_integrate's rule).
     if crate::wind::validate_wind_segments(&wind_segments).is_err()
         || !atmo_sock_is_valid(params.atmo_sock.as_ref())
+        || resolve_fast_shear(inputs, &wind_segments).is_err()
+        || plastic_tip_is_refused(inputs)
     {
         return FastSolution::degenerate(&params.initial_state);
     }
@@ -1066,6 +1120,8 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
         wind_segments,
         atmosphere: params.atmosphere,
         omega_vector,
+        // Suppresses Magnus in the kernel; integrate_trajectory_flight adds no Litz drift (only
+        // the public raw entry points do), so the post-process below adds it exactly once.
         enable_spin_drift: inputs.use_enhanced_spin_drift,
         enable_magnus: inputs.enable_magnus,
         enable_coriolis: inputs.enable_coriolis,
@@ -1073,11 +1129,15 @@ pub(crate) fn fast_integrate_with_segments_with_gravity(
         enable_wind_shear: inputs.enable_wind_shear,
         wind_shear_model: inputs.wind_shear_model.clone(),
         shooter_altitude_m: inputs.altitude,
+        latitude_deg: inputs.latitude,
+        wind_layers: inputs.wind_layers.clone(),
         is_twist_right: inputs.is_twist_right,
         shooting_angle: inputs.shooting_angle,
         // MBA-717: carry the real bullet geometry so spin-drift / Magnus use it.
         bullet_diameter: inputs.bullet_diameter,
         bullet_length: inputs.bullet_length,
+        // Refused above when it cannot be flown, so the kernel's Magnus Sg takes it as given.
+        plastic_tip_length: inputs.plastic_tip_length,
         twist_rate: inputs.twist_rate,
         cd_scale: inputs.cd_scale,
         custom_drag_reference: inputs.custom_drag_reference,
@@ -1627,9 +1687,10 @@ mod tests {
                 wind_shear_model: model.to_string(),
                 ..BallisticInputs::default()
             };
-            let wind_shear_model = enable_wind_shear
-                .then(|| crate::wind_shear::boundary_layer_model_from_name(model))
-                .filter(|model| *model != crate::wind_shear::WindShearModel::None);
+            let wind_shear =
+                crate::wind_shear::KernelShear::resolve(enable_wind_shear, model, None, &[])
+                    .unwrap();
+            let wind_shear_model = wind_shear.as_ref();
             compute_derivatives_with_gravity(
                 &state,
                 &inputs,
@@ -1755,9 +1816,10 @@ mod tests {
                 wind_shear_model: model.to_string(),
                 ..BallisticInputs::default()
             };
-            let wind_shear_model = enable_wind_shear
-                .then(|| crate::wind_shear::boundary_layer_model_from_name(model))
-                .filter(|model| *model != crate::wind_shear::WindShearModel::None);
+            let wind_shear =
+                crate::wind_shear::KernelShear::resolve(enable_wind_shear, model, None, &[])
+                    .unwrap();
+            let wind_shear_model = wind_shear.as_ref();
             compute_derivatives_with_gravity(
                 &state,
                 &inputs,
@@ -1897,10 +1959,11 @@ mod tests {
                 );
                 for model in ["logarithmic", "power_law"] {
                     let (on, _) = run(shooting_angle, Some(model), segmented);
-                    // The RK45 kernel takes smaller steps with shear on, so allow for its
-                    // integration tolerance; level ground would move this drift by tens of %.
+                    // Below the 10 m reference height the ratio is the floor, 1, and shear
+                    // never changes the step, so shear on flies shear off bit for bit; level
+                    // ground would move this drift by tens of %.
                     assert!(
-                        (on - off).abs() <= 1e-4 * off.abs(),
+                        on.to_bits() == off.to_bits(),
                         "segmented={segmented}, {model}, shooting angle {shooting_angle} rad: \
                          shear moved a flat shot ({on} m vs {off} m)"
                     );
@@ -2984,6 +3047,46 @@ mod tests {
             (flown - auto).abs() > 10.0,
             "the caller's ladder must not be replaced by the auto-estimate: ladder={flown} estimate={auto}"
         );
+    }
+
+    /// Plain `fast_integrate` flies the ladder `use_bc_segments` estimates when the caller gives
+    /// none, as the segmented path and `TrajectorySolver` do (0.53.0; through 0.52.0 it flew the
+    /// scalar BC there).
+    #[test]
+    fn plain_fast_path_flies_the_estimated_ladder_under_use_bc_segments() {
+        let speed_at_1_5_s = |inputs: &BallisticInputs| {
+            let v = inputs.muzzle_velocity;
+            let elev = 0.012_f64;
+            let solution = fast_integrate(
+                inputs,
+                &WindSock::new(vec![]),
+                FastIntegrationParams {
+                    horiz: 1000.0,
+                    vert: 0.0,
+                    initial_state: [0.0, 0.0, 0.0, v * elev.cos(), v * elev.sin(), 0.0],
+                    t_span: (0.0, 5.0),
+                    atmosphere: legacy((0.0, 15.0, 1013.25, 1.0)),
+                    atmo_sock: None,
+                },
+            );
+            assert!(solution.success);
+            let s = solution.sol(&[1.5]);
+            (s[3][0].powi(2) + s[4][0].powi(2) + s[5][0].powi(2)).sqrt()
+        };
+        let scalar = mba1602_308_inputs();
+        let mut flagged = scalar.clone();
+        flagged.use_bc_segments = true;
+        let mut explicit = flagged.clone();
+        explicit.bc_segments_data = flagged.velocity_bc_schedule();
+        assert!(explicit.bc_segments_data.is_some());
+        let (scalar, flagged, explicit) = (
+            speed_at_1_5_s(&scalar),
+            speed_at_1_5_s(&flagged),
+            speed_at_1_5_s(&explicit),
+        );
+        eprintln!("scalar {scalar} m/s, flag only {flagged} m/s, explicit {explicit} m/s");
+        assert_eq!(flagged.to_bits(), explicit.to_bits());
+        assert!((flagged - scalar).abs() > 1.0, "{flagged} vs {scalar}");
     }
 
     #[test]

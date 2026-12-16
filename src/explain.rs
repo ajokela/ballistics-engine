@@ -727,6 +727,7 @@ fn drag_descriptions_differ(a: &ResolvedSolveRequestV1, b: &ResolvedSolveRequest
         mass_kg: _,
         diameter_m: _,
         length_m: _,
+        plastic_tip_length_m: _,
         drag_model: _,
         ballistic_coefficient: _,
         drag_table: _,
@@ -2164,7 +2165,8 @@ mod tests {
                 Some(crate::solve_json::WindReferenceV1::Compass),
                 "fixture assumption: a's wind must be compass-referenced"
             ),
-            crate::solve_json::ResolvedWindV1::Segmented(_) => panic!("constant wind expected"),
+            crate::solve_json::ResolvedWindV1::Segmented(_)
+            | crate::solve_json::ResolvedWindV1::Layered(_) => panic!("constant wind expected"),
         }
 
         let shooter_json = serde_json::json!({

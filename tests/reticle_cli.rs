@@ -923,3 +923,90 @@ fn a_mirrored_arcs_printed_angles_read_as_a_range() {
         );
     }
 }
+
+/// The hold lines name where the hold POINT sits in the reticle and which way that aims. On a
+/// 100 yd zero at 300 yd the bullet is below the line of sight and a wind from the right (90°)
+/// carries it left: the point is below center and LEFT of center, so `down_mil > 0` and
+/// `right_mil < 0`, and the shooter holds over and to the right. Up to 0.51.0 the table read
+/// "Hold down: 1.248 mil" and "Hold right: -0.651 mil", which say the reverse to anyone who
+/// reads "hold" as the aim.
+#[test]
+fn hold_lines_state_which_way_the_point_and_the_aim_go() {
+    let dir = tempfile_dir("hold-signs");
+    let (reticle, stderr, ok) = run(&[
+        "reticle",
+        "generate",
+        "tree",
+        "--rows",
+        "6",
+        "--row-spacing",
+        "1.0",
+        "--spread-step",
+        "0.5",
+        "-o",
+        "json",
+    ]);
+    assert!(ok, "generate failed: {stderr}");
+    let path = dir.join("tree.json");
+    std::fs::write(&path, &reticle).unwrap();
+    let solve = |extra: &[&str]| -> String {
+        let mut args = vec![
+            "reticle",
+            "hold",
+            "--reticle-json",
+            path.to_str().unwrap(),
+            "--range",
+            "300",
+            "-v",
+            "2700",
+            "-b",
+            "0.475",
+            "-m",
+            "168",
+            "-d",
+            "0.308",
+            "--zero-distance",
+            "100",
+            "--wind-speed",
+            "10",
+            "--wind-direction",
+            "90",
+        ];
+        args.extend_from_slice(extra);
+        let (stdout, stderr, ok) = run(&args);
+        assert!(ok, "hold failed: {stderr}");
+        stdout
+    };
+
+    let json: serde_json::Value = serde_json::from_str(&solve(&["-o", "json"])).unwrap();
+    let down = json["hold"]["down_mil"].as_f64().unwrap();
+    let right = json["hold"]["right_mil"].as_f64().unwrap();
+    assert!(
+        down > 0.0,
+        "the bullet falls below the line of sight: {down}"
+    );
+    assert!(
+        right < 0.0,
+        "a wind from the right carries it left: {right}"
+    );
+
+    let table = solve(&[]);
+    assert!(
+        table.contains("Hold point (put this reticle point on the target), mil from center:"),
+        "{table}"
+    );
+    assert!(
+        table.contains(&format!(
+            "  Down:  {down:>8.3} mil  (+ = below center: the bullet falls, you hold OVER)"
+        )),
+        "{table}"
+    );
+    assert!(
+        table.contains(&format!(
+            "  Right: {right:>8.3} mil  (+ = right of center: the bullet drifts RIGHT, you hold LEFT)"
+        )),
+        "{table}"
+    );
+    assert!(!table.contains("Hold down:"), "{table}");
+    assert!(!table.contains("Hold right:"), "{table}");
+}

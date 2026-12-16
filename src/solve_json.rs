@@ -15,7 +15,9 @@ use std::{fmt, num::NonZeroUsize};
 /// The only solve-json schema version understood by this module.
 pub const SOLVE_JSON_SCHEMA_VERSION_V1: u32 = 1;
 
-/// Exact, case-sensitive wire names accepted for solve-json v1 reference drag models.
+/// The canonical wire names of solve-json v1's reference drag models, as a response writes
+/// them. A request may spell them in any case (`"g7"`, `"Ra4"`) since 0.53.0, as the CLI's
+/// `--drag-model` reads them; see [`DragModelV1::from_name`].
 ///
 /// Kept as the single metadata source for protocol validation and the MCP schema/engine-info
 /// mirrors so those public surfaces cannot drift apart when the engine gains a model.
@@ -234,6 +236,17 @@ pub struct ProjectileV1 {
         deserialize_with = "deserialize_present"
     )]
     pub length_m: Option<f64>,
+    /// Length of the bullet's plastic tip, meters, included in `length_m` (0.54.0). It applies
+    /// the Courtney & Miller (2012) plastic-tip correction to the Miller stability factor, and
+    /// through it to `summary.stability_factor`, Litz spin drift and the aerodynamic jump. It
+    /// needs `length_m`, and must be at least 0 and shorter than it; 0 (or omitted) is a bullet
+    /// without one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub plastic_tip_length_m: Option<f64>,
     pub drag_model: DragModelV1,
     pub ballistic_coefficient: f64,
     /// A caller-supplied drag curve replacing `drag_model`'s (MBA-1597). See [`DragTableV1`].
@@ -482,7 +495,11 @@ fn validate_drag_table_name_v1(name: &str) -> Result<(), SolveErrorEnvelopeV1> {
 }
 
 /// Built-in reference-projectile drag models supported by solve-json v1.
+///
+/// Read in any case (0.53.0: `"g7"` was refused, though the CLI and the card requests read it),
+/// written in the capitals of [`DRAG_MODEL_WIRE_NAMES_V1`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub enum DragModelV1 {
     #[serde(rename = "G1")]
     G1,
@@ -504,17 +521,65 @@ pub enum DragModelV1 {
     RA4,
 }
 
+impl DragModelV1 {
+    /// The model `name` spells, in any case (`"G7"`, `"g7"`, `"Ra4"`); `None` for any other
+    /// text.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name.to_ascii_uppercase().as_str() {
+            "G1" => DragModelV1::G1,
+            "G2" => DragModelV1::G2,
+            "G5" => DragModelV1::G5,
+            "G6" => DragModelV1::G6,
+            "G7" => DragModelV1::G7,
+            "G8" => DragModelV1::G8,
+            "GI" => DragModelV1::GI,
+            "GS" => DragModelV1::GS,
+            "RA4" => DragModelV1::RA4,
+            _ => return None,
+        })
+    }
+}
+
+impl TryFrom<String> for DragModelV1 {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, String> {
+        DragModelV1::from_name(&name).ok_or_else(|| {
+            format!(
+                "invalid value `{name}`; expected one of {} (in any case)",
+                DRAG_MODEL_WIRE_NAMES_V1.join(", ")
+            )
+        })
+    }
+}
+
 /// Rifle and sight geometry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RifleV1 {
     pub muzzle_velocity_mps: f64,
+    /// Sight height above the bore, meters.
+    ///
+    /// Omitted, it is 0.05 m (1.97 in), with a `default_applied` assumption. That is the
+    /// CLI's metric `--sight-height` default (50 mm) but not its imperial one, 2 in
+    /// (0.0508 m): for 2700 fps, G1 0.475, 168 gr, 0.308 in, zeroed at 100 yd, an omitted
+    /// sight height drops 94.10 in at 600 yd where the CLI's imperial default drops 93.93 in.
+    /// A caller that wants the CLI's imperial answer sends 0.0508.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_present"
     )]
     pub sight_height_m: Option<f64>,
+    /// Bore height above the ground reference, meters.
+    ///
+    /// Omitted, it is 0, with a `default_applied` assumption; with `shot.ground_threshold_m`'s
+    /// -100 m default, the flight runs to `max_range_m`. The CLI's `trajectory` instead stands
+    /// the bore 60 in (1.5 m) above the ground and ends the flight where the bullet reaches it
+    /// (`--bore-height`, unless `--ignore-ground-impact`). `sight_height_m`'s 2700 fps load,
+    /// flown to 600 yd, reaches 600 yd with both omitted, and ends at 470.39 m (514 yd) when
+    /// sent `muzzle_height_m: 1.524` and `ground_threshold_m: 0`; its drops agree to 0.06 mm
+    /// at 400 m either way. A caller that wants the CLI's ground sends both.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -620,19 +685,24 @@ pub struct ShotV1 {
         deserialize_with = "deserialize_present"
     )]
     pub cant_angle_rad: Option<f64>,
-    /// World-vertical height above the local ground datum that the elevation search converges
-    /// the bullet to at `zero_distance_m`.
+    /// Height above the local ground datum that the elevation search converges the bullet to
+    /// at `zero_distance_m`, in the frame [`Self::zero_frame`] names. A supplied value is a
+    /// world-vertical height unless `zero_frame` says `"level"`.
     ///
     /// Omitting it while the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent)
     /// defaults it to the LINE OF SIGHT of a level rifle — [`RifleV1::muzzle_height_m`] plus
-    /// [`RifleV1::sight_height_m`] — so a level shot's solved trajectory crosses the line of
-    /// sight at the zero distance, which is what a stated zero means and what the CLI and C ABI
-    /// zero surfaces already did (MBA-1537). A supplied value always wins, `0.0` included: that
-    /// is how a caller asks for a zero against the ground datum instead. The default raises a
-    /// `default_applied` assumption naming the height it used.
+    /// [`RifleV1::sight_height_m`] — so the solved trajectory of the rifle, held level, crosses
+    /// the line of sight at the zero distance, which is what a stated zero means and what the
+    /// CLI and C ABI zero surfaces do (MBA-1537). A supplied value always wins, `0.0` included:
+    /// that is how a caller asks for a zero against the ground datum instead. The default
+    /// raises a `default_applied` assumption naming the height it used.
     ///
-    /// The default is a LEVEL line of sight in a world-vertical field, so an inclined zero
-    /// still needs this stated — see `docs/SOLVE_JSON_V1.md` for the projection to supply.
+    /// On an inclined shot (`shooting_angle_rad` nonzero) the default comes with
+    /// `zero_frame: "level"`: the rifle is zeroed level against that line of sight and the shot
+    /// is then flown inclined, exactly as `ballistics trajectory --shooting-angle` does. A
+    /// supplied height keeps the world-vertical frame, in which the search flies the inclined
+    /// shot; `docs/SOLVE_JSON_V1.md` gives the height of the inclined sight line to supply for
+    /// a zero on the incline itself.
     ///
     /// With no elevation search this still defaults to `0`, where it feeds only the
     /// `drops_reference: "target"` sampler datum — which references `max_range_m`, not
@@ -643,6 +713,10 @@ pub struct ShotV1 {
         deserialize_with = "deserialize_present"
     )]
     pub target_height_m: Option<f64>,
+    /// Height the flight ends below, meters, on the same ground reference as
+    /// `rifle.muzzle_height_m`. Omitted, it is -100 m, with a `default_applied` assumption,
+    /// so a default request flies to `max_range_m` where the CLI's `trajectory` ends at the
+    /// ground 60 in below its bore; see [`RifleV1::muzzle_height_m`].
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -682,6 +756,37 @@ pub struct ShotV1 {
         deserialize_with = "deserialize_present"
     )]
     pub drops_reference: Option<DropsReferenceV1>,
+    /// The frame the elevation search reads `target_height_m` in. `"level"`: the search flies
+    /// the rifle level (shooting angle 0) and drives the bullet to `target_height_m` above the
+    /// ground datum of that level flight, as the CLI zeroes, and the shot is then flown at
+    /// `shooting_angle_rad`. `"world"`: the search flies the shot itself at
+    /// `shooting_angle_rad` and drives the bullet to `target_height_m` as a world-vertical
+    /// height. The two are the same search on a level shot.
+    ///
+    /// Omitted, it is `"level"` for an inclined zero that omits `target_height_m` (the search
+    /// runs and `shooting_angle_rad` is nonzero), with a `default_applied` assumption, and
+    /// `"world"` otherwise, so a supplied target height keeps its world-vertical meaning. It is
+    /// read only when the search runs. Echoed at [`ResolvedShotV1::zero_frame`] when supplied
+    /// or defaulted to `"level"`, which is what lets a request rebuilt from a
+    /// `resolved_request` re-zero the same way.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub zero_frame: Option<ZeroFrameV1>,
+}
+
+/// Wire values for [`ShotV1::zero_frame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ZeroFrameV1 {
+    /// Zero the rifle level against `target_height_m` in the level frame, then fly the shot at
+    /// `shooting_angle_rad`: the CLI's zero.
+    Level,
+    /// Zero on the incline: the search flies the shot at `shooting_angle_rad` and reads
+    /// `target_height_m` as a world-vertical height.
+    World,
 }
 
 /// Wire values for [`ShotV1::drops_reference`] (MBA-1403).
@@ -782,10 +887,12 @@ pub enum PressureReferenceV1 {
     Qnh,
 }
 
-/// Constant or downrange-segmented wind.
+/// Constant, downrange-segmented or layered wind.
 ///
 /// Omit all fields for still air. A constant wind supplies both `speed_mps` and
 /// `direction_from_rad`. Segmented wind supplies `segments` and no constant-wind fields.
+/// Layered wind (0.52.0) supplies `layers` and nothing else but `wind_reference`; it is the
+/// wind of `effects.wind_shear_model` `"custom_layers"`, which requires it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindV1 {
@@ -813,6 +920,15 @@ pub struct WindV1 {
         deserialize_with = "deserialize_present"
     )]
     pub segments: Option<Vec<WindSegmentV1>>,
+    /// Wind by height above the ground (0.52.0), for `effects.wind_shear_model`
+    /// `"custom_layers"`: the layers are the wind, interpolated linearly in vector components
+    /// between them and held beyond them. Any order; heights must differ.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present"
+    )]
+    pub layers: Option<Vec<WindLayerV1>>,
     /// Which frame every wind direction in this request is entered in (MBA-1368).
     /// Omitted (or `"shooter"`) = shooter-relative wind-FROM radians, byte-identical to
     /// pre-1368 behavior. `"compass"` = earth-fixed bearings (0 = north) — the constant
@@ -842,6 +958,16 @@ pub enum WindReferenceV1 {
     Shooter,
     /// Earth-fixed compass bearings, re-referenced against `shot.shot_azimuth_rad`.
     Compass,
+}
+
+/// One wind layer of [`WindV1::layers`] (0.52.0): the wind at `height_m` above the ground,
+/// `speed_mps` from `direction_from_rad` (wind-FROM, in [`WindV1::wind_reference`]'s frame).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindLayerV1 {
+    pub height_m: f64,
+    pub speed_mps: f64,
+    pub direction_from_rad: f64,
 }
 
 /// One wind segment, active through `until_distance_m`.
@@ -978,10 +1104,10 @@ pub struct EffectsV1 {
 /// Wire values for [`EffectsV1::wind_shear_model`] (0.36.0).
 ///
 /// These are the engine's own model names (see [`crate::wind_shear`]), so a v1 request and the
-/// CLI's `--wind-shear-model` name the same physics with the same spelling.
-/// [`crate::wind_shear::WindShearModel::CustomLayers`] is deliberately NOT exposed: it needs a
-/// caller-supplied layer table that this contract has no field for, and would silently degrade
-/// to the surface wind.
+/// CLI's `--wind-shear-model` name the same physics with the same spelling. Every model the
+/// engine flies has a variant: `"custom_layers"` (alias `"custom"`) flies the layer table in
+/// [`WindV1::layers`], which it requires (0.52.0; through 0.51.0 it was refused here because
+/// the contract had no field for the layers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindShearModelV1 {
@@ -993,12 +1119,17 @@ pub enum WindShearModelV1 {
     Logarithmic,
     /// 1/7 power-law boundary-layer profile, `(z / z_ref)^(1/7)`.
     PowerLaw,
-    /// Ekman spiral. Accepted for parity with the CLI and the engine's model names, but this
-    /// solve path's boundary-layer evaluator has no near-ground closed form for it, so it
-    /// leaves the wind at the operative value. Enabling it emits a
-    /// `wind_shear_model_not_modeled` warning rather than passing silently.
+    /// Ekman spiral: the neutral two-layer boundary layer
+    /// ([`crate::wind_shear::EkmanBoundaryLayer`]), logarithmic up to 0.1 of the boundary-layer
+    /// depth and then turning (veering north of the equator, backing south of it) toward the
+    /// geostrophic wind. Needs `atmosphere.latitude_rad`, at least 5 degrees from the equator.
+    /// Through 0.51.0 it was accepted, flown unsheared and flagged with a
+    /// `wind_shear_model_not_modeled` warning.
     #[serde(alias = "ekman")]
     EkmanSpiral,
+    /// The wind given by height in `wind.layers`, which it requires (0.52.0).
+    #[serde(alias = "custom")]
+    CustomLayers,
 }
 
 impl WindShearModelV1 {
@@ -1012,15 +1143,14 @@ impl WindShearModelV1 {
             WindShearModelV1::Logarithmic => "logarithmic",
             WindShearModelV1::PowerLaw => "power_law",
             WindShearModelV1::EkmanSpiral => "ekman_spiral",
+            WindShearModelV1::CustomLayers => "custom_layers",
         }
     }
 
     /// Whether this model asks the solver for altitude-dependent wind at all.
     ///
-    /// `"none"` must map to `enable_wind_shear: false` rather than to an enabled solver
-    /// holding the string `"none"`: [`crate::cli_api`]'s shear branch maps any unrecognized
-    /// model name — `"none"` included — to the power law, so an enabled-but-`"none"` solve
-    /// would quietly run power-law shear.
+    /// `"none"` maps to `enable_wind_shear: false` rather than to an enabled solver holding
+    /// the string `"none"`, which through 0.48 the solver flew as the power law.
     pub fn is_enabled(self) -> bool {
         !matches!(self, WindShearModelV1::None)
     }
@@ -1077,6 +1207,9 @@ pub struct ResolvedProjectileV1 {
     pub diameter_m: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length_m: Option<f64>,
+    /// The request's `plastic_tip_length_m`, omitted when none was supplied (0.54.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plastic_tip_length_m: Option<f64>,
     pub drag_model: DragModelV1,
     pub ballistic_coefficient: f64,
     /// Verbatim echo of the request's table (MBA-1597). It is carried rather than summarized
@@ -1142,6 +1275,11 @@ pub struct ResolvedShotV1 {
     /// request supplied it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drops_reference: Option<DropsReferenceV1>,
+    /// The frame the elevation search used (see [`ShotV1::zero_frame`]). Present when the
+    /// request supplied it, or when the service applied `"level"` to an inclined zero that
+    /// omitted `target_height_m`; absent means `"world"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_frame: Option<ZeroFrameV1>,
 }
 
 /// Resolved station conditions.
@@ -1172,6 +1310,8 @@ pub struct ResolvedAtmosphereV1 {
 pub enum ResolvedWindV1 {
     Constant(ResolvedConstantWindV1),
     Segmented(ResolvedSegmentedWindV1),
+    /// Wind by height (0.52.0), for `custom_layers` shear.
+    Layered(ResolvedLayeredWindV1),
 }
 
 /// Resolved still-air or constant-wind values.
@@ -1196,6 +1336,18 @@ pub struct ResolvedSegmentedWindV1 {
     /// Echo of the requested wind-direction reference frame (MBA-1368). Present only when
     /// the raw request supplied it. Each segment's `direction_from_rad` above is always
     /// already converted to shooter-relative, regardless of this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_reference: Option<WindReferenceV1>,
+}
+
+/// Resolved wind layers (0.52.0): the request's layers sorted by height, each direction
+/// already shooter-relative.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedLayeredWindV1 {
+    pub layers: Vec<WindLayerV1>,
+    /// Echo of the requested wind-direction reference frame, as for
+    /// [`ResolvedSegmentedWindV1::wind_reference`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_reference: Option<WindReferenceV1>,
 }
@@ -1892,6 +2044,8 @@ fn validate_projectile(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
             "mass_kg",
             "diameter_m",
             "length_m",
+            // 0.54.0: optional plastic-tip length.
+            "plastic_tip_length_m",
             "drag_model",
             "ballistic_coefficient",
             // MBA-1597: optional caller-supplied drag curve.
@@ -1912,10 +2066,10 @@ fn validate_projectile(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
         &["mass_kg", "diameter_m", "ballistic_coefficient"],
     )?;
     validate_optional_number(object, path, "length_m")?;
-    validate_string_enum(
+    validate_optional_number(object, path, "plastic_tip_length_m")?;
+    validate_drag_model_name(
         required_value(object, "drag_model", path)?,
         "$.projectile.drag_model",
-        &DRAG_MODEL_WIRE_NAMES_V1,
     )?;
     if let Some(drag_table) = object.get("drag_table") {
         validate_drag_table_shape(drag_table)?;
@@ -2178,6 +2332,7 @@ fn validate_shot(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
             "zero_poi_up_m",
             "zero_poi_right_m",
             "drops_reference",
+            "zero_frame",
         ],
         &["max_range_m"],
     )?;
@@ -2202,6 +2357,9 @@ fn validate_shot(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
     // $.rifle.twist_direction.
     if let Some(reference) = object.get("drops_reference") {
         validate_string_enum(reference, "$.shot.drops_reference", &["los", "target"])?;
+    }
+    if let Some(frame) = object.get("zero_frame") {
+        validate_string_enum(frame, "$.shot.zero_frame", &["level", "world"])?;
     }
     Ok(())
 }
@@ -2259,6 +2417,7 @@ fn validate_wind(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
             "direction_from_rad",
             "vertical_speed_mps",
             "segments",
+            "layers",
             "wind_reference",
         ],
         &[],
@@ -2299,6 +2458,22 @@ fn validate_wind(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
                 &["until_distance_m", "speed_mps", "direction_from_rad"],
             )?;
             validate_optional_number(segment, &segment_path, "vertical_speed_mps")?;
+        }
+    }
+    if let Some(layers) = object.get("layers") {
+        let Some(layers) = layers.as_array() else {
+            return Err(protocol_error(
+                SolveErrorCodeV1::InvalidValue,
+                "layers must be an array",
+                "$.wind.layers",
+            ));
+        };
+        for (index, layer) in layers.iter().enumerate() {
+            let layer_path = format!("$.wind.layers[{index}]");
+            let layer = require_object(layer, &layer_path)?;
+            let fields = ["height_m", "speed_mps", "direction_from_rad"];
+            validate_members(layer, &layer_path, &fields, &fields)?;
+            validate_required_numbers(layer, &layer_path, &fields)?;
         }
     }
     Ok(())
@@ -2358,8 +2533,9 @@ fn validate_effects(value: &Value) -> Result<(), SolveErrorEnvelopeV1> {
                 "logarithmic",
                 "power_law",
                 "ekman_spiral",
-                // Alias, canonicalized to `ekman_spiral` in the resolved echo.
                 "ekman",
+                "custom_layers",
+                "custom",
             ],
         )?;
     }
@@ -2432,6 +2608,26 @@ pub(crate) fn validate_members(
         ));
     }
     Ok(())
+}
+
+/// A drag model name, read in any case ([`DragModelV1::from_name`]); anything else is refused
+/// with the canonical names.
+fn validate_drag_model_name(value: &Value, path: &str) -> Result<(), SolveErrorEnvelopeV1> {
+    let Some(name) = value.as_str() else {
+        return Err(protocol_error(
+            SolveErrorCodeV1::InvalidValue,
+            "expected a string enum value",
+            path,
+        ));
+    };
+    match DragModelV1::try_from(name.to_string()) {
+        Ok(_) => Ok(()),
+        Err(message) => Err(protocol_error(
+            SolveErrorCodeV1::InvalidValue,
+            message,
+            path,
+        )),
+    }
 }
 
 fn validate_string_enum(

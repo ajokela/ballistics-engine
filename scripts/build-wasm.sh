@@ -46,6 +46,10 @@ ALL_COMMANDS=(
   "wasm-powder:Powder Command:"
   "wasm-recoil:Recoil Command:"
   "wasm-power-factor:Power Factor Command:"
+  "wasm-come-ups:Come-Ups Command:"
+  "wasm-range-table:Range Table Command:"
+  "wasm-compare:Compare Command:"
+  "wasm-stability:Stability Command:"
 )
 
 preset=""
@@ -78,7 +82,7 @@ fi
 # `expect_mode` is resolved from the PRESET, deliberately not from `$features`. If it were
 # derived from the feature string, then losing that string -- the exact bug this script exists
 # to catch -- would also lower the expectation, and the verifier would cheerfully agree that a
-# stripped module is what `--preset full` asked for. `full` promises all twelve commands no
+# stripped module is what `--preset full` asked for. `full` promises all sixteen commands no
 # matter how the feature list was computed, so a broken mapping fails loudly.
 case "${preset:-custom}" in
   full)   features="wasm-terminal"; expect_mode="all" ;;

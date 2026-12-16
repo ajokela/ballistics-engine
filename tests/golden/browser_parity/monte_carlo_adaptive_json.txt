@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "method": "anytime_beta_binomial_mixture_cs_v1",
+  "assumptions": [
+    "Sampling uncertainty only: intervals cover Monte Carlo sampling error, not model error in the trajectory solver or its inputs.",
+    "Anytime-valid stopping: the beta-binomial mixture confidence sequence keeps its coverage guarantee despite stopping the moment the target half-width is met.",
+    "Input dispersions are the independent normal distributions declared in MonteCarloParams; correlations between inputs are not modeled.",
+    "Continuous statistics are streaming Welford moments over trials that reached the target plane, reported with sample (n-1) standard deviations; hit probability's denominator includes all trials."
+  ],
+  "confidence_percent": 99,
+  "hit_probability": 0.294,
+  "ci_low": 0.21933285997968427,
+  "ci_high": 0.3769185466705468,
+  "samples": 500,
+  "attempts": 500,
+  "arrivals": 483,
+  "stop_reason": "target_half_width_met",
+  "hit_radius_m": 0.3,
+  "target_distance_m": 274.32,
+  "mean_impact_velocity_mps": 577.1202543127902,
+  "std_impact_velocity_mps": 41.267413103427316,
+  "mean_drop_at_target_m": 0.061926570928305856,
+  "std_drop_at_target_m": 0.4490688230026937,
+  "mean_wind_drift_at_target_m": -0.0021145170135471653,
+  "std_wind_drift_at_target_m": 0.2496666388023582
+}

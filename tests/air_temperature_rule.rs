@@ -292,10 +292,13 @@ fn lob_params() -> TrajectoryParams {
         enable_wind_shear: false,
         wind_shear_model: "none".into(),
         shooter_altitude_m: 0.0,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true,
         shooting_angle: 0.0,
         bullet_diameter: 0.0127,
         bullet_length: 0.0,
+        plastic_tip_length: 0.0,
         twist_rate: 15.0,
         custom_drag_table: None,
         cd_scale: 1.0,
@@ -448,7 +451,7 @@ fn card(temperature_k: f64, pressure_pa: f64, relative_humidity: f64) -> Result<
         "muzzle_velocity": 2600.0, "ballistic_coefficient": 0.243, "mass": 175.0,
         "diameter": 0.308, "zero_distance": 100.0, "start": 100.0, "end": 300.0, "step": 100.0,
         "temperature": temperature_k - 273.15, "temperature_unit": "celsius",
-        "pressure": pressure_pa / 100.0 / 33.8639, "humidity": relative_humidity * 100.0
+        "pressure": pressure_pa / 100.0 / ballistics_engine::constants::HPA_PER_INHG, "humidity": relative_humidity * 100.0
     }});
     let out: Value = serde_json::from_str(&ballistics_engine::bridge::bridge_call(
         &request.to_string(),

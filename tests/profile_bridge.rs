@@ -123,6 +123,78 @@ fn normalize_round_trips_and_is_idempotent() {
     assert_eq!(second["result"]["profile"], normalized);
 }
 
+/// A plastic tip round-trips beside its length (0.54.0): `profile.normalize` keeps it, a document
+/// without one (every profile saved before 0.54.0) gains no key, and `profile.validate` reports a
+/// stored length or tip a run would refuse, naming the field. A stored length of 0 is no length.
+#[test]
+fn the_plastic_tip_round_trips_and_validates_beside_the_bullet_length() {
+    let normalize = |profile: Value| {
+        let out = call(json!({
+            "api_version": BRIDGE_API_VERSION,
+            "command": "profile.normalize",
+            "request": profile,
+        }));
+        assert_eq!(out["ok"], true, "{out}");
+        out["result"]["profile"].clone()
+    };
+    let warnings = |profile: Value| -> Vec<String> {
+        let out = call(json!({
+            "api_version": BRIDGE_API_VERSION,
+            "command": "profile.validate",
+            "request": profile,
+        }));
+        assert_eq!(out["ok"], true, "{out}");
+        assert_eq!(
+            out["result"]["valid"],
+            out["result"]["warnings"].as_array().unwrap().is_empty()
+        );
+        serde_json::from_value(out["result"]["warnings"].clone()).unwrap()
+    };
+
+    let mut tipped = fixture_profile();
+    tipped["bullet_length"] = json!(35.56);
+    tipped["plastic_tip_length"] = json!(3.048);
+    let normalized = normalize(tipped.clone());
+    assert_eq!(normalized["bullet_length"], 35.56);
+    assert_eq!(normalized["plastic_tip_length"], 3.048);
+    assert_eq!(warnings(tipped.clone()), Vec::<String>::new());
+    assert!(normalize(fixture_profile())
+        .as_object()
+        .unwrap()
+        .get("plastic_tip_length")
+        .is_none());
+
+    let mut zero = tipped.clone();
+    zero["bullet_length"] = json!(0.0);
+    zero["plastic_tip_length"] = json!(null);
+    assert_eq!(warnings(zero), Vec::<String>::new());
+
+    for (length, tip, warning) in [
+        (
+            json!(-35.56),
+            json!(null),
+            "profile field bullet_length = -35.56 mm: the bullet length must not be negative",
+        ),
+        (
+            json!(35.56),
+            json!(35.56),
+            "profile field plastic_tip_length = 35.56 mm with bullet_length = 35.56 mm: the \
+             plastic tip must be shorter than the bullet (its length includes the tip)",
+        ),
+        (
+            json!(null),
+            json!(3.048),
+            "profile field plastic_tip_length = 3.048 mm: a plastic tip length needs the \
+             bullet's whole length, tip included; store the bullet_length too",
+        ),
+    ] {
+        let mut profile = tipped.clone();
+        profile["bullet_length"] = length;
+        profile["plastic_tip_length"] = tip;
+        assert_eq!(warnings(profile), vec![warning.to_string()]);
+    }
+}
+
 #[test]
 fn a_non_profile_document_is_an_invalid_request() {
     let out = call(json!({

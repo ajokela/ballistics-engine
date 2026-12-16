@@ -99,8 +99,8 @@ mod tests {
             0.260,
             crate::DragModel::G7,
             crate::DragModel::G1,
-            800.0 * 3.280_839_895,
-            343.0 * 3.280_839_895,
+            800.0 * crate::constants::MPS_TO_FPS,
+            343.0 * crate::constants::MPS_TO_FPS,
         )
         .unwrap();
         let expected = crate::bc_conversion::format_bc_conversion_report(
@@ -193,7 +193,7 @@ mod tests {
             ),
             (
                 "bc-convert --source-model g1 --target-model g7 --bc 0.4 --bc 0.5 --mach 2",
-                "--bc cannot be used multiple times",
+                "the argument '--bc <BC>' cannot be used multiple times",
             ),
             (
                 "bc-convert --source-model g1 --target-model g7 \
@@ -568,6 +568,21 @@ mod tests {
     }
 
     /// MBA-1426 item 3: --pressure-type on the calculators that take --pressure.
+    /// 0.53.0: an omitted imperial pressure flies the standard 1013.25 hPa, as the native CLI's
+    /// does (29.921 255 579 748 475 inHg, which converts back to it exactly), not the rounded
+    /// 29.92 inHg (1013.2079 hPa) it flew before. At sea level an omitted reading flies as its
+    /// own value, so it is the typed standard value there, and not a typed 29.92.
+    #[wasm_bindgen_test]
+    fn an_omitted_imperial_pressure_flies_the_standard_1013_25_hpa() {
+        let wasm = WasmBallistics::new();
+        let shot = "trajectory -v 2650 -b 0.262 --drag-model g7 -m 175 -d 0.308 \
+                    --max-range 1000 -o json";
+        let run = |extra: &str| wasm.run_command(&format!("{shot}{extra}")).unwrap();
+        let omitted = run("");
+        assert_eq!(omitted, run(" --pressure 29.921255579748475"));
+        assert_ne!(omitted, run(" --pressure 29.92"));
+    }
+
     #[wasm_bindgen_test]
     fn test_calculators_honor_pressure_type() {
         let wasm = WasmBallistics::new();
@@ -599,7 +614,7 @@ mod tests {
     /// plain ratio, a 24.90 inHg reading fed to it as if it were hPa flies 17.05 inHg instead of
     /// 20.58; `test_calculators_honor_pressure_type` above only checks that the output moved, so
     /// it cannot see that. The station pressure is built with native `apply_pressure_mode`'s
-    /// factors and arithmetic (33.8639 hPa/inHg, 0.3048 m/ft, the reading scaled by the
+    /// factors and arithmetic (`HPA_PER_INHG`, 0.3048 m/ft, the reading scaled by the
     /// station/QNH ratio), so at sea level the reading comes back bit-exact. Mirrors native
     /// `qnh_matches_absolute_at_the_reduced_station_pressure_on_every_subcommand`.
     #[wasm_bindgen_test]
@@ -612,7 +627,7 @@ mod tests {
              -d 0.308 -o json",
         ];
         for (reading, altitude_ft) in [(24.90_f64, 5000.0_f64), (30.31, 0.0)] {
-            let qnh_hpa = reading * 33.8639;
+            let qnh_hpa = reading * crate::constants::HPA_PER_INHG;
             let station_hpa =
                 crate::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, altitude_ft * 0.3048);
             let station_inhg = reading * (station_hpa / qnh_hpa);
@@ -709,16 +724,66 @@ mod tests {
         }
     }
 
+    /// `monte-carlo` prints the CLI's summary box, and a `--seed` draws the same shots every
+    /// time (the CLI's bytes are pinned in tests/golden/browser_parity).
     #[wasm_bindgen_test]
     fn test_monte_carlo_command() {
         let wasm = WasmBallistics::new();
-        let result = wasm
-            .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100")
-            .unwrap();
-        assert!(result.contains("Monte Carlo Simulation Results"));
-        assert!(result.contains("Simulations Run: 100"));
-        assert!(result.contains("Range Statistics"));
-        assert!(result.contains("Impact Velocity Statistics"));
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 100 --seed 42";
+        let result = wasm.run_command(line).unwrap();
+        assert!(result.contains("MONTE CARLO RESULTS"), "{result}");
+        assert!(result.contains("100 simulations"), "{result}");
+        assert!(result.contains("Mean Range:"), "{result}");
+        assert!(result.contains("Mean Impact Vel:"), "{result}");
+        assert_eq!(result, wasm.run_command(line).unwrap());
+    }
+
+    /// The browser's monte-carlo summary carries the CLI summary box's miss-radius rows and
+    /// footnote, in either unit system: 12 of 30 shots reach the target plane (the unperturbed
+    /// shot's ground impact) here, too few to support any measured radius but the mean.
+    #[wasm_bindgen_test]
+    fn monte_carlo_summary_ends_with_the_clis_dispersion_rows() {
+        let wasm = WasmBallistics::new();
+        for (line, unit) in [
+            (
+                "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 30 --seed 7",
+                "yd",
+            ),
+            (
+                "--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 -n 30 --seed 7",
+                "m",
+            ),
+        ] {
+            let result = wasm.run_command(line).unwrap();
+            let rows: Vec<&str> = result
+                .lines()
+                .map(|row| row.trim_matches('║').trim_end())
+                .collect();
+            let heading = rows
+                .iter()
+                .position(|row| *row == format!(" Radii about mean point of impact ({unit})"))
+                .unwrap_or_else(|| panic!("no dispersion block: {result}"));
+            let labels: Vec<&str> = rows[heading + 2..heading + 8]
+                .iter()
+                .map(|row| row.split(':').next().unwrap().trim())
+                .collect();
+            assert_eq!(
+                labels,
+                ["R50", "Mean Radius", "R90", "R95", "R99", "Sigma"],
+                "{result}"
+            );
+            assert!(
+                !rows[heading + 3].contains('*'),
+                "mean radius is never marked"
+            );
+            assert!(
+                result.ends_with(
+                    "\n* Rests on fewer than 10 shots beyond it: the Rayleigh figure is the \
+                     better estimate.\n"
+                ),
+                "{result}"
+            );
+        }
     }
 
     #[wasm_bindgen_test]
@@ -734,6 +799,34 @@ mod tests {
         assert!(result.contains("G1"));
         assert!(result.contains("G7"));
         assert!(result.contains("drop (3 pts)"));
+    }
+
+    /// Without `--sight-height`, `estimate-bc` fits a zeroed card with the 2 in / 50 mm every
+    /// command uses, as native does. Imperial used to fit 0.05 m (1.9685 in): the CLI's own 2 in
+    /// card for a G1 0.475 load fitted G1 0.480 instead of 0.475.
+    #[wasm_bindgen_test]
+    fn estimate_bc_defaults_to_the_2_in_sight_height() {
+        let wasm = WasmBallistics::new();
+        let imperial = "estimate-bc -v 2700 -m 168 -d 0.308 --zero-range 100 \
+                        --data \"200,3.527;300,13.476;400,30.937\"";
+        let omitted = wasm.run_command(imperial).unwrap();
+        assert_eq!(
+            omitted,
+            wasm.run_command(&format!("{imperial} --sight-height 2"))
+                .unwrap()
+        );
+        assert_ne!(
+            omitted,
+            wasm.run_command(&format!("{imperial} --sight-height 1.9685"))
+                .unwrap()
+        );
+        let metric = "--units metric estimate-bc -v 823 -m 10.9 -d 7.82 --zero-range 100 \
+                      --data \"200,0.12012;300,0.44123;400,1.00113\"";
+        assert_eq!(
+            wasm.run_command(metric).unwrap(),
+            wasm.run_command(&format!("{metric} --sight-height 50"))
+                .unwrap()
+        );
     }
 
     #[wasm_bindgen_test]
@@ -965,12 +1058,16 @@ mod tests {
         assert!(g7_result.contains("Trajectory Calculation Results"));
     }
 
+    /// A word neither terminal knows is refused, thrown in the CLI's words with no prefix of its
+    /// own (it was returned as "Error: Unknown command ..." text, which read as a success).
     #[wasm_bindgen_test]
     fn test_invalid_command() {
         let wasm = WasmBallistics::new();
-        let result = wasm.run_command("invalid-command").unwrap();
-        assert!(result.contains("Error: Unknown command"));
-        assert!(result.contains("help"));
+        let thrown = wasm.run_command("invalid-command").unwrap_err();
+        assert_eq!(
+            thrown.as_string().unwrap(),
+            "unrecognized subcommand 'invalid-command'"
+        );
     }
 
     #[wasm_bindgen_test]
@@ -986,10 +1083,10 @@ mod tests {
         let result = wasm
             .run_command("--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 -n 50")
             .unwrap();
-        assert!(result.contains("m/s"));
-        assert!(result.contains("meters"));
-        assert!(!result.contains("yards"));
-        assert!(!result.contains("fps"));
+        assert!(result.contains(" m/s "), "{result}");
+        assert!(result.contains(" m "), "{result}");
+        assert!(!result.contains(" yd "), "{result}");
+        assert!(!result.contains(" fps "), "{result}");
     }
 
     #[wasm_bindgen_test]
@@ -1022,6 +1119,28 @@ mod tests {
         assert!(result.contains("Trajectory Calculation Results"));
     }
 
+    /// A sampled table flags the sample nearest each line-of-sight crossing found on the dense
+    /// trajectory and prints the exact crossings under it, as the CLI does; the CSV carries
+    /// the flags and no negative zero.
+    #[wasm_bindgen_test]
+    fn sampled_table_prints_the_exact_crossings_and_flags_the_zero_row() {
+        let wasm = WasmBallistics::new();
+        let command = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --auto-zero 100 \
+                       --max-range 300 --sample-trajectory --sample-interval 91.44";
+        let table = wasm.run_command(command).unwrap();
+        let row = table
+            .lines()
+            .find(|line| line.starts_with("100 yd"))
+            .expect("the 100 yd row");
+        assert!(row.ends_with("Zero,Apex"), "{table}");
+        assert!(
+            table.contains("\nLine-of-sight crossings (exact): 77."),
+            "{table}"
+        );
+        let csv = wasm.run_command(&format!("{command} -o csv")).unwrap();
+        assert!(!csv.contains("-0.00"), "{csv}");
+    }
+
     #[wasm_bindgen_test]
     fn test_integration_methods() {
         let wasm = WasmBallistics::new();
@@ -1039,14 +1158,20 @@ mod tests {
         assert!(euler_result.contains("Trajectory Calculation Results"));
     }
 
+    /// No data is refused, as the CLI refuses it, and thrown without a prefix (it was returned
+    /// as "Error: No data provided ..." text).
     #[wasm_bindgen_test]
     fn test_estimate_bc_no_data() {
         let wasm = WasmBallistics::new();
-        let result = wasm
+        let thrown = wasm
             .run_command("estimate-bc -v 2700 -m 168 -d 0.308")
+            .unwrap_err()
+            .as_string()
             .unwrap();
-        assert!(result.contains("Error: No data provided"));
-        assert!(result.contains("Example"));
+        assert_eq!(
+            thrown,
+            crate::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL
+        );
     }
 
     #[wasm_bindgen_test]
@@ -1067,11 +1192,11 @@ mod tests {
             .run_command(
                 "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50 \
              --velocity-std 15 --angle-std 0.2 --bc-std 0.02 \
-             --wind-speed-std 3 --wind-dir-std 10",
+             --wind-std 3 --wind-dir-std 10",
             )
             .unwrap();
-        assert!(result.contains("Monte Carlo Simulation Results"));
-        assert!(result.contains("Std Dev"));
+        assert!(result.contains("MONTE CARLO RESULTS"), "{result}");
+        assert!(result.contains("Std Dev"), "{result}");
     }
 
     #[wasm_bindgen_test]
@@ -1119,10 +1244,9 @@ mod tests {
 
     #[wasm_bindgen_test]
     fn ignore_ground_impact_reaches_full_range_where_default_truncates() {
-        // Reads the number out of the table's trailing "Max Range: <N> yards" line —
-        // more robust than the table's own "Bullet struck ground" heuristic, which only
-        // fires when the last recorded point lands within 0.01m of the ground and can
-        // miss a truncation that stopped a hair above that (as it does for these inputs).
+        // Reads the number out of the table's trailing "Max Range: <N> yards" line. The
+        // table's "Bullet struck ground" line, and the JSON's `truncated` block, are pinned
+        // by `a_short_flight_says_why_in_the_table_and_the_json` below.
         fn parse_max_range_yards(output: &str) -> f64 {
             output
                 .lines()
@@ -1157,6 +1281,46 @@ mod tests {
             ignore_max_range >= 999.0,
             "expected --ignore-ground-impact to reach ~1000 yd, got {ignore_max_range}"
         );
+    }
+
+    /// A flight that ends short of --max-range says why, by the CLI's rule: the table's
+    /// closing line and the JSON's `truncated` block (the same block, from the same shared
+    /// function, as native's). A flight that reaches its range says neither, even one that
+    /// ends below the ground plane under --ignore-ground-impact.
+    #[wasm_bindgen_test]
+    fn a_short_flight_says_why_in_the_table_and_the_json() {
+        let wasm = WasmBallistics::new();
+        let flat = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1000";
+        let table = wasm.run_command(flat).unwrap();
+        assert!(
+            table.contains("Bullet struck ground at 446 yards\n"),
+            "{table}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&wasm.run_command(&format!("{flat} -o json")).unwrap()).unwrap();
+        let block = &json["truncated"];
+        assert_eq!(block["cause"], "ground", "{block}");
+        assert_eq!(block["requested_end"], 1000.0, "{block}");
+        assert_eq!(
+            block["message"],
+            "trajectory ends at 446 yd: 1000 yd was requested, but the bullet strikes the \
+             ground there, 60 in below the bore; raise --bore-height, or pass \
+             --ignore-ground-impact to fly on through the ground plane",
+            "{block}"
+        );
+        let csv = wasm.run_command(&format!("{flat} -o csv")).unwrap();
+        assert!(
+            !csv.contains("trajectory ends"),
+            "the CSV stays pure: {csv}"
+        );
+
+        let reached = format!("{flat} --ignore-ground-impact");
+        let table = wasm.run_command(&reached).unwrap();
+        assert!(!table.contains("struck ground"), "{table}");
+        let json: serde_json::Value =
+            serde_json::from_str(&wasm.run_command(&format!("{reached} -o json")).unwrap())
+                .unwrap();
+        assert!(json.get("truncated").is_none(), "{json}");
     }
 
     #[wasm_bindgen_test]
@@ -1211,7 +1375,7 @@ mod tests {
     fn lead_output_json_parses_with_sane_intercept_range() {
         let wasm = WasmBallistics::new();
         let output = wasm
-            .run_command("lead --target-speed 10 --target-angle 0 --range 500 -o json")
+            .run_command("lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --target-angle 0 --range 500 -o json")
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&output).unwrap();
         let range = json["range"].as_f64().unwrap();
@@ -1403,7 +1567,7 @@ mod tests {
 
         let with_curve = wasm
             .run_command(
-                "lead -v 2700 -b 0.19 -m 77 -d 0.224 --drag-model g7 --sight-height 2.48 \
+                "lead -v 2700 -b 0.19 -m 77 -d 0.224 --drag-model g7 \
                  --powder-temp-curve 40:2620,70:2700,100:2760 --powder-temp 55 \
                  --target-speed 5 --range 300 -o json",
             )
@@ -1411,18 +1575,17 @@ mod tests {
         let manual = wasm
             .run_command(&format!(
                 "lead -v {resolved_velocity} -b 0.19 -m 77 -d 0.224 --drag-model g7 \
-                 --sight-height 2.48 --target-speed 5 --range 300 -o json"
+                 --target-speed 5 --range 300 -o json"
             ))
             .unwrap();
 
         let with_curve: serde_json::Value = serde_json::from_str(&with_curve).unwrap();
         let manual: serde_json::Value = serde_json::from_str(&manual).unwrap();
-        // `resolved_velocity` was already round-tripped once through WASM's imprecise
-        // fps<->m/s constants (m/s -> fps via *3.28084, not the exact reciprocal of
-        // the *0.3048 used on the way in — see lead_without_powder_flags_uses_
-        // velocity_verbatim above); feeding it back in via `-v` round-trips it AGAIN,
-        // so the two lead solutions agree to within float noise (~1e-7), not bit-for-
-        // bit. Compare numerically with a tolerance instead of assert_eq! on the raw
+        // `resolved_velocity` was already round-tripped once through fps<->m/s
+        // (m/s -> fps via *MPS_TO_FPS, the rounded reciprocal of the *0.3048 used on the
+        // way in — see lead_without_powder_flags_uses_velocity_verbatim above); feeding
+        // it back in via `-v` round-trips it AGAIN, so the two lead solutions agree to
+        // within float noise, not bit-for-bit. Compare numerically with a tolerance instead of assert_eq! on the raw
         // JSON values (iterations is an integer count, compared exactly).
         for field in ["lead_mil", "lead_moa", "lead", "tof_s", "intercept_range"] {
             let a = with_curve[field]
@@ -1468,37 +1631,46 @@ mod tests {
     /// and the table is still the c805229 literal: it rounds the change away. The native CLI (`lead
     /// ... --start 350 --end 350 -o json`) prints the same metric values bit for bit, before and
     /// after; its imperial run differs from this surface's by about 4e-6, on 0.49.0 as on 0.50.0.
+    ///
+    /// Re-captured again in 0.53.0, for its exact unit constants (m/s to fps is 1 / 0.3048, a
+    /// yard 0.9144 m exactly) and the standard 1013.25 hPa an omitted imperial pressure now flies
+    /// in place of the rounded 29.92 inHg (1013.2075 hPa); with both put back the old goldens
+    /// held. Old -> new, imperial: `intercept_range` 399.9987936 -> 400.0 (the yard was rounded),
+    /// `lead` 1.2670518888402127 -> 1.2670556968965159 (+3.0e-6), `tof_s` 0.5183409723873689 ->
+    /// 0.518340966912211 (-1.1e-8); metric: `lead` 1.4774105441766052 -> 1.4774105292918769
+    /// (-1.0e-8), `tof_s` 0.4924701813922017 -> 0.49247017643062563 (-1.0e-8). Both now equal the
+    /// native CLI's bit for bit, the imperial run included.
     #[wasm_bindgen_test]
     fn lead_no_env_flags_output_is_byte_identical_to_its_goldens() {
         const GOLDEN_IMPERIAL_JSON: &str = r#"{
   "adjustment_unit": "mil",
   "distance_unit": "yd",
-  "intercept_range": 399.9987936,
+  "intercept_range": 400.0,
   "iterations": 0,
-  "lead": 1.2670518888402127,
-  "lead_mil": 3.167639275700587,
-  "lead_moa": 10.890343829858619,
-  "lead_smoa": 11.403501392522115,
+  "lead": 1.2670556968965159,
+  "lead_mil": 3.1676392422412896,
+  "lead_moa": 10.890343714825553,
+  "lead_smoa": 11.403501272068644,
   "range": 400.0,
   "target_angle_deg": 90.0,
   "target_speed": 5.0,
   "target_speed_unit": "mph",
-  "tof_s": 0.5183409723873689
+  "tof_s": 0.518340966912211
 }"#;
         const GOLDEN_METRIC_JSON: &str = r#"{
   "adjustment_unit": "mil",
   "distance_unit": "m",
   "intercept_range": 350.0,
   "iterations": 0,
-  "lead": 1.4774105441766052,
-  "lead_mil": 4.221172983361729,
-  "lead_moa": 14.512392716797626,
-  "lead_smoa": 15.196222740102225,
+  "lead": 1.4774105292918769,
+  "lead_mil": 4.221172940833934,
+  "lead_moa": 14.512392570587064,
+  "lead_smoa": 15.196222587002161,
   "range": 350.0,
   "target_angle_deg": 90.0,
   "target_speed": 3.0,
   "target_speed_unit": "m/s",
-  "tof_s": 0.4924701813922017
+  "tof_s": 0.49247017643062563
 }"#;
         const GOLDEN_IMPERIAL_TABLE: &str = "Moving-Target Lead\n\
 ===================\n\
@@ -1601,12 +1773,10 @@ Iterations: 0\n";
         let json: serde_json::Value = serde_json::from_str(&result).unwrap();
         let velocity = json["trajectory"][0]["velocity_fps"].as_f64().unwrap();
         // Tolerance, not exact equality: the WASM imperial round-trip (m/s -> fps via
-        // a fixed *3.28084, not the exact reciprocal of the fps -> m/s *0.3048 used on
-        // the way in) carries an inherent ~3e-8 relative bias (~0.0001 fps at 2700),
-        // pre-existing and unrelated to MBA-1325. 1e-3 is >100x looser than that noise
-        // floor while still being >1000x tighter than any real powder correction
-        // (which is many fps), so this still catches a genuine verbatim-velocity
-        // regression.
+        // *MPS_TO_FPS, the f64 reciprocal of the fps -> m/s *0.3048 used on the way in)
+        // can be off in the last bits. 1e-3 is far looser than that while still being
+        // >1000x tighter than any real powder correction (which is many fps), so this
+        // still catches a genuine verbatim-velocity regression.
         assert!(
             (velocity - 2700.0).abs() < 1e-3,
             "no powder flags should keep -v 2700 verbatim regardless of --temperature, got {velocity}"
@@ -2168,13 +2338,67 @@ Impact Velocity: 2510 fps\n";
         assert!(!wasm.has_drag_table());
     }
 
-    /// Deliverable #4: the WASM surface never hard-requires `-b`/`--bc` (every handler
-    /// defaults it, e.g. `let mut bc = 0.475;` in handle_trajectory_command) — unlike native
-    /// `zero`/`monte-carlo`, which clap-require it even though it's ignored once a table is
-    /// active (CLI_USAGE.md). Confirms the solve path actually succeeds end-to-end with a
-    /// loaded table and the default bc, omitting `-b` entirely, across all four commands.
+    /// `zero` and `estimate-bc` take the CLI's `-o` values. The browser prints its own table for
+    /// them, so `-o table` (any case) is that table, byte for byte; `json` and `csv` are refused
+    /// as the installed CLI's, and `pdf` in the CLI's words, since neither surface prints one.
+    /// A value outside the set is a usage case, refused on both in the CLI's words.
     #[wasm_bindgen_test]
-    fn drag_table_solve_succeeds_without_explicit_bc_flag() {
+    fn zero_and_estimate_bc_take_the_clis_output_values() {
+        let wasm = WasmBallistics::new();
+        for (command, line, report) in [
+            (
+                "zero",
+                "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 100",
+                "zero calculation",
+            ),
+            (
+                "estimate-bc",
+                "estimate-bc -v 2700 -m 168 -d 0.308 --data 100,2.1;200,9.4;300,22.8",
+                "BC estimation",
+            ),
+        ] {
+            let table = wasm.run_command(line).unwrap();
+            for value in ["table", "TABLE"] {
+                assert_eq!(
+                    wasm.run_command(&format!("{line} -o {value}")).unwrap(),
+                    table,
+                    "{command} -o {value}"
+                );
+            }
+            assert_eq!(
+                wasm.run_command(&format!("{line} --output=table")).unwrap(),
+                table
+            );
+            for format in ["json", "csv"] {
+                let refusal = wasm
+                    .run_command(&format!("{line} -o {format}"))
+                    .unwrap_err()
+                    .as_string()
+                    .unwrap_or_default();
+                assert_eq!(
+                    refusal,
+                    format!(
+                        "the browser terminal does not offer -o {format} for {command} (the \
+                         installed CLI does)"
+                    )
+                );
+            }
+            let pdf = wasm
+                .run_command(&format!("{line} -o pdf"))
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(pdf, format!("PDF output is not supported for {report}."));
+        }
+    }
+
+    /// Deliverable #4, as the CLI has it: with a loaded table, `trajectory` runs without
+    /// `-b`/`--bc` (the CLI's is optional), while `zero`, `lead` and `monte-carlo` require it,
+    /// as the CLI's do, though the table replaces the BC for drag (CLI_USAGE.md). The browser
+    /// used to fly 0.475 for a missing `-b` on every command; it refuses now, in the CLI's
+    /// words, and the same lines with `-b` solve end-to-end against the table.
+    #[wasm_bindgen_test]
+    fn drag_table_solve_requires_bc_where_the_cli_does() {
         let wasm = WasmBallistics::new();
         wasm.load_drag_table(FLAT_CD_CSV.as_bytes()).unwrap();
 
@@ -2183,20 +2407,39 @@ Impact Velocity: 2510 fps\n";
             .unwrap();
         assert!(trajectory.contains("Trajectory Calculation Results"));
 
+        let refusal = |line: &str| {
+            wasm.run_command(line)
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            refusal("zero -v 2700 -m 168 -d 0.308 --target-distance 300"),
+            "the following required arguments were not provided:\n  --bc <BC>"
+        );
+        assert_eq!(
+            refusal("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300"),
+            "--bc is required"
+        );
+        assert_eq!(
+            refusal("monte-carlo -v 2700 -m 168 -d 0.308 -n 50"),
+            "the following required arguments were not provided:\n  --bc <BC>"
+        );
+
         let zero = wasm
-            .run_command("zero -v 2700 -m 168 -d 0.308 --target-distance 300")
+            .run_command("zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 300")
             .unwrap();
         assert!(zero.contains("Zero Calculation Results"));
 
         let lead = wasm
-            .run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300")
+            .run_command("lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300")
             .unwrap();
         assert!(lead.contains("Moving-Target Lead"));
 
         let monte_carlo = wasm
-            .run_command("monte-carlo -v 2700 -m 168 -d 0.308 -n 50")
+            .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 50")
             .unwrap();
-        assert!(monte_carlo.contains("Monte Carlo Simulation Results"));
+        assert!(monte_carlo.contains("MONTE CARLO RESULTS"));
     }
 
     // -----------------------------------------------------------------------------
@@ -2228,7 +2471,7 @@ Impact Velocity: 2510 fps\n";
     }
 
     /// The same pairing requirement applies to the `--wez` sweep path (a separate compute
-    /// core, `crate::wez::compute_wez_with_humidity`, from the base monte-carlo path above).
+    /// core, `crate::wez::compute_wez_with_sight_height`, from the base monte-carlo path above).
     #[wasm_bindgen_test]
     fn cd_scale_without_a_loaded_drag_table_errors_on_wez() {
         let err = WasmBallistics::new()
@@ -2712,12 +2955,16 @@ Impact Velocity: 2510 fps\n";
     fn test_lead_invalid_output_rejected() {
         let wasm = WasmBallistics::new();
         assert!(
-            wasm.run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 -o json")
-                .is_ok(),
+            wasm.run_command(
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 -o json"
+            )
+            .is_ok(),
             "lead -o json should be accepted"
         );
         let err = wasm
-            .run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 -o bogus")
+            .run_command(
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 -o bogus",
+            )
             .expect_err("lead must reject an invalid -o value");
         assert!(
             format!("{err:?}").contains("Invalid --output"),
@@ -2775,6 +3022,312 @@ Impact Velocity: 2510 fps\n";
             zero_line(&incline),
             "same rifle zero regardless of shot incline"
         );
+    }
+
+    /// `--enable-wind-shear` applies the CLI's default model, power_law, as the CLI does: the
+    /// browser used to leave the model at none, so the flag changed nothing here. Lateral at
+    /// 1200 yd for a .308 168 gr G1 0.475 at 2700 ft/s launched at 2 degrees in a 10 mph
+    /// full-value crosswind, as the CLI's `--full -o json` reports it: none -4.4080 yd,
+    /// power_law -4.6465, logarithmic -4.6827. The CLI's values were re-captured in 0.53.0 (they
+    /// were -4.4077, -4.6462 and -4.6824 yd): its exact unit constants moved them by 6e-7
+    /// relative, and the omitted imperial pressure these shots fly, now the standard 1013.25 hPa
+    /// in place of the rounded 29.92 inHg (1013.2075 hPa), by -5.5e-5. The browser read 1.2e-7 to
+    /// 1.5e-7 yd wider than the CLI through 0.52.0, through its own rounded factors; since 0.53.0
+    /// it reads the CLI's value to within 2e-15 yd in every case here and in the test below.
+    #[wasm_bindgen_test]
+    fn wind_shear_applies_the_clis_models() {
+        let wasm = WasmBallistics::new();
+        let lateral_in = |extra: &str| {
+            let out = wasm
+                .run_command(&format!(
+                    "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g1 --angle 2 \
+                     --wind-speed 10 --wind-direction 90 --max-range 1200 \
+                     --ignore-ground-impact -o json {extra}"
+                ))
+                .unwrap_or_else(|e| panic!("{extra}: {:?}", e.as_string()));
+            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+            json["trajectory"].as_array().unwrap().last().unwrap()["drift_inches"]
+                .as_f64()
+                .unwrap()
+        };
+        let unsheared = lateral_in("");
+        assert_eq!(
+            lateral_in("--enable-wind-shear --wind-shear-model none"),
+            unsheared
+        );
+        for (extra, cli_yd) in [
+            ("", -4.407950153756694),
+            ("--enable-wind-shear", -4.646484214906973),
+            (
+                "--enable-wind-shear --wind-shear-model power_law",
+                -4.646484214906973,
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model logarithmic",
+                -4.682666120358051,
+            ),
+        ] {
+            let lateral_yd = lateral_in(extra) / 36.0;
+            assert!(
+                (lateral_yd - cli_yd).abs() < 1e-6,
+                "{extra}: {lateral_yd} yd, the CLI's {cli_yd}"
+            );
+        }
+        // Without --enable-wind-shear no model is applied, as on the CLI.
+        assert_eq!(lateral_in("--wind-shear-model logarithmic"), unsheared);
+    }
+
+    /// The Ekman spiral and custom layers fly as on the CLI. Lateral, as the CLI's `--full -o
+    /// json` reports it: the 2-degree 1200 yd crosswind shot stays inside the surface layer, so
+    /// `ekman_spiral` is `logarithmic` there (-4.6827 yd); a 10-degree 2500 yd shot into a
+    /// 10 mph headwind climbs through it, and the wind veering with height north of the equator
+    /// pushes it 1.2951 yd left, backing south of it 1.2951 yd right; two layers, 10 mph at the
+    /// ground and 20 mph at 100 ft, push the 1200 yd shot -6.4041 yd. The CLI's values were
+    /// re-captured in 0.53.0, for its exact unit constants and the standard 1013.25 hPa an
+    /// omitted imperial pressure now flies (the rounded 29.92 inHg before): -4.6824 -> -4.6827,
+    /// 1.2951 -> 1.2951 (-2.5e-6 relative), -6.4038 -> -6.4041, and after the 100 yd zero
+    /// -2.8791 -> -2.8793 and -2.9541 -> -2.9542 yd.
+    #[wasm_bindgen_test]
+    fn wind_shear_flies_ekman_and_custom_layers() {
+        let wasm = WasmBallistics::new();
+        let lateral_yd = |shot: &str, extra: &str| {
+            let out = wasm
+                .run_command(&format!(
+                    "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g1 {shot} \
+                     --ignore-ground-impact -o json {extra}"
+                ))
+                .unwrap_or_else(|e| panic!("{extra}: {:?}", e.as_string()));
+            let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+            json["trajectory"].as_array().unwrap().last().unwrap()["drift_inches"]
+                .as_f64()
+                .unwrap()
+                / 36.0
+        };
+        let crosswind = "--angle 2 --max-range 1200 --wind-speed 10 --wind-direction 90";
+        let lofted = "--angle 10 --max-range 2500 --wind-speed 10 --wind-direction 0";
+        let layered = "--angle 2 --max-range 1200";
+        for (shot, extra, cli_yd) in [
+            (
+                crosswind,
+                "--enable-wind-shear --wind-shear-model ekman_spiral --latitude 45",
+                -4.682666120358051,
+            ),
+            (
+                lofted,
+                "--enable-wind-shear --wind-shear-model ekman_spiral --latitude 45",
+                -1.2950937904702946,
+            ),
+            (
+                lofted,
+                "--enable-wind-shear --wind-shear-model ekman --latitude -45",
+                1.2950937904702946,
+            ),
+            (lofted, "", 0.0),
+            (
+                layered,
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-layer 20:90:100",
+                -6.404094002128892,
+            ),
+            (
+                layered,
+                "--enable-wind-shear --wind-shear-model custom --wind-layer 10:3oc:33",
+                -4.407950153756694,
+            ),
+        ] {
+            let lateral = lateral_yd(shot, extra);
+            assert!(
+                (lateral - cli_yd).abs() < 1e-6,
+                "{shot} {extra}: {lateral} yd, the CLI's {cli_yd}"
+            );
+        }
+        // An auto zero flies with them, as on the CLI: 1000 yd after a 100 yd zero.
+        let zeroed = "--auto-zero 100 --max-range 1000";
+        for (extra, cli_yd) in [
+            (
+                "--wind-speed 10 --wind-direction 90 --enable-wind-shear --wind-shear-model \
+                 ekman_spiral --latitude 45",
+                -2.8792556978193056,
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-layer 20:90:100",
+                -2.954226460571173,
+            ),
+        ] {
+            let lateral = lateral_yd(zeroed, extra);
+            assert!(
+                (lateral - cli_yd).abs() < 1e-6,
+                "{extra}: {lateral} yd, the CLI's {cli_yd}"
+            );
+        }
+        // Inside the surface layer the Ekman spiral is logarithmic exactly, and one layer is
+        // the same constant wind entered as a speed and a direction.
+        assert_eq!(
+            lateral_yd(
+                crosswind,
+                "--enable-wind-shear --wind-shear-model ekman_spiral --latitude -30"
+            ),
+            lateral_yd(
+                crosswind,
+                "--enable-wind-shear --wind-shear-model logarithmic"
+            )
+        );
+        assert_eq!(
+            lateral_yd(
+                layered,
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:50"
+            ),
+            lateral_yd(crosswind, "")
+        );
+    }
+
+    /// What the Ekman spiral and custom layers need is refused in the CLI's words.
+    #[wasm_bindgen_test]
+    fn wind_shear_refuses_what_the_models_cannot_fly() {
+        let wasm = WasmBallistics::new();
+        for (extra, message) in [
+            (
+                "--enable-wind-shear --wind-shear-model ekman_spiral",
+                "--wind-shear-model ekman_spiral needs --latitude: the Ekman layer's depth, its \
+                 geostrophic wind and which way it turns all follow from the Coriolis parameter \
+                 f = 2 Omega sin(latitude)",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model ekman --latitude 3",
+                "--latitude: wind shear model ekman_spiral needs a latitude at least 5 degrees \
+                 from the equator, not 3 degrees: near the equator the Coriolis force vanishes \
+                 and the geostrophic balance the Ekman layer rests on does not hold",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers",
+                "--wind-shear-model custom_layers needs at least one --wind-layer \
+                 SPEED:ANGLE:HEIGHT: the layers are the wind",
+            ),
+            (
+                "--wind-layer 10:90:0",
+                "--wind-layer is flown only by --enable-wind-shear --wind-shear-model \
+                 custom_layers; add them, or leave the layers out",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-speed 5",
+                "--wind-layer is the wind: give the layers, or --wind-speed, --wind-direction, \
+                 --wind-vertical and --wind-segment, not both",
+            ),
+            (
+                "--enable-wind-shear --wind-shear-model custom_layers --wind-layer 10:90:0 \
+                 --wind-layer 5:90:0",
+                "--wind-layer 10:90:0 and --wind-layer 5:90:0 are at one height: each height \
+                 can carry one layer",
+            ),
+        ] {
+            let refused = wasm
+                .run_command(&format!(
+                    "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1200 {extra}"
+                ))
+                .expect_err(extra)
+                .as_string()
+                .unwrap();
+            assert_eq!(refused, message, "{extra}");
+        }
+    }
+
+    /// `--enable-coriolis` without `--latitude` flew no Coriolis and said nothing; it is
+    /// refused in the CLI's words, and a latitude still flies.
+    #[wasm_bindgen_test]
+    fn enable_coriolis_needs_a_latitude() {
+        let wasm = WasmBallistics::new();
+        let shot = "trajectory -v 2700 -b 0.462 -m 168 -d 0.308 --auto-zero 100 \
+                    --max-range 1000 --ignore-ground-impact";
+        for extra in ["--enable-coriolis", "--enable-coriolis --shot-direction 90"] {
+            let refused = wasm
+                .run_command(&format!("{shot} {extra}"))
+                .expect_err(extra)
+                .as_string()
+                .unwrap();
+            assert_eq!(
+                refused,
+                crate::terminal_commands::CORIOLIS_NEEDS_LATITUDE,
+                "{extra}"
+            );
+        }
+        assert!(wasm
+            .run_command(&format!("{shot} --enable-coriolis --latitude 40"))
+            .is_ok());
+    }
+
+    /// A malformed click graduation is refused whatever the adjustment unit, in the CLI's
+    /// words: 0.52.0 ignored one beside another unit.
+    #[wasm_bindgen_test]
+    fn a_malformed_click_value_is_refused_beside_any_unit() {
+        let wasm = WasmBallistics::new();
+        let load = "-v 2700 -b 0.462 -m 168 -d 0.308";
+        let refusal = "click value 'bogus' needs a unit suffix: mil, moa, smoa, or iphy \
+                       (e.g. 0.1mil, 0.25moa)";
+        for command in [
+            format!("trajectory {load} --max-range 300"),
+            format!("come-ups {load} --zero-distance 100 --end 300"),
+            format!("range-table {load} --zero-distance 100 --end 300 --step 100"),
+            "compare --load A:g1:0.462:168:2700:0.308 --load B:g1:0.5:175:2650:0.308 \
+             --zero-distance 100 --end 300"
+                .to_string(),
+        ] {
+            for flag in ["--elevation-click-value", "--windage-click-value"] {
+                let line = format!("{command} --adjustment-unit mil {flag} bogus");
+                let refused = wasm.run_command(&line).expect_err(&line);
+                assert_eq!(refused.as_string().unwrap(), refusal, "{line}");
+            }
+        }
+        let lead = format!(
+            "lead {load} --target-speed 5 --range 300 --adjustment-unit moa \
+             --windage-click-value bogus"
+        );
+        let refused = wasm.run_command(&lead).expect_err(&lead);
+        assert_eq!(refused.as_string().unwrap(), refusal);
+        // A well-formed one beside another unit changes nothing.
+        let table = format!("range-table {load} --zero-distance 100 --end 300 --step 100");
+        assert_eq!(
+            wasm.run_command(&table).unwrap(),
+            wasm.run_command(&format!("{table} --elevation-click-value 0.1mil"))
+                .unwrap()
+        );
+    }
+
+    /// `monte-carlo --auto-zero` zeroes the rifle before the shots fly, as the CLI does: a WEZ
+    /// sweep at 600 yd from the level bore and from a 600 yd zero are different answers, the
+    /// zeroed one byte for byte the native one, and a range that is no range is refused in the
+    /// CLI parser's words.
+    #[wasm_bindgen_test]
+    fn monte_carlo_auto_zero_zeroes_the_rifle() {
+        let wasm = WasmBallistics::new();
+        let sweep = "monte-carlo -v 2700 -b 0.462 -m 168 -d 0.308 --wez --target-size 18x30 \
+                     -n 100 --wez-start 600 --wez-end 600 -o statistics";
+        let level = wasm.run_command(sweep).unwrap();
+        let zeroed = wasm
+            .run_command(&format!("{sweep} --auto-zero 600"))
+            .unwrap();
+        assert_ne!(level, zeroed);
+        // --auto-zero overrides --angle.
+        assert_eq!(
+            zeroed,
+            wasm.run_command(&format!("{sweep} --auto-zero 600 --angle 3"))
+                .unwrap()
+        );
+        for bad in ["0", "-100", "inf"] {
+            let line = format!("{sweep} --auto-zero {bad}");
+            assert_eq!(
+                wasm.run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap(),
+                format!(
+                    "invalid value '{bad} is not in range 0.001000..=100000.000000' for \
+                     'auto_zero'"
+                ),
+                "{line}"
+            );
+        }
     }
 
     #[wasm_bindgen_test]
@@ -3166,8 +3719,9 @@ Impact Velocity: 2510 fps\n";
 
     /// Single-observation smoke: recovers an effective velocity via the shared
     /// binary-search core and prints the native table's headline strings. The
-    /// pinned 2355.5 fps matches the native binary's `--offline` output for these
-    /// exact args (deterministic solve, native parity pin).
+    /// pinned 2346.7 fps matches the native binary's `--offline` output for these
+    /// exact args (deterministic solve, native parity pin; 2355.5 before 0.53.0, when
+    /// the search stopped 0.0095 MIL short of the measured drop).
     #[wasm_bindgen_test]
     fn true_velocity_single_observation_recovers_a_velocity() {
         let out = WasmBallistics::new()
@@ -3178,7 +3732,7 @@ Impact Velocity: 2510 fps\n";
             .unwrap();
         assert!(out.contains("VELOCITY TRUING RESULTS"), "{}", out);
         assert!(out.contains("Effective Muzzle Velocity:"), "{}", out);
-        assert!(out.contains("2355.5"), "{}", out);
+        assert!(out.contains("2346.7"), "{}", out);
         assert!(out.contains("Adjustment from Chrono:"), "{}", out);
     }
 
@@ -3330,6 +3884,57 @@ Impact Velocity: 2510 fps\n";
         assert!(v["mv_window_end_m"].is_null(), "{v}");
     }
 
+    /// Every box the browser terminal draws lines up: each line of a table or summary box has
+    /// the same display width, with its column edges where its top border's junctions are and
+    /// no ASCII `|`. The WEZ table's `Range (yd)` header was one column wider than its rows,
+    /// the truing box one short of its frame, `come-ups` drew two header edges as `|`, and
+    /// `range-table`'s `(ft-lb)`/`(CLICKS)` labels overflowed (the last two through the code the
+    /// CLI shares; `tests/table_borders.rs` holds the CLI's own tables to the same check).
+    #[wasm_bindgen_test]
+    fn every_box_the_browser_draws_lines_up() {
+        let terminal = WasmBallistics::new();
+        let mut commands = vec![
+            "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez --target-size 18x30 \
+             -n 50 --wez-start 200 --wez-end 400 --wez-step 100"
+                .to_string(),
+            "--units metric monte-carlo -v 823 -b 0.475 -m 10.9 -d 7.82 --wez \
+             --target-size 45x75 -n 50 --wez-start 200 --wez-end 400 --wez-step 100"
+                .to_string(),
+            "true-velocity --range 300 --measured-drop 1.8 --bc 0.475 -m 168 -d 0.308 \
+             --zero-distance 100 --chrono-velocity 2700"
+                .to_string(),
+            "stability -m 168 -d 0.308 -l 1.215 -t 10".to_string(),
+            "--units metric stability -m 10.9 -d 7.82 -l 31 -t 254".to_string(),
+        ];
+        for unit in ["mil", "moa", "smoa", "iphy", "clicks"] {
+            for units in ["imperial", "metric"] {
+                commands.push(format!(
+                    "--units {units} come-ups -v 2650 -b 0.262 --drag-model g7 -m 175 -d 0.308 \
+                     --zero-distance 100 --end 500 --step 100 --adjustment-unit {unit} \
+                     --elevation-click-value 0.1mil"
+                ));
+                commands.push(format!(
+                    "--units {units} range-table -v 2650 -b 0.262 --drag-model g7 -m 175 \
+                     -d 0.308 --zero-distance 100 --end 500 --step 100 --adjustment-unit {unit} \
+                     --elevation-click-value 0.1mil"
+                ));
+            }
+        }
+        for command in &commands {
+            let out = terminal.run_command(command).unwrap();
+            assert!(out.contains('┌') || out.contains('╔'), "{command}: {out}");
+            let problems = crate::terminal_commands::boxes::misaligned_boxes(&out);
+            assert!(problems.is_empty(), "{command}: {problems:?}\n{out}");
+        }
+        let wez = terminal.run_command(&commands[0]).unwrap();
+        assert!(
+            wez.contains(
+                "│ Range (yd) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │"
+            ),
+            "{wez}"
+        );
+    }
+
     /// WEZ summary parity: the seeded sweep (fixed per-step seed in the shared core)
     /// is deterministic, so the sims/step banner and the 200 yd P(hit) row must
     /// match the native binary's output for identical args verbatim.
@@ -3411,9 +4016,9 @@ Impact Velocity: 2510 fps\n";
             .run_command("true-velocity --range 300 --measured-drop 1.8 --bc 0.475 --observed")
             .unwrap_err();
         assert!(
-            err.as_string()
-                .unwrap_or_default()
-                .contains("a value is required for '--observed'"),
+            err.as_string().unwrap_or_default().contains(
+                "a value is required for '--observed <RANGE:DROP>' but none was supplied"
+            ),
             "{err:?}"
         );
         let err = wasm
@@ -3429,9 +4034,9 @@ Impact Velocity: 2510 fps\n";
             .run_command("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --velocity-std")
             .unwrap_err();
         assert!(
-            err.as_string()
-                .unwrap_or_default()
-                .contains("a value is required for '--velocity-std'"),
+            err.as_string().unwrap_or_default().contains(
+                "a value is required for '--velocity-std <VELOCITY_STD>' but none was supplied"
+            ),
             "{err:?}"
         );
     }
@@ -3635,7 +4240,8 @@ Impact Velocity: 2510 fps\n";
     ///
     /// The failed solve is THROWN (it was returned as `Ok` text, a success to a caller and
     /// no JSON under `-o json`), and the thrown message carries the warning exactly as the
-    /// returned text did.
+    /// returned text did, then the solver's message with no `Error: ` of its own (0.53.0:
+    /// every refusal is thrown as the message alone).
     #[wasm_bindgen_test]
     fn bc5d_coercion_warning_survives_a_failed_solve() {
         let wasm = WasmBallistics::new();
@@ -3649,10 +4255,16 @@ Impact Velocity: 2510 fps\n";
             .as_string()
             .unwrap_or_default();
         assert!(
-            table.contains("BC5D correction tables support G1/G7 only"),
+            table.starts_with("warning: BC5D correction tables support G1/G7 only"),
             "{table}"
         );
-        assert!(table.contains("Error:"), "{table}");
+        assert!(
+            table
+                .trim_end()
+                .ends_with("\n\nbc_value must be finite and greater than zero")
+                && !table.contains("Error"),
+            "{table}"
+        );
 
         let json = wasm
             .run_command(
@@ -3662,8 +4274,7 @@ Impact Velocity: 2510 fps\n";
             .unwrap_err()
             .as_string()
             .unwrap_or_default();
-        assert!(!json.contains("BC5D correction tables"), "{json}");
-        assert!(json.contains("Error:"), "{json}");
+        assert_eq!(json, "bc_value must be finite and greater than zero");
     }
 
     // -----------------------------------------------------------------------------
@@ -3900,7 +4511,7 @@ Impact Velocity: 2510 fps\n";
     fn lead_cd_scale_without_a_loaded_drag_table_errors() {
         let err = WasmBallistics::new()
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1",
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1",
             )
             .unwrap_err();
         let msg = err.as_string().unwrap_or_default();
@@ -3917,13 +4528,13 @@ Impact Velocity: 2510 fps\n";
 
         let neutral = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.0 \
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.0 \
                  -o json",
             )
             .unwrap();
         let scaled = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1 \
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 1.1 \
                  -o json",
             )
             .unwrap();
@@ -3933,7 +4544,9 @@ Impact Velocity: 2510 fps\n";
         );
 
         let omitted = wasm
-            .run_command("lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 -o json")
+            .run_command(
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 -o json",
+            )
             .unwrap();
         assert_eq!(
             omitted, neutral,
@@ -3950,7 +4563,7 @@ Impact Velocity: 2510 fps\n";
 
         let table_output = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0",
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0",
             )
             .unwrap();
         assert!(
@@ -3961,7 +4574,7 @@ Impact Velocity: 2510 fps\n";
 
         let json_output = wasm
             .run_command(
-                "lead -v 2700 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0 \
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 10 --range 300 --cd-scale 3.0 \
                  -o json",
             )
             .unwrap();
@@ -4360,7 +4973,7 @@ Impact Velocity: 2510 fps\n";
             "--humidity",
         ),
         (
-            "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20",
+            "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1",
             "--humidity",
         ),
         (
@@ -4409,8 +5022,7 @@ Impact Velocity: 2510 fps\n";
 
     /// The sensor band (owner decision 2026-11-01): every humidity flag reads a sensor reading
     /// within 5 points of the range as the end it reads as, so each command's output is the end's,
-    /// byte for byte. `monte-carlo` is left out of the comparison (its draws are unseeded here) but
-    /// must fly the reading.
+    /// byte for byte (`monte-carlo`'s draws seeded).
     #[wasm_bindgen_test]
     fn every_humidity_flag_flies_a_sensor_reading_as_the_end_it_reads_as() {
         let wasm = WasmBallistics::new();
@@ -4427,10 +5039,7 @@ Impact Velocity: 2510 fps\n";
                     wasm.run_command(&format!("{base} {flag} {value}"))
                         .unwrap_or_else(|e| panic!("`{base} {flag} {value}` flies: {e:?}"))
                 };
-                let flown = at(reading);
-                if !base.starts_with("monte-carlo") {
-                    assert_eq!(flown, at(end), "`{base} {flag} {reading}`");
-                }
+                assert_eq!(at(reading), at(end), "`{base} {flag} {reading}`");
             }
         }
     }
@@ -5039,6 +5648,932 @@ Impact Velocity: 2510 fps\n";
         let saturated = wasm.run_command(&format!("{base} --humidity 100")).unwrap();
         assert_ne!(dry, saturated, "--humidity never reached the WEZ sweep");
     }
+
+    // -----------------------------------------------------------------------------
+    // `come-ups`, `range-table`, `compare` and `stability`: the browser half of the parity
+    // pins in tests/golden/browser_parity/cases.rs (tests/browser_terminal_parity.rs is the
+    // native half). Both halves pass only when the two terminals print the same bytes.
+    // -----------------------------------------------------------------------------
+
+    mod browser_parity {
+        include!("../tests/golden/browser_parity/cases.rs");
+    }
+    use browser_parity::{
+        matches_golden, sample_value, ParityCase, CASE_CASES, DRAG_TABLE_CASE, DRAG_TABLE_CSV,
+        FIT_CASES, PARITY_CASES, REFUSAL_CASES, SAMPLED_CASES, USAGE_CASES, VALUE_OPTIONS,
+    };
+
+    /// The browser half of `FIT_CASES`: the browser's `estimate-bc` fits the BCs the CLI does
+    /// for the same command line (a metric drop in metres on both).
+    #[wasm_bindgen_test]
+    fn the_browser_fits_every_fit_case() {
+        let wasm = WasmBallistics::new();
+        for case in FIT_CASES {
+            let out = wasm.run_command(case.command).expect(case.command);
+            for (model, basis, bc) in case.fits {
+                let label = format!("{model:<6} {basis}");
+                let rest = &out[out
+                    .find(&label)
+                    .unwrap_or_else(|| panic!("{}: no {label:?} in {out}", case.command))
+                    + label.len()..];
+                let printed: f64 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or_else(|| panic!("{}: no BC after {label:?}", case.command));
+                assert_eq!(printed, *bc, "{} {model}: {out}", case.command);
+            }
+        }
+    }
+
+    /// What the browser terminal returns for a parity case: the native stdout for JSON and CSV
+    /// (and `monte-carlo`'s `-o full` and `-o statistics`); for a table, the native stdout with
+    /// the native stderr where the native terminal shows it.
+    fn browser_expected(case: &ParityCase) -> String {
+        let machine_output = ["-o json", "-o csv", "-o full", "-o statistics"]
+            .iter()
+            .any(|format| case.command.contains(format));
+        if machine_output {
+            case.stdout.to_string()
+        } else if case.stderr_first {
+            format!("{}{}", case.stderr, case.stdout)
+        } else {
+            format!("{}{}", case.stdout, case.stderr)
+        }
+    }
+
+    /// Every parity case whose command line runs `command`, checked against its native golden,
+    /// and how many of them were in each format.
+    fn check_parity_cases(command: &str) -> (usize, usize, usize) {
+        let wasm = WasmBallistics::new();
+        let mut counts = (0, 0, 0);
+        for case in PARITY_CASES
+            .iter()
+            .filter(|case| case.command.split_whitespace().any(|w| w == command))
+        {
+            let out = wasm
+                .run_command(case.command)
+                .unwrap_or_else(|e| panic!("{}: threw {:?}", case.name, e.as_string()));
+            if let Err(parted) = matches_golden(case.command, &browser_expected(case), &out) {
+                panic!("{}: {}: {parted}", case.name, case.command);
+            }
+            if case.command.contains("-o json") || case.command.contains("-o full") {
+                counts.1 += 1;
+            } else if case.command.contains("-o csv") || case.command.contains("-o statistics") {
+                counts.2 += 1;
+            } else {
+                counts.0 += 1;
+            }
+        }
+        counts
+    }
+
+    /// `monte-carlo`: the native bytes for the same flags and `--seed` in every format, its
+    /// stderr notes above the summary (a shortfall, a sight height it cannot use, the flags a
+    /// sweep ignores), with `--auto-zero` and `--target-distance`, a run too small for R90-R99
+    /// (the `*` footnote), every wind flag, `--adaptive`, and the `--wez` sweep at a typed sight
+    /// height, a typed `--drag-model g7` and an `--auto-zero`.
+    #[wasm_bindgen_test]
+    fn monte_carlo_prints_the_native_bytes() {
+        let (table, json, statistics) = check_parity_cases("monte-carlo");
+        assert!(
+            table >= 11 && json >= 5 && statistics >= 1,
+            "{table} {json} {statistics}"
+        );
+    }
+
+    /// `--drag-table` reads a file, which the browser cannot: it is refused in one line that
+    /// says how this terminal flies a drag table (`loadDragTable`), which a run here then flies.
+    #[wasm_bindgen_test]
+    fn monte_carlo_refuses_a_drag_table_file_and_flies_a_loaded_table() {
+        let wasm = WasmBallistics::new();
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1";
+        let thrown = wasm
+            .run_command(&format!("{line} --drag-table deck.csv"))
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert_eq!(
+            thrown,
+            "--drag-table reads a drag table from a file, which the browser terminal cannot do: \
+             load the table with loadDragTable instead, and every run flies it"
+        );
+        let unloaded = wasm.run_command(line).unwrap();
+        wasm.load_drag_table(FLAT_CD_CSV.as_bytes()).unwrap();
+        assert_ne!(wasm.run_command(line).unwrap(), unloaded);
+    }
+
+    /// The browser half of `DRAG_TABLE_CASE`: the table loaded, the CLI's stderr lines above the
+    /// box in the CLI's order.
+    #[wasm_bindgen_test]
+    fn monte_carlo_flies_a_loaded_table_with_the_clis_notes() {
+        let wasm = WasmBallistics::new();
+        wasm.load_drag_table(DRAG_TABLE_CSV.as_bytes()).unwrap();
+        assert_eq!(
+            wasm.run_command(DRAG_TABLE_CASE.command).unwrap(),
+            browser_expected(&DRAG_TABLE_CASE)
+        );
+    }
+
+    /// As on the CLI, a flag only the other mode takes rides along unread when that mode's
+    /// switch is given (`--min-samples` under `--wez`, `--target-size` under `--adaptive`), and
+    /// is refused for want of its own switch when neither is.
+    #[wasm_bindgen_test]
+    fn monte_carlo_reads_only_the_given_modes_flags() {
+        let wasm = WasmBallistics::new();
+        let load = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308";
+        let sweep = format!("{load} -n 20 --wez --target-size 18x30 --wez-start 200 --wez-end 200");
+        assert_eq!(
+            wasm.run_command(&format!("{sweep} --min-samples 5"))
+                .unwrap(),
+            wasm.run_command(&sweep).unwrap()
+        );
+        let adaptive = format!(
+            "{load} --adaptive --seed 3 --min-samples 100 --max-samples 100 --mc-batch-size 100"
+        );
+        assert_eq!(
+            wasm.run_command(&format!("{adaptive} --target-size 1x1 --wez-step 5"))
+                .unwrap(),
+            wasm.run_command(&adaptive).unwrap()
+        );
+        assert_eq!(
+            wasm.run_command(&format!("{load} --target-size 1x1 --min-samples 4"))
+                .unwrap_err()
+                .as_string()
+                .unwrap_or_default(),
+            "the following required arguments were not provided:\n  --wez\n  --adaptive"
+        );
+    }
+
+    /// On a level shot without `--auto-zero` or `--wez` a typed sight height cannot move the
+    /// answer: the summary discloses it in the native note's words, on its own line above the
+    /// box as the CLI's terminal shows its stderr, and an omitted one, a canted shot, a zeroed
+    /// rifle and a sweep say nothing. `-o json` stays pure.
+    #[wasm_bindgen_test]
+    fn monte_carlo_discloses_a_sight_height_it_cannot_use() {
+        let note = crate::terminal_commands::MONTE_CARLO_LEVEL_SIGHT_HEIGHT_NOTE;
+        let wasm = WasmBallistics::new();
+        let line = "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 20 --seed 1";
+        let omitted = wasm.run_command(line).unwrap();
+        assert!(!omitted.contains(note), "{omitted}");
+        let typed = wasm
+            .run_command(&format!("{line} --sight-height 3"))
+            .unwrap();
+        assert_eq!(typed, format!("{note}\n{omitted}"));
+        let json = wasm
+            .run_command(&format!("{line} --sight-height 3 -o json"))
+            .unwrap();
+        assert!(json.starts_with('{'), "{json}");
+        for used in [
+            "--cant 2",
+            "--auto-zero 300",
+            "--wez --target-size 18x30 --wez-start 200 --wez-end 200",
+        ] {
+            let out = wasm
+                .run_command(&format!("{line} --sight-height 3 {used}"))
+                .unwrap();
+            assert!(!out.contains(note), "{used}: {out}");
+        }
+    }
+
+    #[wasm_bindgen_test]
+    fn come_ups_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("come-ups");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    #[wasm_bindgen_test]
+    fn range_table_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("range-table");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    #[wasm_bindgen_test]
+    fn compare_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("compare");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    #[wasm_bindgen_test]
+    fn stability_prints_the_native_bytes() {
+        let (table, json, csv) = check_parity_cases("stability");
+        assert!(table >= 1 && json >= 1 && csv >= 1, "{table} {json} {csv}");
+    }
+
+    /// Every refusal both surfaces make is thrown here in the native CLI's words, except the
+    /// recorded deliberate differences: the browser never points at `--profile` or
+    /// `--zero-set`, which it refuses.
+    #[wasm_bindgen_test]
+    fn every_parity_refusal_is_thrown_in_the_native_words() {
+        let wasm = WasmBallistics::new();
+        let mut differences = 0;
+        for case in REFUSAL_CASES {
+            let thrown = wasm
+                .run_command(case.command)
+                .expect_err(case.command)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(
+                thrown,
+                case.browser_message.unwrap_or(case.message),
+                "{}",
+                case.command
+            );
+            if let Some(browser) = case.browser_message {
+                differences += 1;
+                assert!(
+                    case.message.contains("profile") && !browser.contains("--profile"),
+                    "a recorded difference must be the CLI's profile pointer: {}",
+                    case.command
+                );
+            }
+        }
+        assert!(differences >= 5, "only {differences} recorded differences");
+    }
+
+    /// A command line the CLI's parser refuses (an argument the command does not take, an
+    /// option's value outside its set, given twice or missing) is thrown here in the CLI's
+    /// words; tests/browser_terminal_parity.rs holds the CLI to the same lines.
+    #[wasm_bindgen_test]
+    fn every_usage_case_is_thrown_in_the_parsers_words() {
+        let wasm = WasmBallistics::new();
+        for case in USAGE_CASES {
+            let thrown = wasm
+                .run_command(case.command)
+                .expect_err(case.command)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(thrown, case.message, "{}", case.command);
+        }
+    }
+
+    /// `--twist-right` takes its value optionally, as the CLI's does, and `-o pdf` (a file the
+    /// browser cannot write) is refused rather than printed as the table.
+    #[wasm_bindgen_test]
+    fn twist_right_takes_its_value_optionally_and_a_pdf_is_refused() {
+        let wasm = WasmBallistics::new();
+        let load = "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 \
+                    --enable-spin-drift --twist-rate 10";
+        let bare = wasm
+            .run_command(&format!("{load} -o json --twist-right --latitude 45"))
+            .unwrap();
+        let explicit = wasm
+            .run_command(&format!("{load} -o json --twist-right true --latitude 45"))
+            .unwrap();
+        assert_eq!(bare, explicit);
+        let left = wasm
+            .run_command(&format!("{load} -o json --twist-right false --latitude 45"))
+            .unwrap();
+        assert_ne!(bare, left);
+        let thrown = wasm
+            .run_command(&format!("{load} -o pdf"))
+            .unwrap_err()
+            .as_string()
+            .unwrap_or_default();
+        assert!(
+            thrown.starts_with("-o pdf writes the dope card to a file"),
+            "{thrown}"
+        );
+    }
+
+    /// Every option a command takes with a value, given last with none, is refused in the
+    /// CLI's words, never dropped.
+    #[wasm_bindgen_test]
+    fn every_value_option_given_no_value_is_refused_never_dropped() {
+        let wasm = WasmBallistics::new();
+        for (command, options) in VALUE_OPTIONS {
+            for option in options.split_whitespace() {
+                let line = format!("{command} {option}");
+                let thrown = wasm
+                    .run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap_or_default();
+                assert_eq!(
+                    thrown,
+                    crate::terminal_commands::usage::value_required(command, option),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    /// Every option a command takes with a value, given twice, is refused at the second in the
+    /// CLI's words, unless the command takes it as a list, as the CLI does
+    /// (`tests/browser_terminal_parity.rs`); a list's second value is taken.
+    #[wasm_bindgen_test]
+    fn every_option_given_twice_is_refused_unless_it_is_a_list() {
+        use crate::terminal_commands::usage::{repeatable, used_multiple_times};
+        let wasm = WasmBallistics::new();
+        for (command, options) in VALUE_OPTIONS {
+            for option in options.split_whitespace() {
+                let value = sample_value(option);
+                let line = format!("{command} {option} {value} {option} {value}");
+                let refusal = wasm
+                    .run_command(&line)
+                    .err()
+                    .and_then(|thrown| thrown.as_string())
+                    .unwrap_or_default();
+                if repeatable(command, option) {
+                    assert!(
+                        !refusal.contains("cannot be used multiple times"),
+                        "{line}: {refusal}"
+                    );
+                } else {
+                    assert_eq!(refusal, used_multiple_times(command, option), "{line}");
+                }
+            }
+        }
+    }
+
+    /// `--units` is given at most once before the command word and once after it, as on the
+    /// CLI, and the later one is the run's: `-u metric trajectory -u imperial` flies imperial.
+    #[wasm_bindgen_test]
+    fn units_before_and_after_the_command_word_take_the_later() {
+        let wasm = WasmBallistics::new();
+        let load = "-v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300";
+        for (both, later) in [
+            ("-u metric trajectory -u imperial", "trajectory -u imperial"),
+            (
+                "--units imperial trajectory --units metric",
+                "trajectory -u metric",
+            ),
+        ] {
+            assert_eq!(
+                wasm.run_command(&format!("{both} {load}")).unwrap(),
+                wasm.run_command(&format!("{later} {load}")).unwrap(),
+                "{both}"
+            );
+        }
+    }
+
+    /// Every value of every option with a fixed set is read in any case: with the value in
+    /// capitals, each case's line prints and refuses exactly what it does with the value in
+    /// lower case, as on the CLI (`tests/browser_terminal_parity.rs`).
+    #[wasm_bindgen_test]
+    fn every_enumerated_value_is_read_in_any_case() {
+        let wasm = WasmBallistics::new();
+        let run = |line: &str| {
+            wasm.run_command(line)
+                .map_err(|thrown| thrown.as_string().unwrap_or_default())
+        };
+        for case in CASE_CASES {
+            for value in case.values.split_whitespace() {
+                let lower = run(&format!("{} {} {value}", case.line, case.option));
+                let upper = format!("{} {} {}", case.line, case.option, value.to_uppercase());
+                assert_eq!(run(&upper), lower, "{upper}");
+            }
+        }
+    }
+
+    /// A table's truncation warning rides after the card and a JSON card carries it as its
+    /// `truncated` block, never as text; CSV stays pure.
+    #[wasm_bindgen_test]
+    fn a_truncated_card_says_so_in_the_table_and_the_json_only() {
+        let wasm = WasmBallistics::new();
+        let base = "come-ups -v 1050 -m 40 -d 0.224 -b 0.13 --zero-distance 50";
+        let table = wasm.run_command(base).unwrap();
+        assert!(
+            table.ends_with("rather than filled in from a range the bullet does reach\n"),
+            "{table}"
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&wasm.run_command(&format!("{base} -o json")).unwrap())
+                .expect("pure JSON");
+        assert_eq!(json["truncated"]["requested_end"], 1200.0);
+        let csv = wasm.run_command(&format!("{base} -o csv")).unwrap();
+        assert!(!csv.contains("warning"), "{csv}");
+    }
+
+    /// `--profile` (and `--zero-set`, a saved profile's zero set) reads a saved profile from
+    /// disk, which this terminal cannot do: refused in one line that says where profiles are.
+    #[wasm_bindgen_test]
+    fn a_saved_profile_is_refused_as_a_cli_feature() {
+        let wasm = WasmBallistics::new();
+        for (line, instead) in [
+            (
+                "come-ups --profile p308 --zero-distance 100",
+                "-v, -b, -m and -d",
+            ),
+            (
+                "range-table --profile p308 --zero-distance 100",
+                "-v, -b, -m and -d",
+            ),
+            (
+                "compare --profile a --profile b --zero-distance 100",
+                "--load NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER] for each load",
+            ),
+            ("stability --profile p308 -l 1.2 -t 10", "-m and -d"),
+            ("stability -l 1.2 -t 10 --profile=p308", "-m and -d"),
+        ] {
+            let thrown = wasm
+                .run_command(line)
+                .expect_err(line)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(
+                thrown,
+                format!(
+                    "--profile reads a saved profile from disk, which the browser terminal \
+                     cannot do: saved profiles are in the installed `ballistics` CLI. Type \
+                     {instead} instead"
+                ),
+                "{line}"
+            );
+            assert!(!thrown.contains('\n'), "one line: {thrown}");
+        }
+        for line in [
+            "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --zero-set cold",
+            "range-table -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --zero-set cold",
+        ] {
+            let thrown = wasm
+                .run_command(line)
+                .expect_err(line)
+                .as_string()
+                .unwrap_or_default();
+            assert!(
+                thrown.starts_with("--zero-set picks a zero set out of a saved profile")
+                    && thrown.contains("installed `ballistics` CLI"),
+                "{line}: {thrown}"
+            );
+        }
+    }
+
+    /// A negative value typed the CLI's way (`--temperature=-10`, the only spelling clap takes
+    /// for one) and the terminal's way (`--temperature -10`) fly the same air.
+    #[wasm_bindgen_test]
+    fn a_flag_typed_with_an_equals_sign_is_the_same_flag() {
+        let wasm = WasmBallistics::new();
+        let base = "come-ups -v 2700 -m 168 -d 0.308 -b 0.5 --zero-distance 100 --end 300 \
+                    --step 100 -o json";
+        let spaced = wasm
+            .run_command(&format!("{base} --temperature -10 --altitude 5000"))
+            .unwrap();
+        let equals = wasm
+            .run_command(&format!("{base} --temperature=-10 --altitude=5000"))
+            .unwrap();
+        assert_eq!(spaced, equals);
+        let standard = wasm.run_command(base).unwrap();
+        assert_ne!(spaced, standard, "the typed air must fly");
+    }
+
+    /// The four commands are in the help's index and each has its own section; `--help` on
+    /// one prints the help.
+    #[wasm_bindgen_test]
+    fn the_help_lists_the_shared_commands_and_the_cli_only_ones() {
+        let wasm = WasmBallistics::new();
+        let help = wasm.run_command("help").unwrap();
+        let index = help.split("Global Options:").next().unwrap();
+        for (word, title) in [
+            ("come-ups", "Come-Ups Command:"),
+            ("range-table", "Range Table Command:"),
+            ("compare", "Compare Command:"),
+            ("stability", "Stability Command:"),
+        ] {
+            assert!(index.contains(&format!("\n  {word} ")), "{word}: {index}");
+            assert!(help.contains(&format!("\n{title}\n")), "{title}");
+            let own = wasm.run_command(&format!("{word} --help")).unwrap();
+            assert!(own.contains(title), "{word} --help");
+        }
+        assert!(
+            index.contains("they run there, not here")
+                && index.contains("cargo install ballistics-engine"),
+            "{index}"
+        );
+    }
+
+    /// Every browser command prints its own help, as the CLI prints a subcommand's: for
+    /// `<command> --help`, `-h` after the command word and `help <command>`, the command's
+    /// section of the help, the global options and its examples. 0.52.0 threw "unexpected
+    /// argument '--help' found" for twelve of them and printed the whole help for the other five.
+    #[wasm_bindgen_test]
+    fn every_browser_command_prints_its_own_help() {
+        use crate::terminal_commands::{CommandAvailability, CLI_COMMANDS};
+        let wasm = WasmBallistics::new();
+        let full = wasm.run_command("help").unwrap();
+        let mut checked = 0;
+        for command in CLI_COMMANDS {
+            if !matches!(command.availability, CommandAvailability::Browser { .. }) {
+                continue;
+            }
+            let name = command.name;
+            let own = wasm
+                .run_command(&format!("{name} --help"))
+                .unwrap_or_else(|e| panic!("{name} --help threw {:?}", e.as_string()));
+            let title = own.lines().next().unwrap_or_default();
+            assert!(
+                title.ends_with(" Command:") && full.contains(&format!("\n\n{title}\n")),
+                "{name}: {own}"
+            );
+            assert!(
+                own.contains(&format!("  ballistics {name}")),
+                "{name}: {own}"
+            );
+            assert!(
+                own.contains("\n\nGlobal Options:\n  -u, --units <SYSTEM>"),
+                "{name}: {own}"
+            );
+            assert!(
+                !own.contains("\nCommands:\n") && !own.contains("\nHost API"),
+                "{name} --help printed the whole help"
+            );
+            // Its section and nothing of another's.
+            assert_eq!(own.matches(" Command:\n").count(), 1, "{name}: {own}");
+            for line in [
+                format!("{name} -h"),
+                format!("help {name}"),
+                format!("ballistics {name} -v 800 --help"),
+                format!("--units metric {name} --help"),
+                format!("{name} --units metric -h"),
+            ] {
+                assert_eq!(wasm.run_command(&line).unwrap(), own, "{line}");
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 17, "every browser command");
+        assert_eq!(
+            wasm.run_command("montecarlo --help").unwrap(),
+            wasm.run_command("monte-carlo --help").unwrap()
+        );
+        let trajectory = wasm.run_command("trajectory --help").unwrap();
+        assert!(
+            trajectory.contains("--sample-interval <DIST>"),
+            "{trajectory}"
+        );
+        assert!(
+            trajectory.contains("\nExamples:\n  ballistics trajectory -v 2700")
+                && trajectory.contains("  ballistics --units metric trajectory -v 823"),
+            "{trajectory}"
+        );
+        // The whole help is still the whole help.
+        for line in ["help", "--help", "-h", "--units metric --help", "help help"] {
+            assert_eq!(wasm.run_command(line).unwrap(), full, "{line}");
+        }
+        // A word with no section answers as it answers alone.
+        assert_eq!(
+            wasm.run_command("help mpbr").unwrap(),
+            wasm.run_command("mpbr").unwrap()
+        );
+        assert_eq!(
+            wasm.run_command("help come-upz")
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some("unrecognized subcommand 'come-upz'")
+        );
+    }
+
+    /// `--version` and `-V` print the CLI's version line (0.52.0 called them unknown commands);
+    /// `trajectory --version` is refused, as the CLI refuses it. tests/browser_terminal_parity.rs
+    /// holds the CLI to the same line.
+    #[wasm_bindgen_test]
+    fn the_version_flags_print_the_clis_version_line() {
+        let wasm = WasmBallistics::new();
+        let line = format!("ballistics {}\n", env!("CARGO_PKG_VERSION"));
+        for command in [
+            "--version",
+            "-V",
+            "ballistics --version",
+            "--units metric -V",
+        ] {
+            assert_eq!(wasm.run_command(command).unwrap(), line, "{command}");
+        }
+        assert!(wasm
+            .run_command("version")
+            .unwrap()
+            .starts_with("Ballistics Engine v"));
+        assert_eq!(
+            wasm.run_command("trajectory --version")
+                .unwrap_err()
+                .as_string()
+                .as_deref(),
+            Some("unexpected argument '--version' found")
+        );
+    }
+
+    /// `--sample-trajectory` makes the rows the solver's samples, every `--sample-interval`
+    /// meters as on the CLI: the CSV's drop column is the CLI's sampled CSV's, digit for digit
+    /// (`SAMPLED_CASES`), and the table prints the same rows with the CLI's Flags column. 0.52.0
+    /// ignored both flags and printed rows at its own 50/100 yd spacing (55, 106, 155 yd ...).
+    #[wasm_bindgen_test]
+    fn sample_trajectory_rows_follow_the_sample_interval() {
+        let wasm = WasmBallistics::new();
+        let table_ranges = |table: &str| -> Vec<String> {
+            table
+                .lines()
+                .skip_while(|line| !line.starts_with("------|"))
+                .skip(1)
+                .take_while(|line| !line.is_empty())
+                .map(|line| line.split('|').next().unwrap().trim().to_string())
+                .collect()
+        };
+        for case in SAMPLED_CASES {
+            let csv = wasm
+                .run_command(&format!("{} -o csv", case.command))
+                .unwrap();
+            let rows: Vec<Vec<&str>> = csv
+                .lines()
+                .skip(1)
+                .map(|l| l.split(',').collect())
+                .collect();
+            let column = |i: usize| rows.iter().map(|row| row[i]).collect::<Vec<_>>();
+            assert_eq!(column(0), case.ranges, "{csv}");
+            assert_eq!(column(1), case.drops, "{csv}");
+
+            let table = wasm.run_command(case.command).unwrap();
+            assert!(
+                table.contains(
+                    "Sampled Trajectory (every 100 yd)\n\
+                     Range | Drop | Drift | Velocity | Energy | Time | Flags\n"
+                ),
+                "{table}"
+            );
+            let expected: Vec<String> = case
+                .ranges
+                .iter()
+                .map(|range| format!("{:.0} yd", range.parse::<f64>().unwrap()))
+                .collect();
+            assert_eq!(table_ranges(&table), expected, "{table}");
+            // The page appends --full to every trajectory; the samples still decide the rows.
+            assert_eq!(
+                wasm.run_command(&format!("{} --full", case.command))
+                    .unwrap(),
+                table
+            );
+            // --sample-interval without --sample-trajectory does nothing, as on the CLI (the
+            // page appends `--sample-interval 10` to every trajectory it runs).
+            let interval_only = case.command.replace(" --sample-trajectory", "");
+            let neither = interval_only.replace(" --sample-interval 91.44", "");
+            assert_ne!(interval_only, neither);
+            assert_eq!(
+                wasm.run_command(&interval_only).unwrap(),
+                wasm.run_command(&neither).unwrap()
+            );
+            // A mover ring keeps its column, ahead of the flags.
+            let ring = wasm
+                .run_command(&format!("{} --target-speed 5", case.command))
+                .unwrap();
+            assert!(ring.contains("| Time | Ring(mil) | Flags\n"), "{ring}");
+        }
+        // Meters under either unit system: 100 is 100 m here.
+        let metric = wasm
+            .run_command(
+                "--units metric trajectory -v 823 -b 0.475 -m 10.9 -d 7.82 --max-range 300 \
+                 --sample-trajectory --sample-interval 100",
+            )
+            .unwrap();
+        assert!(
+            metric.contains("Sampled Trajectory (every 100 m)\n"),
+            "{metric}"
+        );
+        assert_eq!(
+            table_ranges(&metric),
+            ["0 m", "100 m", "200 m", "300 m"],
+            "{metric}"
+        );
+    }
+
+    /// Every refusal is thrown as the message alone, in the CLI's words where it has them: no
+    /// `Error: ` or `error: ` of its own, which the page showing it adds (it showed "Error:
+    /// Error: ..." for these).
+    #[wasm_bindgen_test]
+    fn no_refusal_carries_a_prefix_of_its_own() {
+        let wasm = WasmBallistics::new();
+        for (line, message) in [
+            (
+                "true-velocity --range 300 --measured-drop 1.8 -b 5 -m 168 -d 0.308",
+                "invalid value '5' for '--bc': must be in range 0.001..=2",
+            ),
+            (
+                "true-velocity --range 300 --measured-drop 1.8 -b 0.475 -m 0.01 -d 0.308",
+                "invalid value '0.01' for '--mass': must be in range 0.1..=2000",
+            ),
+            (
+                "true-wind --miss 500:12 -v 9000 -b 0.475 -m 168 -d 0.308 --twist-rate 10",
+                "invalid value '9000' for '--velocity': must be in range 0..=6000",
+            ),
+            (
+                "true-wind --miss 500:12 -v 2700 -b 0.475 -m 168 -d 0.308 --twist-rate 10 \
+                 --latitude 95",
+                "invalid value for '--latitude': must be in range -90..=90",
+            ),
+            (
+                "zero -v 900 -b 0.2 -m 168 -d 0.308 --target-distance 3000",
+                "Cannot find zero angle: trajectory cannot reach target distance at any angle",
+            ),
+        ] {
+            let thrown = wasm.run_command(line).expect_err(line).as_string();
+            assert_eq!(thrown.as_deref(), Some(message), "{line}");
+        }
+        for line in [
+            "come-upz",
+            "--bogus",
+            "estimate-bc -v 2700 -m 168 -d 0.308",
+            "trajectory --wind-ref bogus",
+            "trajectory --wind-direction bogus",
+            "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 3 --wind-direction bogus",
+            "trajectory -v 900 -b 0.2 -m 168 -d 0.308 --auto-zero 3000",
+        ] {
+            let thrown = wasm.run_command(line).expect_err(line).as_string().unwrap();
+            assert!(
+                !thrown.to_ascii_lowercase().starts_with("error"),
+                "{line}: {thrown}"
+            );
+        }
+    }
+
+    /// An argument a command does not take is refused, never ignored.
+    #[wasm_bindgen_test]
+    fn an_unknown_argument_is_refused() {
+        let wasm = WasmBallistics::new();
+        for (line, word) in [
+            (
+                "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --max-range 500",
+                "--max-range",
+            ),
+            (
+                "stability -m 168 -d 0.308 -l 1.2 -t 10 --humidity 50",
+                "--humidity",
+            ),
+            ("compare --load a:g7:0.3:150:2700 extra", "extra"),
+        ] {
+            let thrown = wasm
+                .run_command(line)
+                .expect_err(line)
+                .as_string()
+                .unwrap_or_default();
+            assert_eq!(
+                thrown,
+                format!("unexpected argument '{word}' found"),
+                "{line}"
+            );
+        }
+    }
+
+    /// A negative number typed as its own token is a value on every command, as it is after
+    /// `=`: the CLI now takes both spellings too.
+    #[wasm_bindgen_test]
+    fn a_negative_number_is_a_value_in_either_spelling_on_every_command() {
+        let wasm = WasmBallistics::new();
+        for (base, flags) in [
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 -o json",
+                vec![
+                    ("--temperature", "-10"),
+                    ("--shooting-angle", "-15"),
+                    ("--altitude", "-200"),
+                    ("--wind-vertical", "-2"),
+                    ("--wind-direction", "-90"),
+                ],
+            ),
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 --auto-zero 100 \
+                 -o json",
+                vec![("--zero-poi-up", "-0.5"), ("--sight-offset", "-0.4")],
+            ),
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 300 \
+                 --enable-coriolis --shot-direction 90 -o json",
+                vec![("--latitude", "-33.9")],
+            ),
+            (
+                "zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 200",
+                vec![("--temperature", "-20"), ("--altitude", "-100")],
+            ),
+            (
+                "lead -v 2700 -b 0.475 -m 168 -d 0.308 --target-speed 5 --range 300 -o json",
+                vec![("--temperature", "-5")],
+            ),
+            (
+                "powder -v 2700 --temperature 10",
+                vec![("--powder-temp", "-15")],
+            ),
+            (
+                "come-ups -v 2700 -b 0.5 -m 168 -d 0.308 --zero-distance 100 --end 300 \
+                 --step 100 -o json",
+                vec![("--temperature", "-10"), ("--zero-poi-up", "-1")],
+            ),
+            (
+                "stability -m 168 -d 0.308 -l 1.215 -t 10 -o json",
+                vec![("--temperature", "-25")],
+            ),
+        ] {
+            for (flag, value) in flags {
+                let spaced = wasm
+                    .run_command(&format!("{base} {flag} {value}"))
+                    .unwrap_or_else(|e| panic!("{base} {flag} {value}: {:?}", e.as_string()));
+                let equals = wasm
+                    .run_command(&format!("{base} {flag}={value}"))
+                    .unwrap_or_else(|e| panic!("{base} {flag}={value}: {:?}", e.as_string()));
+                assert_eq!(spaced, equals, "{base} {flag} {value}");
+            }
+        }
+        let curve = wasm
+            .run_command("powder -v 2700 --powder-temp-curve -10:2650,20:2700 --temperature -5")
+            .unwrap();
+        assert!(curve.contains("measured curve"), "{curve}");
+    }
+
+    /// A twist of zero or less is no barrel: refused on every command that takes one, in the
+    /// library's words, as the CLI refuses it.
+    #[wasm_bindgen_test]
+    fn a_non_positive_twist_is_refused_on_every_command_that_takes_one() {
+        let wasm = WasmBallistics::new();
+        for (base, twist) in [
+            ("stability -m 168 -d 0.308 -l 1.215", "-t"),
+            (
+                "trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --enable-spin-drift",
+                "--twist-rate",
+            ),
+            (
+                "true-wind --miss 500:12 -v 2700 -b 0.475 -m 168 -d 0.308",
+                "--twist-rate",
+            ),
+        ] {
+            for value in ["0", "-10"] {
+                let line = format!("{base} {twist} {value}");
+                let thrown = wasm
+                    .run_command(&line)
+                    .expect_err(&line)
+                    .as_string()
+                    .unwrap_or_default();
+                assert_eq!(
+                    thrown,
+                    format!(
+                        "Invalid value '{value}' for --twist-rate: twist rate must be positive \
+                         and finite"
+                    ),
+                    "{line}"
+                );
+            }
+        }
+        // A slow metric twist (1:48" is 1219 mm) is a real barrel.
+        assert!(wasm
+            .run_command("--units metric stability -m 15 -d 11.43 -l 30 -t 1219")
+            .is_ok());
+    }
+
+    /// `compare`'s default sight height is 2 in / 50 mm, as every other command's is; it used to
+    /// be a bare 1.5, flown as 1.5 in or 1.5 mm.
+    #[wasm_bindgen_test]
+    fn compare_defaults_to_fifty_millimetres_in_metric() {
+        let out = WasmBallistics::new()
+            .run_command(
+                "--units metric compare --load a:g7:0.243:11.3:808 --load b:g1:0.475:10.9:823 \
+                 --zero-distance 100 --end 300 -o json",
+            )
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["compare"]["conditions"]["sight_height"], 50.0);
+        let imperial = WasmBallistics::new()
+            .run_command(
+                "compare --load a:g7:0.243:175:2650 --load b:g7:0.523:168:2700 \
+                 --zero-distance 100 --end 300 -o json",
+            )
+            .unwrap();
+        let imperial: serde_json::Value = serde_json::from_str(&imperial).unwrap();
+        assert_eq!(imperial["compare"]["conditions"]["sight_height"], 2.0);
+    }
+
+    /// `trajectory`'s fallback load is the native CLI's: 2800 fps (853.44 m/s), BC 0.5, out to
+    /// 1000 yd or 1000 m. It used to be 2700 fps / 823 m/s, 0.475 and 914.4 m.
+    #[wasm_bindgen_test]
+    fn trajectory_falls_back_to_the_native_load() {
+        let wasm = WasmBallistics::new();
+        let omitted = wasm
+            .run_command("trajectory -m 168 -d 0.308 --max-range 300 -o json")
+            .unwrap();
+        let typed = wasm
+            .run_command("trajectory -v 2800 -b 0.5 -m 168 -d 0.308 --max-range 300 -o json")
+            .unwrap();
+        assert_eq!(omitted, typed);
+        let metric = wasm
+            .run_command("--units metric trajectory -m 10.9 -d 7.82 --ignore-ground-impact -o json")
+            .unwrap();
+        let metric: serde_json::Value = serde_json::from_str(&metric).unwrap();
+        assert_eq!(metric["summary"]["max_range_meters"], 1000.0);
+        assert_eq!(metric["trajectory"][0]["velocity_mps"], 853.44);
+    }
+
+    /// Sentences the browser prints read with single spaces. The true-wind reason no interval
+    /// can be given (the shared formatter's line, pinned natively in `tests/wind_truing_cli.rs`)
+    /// used to carry a run of 22 spaces mid-sentence, where a line continuation had lost its
+    /// backslash. The compass-wind refusals that had the same fault are pinned word for word
+    /// against the CLI in `REFUSAL_CASES`.
+    #[wasm_bindgen_test]
+    fn messages_read_without_runs_of_spaces_mid_sentence() {
+        let wasm = WasmBallistics::new();
+        let out = wasm
+            .run_command(
+                "true-wind --miss 500:10 -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g7 \
+                 --twist-rate 11",
+            )
+            .unwrap();
+        let line = "  95% interval:        none — a single observation with no measurement \
+                    sigma gives nothing to estimate an interval from — shoot more observations, \
+                    or supply a sigma on this one";
+        assert!(out.lines().any(|l| l == line), "{out}");
+    }
 }
 
 /// Coverage for the surface that survives every command gate: the `Calculator` API, the
@@ -5342,19 +6877,70 @@ mod minimal_surface_tests {
         assert!(out.contains("300"), "expected the 300 yd row: {out}");
     }
 
-    /// A command compiled out reports itself unknown (and the help text names only the
-    /// commands actually present) rather than panicking or silently returning nothing.
+    /// A command compiled out says this terminal was built without it, names its feature and
+    /// points at the installed CLI, which has it (and the help text names only the commands
+    /// actually present), rather than panicking, returning nothing or calling a real command
+    /// unknown.
     #[cfg(not(feature = "wasm-recoil"))]
     #[wasm_bindgen_test]
-    fn a_gated_out_command_is_reported_unknown() {
+    fn a_gated_out_command_says_it_was_built_out() {
         let wasm = WasmBallistics::new();
         let out = wasm
             .run_command("recoil -b 168 -c 43 -v 2700 -f 8.5")
             .unwrap();
-        assert!(out.contains("Unknown command"), "got: {out}");
         assert!(
-            !out.contains("Recoil Command:"),
+            out.starts_with(
+                "'recoil' is not built into this browser terminal (it needs the `wasm-recoil` \
+                 feature)."
+            ),
+            "got: {out}"
+        );
+        assert!(
+            out.contains("cargo install ballistics-engine"),
+            "got: {out}"
+        );
+        assert!(
+            !wasm
+                .run_command("help")
+                .unwrap()
+                .contains("Recoil Command:"),
             "help must not advertise a command that was compiled out"
+        );
+    }
+
+    /// A command of the installed CLI the browser terminal does not run answers so, with how to
+    /// install the CLI, under every feature combination; only a word the CLI does not know
+    /// either is unknown.
+    #[wasm_bindgen_test]
+    fn a_cli_only_command_points_at_the_installed_cli() {
+        let wasm = WasmBallistics::new();
+        for line in [
+            "mpbr -v 2700 -b 0.475 -m 168 -d 0.308",
+            "ballistics wind-card --help",
+            "--units metric profile list",
+            "hold-corridor",
+            "solve-json",
+        ] {
+            let word = line
+                .split_whitespace()
+                .find(|w| !w.starts_with('-') && *w != "ballistics" && *w != "metric")
+                .unwrap();
+            let out = wasm.run_command(line).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "'{word}' runs in the installed `ballistics` CLI, not in the browser \
+                     terminal.\nDownload it for your system at https://ballistics.zip, or \
+                     install it with `cargo install ballistics-engine`.\nIn a Unix shell: curl \
+                     --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh\n"
+                ),
+                "{line}"
+            );
+        }
+        let unknown = wasm.run_command("come-upz").unwrap_err().as_string();
+        assert_eq!(
+            unknown.as_deref(),
+            Some("unrecognized subcommand 'come-upz'")
         );
     }
 }
@@ -5574,11 +7160,13 @@ mod station_presence_tests {
                 .unwrap()
         };
         // Captured from ab4eb0c with the sentinels compiled out: 586.68046875 m/s (was
-        // 585.7875, the ICAO air).
+        // 585.7875, the ICAO air). Re-captured in 0.53.0 from the native CLI, when the search
+        // began reading the drop exactly at the range and running until it reproduces the
+        // measurement: 586.68046875 -> 586.4397857666016.
         assert_eq!(
             effective("--temperature 20 --altitude 150 --pressure 1031 --pressure-type qnh")
                 .to_bits(),
-            586.68046875_f64.to_bits()
+            586.4397857666016_f64.to_bits()
         );
         check(
             "true-velocity pressure",
@@ -5618,14 +7206,18 @@ mod station_presence_tests {
         // Re-captured once, in 0.50.0, from a headless-Chrome run of the unified aloft vapour
         // model (this solve flies the default 50 %): -28.989396602165147 ->
         // -28.98939660215317 (+4.1e-13 relative). The native CLI gives the same bits, before
-        // and after.
+        // and after. Re-captured in 0.53.0 from the native CLI, when the drop search began
+        // reading the drop exactly at the range: -28.98939660215317 -> -29.01641737970182, and
+        // again for 0.53.0's exact unit constants (m/s to fps is 1 / 0.3048; the native CLI
+        // gives the old bits with the rounded factors put back and the new bits with them):
+        // -29.01641737970182 -> -29.016417362156087 (+6.0e-10 relative).
         assert_eq!(
             field(
                 &chrono("--temperature 20 --altitude 150 --pressure 1013"),
                 "adjustment_percent"
             )
             .to_bits(),
-            (-28.98939660215317_f64).to_bits()
+            (-29.016417362156087_f64).to_bits()
         );
         check(
             "true-velocity --observed pressure",
@@ -5665,7 +7257,7 @@ mod station_presence_tests {
     fn true_wind_flies_a_typed_reading() {
         let crosswind = |x: &str| {
             json(&format!(
-                "true-wind --units metric --miss 500:15 --twist-rate 254 {LOAD} -o json {x}"
+                "true-wind --miss 500:15 --twist-rate 254 {LOAD} -o json {x}"
             ))["effective_crosswind"]
                 .as_f64()
                 .unwrap()
@@ -5725,14 +7317,15 @@ mod station_presence_tests {
         }
         // A typed 29.92 inHg declared as QNH is reduced, through the command's own factor.
         let typed = AtmosphericConditions {
-            pressure: 29.92 * 33.863886666667,
+            pressure: 29.92 * crate::constants::HPA_PER_INHG,
             altitude: 1524.0,
             ..AtmosphericConditions::default()
         };
         let (_, p) = zero_station_air(&typed, false, true, false, Some(PressureReferenceMode::Qnh));
         assert_eq!(
             p.to_bits(),
-            reduce_qnh_to_station_pressure(29.92 * 33.863886666667, 1524.0).to_bits()
+            reduce_qnh_to_station_pressure(29.92 * crate::constants::HPA_PER_INHG, 1524.0)
+                .to_bits()
         );
         // A typed absolute 1013.25 at altitude flies as typed; a density-altitude pressure is
         // derived, never "typed", while the explicit DA temperature is.
@@ -5794,7 +7387,8 @@ mod station_presence_tests {
         );
         assert_eq!(
             air.pressure.to_bits(),
-            reduce_qnh_to_station_pressure(29.92 * 33.863886666667, 1524.0).to_bits()
+            reduce_qnh_to_station_pressure(29.92 * crate::constants::HPA_PER_INHG, 1524.0)
+                .to_bits()
         );
         assert_eq!(presence, StationAtmospherePresence::new(false, true));
         let (air, presence) = lead_station_air(
@@ -5833,7 +7427,8 @@ mod station_presence_tests {
         );
         assert_eq!(
             air.pressure.to_bits(),
-            reduce_qnh_to_station_pressure(29.92 * 33.8639, 1524.0).to_bits()
+            reduce_qnh_to_station_pressure(29.92 * crate::constants::HPA_PER_INHG, 1524.0)
+                .to_bits()
         );
         assert_eq!(air.temperature.to_bits(), 15.0_f64.to_bits());
         assert_eq!(presence, StationAtmospherePresence::BOTH);

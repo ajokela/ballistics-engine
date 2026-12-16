@@ -672,3 +672,88 @@ fn no_wind_no_tipoff_jump_is_negligible() {
         "AJ with no crosswind/tip-off must not perturb the trajectory (off={off}, on={on})"
     );
 }
+
+/// 0.54.0: the public jump helpers fly the solver's model, so a standalone jump figure is the
+/// jump the solver adds to the launch angle for the same bullet, twist, velocity and air.
+/// Through 0.53.0 `calculate_aerodynamic_jump` gave 0.070 MOA for this load at 1:10 (0.072 at
+/// 1:8, 0.068 at 1:14) against the solver's 0.465 MOA.
+#[test]
+fn the_public_helpers_give_the_jump_the_solver_flies() {
+    use ballistics_engine::aerodynamic_jump::{
+        calculate_aerodynamic_jump, calculate_aerodynamic_jump_for_bullet,
+    };
+    let mv = 2650.0 * 0.3048;
+    let diameter = 0.308 * 0.0254;
+    let mass = 175.0 * 0.000_064_798_91;
+    let length = 1.24 * 0.0254;
+    let crosswind = 10.0 * 0.44704; // from the right
+    let mut by_twist = Vec::new();
+    for twist_in in [8.0, 10.0, 14.0] {
+        let inputs = BallisticInputs {
+            muzzle_velocity: mv,
+            bullet_diameter: diameter,
+            bullet_mass: mass,
+            bullet_length: length,
+            bc_value: 0.262,
+            bc_type: ballistics_engine::DragModel::G7,
+            twist_rate: twist_in,
+            is_twist_right: true,
+            enable_aerodynamic_jump: true,
+            ..BallisticInputs::default()
+        };
+        let wind = WindConditions {
+            speed: crosswind,
+            direction: PI / 2.0,
+            vertical_speed: 0.0,
+        };
+        let mut solver = TrajectorySolver::new(inputs, wind, AtmosphericConditions::default());
+        solver.set_max_range(200.0);
+        let flown = solver
+            .solve()
+            .unwrap()
+            .aerodynamic_jump
+            .expect("jump enabled");
+        let standalone = calculate_aerodynamic_jump_for_bullet(
+            mv,
+            crosswind,
+            diameter,
+            mass,
+            length,
+            0.0,
+            twist_in * 0.0254 / diameter,
+            true,
+            1.225,
+        );
+        assert!(
+            (standalone.vertical_jump_moa - flown.vertical_jump_moa).abs() < 1e-12,
+            "1:{twist_in}: standalone {} vs solver {}",
+            standalone.vertical_jump_moa,
+            flown.vertical_jump_moa
+        );
+        assert!((standalone.jump_angle_rad - flown.jump_angle_rad).abs() < 1e-15);
+        assert!((standalone.stabilization_factor - flown.stabilization_factor).abs() < 1e-12);
+        assert_eq!(standalone.horizontal_jump_moa, flown.horizontal_jump_moa);
+        by_twist.push(standalone.vertical_jump_moa);
+    }
+    // 0.6008, 0.4649 and 0.3466 MOA: the jump follows the twist through Sg.
+    assert!((by_twist[1] - 0.464_936).abs() < 5e-7, "{by_twist:?}");
+    assert!(by_twist[0] > by_twist[1] && by_twist[1] > by_twist[2]);
+    // The legacy signature (no length argument) estimates the length, as a solve without one.
+    let legacy = calculate_aerodynamic_jump(
+        mv,
+        0.0,
+        crosswind,
+        diameter,
+        mass,
+        0.6096,
+        10.0 * 0.0254 / diameter,
+        true,
+        0.0,
+        1.225,
+    );
+    assert!(
+        (legacy.vertical_jump_moa - by_twist[1]).abs() < 0.02,
+        "{}",
+        legacy.vertical_jump_moa
+    );
+}

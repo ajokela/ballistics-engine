@@ -6,6 +6,23 @@
 //! bridge can expose to embedded consumers. The CLI remains the reference
 //! implementation; `tests/card_bridge_golden.rs` asserts row-for-row agreement.
 //!
+//! Four defaults differ from the CLI's for the same input, on purpose. A request that omits
+//! one of these fields does not get the CLI's card:
+//!
+//! | Field omitted | This contract flies | The CLI's card commands fly |
+//! | --- | --- | --- |
+//! | `drag_model` | G7 | `--drag-model g1` |
+//! | `sight_height` | 1.5 in (38 mm) | `--sight-height` 2 in (50 mm) |
+//! | `wind_speed`, `wind_direction_deg` (`range_table`) | still air | `range-table`'s 10 mph (10 m/s metric) from 90° |
+//! | `altitude_unit` | metres, whatever `units` says | `--altitude` in feet under imperial |
+//!
+//! The first is the costly one: a G1 BC sent without its model is flown as a G7 BC (see
+//! [`CardRequestV1::drag_model`] for the numbers). Saved cards store their request and replay
+//! it to regenerate, so each default stays what stored requests were printed with; a caller
+//! that wants the CLI's card for a load sends every one of these fields. A click graduation
+//! applies only on an axis whose unit is `clicks`, as in the CLI; with any other unit it is
+//! ignored.
+//!
 //! ## Unit convention
 //!
 //! Unlike solve-json (explicit SI), card requests are denominated in the shooter's own
@@ -45,8 +62,9 @@
 //!   its `iphy` spelling) is already one of the values they take.
 //! * **Clicks** is not a units dimension. A click is meaningless without a graduation, and
 //!   this module already enforces that: `adjustment_unit == Clicks` without an
-//!   `elevation_click_value` is a refusal. The graduation belongs beside the turret's
-//!   MIL/MOA/SMOA marking, not in a units picker.
+//!   `elevation_click_value` is a refusal (on the wind card, which prints only drift, without
+//!   either graduation). The graduation belongs beside the turret's MIL/MOA/SMOA marking, not
+//!   in a units picker.
 //! * **Twist rate** is a dimension of the design but not of this request — a card request
 //!   carries no twist, so there is nothing here for a twist unit to denominate.
 //!
@@ -308,9 +326,25 @@ pub struct CardRequestV1 {
     pub mass: f64,
     /// Bullet diameter, in `diameter_unit`.
     pub diameter: f64,
+    /// The drag model `ballistic_coefficient` (and every `bc_segments` band) is referenced to.
+    ///
+    /// Omitted, it is G7, [`DragModelV1`]'s default. That is NOT the CLI's default: its
+    /// `come-ups`, `range-table` and `wind-card` take `--drag-model g1` when it is omitted, so a
+    /// G1 BC sent without its model is flown as a G7 BC. For 2700 fps, BC 0.475, 168 gr,
+    /// 0.308 in, zeroed at 100 yd with a 2 in sight height, the card reads 3.490 MIL at
+    /// 2151 fps at 600 yd, where the CLI reads 4.349 MIL at 1679 fps. A caller that wants the
+    /// CLI's card sends `drag_model`. The default cannot follow the CLI's, for the reason
+    /// `sight_height`'s cannot: a saved card's stored request replays through it, and a stored
+    /// request that omitted this field has to keep producing the card it produced.
     #[serde(default)]
     pub drag_model: DragModelV1,
-    /// Sight height over bore, in `sight_height_unit`; CLI default 1.5 in.
+    /// Sight height over bore, in `sight_height_unit`.
+    ///
+    /// Omitted, it is this contract's own default: 1.5 in (38 mm, 3.8 cm). That is NOT the
+    /// CLI's default, which is 2 in / 50 mm for `--sight-height`, so a caller that wants a card
+    /// to match the CLI's output for a load sends `sight_height`. The default cannot follow
+    /// the CLI's, because a saved card's stored request replays through it: a stored request
+    /// that omitted this field has to keep producing the card it produced.
     #[serde(default = "sight_height_unset")]
     pub sight_height: f64,
 
@@ -349,8 +383,17 @@ pub struct CardRequestV1 {
 
     // Wind for the flight (in `wind_speed_unit`; wind-FROM degrees). The wind card ignores
     // these and sweeps its own speed list.
+    /// Wind speed for the flight, in `wind_speed_unit`. Omitted, it is 0, still air, as the
+    /// CLI's `come-ups` default is. The CLI's `range-table` defaults instead to a 10 mph (or
+    /// 10 m/s under `--units metric`) wind from 90°, so a `range_table` request that omits
+    /// `wind_speed` and `wind_direction_deg` has an empty wind column where the CLI's range table
+    /// has a full-value crosswind; a caller that wants the CLI's table sends both. The
+    /// default stays still air so a stored request reprints the card it printed.
     #[serde(default)]
     pub wind_speed: f64,
+    /// Wind-FROM direction for the flight, degrees (90 = from the right). Omitted, it is 0, as
+    /// the CLI's `come-ups` default is; the CLI's `range-table` defaults to 90 (see
+    /// `wind_speed`).
     #[serde(default)]
     pub wind_direction_deg: f64,
 
@@ -457,6 +500,13 @@ pub struct CardRequestV1 {
     pub windage_unit: Option<AdjustmentUnit>,
     /// Turret graduations as suffixed strings ("0.1mil", "0.25moa"); required when
     /// the corresponding axis unit is `clicks`. Windage falls back to elevation.
+    ///
+    /// A graduation is used only on an axis whose unit is `clicks`, as the CLI uses it: on a
+    /// MIL/MOA/SMOA/IPHY axis it is parsed (a malformed one is still refused) and otherwise
+    /// ignored, so the axis prints its angle. The wind card's one matrix is drift in
+    /// `adjustment_unit`, so when that is `clicks` it is quantized with the windage
+    /// graduation, `elevation_click_value` when `windage_click_value` is absent, as the CLI's
+    /// `wind-card` uses `--windage-click-value`; it takes either one alone.
     #[serde(default)]
     pub elevation_click_value: Option<String>,
     #[serde(default)]
@@ -466,7 +516,9 @@ pub struct CardRequestV1 {
     pub elevation_cf: f64,
     #[serde(default = "default_cf")]
     pub windage_cf: f64,
-    /// Selected zero set's dial corrections, true angular MIL (MBA-1360).
+    /// Selected zero set's dial corrections, true angular MIL (MBA-1360): positive = dial
+    /// UP / RIGHT more, as `ProfileZeroSet::poi_up_mil` / `poi_right_mil` store them. A load
+    /// that impacts high or right of the master zero carries negative values.
     #[serde(default)]
     pub zero_set_elevation_bias_mil: f64,
     #[serde(default)]
@@ -532,16 +584,20 @@ pub struct CardRequestV1 {
 #[serde(deny_unknown_fields)]
 pub struct PdfCardOptionsV1 {
     /// Leading text of header line 1 — the CLI's rifle/profile name. Default
-    /// `"Dope Card"`. Long headers are truncated to fit the page.
+    /// `"Dope Card"`. Shortened, ending `...`, where the line would not fit the page; the
+    /// document's title metadata carries it whole.
     #[serde(default)]
     pub title: Option<String>,
-    /// Header `Loc:` label. Default empty.
+    /// Header `Loc:` label. Default empty. Shortened, ending `...`, where the line would
+    /// not fit the page.
     #[serde(default)]
     pub location: Option<String>,
-    /// Footer `Powder:` label. Default empty.
+    /// Footer `Powder:` label. Default empty. Shortened, ending `...`, where the line would
+    /// not fit the page.
     #[serde(default)]
     pub powder: Option<String>,
-    /// Footer `Bullet:` label. Default empty.
+    /// Footer `Bullet:` label. Default empty. Shortened, ending `...`, where the line would
+    /// not fit the page.
     #[serde(default)]
     pub bullet: Option<String>,
     /// Crossing-target speed for the Lead column, in the request's `wind_speed_unit` — the
@@ -623,10 +679,18 @@ fn default_cf() -> f64 {
 }
 
 /// Drag model selector mirroring the CLI's `--drag-model` strings.
+///
+/// Its default, the drag model of a [`CardRequestV1`] that omits `drag_model`, is G7, while the
+/// CLI's card commands default to G1 (see [`CardRequestV1::drag_model`]). It stays G7 so that
+/// a stored card request reprints the card it printed.
+///
+/// Read in any case (0.53.0: `"G7"` was refused, though the CLI and solve-json read it),
+/// written in lower case.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", try_from = "String")]
 pub enum DragModelV1 {
     G1,
+    /// The default when a card request omits `drag_model`; the CLI's card commands use G1.
     #[default]
     G7,
     G2,
@@ -636,6 +700,31 @@ pub enum DragModelV1 {
     GI,
     GS,
     RA4,
+}
+
+impl TryFrom<String> for DragModelV1 {
+    type Error = String;
+
+    /// A model name in any case (`"g7"`, `"G7"`, `"Ra4"`).
+    fn try_from(name: String) -> Result<Self, String> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "g1" => DragModelV1::G1,
+            "g7" => DragModelV1::G7,
+            "g2" => DragModelV1::G2,
+            "g5" => DragModelV1::G5,
+            "g6" => DragModelV1::G6,
+            "g8" => DragModelV1::G8,
+            "gi" => DragModelV1::GI,
+            "gs" => DragModelV1::GS,
+            "ra4" => DragModelV1::RA4,
+            _ => {
+                return Err(format!(
+                    "unknown variant `{name}`, expected one of `g1`, `g7`, `g2`, `g5`, `g6`, \
+                     `g8`, `gi`, `gs`, `ra4` (in any case)"
+                ))
+            }
+        })
+    }
 }
 
 impl From<DragModelV1> for DragModel {
@@ -809,8 +898,6 @@ pub enum CardServiceError {
 // division. `Mph -> v` and `Mph -> (v * 0.44704) / 0.44704` are not the same f64, and the
 // pre-existing behaviour is the former.
 
-/// m/s per km/h.
-const KPH_TO_MPS: f64 = 1.0 / 3.6;
 /// m/s per knot: one nautical mile (1852 m) per hour, exactly.
 const KNOTS_TO_MPS: f64 = 1852.0 / 3600.0;
 
@@ -931,9 +1018,9 @@ impl Units {
     }
     fn wind_to_metric(&self, v: f64) -> f64 {
         match self.wind_speed {
-            CardWindSpeedUnit::Mph => v * 0.44704,
+            CardWindSpeedUnit::Mph => v * crate::constants::MPS_PER_MPH,
             CardWindSpeedUnit::Mps => v,
-            CardWindSpeedUnit::Kph => v * KPH_TO_MPS,
+            CardWindSpeedUnit::Kph => v * crate::constants::MPS_PER_KMH,
             CardWindSpeedUnit::Knots => v * KNOTS_TO_MPS,
         }
     }
@@ -945,7 +1032,7 @@ impl Units {
     }
     fn pressure_to_metric(&self, v: f64) -> f64 {
         match self.pressure {
-            CardPressureUnit::InHg => v * 33.8639,
+            CardPressureUnit::InHg => v * crate::constants::HPA_PER_INHG,
             CardPressureUnit::HPa => v,
         }
     }
@@ -974,7 +1061,7 @@ impl Units {
     }
     fn energy_from_metric(&self, v: f64) -> f64 {
         match self.energy {
-            CardEnergyUnit::FtLb => v * 0.737562,
+            CardEnergyUnit::FtLb => v * crate::constants::FOOT_POUNDS_PER_JOULE,
             CardEnergyUnit::Joules => v,
         }
     }
@@ -1025,10 +1112,9 @@ impl Units {
 
     // --- the CLI's own axes, for the call sites that are pinned to CLI constants ---
     //
-    // These do NOT reuse the conversions above. The BC5D path and the PDF header each
-    // hardcode a factor that `main.rs` hardcodes at the same call site (3.280_839_895 vs
-    // 1/0.3048; 15.4324 vs the exact grains-per-gram), and the golden tests pin the CLI's
-    // digits. Sharing one factor between them would change numbers this work must not.
+    // These do NOT reuse the conversions above: each mirrors the arithmetic `main.rs` does at
+    // the same call site (a multiplication by the crate's exact constant where the conversions
+    // above divide by the definition, for example), and the golden tests pin the CLI's digits.
     //
     // Each of these helpers is compiled exactly where its call site is, rather than being
     // blanket-allowed as dead code, so that a helper which stops being called anywhere is
@@ -1040,7 +1126,7 @@ impl Units {
     fn velocity_to_fps_bc5d(&self, v: f64) -> f64 {
         match self.velocity {
             CardVelocityUnit::Fps => v,
-            CardVelocityUnit::Mps => v * 3.280_839_895,
+            CardVelocityUnit::Mps => v * crate::constants::MPS_TO_FPS,
         }
     }
     /// fps -> display velocity, the inverse of [`Self::velocity_to_fps_bc5d`], for the band
@@ -1049,7 +1135,7 @@ impl Units {
     fn velocity_from_fps_bc5d(&self, v: f64) -> f64 {
         match self.velocity {
             CardVelocityUnit::Fps => v,
-            CardVelocityUnit::Mps => v / 3.280_839_895,
+            CardVelocityUnit::Mps => v / crate::constants::MPS_TO_FPS,
         }
     }
     /// Bullet weight -> grains using the CLI's BC5D/PDF factor.
@@ -1057,7 +1143,7 @@ impl Units {
     fn mass_to_grains_cli(&self, v: f64) -> f64 {
         match self.mass {
             CardMassUnit::Grains => v,
-            CardMassUnit::Grams => v * 15.4324,
+            CardMassUnit::Grams => v * crate::constants::GRAINS_PER_GRAM,
         }
     }
     /// Bullet diameter -> inches, the BC5D table's caliber axis (which no wasm32 build has,
@@ -1077,20 +1163,20 @@ impl Units {
             CardVelocityUnit::Mps => v / 0.3048,
         }
     }
-    /// Pressure -> inHg for the PDF header (`main.rs` uses 33.8639 on both PDF call sites,
-    /// NOT `pdf_dope_card::INHG_TO_HPA`).
+    /// Pressure -> inHg for the PDF header ([`crate::constants::HPA_PER_INHG`], as `main.rs`
+    /// uses on both PDF call sites).
     #[cfg(feature = "pdf")]
     fn pressure_to_inhg(&self, v: f64) -> f64 {
         match self.pressure {
             CardPressureUnit::InHg => v,
-            CardPressureUnit::HPa => v / 33.8639,
+            CardPressureUnit::HPa => v / crate::constants::HPA_PER_INHG,
         }
     }
     /// Pressure -> hPa for the PDF header, same factor.
     #[cfg(feature = "pdf")]
     fn pressure_to_hpa(&self, v: f64) -> f64 {
         match self.pressure {
-            CardPressureUnit::InHg => v * 33.8639,
+            CardPressureUnit::InHg => v * crate::constants::HPA_PER_INHG,
             CardPressureUnit::HPa => v,
         }
     }
@@ -1108,7 +1194,7 @@ impl Units {
         match self.wind_speed {
             CardWindSpeedUnit::Mph => v,
             CardWindSpeedUnit::Mps => v / 0.44704,
-            CardWindSpeedUnit::Kph => v * KPH_TO_MPS / 0.44704,
+            CardWindSpeedUnit::Kph => v * crate::constants::MPS_PER_KMH / 0.44704,
             CardWindSpeedUnit::Knots => v * KNOTS_TO_MPS / 0.44704,
         }
     }
@@ -1123,9 +1209,15 @@ impl Units {
 
     // --- defaults that are themselves denominated ---
 
-    /// The CLI's 1.5-inch sight height, restated in this request's `sight_height_unit`.
-    /// The millimetre figure is the module's long-standing 38.0 (a rounded 1.5 in, not a
-    /// conversion of it), and the centimetre figure is that same length, exactly.
+    /// The card contract's own sight height for a request that omits `sight_height`: 1.5 in,
+    /// restated in this request's `sight_height_unit`. The millimetre figure is the module's
+    /// long-standing 38.0 (a rounded 1.5 in, not a conversion of it), and the centimetre
+    /// figure is that same length, exactly.
+    ///
+    /// This is NOT the CLI's `--sight-height` default (2 in / 50 mm), and it must not be
+    /// moved to it: saved cards store their request and replay it to regenerate, and a stored
+    /// request without `sight_height` has to keep flying the sight height it was printed
+    /// with. A caller that wants CLI parity sends `sight_height`.
     fn default_sight_height(&self) -> f64 {
         match self.sight_height {
             CardLinearUnit::Inches => 1.5,
@@ -1140,12 +1232,12 @@ impl Units {
             CardTemperatureUnit::Celsius => 15.0,
         }
     }
-    /// The CLI's 29.92 inHg / 1013.25 hPa standard pressure, in this request's
-    /// `pressure_unit`.
+    /// The CLI's standard pressure, 1013.25 hPa, in this request's `pressure_unit` (in inHg it
+    /// was the rounded 29.92, 1013.2079 hPa, before 0.53.0).
     fn default_pressure(&self) -> f64 {
         match self.pressure {
-            CardPressureUnit::InHg => 29.92,
-            CardPressureUnit::HPa => 1013.25,
+            CardPressureUnit::InHg => crate::constants::STANDARD_PRESSURE_INHG,
+            CardPressureUnit::HPa => crate::constants::STANDARD_PRESSURE_HPA,
         }
     }
 }
@@ -1189,7 +1281,20 @@ struct Resolved {
 }
 
 fn resolve(req: &CardRequestV1) -> Result<Resolved, CardServiceError> {
-    resolve_inner(req, true)
+    resolve_inner(req, true, ClickAxes::ElevationAndWindage)
+}
+
+/// Which turret graduations a card prints with, and so which it must be given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClickAxes {
+    /// Come-ups, range table and the printable card: an elevation axis in `adjustment_unit`
+    /// and a windage axis in `windage_unit`, each needing its own graduation when in clicks.
+    ElevationAndWindage,
+    /// The wind card: one matrix of crosswind drift in `adjustment_unit`, quantized with the
+    /// windage graduation (which falls back to the elevation one), as the CLI's `wind-card`
+    /// quantizes with `--windage-click-value`. It prints no elevation, so it needs no
+    /// elevation graduation.
+    Windage,
 }
 
 /// [`resolve`] WITHOUT the BC-schedule step — the request's declared axes, click
@@ -1203,7 +1308,7 @@ fn resolve(req: &CardRequestV1) -> Result<Resolved, CardServiceError> {
 /// neither is used for the footer on that path (the stored card's own are).
 #[cfg(feature = "pdf")]
 fn resolve_axes_only(req: &CardRequestV1) -> Result<Resolved, CardServiceError> {
-    resolve_inner(req, false)
+    resolve_inner(req, false, ClickAxes::ElevationAndWindage)
 }
 
 /// The card request's station air refused in the card's own words, or `None` when it flies:
@@ -1298,6 +1403,7 @@ pub fn air_refusal(req: &CardRequestV1) -> Option<AirRefusal> {
 fn resolve_inner(
     req: &CardRequestV1,
     load_bc_schedule: bool,
+    click_axes: ClickAxes,
 ) -> Result<Resolved, CardServiceError> {
     let u = Units::resolve(req);
 
@@ -1343,9 +1449,10 @@ fn resolve_inner(
     })?;
 
     // Each of these three defaults is itself denominated, so it is taken from the dimension
-    // that governs the field rather than from the preset (`Units` restates the CLI's own
-    // figures per unit). `sight_height`'s sentinel is NaN because a serde field default
-    // cannot see the request it belongs to.
+    // that governs the field rather than from the preset (`Units` restates each figure per
+    // unit: the CLI's own standard temperature and pressure, and this contract's own 1.5 in
+    // sight height, which is not the CLI's 2 in). `sight_height`'s sentinel is NaN because a
+    // serde field default cannot see the request it belongs to.
     let sight_height = if req.sight_height.is_nan() {
         u.default_sight_height()
     } else {
@@ -1371,10 +1478,22 @@ fn resolve_inner(
     let windage_click =
         parse_click("windage_click_value", &req.windage_click_value)?.or(elevation_click);
 
-    if req.adjustment_unit == AdjustmentUnit::Clicks && elevation_click.is_none() {
-        return Err(CardServiceError::InvalidRequest(
-            "adjustment_unit 'clicks' requires elevation_click_value".into(),
-        ));
+    if req.adjustment_unit == AdjustmentUnit::Clicks {
+        match click_axes {
+            ClickAxes::ElevationAndWindage if elevation_click.is_none() => {
+                return Err(CardServiceError::InvalidRequest(
+                    "adjustment_unit 'clicks' requires elevation_click_value".into(),
+                ));
+            }
+            ClickAxes::Windage if windage_click.is_none() => {
+                return Err(CardServiceError::InvalidRequest(
+                    "adjustment_unit 'clicks' requires windage_click_value or \
+                     elevation_click_value"
+                        .into(),
+                ));
+            }
+            _ => {}
+        }
     }
     let windage_unit = req.windage_unit.unwrap_or(req.adjustment_unit);
     if windage_unit == AdjustmentUnit::Clicks && windage_click.is_none() {
@@ -1793,8 +1912,9 @@ pub fn come_ups_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceErr
 }
 
 /// Range table: drop and wind on possibly different display axes.
-/// Mirrors the CLI's `range-table` command row-for-row (two solves: with wind for
-/// drift, without wind for the pure elevation axis).
+/// Mirrors the CLI's `range-table` command row-for-row: one flight through the wind gives
+/// every column (up to 0.52.0 the drop, velocity, energy and time came from a second,
+/// windless flight, so a head- or tailwind moved only the drift).
 pub fn range_table_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceError> {
     // Discards the PDF-only extras; see `range_table_rows`.
     range_table_rows(req, None).map(|(card, _lead, _bc)| card)
@@ -1829,9 +1949,7 @@ fn range_table_rows(
         req.wind_direction_deg,
         zero_angle,
     )?;
-    let no_wind_flight = sampled(&r, 0.0, 0.0, zero_angle)?;
-    // Both flights feed every row, so the card can only run as far as the shorter of them.
-    let reach_m = wind_flight.reach_m.min(no_wind_flight.reach_m);
+    let reach_m = wind_flight.reach_m;
     let lead_speed_mps = lead_target_speed.map(|speed| r.u.wind_to_metric(speed));
 
     let mut rows: Vec<CardRowV1> = Vec::new();
@@ -1840,10 +1958,7 @@ fn range_table_rows(
     let mut current_range = req.start;
     while current_range <= req.end + 0.1 {
         let range_m = r.u.distance_to_metric(current_range);
-        let (Some(nw), Some(w)) = (
-            row_sample(&no_wind_flight.samples, range_m),
-            row_sample(&wind_flight.samples, range_m),
-        ) else {
+        let Some(w) = row_sample(&wind_flight.samples, range_m) else {
             let Some(last) = rows.last() else {
                 return Err(no_rows_error(current_range, reach_m, &r.u));
             };
@@ -1852,7 +1967,7 @@ fn range_table_rows(
         };
         // MBA-1476: the row's OWN range on both axes.
         let range_display = current_range;
-        let drop_yd = r.u.distance_from_metric(nw.drop_m);
+        let drop_yd = r.u.distance_from_metric(w.drop_m);
         let drop_adj = adjustment_display(
             drop_yd,
             range_display,
@@ -1874,14 +1989,14 @@ fn range_table_rows(
         .value;
         // Lead is the windage-axis hold for a full-value 90° crossing target:
         // `speed * time-of-flight` (MBA-1287's shared moving-target math), on the
-        // no-wind sample whose time this row already reports. It is a COMPONENT
+        // sample whose time this row already reports. It is a COMPONENT
         // hold composed on top of the wind dial, which already carries the
         // zero-set bias, so it stays bias-free (bias 0.0) while still being
         // divided by the windage tracking CF — the same treatment
         // `main.rs::dope_card_row_from_sample` gives the CLI's Lead column.
         lead_adj.push(lead_speed_mps.map(|speed_mps| {
             let lead_display = r.u.distance_from_metric(
-                crate::lead_from_tof(speed_mps, 90.0, nw.time_s, nw.distance_m).lead_m,
+                crate::lead_from_tof(speed_mps, 90.0, w.time_s, w.distance_m).lead_m,
             );
             windage_adjustment_display(
                 lead_display,
@@ -1895,14 +2010,14 @@ fn range_table_rows(
         }));
         rows.push(CardRowV1 {
             range: current_range,
-            drop_linear: Some(r.u.drop_linear_from_metric(nw.drop_m)),
+            drop_linear: Some(r.u.drop_linear_from_metric(w.drop_m)),
             drop_adj: Some(drop_adj),
             come_up: None,
             wind_linear: Some(r.u.drop_linear_from_metric(w.wind_drift_m)),
             wind_adj: Some(wind_adj),
-            velocity: Some(r.u.velocity_from_metric(nw.velocity_mps)),
-            energy: Some(r.u.energy_from_metric(nw.energy_j)),
-            time: Some(nw.time_s),
+            velocity: Some(r.u.velocity_from_metric(w.velocity_mps)),
+            energy: Some(r.u.energy_from_metric(w.energy_j)),
+            time: Some(w.time_s),
             wind_columns: Vec::new(),
         });
         current_range += req.step;
@@ -1937,7 +2052,9 @@ pub fn wind_card_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceEr
             "wind_card requires at least one entry in wind_speeds".into(),
         ));
     }
-    let r = resolve(req)?;
+    // The matrix is drift, so it is quantized with the windage graduation (elevation's when
+    // no windage one is given) and needs no elevation graduation of its own.
+    let r = resolve_inner(req, true, ClickAxes::Windage)?;
     let zero_angle = solve_zero(&r)?;
 
     let angles: Vec<f64> = if req.wind_angles_deg.is_empty() {
@@ -1974,7 +2091,9 @@ pub fn wind_card_v1(req: &CardRequestV1) -> Result<CardResponseV1, CardServiceEr
                     break;
                 };
                 let drift_yd = r.u.distance_from_metric(sample.wind_drift_m);
-                let drift_adj = adjustment_display(
+                // The windage entry point: it flips the zero set's dial correction onto
+                // this drift-signed column (MBA-1360).
+                let drift_adj = windage_adjustment_display(
                     drift_yd,
                     range_display,
                     req.adjustment_unit,
@@ -2074,7 +2193,8 @@ pub const PDF_CARD_KIND: &str = "range_table";
 /// (`bridge::MAX_PDF_BYTES`) can only refuse a 26 MB `Vec<u8>` that has already been built
 /// and paginated. At ~0.5 KiB/row over the ~815 KiB font floor this bound keeps every
 /// accepted card comfortably inside that cap, which remains the backstop for the other way
-/// to make a huge document: header/footer labels, which are drawn verbatim on every page.
+/// to make a huge document: the title, which the document's metadata carries whole (the
+/// header and footer lines shorten every name they draw to fit the page).
 #[cfg(feature = "pdf")]
 pub const MAX_PDF_ROWS: usize = 5_000;
 
@@ -2630,9 +2750,10 @@ fn validate_stored_card(
 ///
 /// The header/footer block is always imperial, matching both CLI PDF call sites: whatever the
 /// request's velocity/temperature/pressure/altitude/wind/weight dimensions are denominated in,
-/// they are converted for display only. The `Solver:` label reports this build (`online` with
-/// the `online` feature, otherwise `offline`) and the timestamp is generation time, so neither
-/// is caller-settable — and neither is a number a shooter dials.
+/// they are converted for display only. The `Solver:` label is
+/// [`crate::pdf_dope_card::LOCAL_SOLVER_LABEL`] (the rows were computed on this device, on
+/// every build) and the timestamp is generation time, so neither is caller-settable — and
+/// neither is a number a shooter dials.
 #[cfg(feature = "pdf")]
 pub fn pdf_card_v1(
     req: &CardRequestV1,
@@ -2641,7 +2762,7 @@ pub fn pdf_card_v1(
     use crate::atmosphere::{resolve_station_conditions_with_presence, PressureReferenceMode};
     use crate::pdf_dope_card::{
         dope_card_page_count, generate_dope_card_pdf, ladder_bc_label, DopeCardConfig,
-        HeaderAtmosphere, RangeUnit,
+        HeaderAtmosphere, RangeUnit, LOCAL_SOLVER_LABEL,
     };
 
     let opts = req.pdf.clone().unwrap_or_default();
@@ -2796,8 +2917,8 @@ pub fn pdf_card_v1(
     // (°C, hPa) pair, which it resolves as an absolute station reading (a card request has no
     // QNH mode): a sea-level default at a real altitude becomes ICAO air there. The header
     // used to print the pair as handed, so a 1500 m card with no pressure read DA:0 ft. The
-    // stated figures use the CLI dope card's own 33.8639 inHg <-> hPa factor (main.rs uses it
-    // on both PDF call sites), NOT pdf_dope_card::INHG_TO_HPA, matching the shipped header.
+    // stated figures use the crate's one inHg <-> hPa factor, as main.rs does on both PDF call
+    // sites.
     //
     // 0.49.0: a field the request carried is a reading and the solve flies it as typed, so the
     // solve path's header resolves with the request's presence, exactly as the rows were
@@ -2848,11 +2969,7 @@ pub fn pdf_card_v1(
             Some(speed) => u.wind_to_mph(speed),
             None => 0.0,
         },
-        solver_mode: if cfg!(feature = "online") {
-            "online".to_string()
-        } else {
-            "offline".to_string()
-        },
+        solver_mode: LOCAL_SOLVER_LABEL.to_string(),
         powder: opts.powder.clone().unwrap_or_default(),
         bullet: opts.bullet.clone().unwrap_or_default(),
         weight_gr: u.mass_to_grains_cli(req.mass),

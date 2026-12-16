@@ -44,6 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::atmosphere::{StationAtmospherePresence, StationReading};
 use crate::cli_api::UnitSystem;
+use crate::terminal_commands::boxes::{signed_fixed, signed_fixed_w};
 use crate::truing::{
     DragModelArg, TruingEarthFrame, TruingEnvironment, TruingTwist, TRUING_BC_MAX, TRUING_BC_MIN,
     TRUING_MV_MAX_FPS, TRUING_MV_MIN_FPS,
@@ -53,7 +54,7 @@ use crate::{BCSegmentData, WindConditions};
 /// Miles per hour to meters per second (exact, by definition of the international mile).
 /// `pub` so the front ends convert `--called-wind` with the same factor this module
 /// renders with, rather than each re-typing the literal.
-pub const MPH_TO_MPS: f64 = 0.44704;
+pub const MPH_TO_MPS: f64 = crate::constants::MPS_PER_MPH;
 
 /// Widest crosswind the solver will bracket, in mph (signed, so the bracket is
 /// `-100..=+100`). Comfortably past any wind a rifle shooter reports; a miss that needs
@@ -530,13 +531,17 @@ fn build_wind_uncertainty(
             let (code, message) = if n < 2 {
                 (
                     WindUncertaintyFailureCodeV1::SingleObservation,
-                    "a single observation with no measurement sigma gives nothing to                      estimate an interval from — shoot more observations, or supply a                      sigma on this one"
+                    "a single observation with no measurement sigma gives nothing to \
+                     estimate an interval from — shoot more observations, or supply a \
+                     sigma on this one"
                         .to_string(),
                 )
             } else {
                 (
                     WindUncertaintyFailureCodeV1::NoUsableEstimate,
-                    "the observations agree exactly and no measurement sigma was supplied,                      so the spread is zero — this reflects too few distinct observations,                      not a perfectly known wind"
+                    "the observations agree exactly and no measurement sigma was supplied, \
+                     so the spread is zero — this reflects too few distinct observations, \
+                     not a perfectly known wind"
                         .to_string(),
                 )
             };
@@ -1026,17 +1031,17 @@ pub fn format_wind_truing_report(
             ));
             for s in &report.solutions {
                 out.push_str(&format!(
-                    "{:.1},{:+.3},{},{:+.3},{:+.3},{:.4},{:+.4},{},{}\n",
+                    "{:.1},{},{},{},{},{:.4},{},{},{}\n",
                     u.range(s.range_m),
-                    inches(s.observed_miss_right_m),
+                    signed_fixed(inches(s.observed_miss_right_m), 3),
                     match s.sigma_m {
                         Some(sigma) => format!("{:.3}", inches(sigma)),
                         None => String::new(),
                     },
-                    inches(s.no_wind_lateral_m),
-                    u.speed(s.solved_crosswind_mph),
+                    signed_fixed(inches(s.no_wind_lateral_m), 3),
+                    signed_fixed(u.speed(s.solved_crosswind_mph), 3),
                     inches(s.sensitivity_m_per_mph),
-                    inches(s.residual_m),
+                    signed_fixed(inches(s.residual_m), 4),
                     s.iterations,
                     s.converged,
                 ));
@@ -1048,15 +1053,15 @@ pub fn format_wind_truing_report(
                 u.speed_label, u.speed_label, u.speed_label
             ));
             out.push_str(&format!(
-                "{:+.3},{},{},{},{}\n",
-                u.speed(report.mean_crosswind_mph),
+                "{},{},{},{},{}\n",
+                signed_fixed(u.speed(report.mean_crosswind_mph), 3),
                 match report.mean_sigma_mph {
                     Some(sigma) => format!("{:.3}", u.speed(sigma)),
                     None => String::new(),
                 },
                 report.inverse_variance_weighted,
                 match report.called_crosswind_mph {
-                    Some(called) => format!("{:+.3}", u.speed(called)),
+                    Some(called) => signed_fixed(u.speed(called), 3),
                     None => String::new(),
                 },
                 match report.wind_call_factor {
@@ -1082,20 +1087,20 @@ pub fn format_wind_truing_report(
             out.push_str(&format!("  {}\n", "-".repeat(70)));
             for s in &report.solutions {
                 out.push_str(&format!(
-                    "  {:>10.1}  {:>+12.2}  {:>+14.2}  {:>+16.2}  {:>+10.3}\n",
+                    "  {:>10.1}  {}  {}  {}  {}\n",
                     u.range(s.range_m),
-                    inches(s.observed_miss_right_m),
-                    inches(s.no_wind_lateral_m),
-                    u.speed(s.solved_crosswind_mph),
-                    inches(s.residual_m),
+                    signed_fixed_w(inches(s.observed_miss_right_m), 12, 2),
+                    signed_fixed_w(inches(s.no_wind_lateral_m), 14, 2),
+                    signed_fixed_w(u.speed(s.solved_crosswind_mph), 16, 2),
+                    signed_fixed_w(inches(s.residual_m), 10, 3),
                 ));
             }
             out.push_str(&format!("  {}\n", "-".repeat(70)));
             out.push('\n');
             let n = report.solutions.len();
             out.push_str(&format!(
-                "  Effective crosswind: {:>+8.2} {}{}\n",
-                u.speed(report.mean_crosswind_mph),
+                "  Effective crosswind: {} {}{}\n",
+                signed_fixed_w(u.speed(report.mean_crosswind_mph), 8, 2),
                 u.speed_label,
                 // Deliberately no bare "+/- sigma" here: the propagated measurement sigma
                 // is often far tighter than the shots themselves justify, and printing it
@@ -1110,9 +1115,9 @@ pub fn format_wind_truing_report(
             match &report.uncertainty {
                 WindUncertaintyV1::Available(i) => {
                     out.push_str(&format!(
-                        "  95% interval:        [{:>+7.2}, {:>+7.2}] {}   ({})\n",
-                        u.speed(i.low_mph),
-                        u.speed(i.high_mph),
+                        "  95% interval:        [{}, {}] {}   ({})\n",
+                        signed_fixed_w(u.speed(i.low_mph), 7, 2),
+                        signed_fixed_w(u.speed(i.high_mph), 7, 2),
                         u.speed_label,
                         match i.basis {
                             WindUncertaintyBasisV1::EmpiricalScatter => match i.dof {
@@ -1143,8 +1148,8 @@ pub fn format_wind_truing_report(
                 (report.called_crosswind_mph, report.wind_call_factor)
             {
                 out.push_str(&format!(
-                    "  Called wind:         {:>+8.2} {}   ->  wind-call correction factor {:.2}\n",
-                    u.speed(called),
+                    "  Called wind:         {} {}   ->  wind-call correction factor {:.2}\n",
+                    signed_fixed_w(u.speed(called), 8, 2),
                     u.speed_label,
                     factor
                 ));
@@ -1806,7 +1811,13 @@ mod tests {
             panic!("one shot with no sigma cannot yield an interval");
         };
         assert_eq!(f.code, WindUncertaintyFailureCodeV1::SingleObservation);
-        assert!(!f.message.is_empty());
+        // One sentence with single spaces: the wording used to carry two runs of 22 spaces
+        // where a line continuation had lost its backslash, and printed them mid-sentence.
+        assert_eq!(
+            f.message,
+            "a single observation with no measurement sigma gives nothing to estimate an \
+             interval from — shoot more observations, or supply a sigma on this one"
+        );
     }
 
     #[test]
@@ -1829,6 +1840,12 @@ mod tests {
             panic!("zero spread must not be reported as a zero-width interval");
         };
         assert_eq!(f.code, WindUncertaintyFailureCodeV1::NoUsableEstimate);
+        assert_eq!(
+            f.message,
+            "the observations agree exactly and no measurement sigma was supplied, so the \
+             spread is zero — this reflects too few distinct observations, not a perfectly \
+             known wind"
+        );
     }
 
     #[test]

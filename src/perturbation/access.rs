@@ -72,7 +72,8 @@ pub enum KernelError {
     /// `read_axis`/`with_axis` themselves, which accept categorical axes just like any other.
     CategoricalAxis(InputAxis),
     /// The axis is structurally unavailable on THIS request's resolved shape -- currently only
-    /// the three wind axes when the resolved wind is `ResolvedWindV1::Segmented`, mirroring
+    /// the three wind axes when the resolved wind is `ResolvedWindV1::Segmented` or
+    /// `ResolvedWindV1::Layered` (0.52.0), mirroring
     /// `read_axis` returning `None` for the identical condition (see the module doc).
     AxisAbsent(InputAxis),
     /// The `AxisValue` variant supplied to `with_axis` does not match what `axis` expects
@@ -220,6 +221,7 @@ pub(crate) fn wind_reference_of(w: &ResolvedWindV1) -> Option<WindReferenceV1> {
     match w {
         ResolvedWindV1::Constant(c) => c.wind_reference,
         ResolvedWindV1::Segmented(s) => s.wind_reference,
+        ResolvedWindV1::Layered(l) => l.wind_reference,
     }
 }
 
@@ -239,15 +241,15 @@ pub fn read_axis(r: &ResolvedSolveRequestV1, axis: InputAxis) -> Option<AxisValu
     use InputAxis::*;
     let wind_speed = match &r.wind {
         ResolvedWindV1::Constant(c) => Some(c.speed_mps),
-        ResolvedWindV1::Segmented(_) => None,
+        ResolvedWindV1::Segmented(_) | ResolvedWindV1::Layered(_) => None,
     };
     let wind_dir = match &r.wind {
         ResolvedWindV1::Constant(c) => Some(c.direction_from_rad),
-        ResolvedWindV1::Segmented(_) => None,
+        ResolvedWindV1::Segmented(_) | ResolvedWindV1::Layered(_) => None,
     };
     let wind_vert = match &r.wind {
         ResolvedWindV1::Constant(c) => Some(c.vertical_speed_mps),
-        ResolvedWindV1::Segmented(_) => None,
+        ResolvedWindV1::Segmented(_) | ResolvedWindV1::Layered(_) => None,
     };
     Some(match axis {
         Mass => AxisValue::Scalar(r.projectile.mass_kg),
@@ -346,8 +348,10 @@ pub fn with_axis(
     if matches!(
         axis,
         InputAxis::WindSpeed | InputAxis::WindDirection | InputAxis::WindVertical
-    ) && matches!(r.wind, ResolvedWindV1::Segmented(_))
-    {
+    ) && matches!(
+        r.wind,
+        ResolvedWindV1::Segmented(_) | ResolvedWindV1::Layered(_)
+    ) {
         return Err(KernelError::AxisAbsent(axis));
     }
 
@@ -1125,7 +1129,9 @@ mod tests {
         assert_eq!(
             match &r.wind {
                 ResolvedWindV1::Constant(c) => c.wind_reference,
-                ResolvedWindV1::Segmented(_) => panic!("constant wind expected"),
+                ResolvedWindV1::Segmented(_) | ResolvedWindV1::Layered(_) => {
+                    panic!("constant wind expected")
+                }
             },
             None
         );

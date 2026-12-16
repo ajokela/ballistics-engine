@@ -62,7 +62,10 @@ whole new schema:
 1. A new REQUEST field must be optional and default to the exact pre-existing behavior when
    omitted. Every request valid before the field remains valid and produces identical results
    (`zero_poi_up_m`, `zero_poi_right_m`, `sight_offset_lateral_m`, `drops_reference`,
-   `wind_reference` were added this way).
+   `wind_reference` were added this way). `shot.zero_frame` arrived with a correction instead:
+   omitted, it gives every request its pre-existing result except an inclined zero that omits
+   `target_height_m`, which earlier engines solved on the wrong zero (see "An inclined zero"
+   below); `"world"` keeps that request's old search reachable.
 2. A new RESPONSE field must be omitted whenever its feature is inactive, so a response that does
    not exercise the feature is byte-identical to one produced before the field existed
    (`reticle_hold` appears only when the request carries a `reticle` block).
@@ -168,7 +171,13 @@ All dimensional input and result fields use SI units, made explicit by their suf
   aloft would fall below absolute zero: from this temperature the standard lapse reaches 0 K at
   1539 m above mean sea level, which this flight reaches (check the temperature and its unit)`.
   0.49.0 failed such a flight as `solve_failed`, a non-finite integration state that pointed
-  first at the bore height.
+  first at the bore height. Only a height inside the modelled atmosphere (up to 84000 m, where
+  the ICAO table ends) blames the temperature: a flight carried past it, by an absurd muzzle
+  velocity or wind, is the flight's fault, a `solve_failed` (exit status 3) with no path that
+  names both speeds: `trajectory failed: at a muzzle velocity of 1.000e9 m/s and a wind of
+  0.0 m/s the flight leaves the modelled atmosphere, which ends 84000 m above mean sea level
+  (check the muzzle velocity, the wind and their units)`. Up to 0.52.0 that flight too was an
+  `invalid_value` at `$.atmosphere.temperature_k`, blaming a 293.15 K station.
 - Wind angles are wind-from directions relative to the shot axis: `0` is a headwind and positive
   `pi / 2` is wind from the shooter's right.
 - `drop_m` is positive below the line of sight.
@@ -259,14 +268,34 @@ sources.
 | --- | --- | --- |
 | `mass_kg` | yes | Projectile mass. |
 | `diameter_m` | yes | Projectile diameter. |
-| `length_m` | no | Projectile length; required by effects that need geometry. |
+| `length_m` | no | Projectile length, plastic tip included; required by effects that need geometry. |
+| `plastic_tip_length_m` | no | Plastic tip length, part of `length_m` (0.54.0); see below. |
 | `drag_model` | yes | One of `G1`, `G2`, `G5`, `G6`, `G7`, `G8`, `GI`, `GS`, or `RA4`. Does not drive drag while `drag_table` is present. `bc_segments` band BCs are referenced to it, or to a `drag_table` of kind `reference` when one is sent. |
 | `ballistic_coefficient` | yes | BC for the selected reference drag model, or for `drag_table` when its `kind` is `reference`. Still required beside `bc_segments`, but then it flies only in an interior gap between bands, and blended into the bands within up to 25 fps either side of a gap edge. |
 | `drag_table` | no | A caller-supplied drag curve replacing the built-in model; see below. |
 | `bc_segments` | no | A velocity-banded BC ladder, the wire form of the CLI's `--bc-segment`; see below. |
 
 All nine built-in reference drag models are backed by distinct tables and are accepted by v1.
-The enum spellings are exact and case-sensitive.
+`drag_model` is read in any case (`"g7"`, `"Ra4"`), as the CLI's `--drag-model` reads it, and a
+response writes it in the capitals above; through 0.52.0 it was refused in any other case. Every
+other enum spelling is exact and case-sensitive.
+
+### `projectile.plastic_tip_length_m` (0.54.0)
+
+A light plastic tip adds length without the moment of inertia of metal, so Miller's stability rule
+under-reports a tipped bullet. With this field the Courtney & Miller (2012) correction applies:
+the rule's inertia term `(1 + L^2)` takes the metal length `length_m - plastic_tip_length_m` (in
+calibers) while its leading `L` stays the whole length. It moves `summary.stability_factor`, the
+Litz drift of `effects.enhanced_spin_drift`, `effects.aerodynamic_jump` and the Magnus yaw of
+repose of `effects.magnus`. A tipped 178 gr .308, 1.40 in (0.03556 m) with a 0.12 in tip
+(0.003048 m), at 2650 ft/s in a 1:10 twist, reports a `stability_factor` of 2.05, where the same
+bullet without the field reports 1.73.
+
+The tip is part of a stated `length_m` and must be shorter than it: a tip without `length_m` (an
+estimated length is a metal bullet's), a negative tip, or one at least as long as `length_m` is an
+`invalid_value` at `$.projectile.plastic_tip_length_m`; `null` is refused there too. `0` is no tip.
+The field is echoed in `resolved_request.projectile` as sent, and an omitted one appears nowhere in
+the response, which is then byte-identical to 0.53.0's.
 
 ### `projectile.drag_table` (MBA-1597)
 
@@ -521,11 +550,35 @@ overlapping bands, more than 64 bands and any positive band BC.
 | Field | Required | Default | Meaning |
 | --- | --- | --- | --- |
 | `muzzle_velocity_mps` | yes | — | Projectile speed at the muzzle. |
-| `sight_height_m` | no | `0.05` | Sight height above the bore. |
-| `muzzle_height_m` | no | `0` | Bore height above the ground reference. |
+| `sight_height_m` | no | `0.05` | Sight height above the bore. The CLI's metric default (50 mm), but not its imperial one (2 in, `0.0508`); see [Defaults that differ from the CLI](#defaults-that-differ-from-the-cli). |
+| `muzzle_height_m` | no | `0` | Bore height above the ground reference. The CLI's `trajectory` stands the bore 60 in (1.5 m) above the ground; see [Defaults that differ from the CLI](#defaults-that-differ-from-the-cli). |
 | `twist_rate_m_per_turn` | no | `0.3048` | Rifling travel per full turn. Omitting it does **not** mean "no twist" and does not disable anything that reads it: the service substitutes `0.3048` m — exactly 1:12 inches — raises a `default_applied` assumption notice, and solves against that barrel. See [Omitting the twist rate](#omitting-the-twist-rate). |
 | `twist_direction` | no | `right` | `left` or `right`. |
 | `sight_offset_lateral_m` | no | `0` | Lateral sight-to-bore mount offset (MBA-1396): positive = sight RIGHT of bore. The trajectory starts that far left of the sight line; with `zero_distance_m` the windage zero converges it onto the sight line at the zero range. Must be finite and smaller than 0.5 m in magnitude. Echoed in `resolved_request.rifle.sight_offset_lateral_m` when supplied; omitting it is byte-identical to requests that predate it, with no assumption notice for its absence. |
+
+#### Defaults that differ from the CLI
+
+Three defaults are not the CLI's for the same input. Each raises a `default_applied` assumption,
+and none changes, so a request keeps its answer; a caller that wants the CLI's answer sends the
+field:
+
+| Field omitted | solve-json flies | The CLI flies |
+| --- | --- | --- |
+| `rifle.sight_height_m` | `0.05` m (1.97 in) | `--sight-height` 2 in (`0.0508` m) under imperial; 50 mm metric, the same |
+| `rifle.muzzle_height_m` | `0` | `trajectory --bore-height` 60 in (1.5 m) |
+| `shot.ground_threshold_m` | `-100` m, so the flight runs to `max_range_m` | the ground: the flight ends where the bullet reaches it, unless `--ignore-ground-impact` |
+
+For 2700 fps, G1 0.475, 168 gr, 0.308 in, zeroed at 100 yd and flown to 600 yd (548.64 m), an
+omitted sight height drops 94.10 in at 600 yd where the CLI's imperial default drops 93.93 in;
+`sight_height_m: 0.0508` gives the CLI's 93.93. The same request with `muzzle_height_m: 1.524` and
+`ground_threshold_m: 0` ends at the ground at 470.39 m (514 yd), where the omitted pair reaches
+600 yd; its drops agree to 0.06 mm at 400 m either way. The other defaults match the CLI's:
+1:12 twist, 50 % humidity, still air, every effect off, and sea-level ICAO air (15 °C,
+1013.25 hPa), which is the CLI's default in both unit systems (before 0.53.0 its imperial
+default was the rounded 29.92 inHg, 1013.21 hPa). The bridge's `card.*` commands have their own
+contract, with their own defaults that differ from the CLI's (G7 when `drag_model` is omitted,
+against the CLI's G1): see
+[ANDROID_JNI_BRIDGE.md](ANDROID_JNI_BRIDGE.md#card-defaults-that-differ-from-the-cli).
 
 #### Omitting the twist rate
 
@@ -584,11 +637,12 @@ its magnitude. It carries its own `default_applied` notice.
 | `shot_azimuth_rad` | no | `0` | Compass bearing used for Earth-rotation effects; `0` is north. |
 | `shooting_angle_rad` | no | `0` | Uphill/downhill line-of-sight angle. |
 | `cant_angle_rad` | no | `0` | Clockwise rifle cant is positive from the shooter's view. |
-| `target_height_m` | no | the line of sight when a zero is solved, else `0` | World-vertical target height above the ground reference, used as the height the elevation search converges on. When the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent) and this field is omitted, it defaults to the LINE OF SIGHT — `rifle.muzzle_height_m + rifle.sight_height_m` — so the solved trajectory crosses the line of sight at the zero distance. Otherwise it defaults to `0`. See the zeroing notes below. |
-| `ground_threshold_m` | no | `-100` | Stop after the projectile falls below this height. |
+| `target_height_m` | no | the line of sight when a zero is solved, else `0` | Target height above the ground reference, used as the height the elevation search converges on; a supplied value is world-vertical unless `zero_frame` is `"level"`. When the search runs (`zero_distance_m` present, `muzzle_angle_rad` absent) and this field is omitted, it defaults to the LINE OF SIGHT of a level rifle — `rifle.muzzle_height_m + rifle.sight_height_m` — so the solved trajectory crosses the line of sight at the zero distance; on an inclined shot the rifle is zeroed level against it and the shot flown inclined, as the CLI does (`zero_frame: "level"`). Otherwise it defaults to `0`. See the zeroing notes below. |
+| `ground_threshold_m` | no | `-100` | Stop after the projectile falls below this height. The CLI's `trajectory` stops at the ground, 60 in below its bore; see [Defaults that differ from the CLI](#defaults-that-differ-from-the-cli). |
 | `zero_poi_up_m` | no | `0` | Deliberate vertical POI offset AT the zero range (MBA-1359, Kestrel "zero height"): positive = deliberately zeroed to impact HIGH by this much at `zero_distance_m`. Must be finite and smaller than 1 m in magnitude. |
 | `zero_poi_right_m` | no | `0` | Deliberate horizontal POI offset AT the zero range (MBA-1359, Kestrel "zero offset"): positive = impacts RIGHT. Same bounds as `zero_poi_up_m`. |
 | `drops_reference` | no | `"los"` | Which plane sample `drop_m` values are referenced to (MBA-1403). `"los"` = perpendicular to the line of sight (the historical behavior); `"target"` = vertical in the target plane: `drop_m` divided by `cos(shooting_angle_rad)` (JBM's "target plane" reference). |
+| `zero_frame` | no | `"level"` for an inclined zero that omits `target_height_m`, else `"world"` | The frame the elevation search reads `target_height_m` in: `"level"` zeroes the rifle level and then flies the shot at `shooting_angle_rad` (the CLI's zero); `"world"` searches the inclined shot against a world-vertical height. The same search on a level shot. Read only when the search runs. See the zeroing notes below. |
 
 `zero_distance_m` solves the muzzle elevation; `muzzle_angle_rad` supplies it directly. A request
 may supply either, both, or neither. With only `zero_distance_m` present, the service solves for
@@ -622,9 +676,10 @@ predate them, and no assumption notice is emitted for their absence.
 The zero search uses the request's resolved projectile, atmosphere, wind (including downrange
 segments), and integration method, and the request's effects apart from the one carve-out named
 below. It follows the engine's level-rifle convention by solving with zero cant; the requested
-`cant_angle_rad` is applied only to the subsequent trajectory. `target_height_m` remains an
-absolute world-vertical height above the local ground datum, as named above; inclined zeroing
-projects the shot-frame trajectory back into that world frame.
+`cant_angle_rad` is applied only to the subsequent trajectory. A supplied `target_height_m` is an
+absolute world-vertical height above the local ground datum, as named above, and inclined zeroing
+then projects the shot-frame trajectory back into that world frame; `zero_frame` (below) names
+the frame a search used.
 
 **What the search converges on.** `target_height_m` is the height the search drives the bullet to
 at `zero_distance_m`. Omitting it while the search runs defaults it to the line of sight of a
@@ -639,13 +694,42 @@ elevation number in the response. It need not: a request whose `sight_height_m` 
 to `0` (where it feeds only the `drops_reference: "target"` sampler datum, which references
 `max_range_m` rather than `zero_distance_m`).
 
-That default is a LEVEL line of sight, and this field is a world-vertical height, so it does not
-describe the sight line of an inclined shot. A request that pairs `zero_distance_m` with a nonzero
-`shooting_angle_rad` and omits `target_height_m` is not zeroing to its own line of sight: uphill
-it fails to converge, and downhill it converges on the world height the default names rather than
-on the sight line. Supply the height explicitly for an inclined zero — the sight line at the zero
-distance, projected into the world frame, is
+**An inclined zero.** That default is the line of sight of a LEVEL rifle. A request that pairs
+`zero_distance_m` with a nonzero `shooting_angle_rad` and omits `target_height_m` zeroes the rifle
+level against it and then flies the shot at `shooting_angle_rad`, which is what
+`ballistics trajectory --auto-zero --shooting-angle` does: the zero is a property of the rifle and
+its sight, and the incline is a shot-time condition. The solved `muzzle_angle_rad` is the level
+zero's, and on the slope the bullet passes the inclined sight line a few millimetres above it at
+the zero distance (the rifleman's rule). The resolved shot echoes `zero_frame: "level"`, and a
+second `default_applied` assumption at `$.shot.zero_frame` says so.
+
+Engines up to 0.51.0 searched that request in the world-vertical frame instead, driving the
+inclined shot to the level sight line's world height, which cancelled the incline. With this
+section's defaults (.308 G7 0.243 at 807.72 m/s, 0.05 m sight, 100 m zero), `shooting_angle_rad:
+0.3` solved a muzzle angle of -0.2987 rad and a `drop_m` of 30.9 m at the zero, and `-0.3` solved
++0.3013 rad and -30.9 m, with no warning. Such a request now solves the CLI's zero.
+
+To zero ON the incline instead, so that the bullet crosses the inclined sight line exactly at the
+zero distance, supply the height: a stated `target_height_m` keeps the world-vertical frame, in
+which the search flies the inclined shot. The sight line at the zero distance, projected into the
+world frame, is
 `zero_distance_m * sin(shooting_angle_rad) + (muzzle_height_m + sight_height_m) * cos(shooting_angle_rad)`.
+
+**`zero_frame`.** The frame the search reads `target_height_m` in. `"level"`: the search flies
+the rifle level (shooting angle 0) and drives the bullet to `target_height_m` above the ground
+datum of that level flight, then the shot is flown at `shooting_angle_rad`. `"world"`: the search
+flies the shot itself at `shooting_angle_rad` and drives the bullet to `target_height_m` as a
+world-vertical height. On a level shot the two are the same search. Omitted, it is `"level"` for an
+inclined zero that omits `target_height_m` and `"world"` otherwise; it is read only when the search
+runs. `resolved_request.shot.zero_frame` echoes it when it was supplied or defaulted to
+`"level"`, and is absent otherwise, which means `"world"`. That echo is what keeps a request
+rebuilt from `resolved_request` zeroing the same way: the rebuilt request states
+`target_height_m`, so without the echo a re-zero (for example a perturbation in `error-budget`,
+`tolerance` or `explain` that clears `muzzle_angle_rad`) would put a stated height into the
+world-vertical frame. Re-solving the `resolved_request` itself reproduces the response exactly,
+since its `muzzle_angle_rad` runs no search. Level shots, requests with a stated
+`target_height_m` and requests that supply `muzzle_angle_rad` never carry the echo and are
+byte-identical to earlier engines.
 
 **`effects.aerodynamic_jump` is excluded from the search**, deliberately. A rifle is zeroed in
 calm air; letting a crosswind-driven jump term into the zero trials would bake the wind of the
@@ -654,8 +738,15 @@ runs its trials with the jump off (`zero_trial_height_at`, MBA-959) and the jump
 meant to be — an additive fire-time launch-angle perturbation. The visible consequence, which is
 physics and not a defect: with `aerodynamic_jump` enabled and a crosswind, the solved elevation is
 unchanged, so the trajectory sits off its own stated zero AT the zero distance by the jump. That
-offset is reported as `summary.aerodynamic_jump_moa`. Wind and Coriolis are not carved out; both
-reach the search and move the solved elevation.
+offset is reported as `summary.aerodynamic_jump_moa`.
+
+**`effects.coriolis` is excluded from the search too.** A rifle is zeroed once and carried to
+every shot, so the Earth's rotation on this shot belongs to the shot, not to the zero: the trials
+fly without Coriolis (and without `latitude_rad` and `shot_azimuth_rad`, which only Coriolis
+reads, except that the `ekman_spiral` wind shear model keeps `latitude_rad`, which it needs), as
+`ballistics trajectory --auto-zero` and the browser terminal always have, and the solved
+trajectory carries it. Wind is not carved out; it reaches the search and moves the solved
+elevation.
 
 `drops_reference` is an output-mode toggle only: it rescales each sample's `drop_m` and changes
 nothing else — not the solved trajectory, not `windage_m`, not the `summary` block, and not
@@ -683,8 +774,9 @@ two `solve` requests instead:
    engine uses the ICAO pressure for that `altitude_m`. Keep it level and uncanted, as a zeroing
    range usually is: omit `shooting_angle_rad` and `cant_angle_rad`. If the muzzle velocity on the
    sight-in day differed, for example at another powder temperature, send that velocity here.
-   Coriolis reaches the search, so with `effects.coriolis` on, give this request the sight-in
-   `atmosphere.latitude_rad` and `shot.shot_azimuth_rad`. Read the solved angle from
+   The search leaves Coriolis out, so `effects.coriolis`, `atmosphere.latitude_rad` and
+   `shot.shot_azimuth_rad` do not change the zero (beyond the `ekman_spiral` wind shear model's
+   reading of the latitude). Read the solved angle from
    `result.resolved_request.shot.muzzle_angle_rad`.
 2. **The shot request** sends the shot-day atmosphere, wind, geometry and effects, with that angle
    in `shot.muzzle_angle_rad`. Leave `zero_distance_m` out unless the request relies on the
@@ -716,7 +808,7 @@ is the right model only when the rifle was zeroed in the air it is being shot in
 | `pressure_pa` | no | ICAO at `altitude_m` | Station or sea-level pressure when present; see `pressure_reference`. |
 | `pressure_reference` | no | `"absolute"` | Whether `pressure_pa` is absolute station pressure or a QNH altimeter setting. |
 | `relative_humidity` | no | `0.5` | Relative-humidity fraction, `0` to `1`; a reading up to `0.05` outside is read as `0` or `1`. |
-| `latitude_rad` | no | absent | Geodetic latitude; needed when Coriolis is enabled. |
+| `latitude_rad` | no | absent | Geodetic latitude; needed when Coriolis is enabled, and by `effects.wind_shear_model: "ekman_spiral"`. |
 
 An empty atmosphere object selects ICAO standard conditions at the resolved altitude (sea level
 when `altitude_m` is also omitted). The same object, sent to the bridge's
@@ -850,6 +942,31 @@ Downrange wind uses `segments` instead:
 }
 ```
 
+Wind that varies with height uses `layers` (0.52.0), with `effects.wind_shear_model:
+"custom_layers"`:
+
+```json
+{
+  "layers": [
+    {"height_m": 0.0, "speed_mps": 4.4704, "direction_from_rad": 1.5707963267948966},
+    {"height_m": 30.48, "speed_mps": 8.9408, "direction_from_rad": 1.5707963267948966}
+  ]
+}
+```
+
+Each layer is the wind at `height_m` above the ground (the height every wind shear model reads;
+see [`effects.wind_shear_model`](#effectswind_shear_model)), `speed_mps` from
+`direction_from_rad` in `wind_reference`'s frame. The layers are the wind: between two layers it
+is interpolated linearly in its components, and below the lowest and above the highest those
+layers hold; one layer is a constant wind at every height. Heights must be finite, at least 0 and
+distinct (two at one height are an `invalid_value` at the second's `height_m`), speeds finite and
+at least 0, directions finite; they may come in any order and resolve sorted by height. An empty
+list is an `invalid_value` at `$.wind.layers`. `layers` conflicts with the constant-wind fields
+and with `segments` (`conflicting_fields`), needs `effects.wind_shear_model: "custom_layers"` (a
+`conflicting_fields` error at `$.wind.layers` otherwise), and `"custom_layers"` needs `layers`
+(an `invalid_value` at `$.wind.layers` otherwise). The zero search flies the layers as it flies
+any wind.
+
 Segment boundaries must increase strictly. `segments` conflicts with all three constant-wind
 fields. A partial constant wind or overlapping segment boundaries are reported as
 `conflicting_fields` or `invalid_value` by the service. Segments may end before the requested
@@ -859,15 +976,16 @@ applicable `zero_distance_m`, because the zero trial uses the same segmented win
 
 Input presence is preserved for wind too: an omitted `segments` member is distinct from an
 explicit array, and an omitted segment `vertical_speed_mps` remains absent until resolution.
-Resolved wind is exactly one of two object shapes: a constant object with concrete `speed_mps`,
-`direction_from_rad`, and `vertical_speed_mps`, or a segmented object whose segments each have a
-concrete vertical speed. Still air resolves to the constant shape with all three values set to
+Resolved wind is exactly one of three object shapes: a constant object with concrete `speed_mps`,
+`direction_from_rad`, and `vertical_speed_mps`, a segmented object whose segments each have a
+concrete vertical speed, or a layered object whose `layers` are sorted by height, each direction
+shooter-relative. Still air resolves to the constant shape with all three values set to
 zero.
 
 Optional `wind_reference` (MBA-1368) selects the frame every wind direction in the request is
 entered in: omitted means shooter-relative wind-FROM radians, byte-identical to requests that
 predate the field, with no assumption notice for its absence; `"compass"` means earth-fixed
-bearings (0 = north) — the constant `direction_from_rad` AND every segment's — which the service
+bearings (0 = north) — the constant `direction_from_rad` AND every segment's and layer's — which the service
 re-references against the shot azimuth at resolve time as `bearing - shot.shot_azimuth_rad`,
 normalized to `[0, 2π)`. The RESOLVED wind echo always reports the converted shooter-relative
 direction (the same fold-into-the-resolved-value convention QNH pressure uses); the mode itself is
@@ -888,7 +1006,7 @@ explicit `shot.shot_azimuth_rad` — omitting it is a `conflicting_fields` error
 | `effects.magnus` | `false` | Enable the engine's Magnus-force model. |
 | `effects.coriolis` | `false` | Enable Earth-rotation deflection. |
 | `effects.enhanced_spin_drift` | `false` | Enable enhanced spin-drift modeling. |
-| `effects.wind_shear_model` | omitted (`"none"`) | Altitude-dependent wind shear: `none`, `logarithmic`, `power_law`, or `ekman_spiral` (alias `ekman`). |
+| `effects.wind_shear_model` | omitted (`"none"`) | Altitude-dependent wind shear: `none`, `logarithmic`, `power_law`, `ekman_spiral` (needs `atmosphere.latitude_rad`) or `custom_layers` (needs `wind.layers`). |
 | `effects.aerodynamic_jump` | omitted (`false`) | Enable crosswind aerodynamic (gyroscopic) jump as a muzzle launch-angle perturbation. |
 | `sampling.interval_m` | `10` | Regular downrange result interval. |
 
@@ -961,11 +1079,13 @@ that silently came out at zero.
 ### `effects.wind_shear_model`
 
 Additive and optional: omitting it is byte-identical to requests from before it existed, echo
-included, and solves exactly as an explicit `"none"` does. Wind shear scales the request's wind by
-a boundary-layer profile keyed off the projectile's height above the ground — the operative wind
-is a floor, so the profile only ever increases it. Below the 10 m meteorological reference height
-the ratio is exactly 1.0, which means an ordinary flat-fire solve is unaffected by any model; the
-shear becomes visible on lofted, high-angle, and ELR trajectories that climb well clear of it.
+included, and solves exactly as an explicit `"none"` does. Wind shear makes the request's wind
+depend on the projectile's height above the ground. `logarithmic` and `power_law` scale it by a
+boundary-layer profile, and the operative wind is a floor, so the profile only ever increases it:
+below the 10 m meteorological reference height the ratio is exactly 1.0, which means an ordinary
+flat-fire solve is unaffected; the shear becomes visible on lofted, high-angle, and ELR
+trajectories that climb well clear of it. `ekman_spiral` also turns the wind above the surface
+layer, and `custom_layers` replaces it with `wind.layers`.
 
 The height driving the profile is height above the *ground*, not above sea level: the projectile's
 height above the ground reference `rifle.muzzle_height_m` is measured from. When
@@ -983,24 +1103,49 @@ already carries.
 | omitted / `none` | No altitude dependence. The request's wind applies at every height. |
 | `logarithmic` | `ln(z / z0) / ln(z_ref / z0)`, with `z0 = 0.03 m` (short grass) and `z_ref = 10 m`. |
 | `power_law` | `(z / z_ref)^(1/7)`, the neutral-stability power law. |
-| `ekman_spiral` (alias `ekman`) | Accepted for parity with the CLI's `--wind-shear-model`, but this solve path's evaluator has no near-ground profile for it and leaves the wind at the operative value. Emits a `wind_shear_model_not_modeled` warning; it is never silently inert. |
+| `ekman_spiral` (alias `ekman`) | `logarithmic` in the surface layer; above it, a modified Ekman spiral that turns and strengthens the wind up to the geostrophic wind. Needs `atmosphere.latitude_rad`. |
+| `custom_layers` (alias `custom`) | `wind.layers` are the wind, interpolated between their heights. |
+
+**`ekman_spiral`** is the two-layer neutral atmospheric boundary layer of Stull (1988, *An
+Introduction to Boundary Layer Meteorology*, ch. 1), Garratt (1992, *The Atmospheric Boundary
+Layer*, ch. 3) and Holton & Hakim (2013, *An Introduction to Dynamic Meteorology*, ch. 8). The
+request's wind is the 10 m wind `U10`. With the friction velocity `u* = 0.4 U10 / ln(10 / 0.03)`
+and the Coriolis parameter `f = 2 Omega sin(latitude)` (`Omega = 7.2921159e-5 rad/s`):
+
+- the boundary layer is `h = 0.35 u* / |f|` deep (the neutral depth constant over land of Hess
+  2004), and its surface layer `h_s = 0.1 h`;
+- the geostrophic wind above it follows from the neutral geostrophic drag law with `A = 1.3`,
+  `B = 4.4` (Hess & Garratt 2002): with `m = ln(u* / (|f| z0)) - A`, its speed is
+  `G = (u* / 0.4) sqrt(m^2 + B^2)` and its angle to the surface wind `alpha0 = atan2(B, m)`;
+- up to `h_s` the wind **is** the `logarithmic` profile, bit for bit; from `h_s` to `h` it
+  follows `W(z) = Wg + (S(h_s) - Wg) sinh(lambda (h - z)) / sinh(lambda (h - h_s))`, with
+  `lambda = (1 + i sign(f)) pi / (h - h_s)`, written as a complex number in the horizontal plane
+  in units of the 10 m wind (`S(h_s)` is the logarithmic ratio at `h_s`), the constant-eddy-
+  viscosity Ekman solution that meets the surface layer at `h_s` and reaches the geostrophic wind
+  `Wg` (speed `G`, turned `alpha0`) at `h`; above `h` the wind is `Wg`. North of the equator the
+  wind veers (turns clockwise with height); south of it, it backs.
+
+For 4.4704 m/s (10 mph) at 45°: `h` = 1045 m, `h_s` = 104.5 m, `G` = 8.55 m/s and `alpha0` =
+23.3°. A shot that stays inside `h_s` flies exactly as `logarithmic`. `atmosphere.latitude_rad`
+is required (an `invalid_value` at `$.atmosphere.latitude_rad` without it) and must be at least
+5° from the equator, where the Coriolis force vanishes; `effects.coriolis` is not. Until 0.51.0
+`ekman_spiral` was accepted, flown exactly as `none` and flagged with a
+`wind_shear_model_not_modeled` warning, which is no longer emitted.
+
+**`custom_layers`** flies [`wind.layers`](#wind); it was refused as an unknown model until 0.52.0.
 
 An unrecognized model is an `invalid_value` error at `$.effects.wind_shear_model` listing the
 accepted spellings — never a silent fall back to `"none"`, which would return unsheared numbers
-indistinguishable from sheared ones. The engine's `custom_layers` model is deliberately not
-exposed: it needs a caller-supplied layer table this contract has no field for.
+indistinguishable from sheared ones.
 
 The model is echoed at `resolved_request.effects.wind_shear_model` whenever the request supplies
 one, including an explicit `"none"` — which therefore solves identically to omission but is no
 longer byte-identical at the envelope level, since the echo then appears where an omitted-field
-response leaves it absent. Aliases are canonicalized in the echo: `"ekman"` in, `"ekman_spiral"`
-out.
+response leaves it absent.
 
 Wind shear cannot be combined with `wind.segments`: downrange segments plus altitude shear is not
-a defined model, and the solver's segment lookup takes precedence over its shear branch, so the
-pair would drop the shear while the resolved request still named a model. The combination is a
-`conflicting_fields` error at `$.effects.wind_shear_model`, matching the CLI's and WASM front
-end's refusal of `--wind-segment` with `--enable-wind-shear`.
+a defined model. The combination is a `conflicting_fields` error at `$.effects.wind_shear_model`,
+matching the CLI's and WASM front end's refusal of `--wind-segment` with `--enable-wind-shear`.
 
 ### Optional `corrections` block
 
@@ -1058,9 +1203,7 @@ inferred projectile geometry. Stable v1 warning codes are `partial_wind_coverage
 explicit `muzzle_angle_rad` supplied together with `zero_distance_m`, so the elevation search did
 not run — see `shot.muzzle_angle_rad` above), `bc5d_drag_model_coerced` (a
 `corrections.bc5d_table_path` request whose drag model is outside the table's G1/G7 planes — see
-the optional `corrections` block above), `wind_shear_model_not_modeled` (an accepted
-`effects.wind_shear_model` this solve path has no profile for, so the wind is left unchanged — see
-`effects.wind_shear_model` above), `aerodynamic_jump_assumed_geometry` (`effects.aerodynamic_jump`
+the optional `corrections` block above), `aerodynamic_jump_assumed_geometry` (`effects.aerodynamic_jump`
 enabled without `rifle.twist_rate_m_per_turn` or `projectile.length_m`, so the jump was computed
 from an assumed barrel rather than disabled — see `effects.aerodynamic_jump` above),
 `spin_effect_assumed_twist_rate` (`effects.magnus` or `effects.enhanced_spin_drift` enabled without
@@ -1074,7 +1217,8 @@ assumed 1:12 barrel — this one is not gated on any flag, because Sg is compute
 an altimeter setting sent as station pressure, or a wrong `altitude_m`; see
 [`atmosphere`](#atmosphere) above). More than one of these can be
 present at once: they are keyed to the consumer, not to the missing field. Messages are descriptive
-text rather than a compatibility surface.
+text rather than a compatibility surface. `wind_shear_model_not_modeled`, which 0.36.0 to 0.51.0 emitted for
+`effects.wind_shear_model: "ekman_spiral"`, is retired: that model is now flown.
 
 ```json
 {
@@ -1325,7 +1469,7 @@ The representative request above, with `effects` all `false` (the `card.*` comma
 
   ```text
   ballistics lead -u metric -v 823 -b 0.243 --drag-model g7 -m 11.34 -d 6.71 \
-    --sight-height 38.1 --temperature 18 --pressure 985 --humidity 50 --altitude 250 \
+    --temperature 18 --pressure 985 --humidity 50 --altitude 250 \
     --wind-speed 4.4704 --wind-direction 90 --target-speed 3 --target-angle 90 \
     --start 300 --end 300 -o json
   ```
@@ -1385,9 +1529,8 @@ V1 does not read drag files (a drag curve is sent inline as
 [`projectile.drag_table`](#projectiledrag_table-mba-1597)) or Mach-keyed BC tables (a
 velocity-keyed BC ladder is sent inline as
 [`projectile.bc_segments`](#projectilebc_segments-mba-1598)). It has
-no field for powder temperature curves, atmosphere zones, cluster-BC degradation, custom wind-shear
-layer tables (the built-in profiles are
-[`effects.wind_shear_model`](#effectswind_shear_model)), pitch damping, precession/nutation, or
+no field for powder temperature curves, atmosphere zones, cluster-BC degradation, pitch damping,
+precession/nutation, or
 angular diagnostics. (The optional [`corrections`](#optional-corrections-block) block is the one
 place the engine builds a BC ladder itself, from a verified BC5D table, instead of reading one
 from the request.) It also does not expose network access or filesystem access beyond reading the

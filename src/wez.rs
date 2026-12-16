@@ -34,60 +34,37 @@ use crate::{
 pub enum TargetSize {
     /// Full width (lateral) x height (vertical), e.g. an 18"x30" plate.
     Rect { width: f64, height: f64 },
-    /// A circular radius, matching `--target-radius`'s existing hit semantics but expressed in
-    /// target-size units instead of range units.
+    /// A circle, held by its RADIUS (the hit test is "within this distance of the point of
+    /// aim"). `--target-size circle:D` parses to `Radius(D / 2)`.
     Radius(f64),
 }
 
-/// Parse a `--target-size` argument: `WIDTHxHEIGHT` (e.g. `18x30`) for a rectangle, or a bare
-/// number (e.g. `12`) for a circular radius fallback. Case-insensitive on the `x` separator.
+/// Parse a `--target-size` argument with the shared grammar
+/// ([`crate::target_shape::parse_target_shape`]): `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` for a
+/// rectangle, `circle:DIAMETER` for a circle. A bare number is refused (0.52.0): it used to
+/// mean a RADIUS here while every other target input reads a circle by its diameter, and the
+/// refusal names the conversion (`12` was `circle:24`).
 pub fn parse_target_size(spec: &str) -> Result<TargetSize, String> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return Err("expected a size like \"18x30\" or a single radius like \"12\"".to_string());
-    }
-
-    let x_positions: Vec<usize> = trimmed
-        .char_indices()
-        .filter(|(_, c)| *c == 'x' || *c == 'X')
-        .map(|(i, _)| i)
-        .collect();
-
-    match x_positions.len() {
-        0 => {
-            let radius: f64 = trimmed
-                .parse()
-                .map_err(|_| format!("\"{trimmed}\" is not a number or a WIDTHxHEIGHT pair"))?;
-            if !(radius.is_finite() && radius > 0.0) {
-                return Err(format!(
-                    "radius must be a positive, finite number, got {radius}"
-                ));
-            }
-            Ok(TargetSize::Radius(radius))
+    let shape = crate::target_shape::parse_target_shape(spec).map_err(|refusal| {
+        // A bare positive number had a meaning here before 0.52.0: name its conversion.
+        let trimmed = spec.trim();
+        match trimmed.parse::<f64>() {
+            Ok(radius) if radius.is_finite() && radius > 0.0 => format!(
+                "{refusal} (before 0.52.0, --target-size {trimmed} meant a circle of radius \
+                 {trimmed}, which is circle:{})",
+                radius * 2.0
+            ),
+            _ => refusal,
         }
-        1 => {
-            let idx = x_positions[0];
-            let width_str = &trimmed[..idx];
-            let height_str = &trimmed[idx + 1..];
-            let width: f64 = width_str
-                .trim()
-                .parse()
-                .map_err(|_| format!("\"{}\" is not a valid width", width_str.trim()))?;
-            let height: f64 = height_str
-                .trim()
-                .parse()
-                .map_err(|_| format!("\"{}\" is not a valid height", height_str.trim()))?;
-            if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
-                return Err(format!(
-                    "width and height must be positive, finite numbers, got {width}x{height}"
-                ));
-            }
-            Ok(TargetSize::Rect { width, height })
+    })?;
+    Ok(match shape {
+        crate::target_shape::TargetShape::Rect { width, height } => {
+            TargetSize::Rect { width, height }
         }
-        _ => Err(format!(
-            "\"{trimmed}\" has more than one 'x' separator; expected WIDTHxHEIGHT or a single radius"
-        )),
-    }
+        // Halving is exact in binary floating point, so `circle:24` is bit for bit the
+        // radius the bare `12` used to give.
+        crate::target_shape::TargetShape::Circle { diameter } => TargetSize::Radius(diameter / 2.0),
+    })
 }
 
 /// A [`TargetSize`] converted to meters, ready for [`MonteCarloResults`]'s
@@ -268,6 +245,9 @@ pub(crate) fn wez_resolved_request(
             mass_kg: base_inputs.bullet_mass,
             diameter_m: base_inputs.bullet_diameter,
             length_m: Some(base_inputs.bullet_length),
+            // The attribution re-solves fly the WEZ's own bullet, plastic tip included.
+            plastic_tip_length_m: (base_inputs.plastic_tip_length != 0.0)
+                .then_some(base_inputs.plastic_tip_length),
             drag_model,
             ballistic_coefficient: base_inputs.bc_value,
             // Unreachable with a table: this function returns `None` for one above.
@@ -303,6 +283,8 @@ pub(crate) fn wez_resolved_request(
             zero_poi_up_m: Some(base_inputs.zero_poi_vertical_m),
             zero_poi_right_m: Some(base_inputs.zero_poi_horizontal_m),
             drops_reference: None,
+            // No zero is searched (`zero_distance_m` is `None` above), so no frame is read.
+            zero_frame: None,
         },
         atmosphere: ResolvedAtmosphereV1 {
             altitude_m: base_inputs.altitude,
@@ -596,8 +578,12 @@ pub struct WezTargetSizeJson {
     pub width_m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub height_m: Option<f64>,
+    /// A circle target's radius, meters (kept for existing readers).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub radius_m: Option<f64>,
+    /// A circle target's DIAMETER, meters: what `--target-size circle:DIAMETER` gave (0.52.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diameter_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -679,6 +665,70 @@ pub fn compute_wez(
     )
 }
 
+/// 0.50.0's WEZ sweep: [`compute_wez_with_sight_height`] at the 0.05 m sight height
+/// [`BallisticInputs`] defaults to, which every sweep up to 0.51.0 flew. A caller with a
+/// rifle's own sight height passes it to [`compute_wez_with_sight_height`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
+)]
+pub fn compute_wez_with_humidity(
+    velocity: f64,
+    angle: f64,
+    bc: f64,
+    mass: f64,
+    diameter: f64,
+    num_sims: usize,
+    velocity_std: f64,
+    angle_std: f64,
+    bc_std: f64,
+    wind_std: f64,
+    wind_direction_std: f64,
+    wind_speed: f64,
+    wind_direction: f64,
+    wind_vertical: f64,
+    wind_call_error: f64,
+    target_size: TargetSizeMetric,
+    wez_start: f64,
+    wez_end: f64,
+    wez_step: f64,
+    drag_model: DragModel,
+    custom_drag_table: Option<DragTable>,
+    cd_scale: f64,
+    cant: f64,
+    sight_offset_lateral_m: f64,
+    humidity: RelativeHumidity,
+) -> Result<WezResult, Box<dyn Error>> {
+    compute_wez_with_sight_height(
+        velocity,
+        angle,
+        bc,
+        mass,
+        diameter,
+        num_sims,
+        velocity_std,
+        angle_std,
+        bc_std,
+        wind_std,
+        wind_direction_std,
+        wind_speed,
+        wind_direction,
+        wind_vertical,
+        wind_call_error,
+        target_size,
+        wez_start,
+        wez_end,
+        wez_step,
+        drag_model,
+        custom_drag_table,
+        cd_scale,
+        cant,
+        sight_offset_lateral_m,
+        humidity,
+        BallisticInputs::default().sight_height,
+    )
+}
+
 /// Run a WEZ sweep and return its per-range rows plus the sweep-level parameters as a
 /// [`WezResult`], leaving all rendering (summary table / statistics CSV / full JSON) to the
 /// caller. All inputs are metric (the CLI converts from user units before calling).
@@ -730,14 +780,22 @@ pub fn compute_wez(
 /// A fixed, distinct seed per range step (`0x57_45_5A_00 ^ step_index`) keeps a sweep
 /// reproducible run-to-run while still drawing independent samples at each range.
 ///
+/// * `sight_height_m` — the sight's height above the bore, METERS. The target box is centered
+///   on the line of sight, `sight_height_m` above the bore the shot leaves from, so it moves
+///   every row, canted or not; under `cant` it also moves the bore's start (see
+///   [`BallisticInputs::sight_height`]). Must be finite.
+///
 /// New in 0.50.0: 0.49.0's [`compute_wez`] took no humidity and always flew 50 %. That
 /// 24-argument form is kept for one release, deprecated, and is this function at
-/// [`RelativeHumidity::DEFAULT`].
+/// [`RelativeHumidity::DEFAULT`] and the 0.05 m default sight height.
+///
+/// New in 0.52.0: [`compute_wez_with_humidity`], the 0.50.0 form, is this function at the
+/// 0.05 m sight height [`BallisticInputs`] defaults to.
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
 )]
-pub fn compute_wez_with_humidity(
+pub fn compute_wez_with_sight_height(
     velocity: f64,
     angle: f64,
     bc: f64,
@@ -763,7 +821,11 @@ pub fn compute_wez_with_humidity(
     cant: f64,
     sight_offset_lateral_m: f64,
     humidity: RelativeHumidity,
+    sight_height_m: f64,
 ) -> Result<WezResult, Box<dyn Error>> {
+    if !sight_height_m.is_finite() {
+        return Err(format!("sight height must be finite, got {sight_height_m}").into());
+    }
     if !(wez_step > 0.0 && wez_step.is_finite()) {
         return Err("--wez-step must be a positive, finite distance".into());
     }
@@ -786,6 +848,8 @@ pub fn compute_wez_with_humidity(
         cd_scale,
         cant_angle: cant.to_radians(),
         sight_offset_lateral_m,
+        // The line of sight the target box is centered on sits this far above the bore.
+        sight_height: sight_height_m,
         // Validated by its type; the baseline, every sample and the attribution read it here.
         humidity_percent: humidity.percent(),
         ..Default::default()
@@ -919,11 +983,13 @@ pub fn compute_wez_with_humidity(
                 width_m: Some(width_m),
                 height_m: Some(height_m),
                 radius_m: None,
+                diameter_m: None,
             },
             TargetSizeMetric::Radius { radius_m } => WezTargetSizeJson {
                 width_m: None,
                 height_m: None,
                 radius_m: Some(radius_m),
+                diameter_m: Some(2.0 * radius_m),
             },
         },
         wind_speed_std_mps: wind_std,
@@ -1001,10 +1067,40 @@ mod wez_tests {
         );
     }
 
+    /// 0.52.0: a circle is `circle:DIAMETER`, held as half that radius, and a bare number (which
+    /// up to 0.51.0 was a RADIUS here) is refused with the conversion. `circle:D` must be the
+    /// old bare `D/2` bit for bit, so a script moved to the new spelling keeps its P(hit).
     #[test]
-    fn parse_target_size_accepts_a_single_radius() {
-        assert_eq!(parse_target_size("12").unwrap(), TargetSize::Radius(12.0));
-        assert_eq!(parse_target_size(" 0.5 ").unwrap(), TargetSize::Radius(0.5));
+    fn parse_target_size_reads_a_circle_by_its_diameter_and_refuses_a_bare_number() {
+        for (diameter, old_radius) in [
+            ("24", "12"),
+            ("1", "0.5"),
+            ("12.3", "6.15"),
+            ("0.7", "0.35"),
+        ] {
+            let old: f64 = old_radius.parse().unwrap();
+            let TargetSize::Radius(radius) =
+                parse_target_size(&format!("circle:{diameter}")).unwrap()
+            else {
+                panic!("circle:{diameter} is a circle");
+            };
+            assert_eq!(radius.to_bits(), old.to_bits(), "circle:{diameter}");
+            for units in [UnitSystem::Imperial, UnitSystem::Metric] {
+                assert_eq!(
+                    TargetSize::Radius(radius).to_metric(units),
+                    TargetSize::Radius(old).to_metric(units)
+                );
+            }
+        }
+        assert_eq!(
+            parse_target_size("rect:18x30").unwrap(),
+            parse_target_size("18x30").unwrap()
+        );
+        let refusal = parse_target_size("12").unwrap_err();
+        assert!(
+            refusal.contains("meant a circle of radius 12, which is circle:24"),
+            "{refusal}"
+        );
     }
 
     #[test]

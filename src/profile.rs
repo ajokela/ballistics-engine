@@ -24,7 +24,19 @@ use crate::reticle::ReticleDescription;
 use crate::truing_dsf::DsfPoint;
 
 /// Saved ballistic profile for quick recall
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `temperature` and `pressure`, when a document omits them, are the standard air in the
+/// profile's own `units`: 59 °F and 29.92 inHg in an imperial profile, 15 °C and 1013.25 hPa in
+/// a metric one (through 0.52.0 a metric profile got 59 °C and 29.92 hPa, air that does not
+/// exist). The filled air is not a reading (`temperature_supplied`/`pressure_supplied` stay
+/// false), so at a real altitude it flies the standard air there. An imperial profile's 29.92
+/// inHg is the placeholder every version since 0.49.0 stores for an omitted pressure
+/// ([`crate::constants::LEGACY_OMITTED_PRESSURE_INHG`]); every reader flies it, unmarked, as the
+/// standard 1013.25 hPa ([`is_omitted_pressure_default_hpa`]).
+///
+/// The `#[serde(...)]` rules the field docs name live on the private wire mirror below
+/// (`ProfileDataDef`); `ProfileData`'s only (de)serializers are its trait impls.
+#[derive(Debug, Clone)]
 pub struct ProfileData {
     pub name: String,
     pub velocity: f64,
@@ -32,65 +44,53 @@ pub struct ProfileData {
     pub mass: f64,
     pub diameter: f64,
     pub drag_model: String,
-    #[serde(default)]
     pub twist_rate: Option<f64>,
-    #[serde(default)]
     pub sight_height: Option<f64>,
-    #[serde(default)]
     pub zero_distance: Option<f64>,
-    #[serde(default = "default_unit_system")]
     pub units: String,
-    #[serde(default = "default_temperature")]
     pub temperature: f64,
-    #[serde(default = "default_pressure")]
     pub pressure: f64,
     /// True when the stored temperature was a supplied reading (0.49.0+). Absent/false = unknown:
     /// files written before 0.49.0 cannot tell a typed 59 °F from the default, so they keep the
     /// legacy rule (59 °F / 15 °C at a real altitude flies the ICAO standard temperature).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temperature_supplied: bool,
     /// True when the stored pressure was a supplied reading (0.49.0+). Absent/false = unknown:
     /// files written before 0.49.0 cannot tell a typed 29.92 inHg from the default, so they keep
     /// the legacy rule (29.92 inHg / 1013.25 hPa at a real altitude flies ICAO standard pressure).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pressure_supplied: bool,
     /// Relative humidity, PERCENT, 0 to 100 (50 = 50 %), whatever `units` says. Absent means
     /// [`crate::atmosphere::DEFAULT_HUMIDITY_PERCENT`]. A stored sensor reading within
     /// [`crate::HUMIDITY_SENSOR_TOLERANCE_PERCENT`] of 0 to 100 is kept as stored and flies as
     /// the end it reads as; a value beyond that is refused on load
     /// ([`Self::validate_humidity`]), never clamped.
-    #[serde(default = "default_humidity")]
     pub humidity: f64,
-    #[serde(default)]
     pub altitude: f64,
-    #[serde(default)]
     pub bullet_name: Option<String>,
-    #[serde(default)]
     pub created: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_speed: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wind_direction: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shooting_angle: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_zero: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub twist_right: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub use_bc_segments: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The bullet's whole length, plastic tip included: inches imperial, mm metric per `units`.
+    /// A stored 0 is no length, as in a profile CSV ([`Self::stored_bullet_length`]): a run
+    /// estimates one from the mass and diameter, where up to 0.53.0 it flew a Miller Sg of 0. A
+    /// negative or non-finite one is refused where a run flies it.
     pub bullet_length: Option<f64>,
+    /// The plastic tip's length, part of `bullet_length`, in the same unit (0.54.0): a run flies
+    /// the Courtney & Miller plastic-tip correction to the Miller Sg with it
+    /// ([`Self::stored_plastic_tip_length`]). Absent, as in every profile saved before 0.54.0, is
+    /// no tip. The `.a7p` format has no such field, so an export reports it not carried.
+    pub plastic_tip_length: Option<f64>,
     /// Turret elevation click graduation for `--adjustment-unit clicks` (MBA-1355), e.g. "0.1mil" or
     /// "0.25moa" — parsed by `parse_click_value` at both save-time (validation) and
     /// resolve-time (`resolve_click_values`). Unit-invariant (an angular graduation, not a
     /// linear measurement), so `converted_to` leaves it untouched — see the `bc_segments`/
     /// `drag_curve` comment below for why.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevation_click: Option<String>,
     /// Turret windage click graduation for `--adjustment-unit clicks` (MBA-1355). Falls back to the
     /// resolved elevation graduation when unset — see `resolve_click_values`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windage_click: Option<String>,
     /// Velocity-banded BC breakpoints (MBA-1323 Phase 2: multi-row `.a7p` G1/G7 import).
     /// `velocity_mps` in each entry is ALWAYS meters/second regardless of this profile's
@@ -109,7 +109,6 @@ pub struct ProfileData {
     /// available here the way there is for `drag_curve`/CUSTOM below (a real, plausible-looking
     /// `bc` value is unavoidable for back-compat with single-BC tools), so this direction of
     /// version skew degrades silently by design and must stay documented rather than "fixed".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bc_segments: Option<Vec<ProfileBcSegment>>,
     /// Full Mach/Cd drag curve (MBA-1323 Phase 2: `.a7p` `bc_type == CUSTOM` import). When
     /// present, the scalar `bc`/`drag_model` fields are not physically meaningful for the
@@ -121,7 +120,6 @@ pub struct ProfileData {
     /// still sees `bc == 0.0` and `drag_model == "CUSTOM"`, so `BallisticInputs::validate_for_solve`
     /// rejects the solve loudly ("bc_value must be finite and greater than zero") instead of
     /// silently running physics under a fabricated coefficient.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drag_curve: Option<Vec<ProfileDragPoint>>,
     /// Mach-keyed drop-scale-factor table (MBA-1357), accumulated one point at a time by
     /// the `dsf` verb. `None` for every profile with no DSF calibration yet — including
@@ -129,7 +127,6 @@ pub struct ProfileData {
     /// untrued (same `#[serde(default)]` forward-compat pattern as `bc_segments`/
     /// `drag_curve` above: an old reader that predates this field silently drops it on
     /// re-save, degrading to untrued drop with no error).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dsf_points: Option<Vec<DsfPoint>>,
     /// Which standard atmosphere `bc`/`bc_segments` are referenced to (MBA-1365): `None`
     /// (the omitted-field default, and every profile saved before this field existed) or
@@ -139,7 +136,6 @@ pub struct ProfileData {
     /// never writes `"icao"` — it stays the omitted default so an untouched profile
     /// round-trips with no new key). Unit-invariant, like `bc_segments`/`drag_curve` above,
     /// so `converted_to` leaves it untouched.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bc_reference: Option<String>,
     /// Whether `pressure` is absolute station pressure or a sea-level-corrected altimeter
     /// setting (QNH), mirroring `bc_reference` (MBA-1397): `None` (the omitted-field default,
@@ -148,7 +144,6 @@ pub struct ProfileData {
     /// Parsed by `parse_pressure_reference_profile_field`, written by
     /// `pressure_reference_profile_field` (which never writes `"absolute"` -- it stays the
     /// omitted default so an untouched profile round-trips with no new key).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressure_reference: Option<String>,
     /// Density altitude (MBA-1366), feet imperial / meters metric per `units` (same convention
     /// as `altitude`). `None` (the omitted-field default, and every profile saved before this
@@ -156,7 +151,6 @@ pub struct ProfileData {
     /// `altitude`/`pressure` when the profile is loaded (see `trajectory`'s
     /// `--density-altitude` for the full precedence rule). `converted_to` rescales it exactly
     /// like `altitude` since it shares the same feet/meters convention.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub density_altitude: Option<f64>,
     /// Deliberate vertical POI offset AT the zero range (MBA-1359, Kestrel "zero height"):
     /// positive = the rifle is deliberately zeroed to impact HIGH by this much at the zero
@@ -165,17 +159,14 @@ pub struct ProfileData {
     /// untouched. `None` (the omitted-field default, and every profile saved before this
     /// field existed) means no offset; an old reader silently drops it on re-save (the
     /// `bc_segments` forward-compat pattern).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_poi_up_m: Option<f64>,
     /// Deliberate horizontal POI offset AT the zero range (MBA-1359, Kestrel "zero
     /// offset"): positive = impacts RIGHT. ALWAYS meters, like `zero_poi_up_m` above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_poi_right_m: Option<f64>,
     /// Lateral sight-to-bore mount offset (MBA-1396, offset-mounted optics): positive =
     /// sight RIGHT of bore. ALWAYS meters (unit-fixed like the zero POI fields above), so
     /// `converted_to` leaves it untouched; same `#[serde(default)]` forward-compat
     /// pattern (an old reader silently drops it on re-save).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sight_offset_lateral_m: Option<f64>,
     /// Elevation-axis scope tracking correction factor from a tall-target test
     /// (MBA-1358, Litz), stored as the published ratio `actual measured travel /
@@ -191,12 +182,10 @@ pub struct ProfileData {
     /// tall-target test went wrong, not that the scope does). `None` = 1.0 = no
     /// correction. Derive with `ballistics tall-target`; overridden by
     /// `--elevation-cf`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevation_cf: Option<f64>,
     /// Windage-axis scope tracking correction factor (MBA-1358), same contract and
     /// direction as `elevation_cf`: windage-axis dial-unit outputs (including mover
     /// lead/ring) are divided by it; overridden by `--windage-cf`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windage_cf: Option<f64>,
     /// Named zero sets (MBA-1360): alternate zero distances and per-load dial
     /// corrections (Lapua Sight-In POI / ATrag zero zones / Strelok multi-zero class).
@@ -213,7 +202,6 @@ pub struct ProfileData {
     /// skew is re-SAVING: an old reader that rewrites the profile silently drops this
     /// key (documented, like `bc_segments`; there is no sentinel trick available that
     /// wouldn't corrupt the master-zero fields old readers rely on).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_sets: Option<Vec<ProfileZeroSet>>,
     /// The optic's reticle (MBA-1361), so `reticle hold --profile NAME` can place a
     /// firing solution without being handed a description every time. Set with
@@ -229,7 +217,6 @@ pub struct ProfileData {
     /// reader cannot produce a different ballistic answer because of it; it simply has no
     /// `reticle` verb. The one-way skew is re-SAVING, which drops the key, exactly as
     /// documented for `bc_segments` and `zero_sets`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reticle: Option<ReticleDescription>,
     /// Turret mechanics and reticle hold bounds (MBA-1348): twelve fields (this one
     /// through `hold_bound_right_mil` below) assembled by `ProfileData::optic_profile`
@@ -257,65 +244,53 @@ pub struct ProfileData {
     /// This field specifically: click detents per full turret revolution, for turrets
     /// whose cap marks revolutions at all (many hunting turrets do not). `None` means
     /// unknown/not applicable, never a specific count.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clicks_per_revolution: Option<u32>,
     /// Whether the elevation turret hard-stops at its lowest travel so it cannot be
     /// dialed below zero (MBA-1348) — purely descriptive metadata, never read by
     /// `plan_corrections` (see `OpticProfile::zero_stop`'s own doc comment for why).
     /// `None` (the omitted-field default) means not recorded; `optic_profile()` treats
     /// that the same as `Some(false)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_stop: Option<bool>,
     /// Elevation travel remaining UP from the current zero (not the turret's mechanical
     /// bottom), DIAL-space mil (MBA-1348). Required together with
     /// `elevation_travel_down_mil` — `optic_profile()` returns a named-field `Err` if
     /// only one of the pair is set, rather than silently treating the unset half as zero
     /// travel (a specific, likely-false physical claim, not an honest "unknown").
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevation_travel_up_mil: Option<f64>,
     /// Elevation travel remaining DOWN from the current zero, DIAL-space mil (MBA-1348).
     /// See `elevation_travel_up_mil`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevation_travel_down_mil: Option<f64>,
     /// Windage travel remaining LEFT from the current zero, DIAL-space mil (MBA-1348) —
     /// `TravelLimits::down_mil` on the windage axis (see that type's doc comment for the
     /// left/down convention). Required together with `windage_travel_right_mil`, like
     /// `elevation_travel_up_mil`/`_down_mil` above.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windage_travel_left_mil: Option<f64>,
     /// Windage travel remaining RIGHT from the current zero, DIAL-space mil (MBA-1348) —
     /// `TravelLimits::up_mil` on the windage axis. See `windage_travel_left_mil`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windage_travel_right_mil: Option<f64>,
     /// The elevation turret's current dialed offset from zero, DIAL-space mil, signed:
     /// positive is dialed UP (MBA-1348). Required together with
     /// `turret_windage_dialed_mil` — `optic_profile()` returns a named-field `Err` if
     /// only one axis of the pair is set, rather than silently assuming the other reads
     /// zero.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turret_elevation_dialed_mil: Option<f64>,
     /// The windage turret's current dialed offset from zero, DIAL-space mil, signed:
     /// positive is dialed RIGHT (MBA-1348). See `turret_elevation_dialed_mil`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turret_windage_dialed_mil: Option<f64>,
     /// The reticle's usable hold extent ABOVE center, TRUE angular mil (MBA-1348) — see
     /// `HoldBounds`, an explicit spec input (manufacturer spec sheet or bench
     /// measurement), never derived from this profile's own `reticle` field. Required
     /// together with `hold_bound_down_mil`/`hold_bound_left_mil`/`hold_bound_right_mil`
     /// — all four or none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_bound_up_mil: Option<f64>,
     /// The reticle's usable hold extent BELOW center, TRUE angular mil (MBA-1348). See
     /// `hold_bound_up_mil`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_bound_down_mil: Option<f64>,
     /// The reticle's usable hold extent LEFT of center, TRUE angular mil (MBA-1348). See
     /// `hold_bound_up_mil`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_bound_left_mil: Option<f64>,
     /// The reticle's usable hold extent RIGHT of center, TRUE angular mil (MBA-1348). See
     /// `hold_bound_up_mil`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_bound_right_mil: Option<f64>,
 }
 
@@ -325,9 +300,12 @@ pub struct ProfileData {
 /// (yards imperial / meters metric per the profile's `units` field), and
 /// `ProfileData::converted_to` (in `main.rs`) rescales it identically. `poi_up_mil`/`poi_right_mil`
 /// are constant ANGULAR dial corrections in MILs (unit-invariant, untouched by
-/// `converted_to`), ADDED to the dial outputs (elevation/windage adjustments) when the
+/// `converted_to`), applied to the dial outputs (elevation/windage adjustments) when the
 /// set is selected — positive = dial UP/RIGHT more; a load that impacts high/right
-/// relative to the master zero therefore stores negative values. This is deliberately
+/// relative to the master zero therefore stores negative values. A drop column is
+/// positive = dial up, so `poi_up_mil` is added to it; a windage column has the drift's
+/// sign (positive = the bullet goes right = dial left), so `poi_right_mil` is subtracted
+/// (`adjustment::windage_adjustment_display`). This is deliberately
 /// dial-side (a constant angular correction per the ticket), unlike the MBA-1359
 /// linear-at-zero-range POI offsets, which bias the solved zero itself; the two compose.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -370,12 +348,176 @@ pub struct ProfileDragPoint {
 fn default_unit_system() -> String {
     "imperial".to_string()
 }
+// An omitted temperature or pressure reads as NaN, which no JSON document can hold, until
+// `ProfileData`'s `Deserialize` impl replaces it with the standard air of the profile's units.
 fn default_temperature() -> f64 {
-    59.0
+    f64::NAN
 }
 fn default_pressure() -> f64 {
-    29.92
+    f64::NAN
 }
+
+/// [`ProfileData`]'s wire shape: serde's remote derive over a private mirror, whose field list
+/// the derive checks against `ProfileData`'s at compile time. Its (de)serializers are reachable
+/// only through `ProfileData`'s trait impls below, so every deserialization fills the omitted
+/// air from `units`, which a serde `default` cannot see.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "ProfileData")]
+struct ProfileDataDef {
+    name: String,
+    velocity: f64,
+    bc: f64,
+    mass: f64,
+    diameter: f64,
+    drag_model: String,
+    #[serde(default)]
+    twist_rate: Option<f64>,
+    #[serde(default)]
+    sight_height: Option<f64>,
+    #[serde(default)]
+    zero_distance: Option<f64>,
+    #[serde(default = "default_unit_system")]
+    units: String,
+    #[serde(default = "default_temperature")]
+    temperature: f64,
+    #[serde(default = "default_pressure")]
+    pressure: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    temperature_supplied: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pressure_supplied: bool,
+    #[serde(default = "default_humidity")]
+    humidity: f64,
+    #[serde(default)]
+    altitude: f64,
+    #[serde(default)]
+    bullet_name: Option<String>,
+    #[serde(default)]
+    created: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wind_speed: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wind_direction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shooting_angle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_zero: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    twist_right: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    use_bc_segments: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bullet_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plastic_tip_length: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevation_click: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windage_click: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bc_segments: Option<Vec<ProfileBcSegment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drag_curve: Option<Vec<ProfileDragPoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dsf_points: Option<Vec<DsfPoint>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bc_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pressure_reference: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    density_altitude: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zero_poi_up_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zero_poi_right_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sight_offset_lateral_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevation_cf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windage_cf: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zero_sets: Option<Vec<ProfileZeroSet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reticle: Option<ReticleDescription>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clicks_per_revolution: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zero_stop: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevation_travel_up_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    elevation_travel_down_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windage_travel_left_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windage_travel_right_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turret_elevation_dialed_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turret_windage_dialed_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_bound_up_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_bound_down_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_bound_left_mil: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hold_bound_right_mil: Option<f64>,
+}
+
+impl Serialize for ProfileData {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ProfileDataDef::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ProfileData {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut profile = ProfileDataDef::deserialize(deserializer)?;
+        // An unsupported `units` is refused wherever the profile's units are read
+        // (`unit_system`); until then its omitted air is the imperial standard, as before.
+        let metric = profile.units.trim().eq_ignore_ascii_case("metric");
+        if profile.temperature.is_nan() {
+            profile.temperature = if metric { 15.0 } else { 59.0 };
+        }
+        // The imperial fill is the 29.92 inHg placeholder `profile save` writes for an omitted
+        // pressure, not the standard 29.921 26 inHg: every reader recognises it, unmarked, as
+        // omitted and flies the standard 1013.25 hPa ([`is_omitted_pressure_default_hpa`]).
+        if profile.pressure.is_nan() {
+            profile.pressure = if metric {
+                crate::constants::STANDARD_PRESSURE_HPA
+            } else {
+                crate::constants::LEGACY_OMITTED_PRESSURE_INHG
+            };
+        }
+        Ok(profile)
+    }
+}
+
+/// Whether an unmarked stored pressure, in hPa, is an omitted default `profile save` stored,
+/// to well within a unit conversion's rounding: 1013.25 hPa or 29.92 inHg
+/// ([`crate::constants::LEGACY_OMITTED_PRESSURE_INHG`]), each as stored or as converted into
+/// the other unit system, by this version or by one before 0.53.0 with its rounded
+/// 33.863 9 hPa per inHg (29.92 inHg was stored as 1013.207888 hPa, 1013.25 hPa as
+/// 29.921244 inHg), or the standard 1013.25 hPa in inHg, which converts back to it exactly.
+/// Every reader flies the standard 1013.25 hPa in its place.
+#[doc(hidden)]
+pub fn is_omitted_pressure_default_hpa(stored_hpa: f64) -> bool {
+    use crate::constants::{
+        HPA_PER_INHG, LEGACY_OMITTED_PRESSURE_INHG, PRE_0_53_HPA_PER_INHG, STANDARD_PRESSURE_HPA,
+    };
+    const SAME_VALUE_HPA: f64 = 1e-6;
+    [
+        STANDARD_PRESSURE_HPA,
+        LEGACY_OMITTED_PRESSURE_INHG * HPA_PER_INHG,
+        STANDARD_PRESSURE_HPA / PRE_0_53_HPA_PER_INHG * HPA_PER_INHG,
+        LEGACY_OMITTED_PRESSURE_INHG * PRE_0_53_HPA_PER_INHG,
+    ]
+    .into_iter()
+    .any(|default_hpa| (stored_hpa - default_hpa).abs() < SAME_VALUE_HPA)
+}
+
 fn default_humidity() -> f64 {
     crate::atmosphere::DEFAULT_HUMIDITY_PERCENT
 }
@@ -388,36 +530,33 @@ fn default_humidity() -> f64 {
 /// "not recorded" — exactly the silent fabrication `OpticProfile`'s own doc comments
 /// warn against — so an incomplete pair is rejected by name instead of guessed at.
 ///
-/// `a_flag`/`b_flag` name the CLI FLAGS (e.g. `"--travel-up"`), not the internal
-/// `ProfileData` struct fields (MBA-1348 review fix I2): the field↔flag mapping is not
-/// mechanical (`--travel-up` drops the axis prefix `elevation_travel_up_mil` carries;
-/// `--turret-elev` abbreviates `turret_elevation_dialed_mil`), and a user who typed
-/// `--travel-up` has no reason to recognize `elevation_travel_up_mil` in an error. This
-/// matches the convention two call sites above already use
-/// (`"--elevation-click '{v}' is invalid"`).
+/// `a_name`/`b_name` name the two values as the caller's reader knows them:
+/// [`ProfileData::optic_profile`] passes the profile's field names
+/// (`elevation_travel_up_mil`), which is what a bridge or binding caller sets; the CLI maps
+/// them onto the flags its user typed (`--travel-up`) where it calls in (through 0.52.0 the
+/// library named the CLI's flags to every caller).
 pub fn require_angular_pair(
-    a_flag: &'static str,
+    a_name: &'static str,
     a: Option<f64>,
-    b_flag: &'static str,
+    b_name: &'static str,
     b: Option<f64>,
 ) -> Result<Option<(f64, f64)>, String> {
     match (a, b) {
         (None, None) => Ok(None),
         (Some(a), Some(b)) => Ok(Some((a, b))),
         (Some(_), None) => Err(format!(
-            "{a_flag} is set but {b_flag} is not — both are required together (or neither)"
+            "{a_name} is set but {b_name} is not — both are required together (or neither)"
         )),
         (None, Some(_)) => Err(format!(
-            "{b_flag} is set but {a_flag} is not — both are required together (or neither)"
+            "{b_name} is set but {a_name} is not — both are required together (or neither)"
         )),
     }
 }
 
 /// The `require_angular_pair` all-or-nothing rule extended to `HoldBounds`' four fields
 /// (MBA-1348): all four or none, any other combination is a named-field `Err` (same
-/// no-silent-fabrication rationale — see `require_angular_pair`). Names the four CLI
-/// FLAGS in any error, not the internal struct fields (MBA-1348 review fix I2) — see
-/// `require_angular_pair`'s own doc comment for why that distinction matters.
+/// no-silent-fabrication rationale — see `require_angular_pair`). Names the four profile
+/// fields (`hold_bound_up_mil` ...) in any error; the CLI maps them onto its flags.
 pub fn require_hold_bounds(
     up: Option<f64>,
     down: Option<f64>,
@@ -425,10 +564,10 @@ pub fn require_hold_bounds(
     right: Option<f64>,
 ) -> Result<Option<HoldBounds>, String> {
     let flags = [
-        ("--hold-up", up),
-        ("--hold-down", down),
-        ("--hold-left", left),
-        ("--hold-right", right),
+        ("hold_bound_up_mil", up),
+        ("hold_bound_down_mil", down),
+        ("hold_bound_left_mil", left),
+        ("hold_bound_right_mil", right),
     ];
     let set_count = flags.iter().filter(|(_, v)| v.is_some()).count();
     if set_count == 0 {
@@ -441,8 +580,9 @@ pub fn require_hold_bounds(
             .map(|(name, _)| *name)
             .collect();
         return Err(format!(
-            "reticle hold bounds are incomplete — missing {} (all four of --hold-up/\
-             --hold-down/--hold-left/--hold-right are required together, or none)",
+            "reticle hold bounds are incomplete — missing {} (all four of hold_bound_up_mil/\
+             hold_bound_down_mil/hold_bound_left_mil/hold_bound_right_mil are required \
+             together, or none)",
             missing.join(", ")
         ));
     }
@@ -471,7 +611,25 @@ pub fn validate_tracking_cf(value: f64, source: &str) -> Result<(), String> {
     }
 }
 
+/// [`ProfileData::optic_profile`]'s refusal of turret/hold fields set without an
+/// `elevation_click`, in the profile's field names. A caller with other names for them (the
+/// CLI's flags) matches it and words its own.
+pub const TURRET_WITHOUT_ELEVATION_CLICK: &str =
+    "turret/hold fields are set but elevation_click is not — a turret model needs a click \
+     graduation to be usable at all; set elevation_click, or clear the other turret/hold \
+     fields (clicks_per_revolution, zero_stop, the travel, turret-state and hold-bound fields)";
+
 impl ProfileData {
+    /// The zero this profile stores, in its own units: `auto_zero`, then `zero_distance`
+    /// (`trajectory`'s order). Every command that reads a profile's zero reads it here, beneath
+    /// a typed zero flag and a selected zero set, and `profile.export_a7p` writes it
+    /// (0.53.0; through 0.52.0 plan-truing and the a7p export read `zero_distance` first, and
+    /// the inverse solvers, hold-corridor and `reticle hold` read `zero_distance` alone, so a
+    /// profile storing two values flew two zeros).
+    pub fn stored_zero(&self) -> Option<f64> {
+        self.auto_zero.or(self.zero_distance)
+    }
+
     /// Assembles this profile's `OpticProfile` (MBA-1348) from `elevation_click`/
     /// `windage_click` (parsed via `parse_click_value`, windage falling back to the
     /// resolved elevation graduation — the same precedence `resolve_click_values` uses)
@@ -496,9 +654,9 @@ impl ProfileData {
         // skipped every one of these checks via the early `Ok(None)` return, silently
         // persisting an incomplete pair no downstream code could ever have used anyway).
         let elevation_travel = require_angular_pair(
-            "--travel-up",
+            "elevation_travel_up_mil",
             self.elevation_travel_up_mil,
-            "--travel-down",
+            "elevation_travel_down_mil",
             self.elevation_travel_down_mil,
         )?
         .map(|(up, down)| TravelLimits {
@@ -507,9 +665,9 @@ impl ProfileData {
         });
 
         let windage_travel = require_angular_pair(
-            "--windage-travel-left",
+            "windage_travel_left_mil",
             self.windage_travel_left_mil,
-            "--windage-travel-right",
+            "windage_travel_right_mil",
             self.windage_travel_right_mil,
         )?
         .map(|(left, right)| TravelLimits {
@@ -518,9 +676,9 @@ impl ProfileData {
         });
 
         let turret_state = require_angular_pair(
-            "--turret-elev",
+            "turret_elevation_dialed_mil",
             self.turret_elevation_dialed_mil,
-            "--turret-wind",
+            "turret_windage_dialed_mil",
             self.turret_windage_dialed_mil,
         )?
         .map(|(elevation_mil, windage_mil)| TurretState {
@@ -550,19 +708,14 @@ impl ProfileData {
                 || turret_state.is_some()
                 || reticle_hold_bounds.is_some()
             {
-                return Err(
-                    "turret/hold fields are set but --elevation-click is not -- a turret \
-                     model needs a click graduation to be usable at all; supply \
-                     --elevation-click, or also pass --clear-turret to clear the other \
-                     fields (e.g. after --clear-click removed the click alone)"
-                        .to_string(),
-                );
+                return Err(TURRET_WITHOUT_ELEVATION_CLICK.to_string());
             }
             return Ok(None);
         };
-        let elevation_click = parse_click_value(elev_str)?;
+        let elevation_click =
+            parse_click_value(elev_str).map_err(|err| format!("elevation_click: {err}"))?;
         let windage_click = match &self.windage_click {
-            Some(s) => parse_click_value(s)?,
+            Some(s) => parse_click_value(s).map_err(|err| format!("windage_click: {err}"))?,
             None => elevation_click,
         };
 
@@ -643,8 +796,9 @@ impl ProfileData {
     /// supplied; a stored `pressure_reference` of `qnh` is reduced to station pressure at the
     /// profile's altitude; otherwise each reading's presence is the profile's marker (a profile
     /// written before 0.49.0 has none and keeps the legacy rule). An unmarked stored default
-    /// (29.92 inHg, 1013.25 hPa) is taken as stored here; the CLI flies the run's own default in
-    /// its place, which differs from it by at most the 0.04 hPa between the two.
+    /// (29.92 inHg, 1013.25 hPa; [`is_omitted_pressure_default_hpa`]) flies the standard
+    /// 1013.25 hPa, as the CLI flies its own default in its place (before 0.53.0 it was taken
+    /// as stored here, 0.04 hPa below the CLI's metric default for 29.92 inHg).
     ///
     /// Returns the conditions (°C, hPa, the stored humidity percent, m), the presence a solver
     /// resolves them with, and where the station's readings came from (the stored reading, a
@@ -674,7 +828,7 @@ impl ProfileData {
         };
         let to_hpa = |value: f64, system: UnitSystem| match system {
             UnitSystem::Metric => value,
-            UnitSystem::Imperial => value * 33.8639,
+            UnitSystem::Imperial => value * crate::constants::HPA_PER_INHG,
         };
         let to_meters = |value: f64| match units {
             UnitSystem::Metric => value,
@@ -702,7 +856,16 @@ impl ProfileData {
             }
             None => {
                 let altitude_m = to_meters(self.altitude);
-                let entered_hpa = to_hpa(self.pressure, units);
+                // An unmarked stored omitted default flies the standard pressure, as the CLI
+                // flies its own default in its place (it flew the stored 29.92 inHg, 0.04 hPa
+                // lower, here before 0.53.0).
+                let omitted_default = !self.pressure_supplied
+                    && is_omitted_pressure_default_hpa(to_hpa(self.pressure, units));
+                let entered_hpa = if omitted_default {
+                    crate::constants::STANDARD_PRESSURE_HPA
+                } else {
+                    to_hpa(self.pressure, units)
+                };
                 let mode = match self.pressure_reference.as_deref().map(str::trim) {
                     None | Some("") => PressureReferenceMode::Absolute,
                     Some(text) => match text.to_ascii_lowercase().as_str() {
@@ -719,14 +882,9 @@ impl ProfileData {
                 let (pressure_hpa, pressure_supplied) = match mode {
                     PressureReferenceMode::Absolute => (entered_hpa, self.pressure_supplied),
                     PressureReferenceMode::Qnh => {
-                        // A stored QNH is a reading unless it is the omitted default of either
-                        // unit system (the CLI's `saved_pressure_is_reading`).
-                        let reading = self.pressure_supplied
-                            || [(UnitSystem::Metric, 1013.25), (UnitSystem::Imperial, 29.92)]
-                                .into_iter()
-                                .all(|(system, omitted)| {
-                                    (entered_hpa - to_hpa(omitted, system)).abs() >= 1e-6
-                                });
+                        // A stored QNH is a reading unless it is an omitted default `profile
+                        // save` stored (the CLI's `saved_pressure_is_reading`).
+                        let reading = !omitted_default;
                         (
                             reduce_qnh_to_station_pressure(entered_hpa, altitude_m),
                             reading,
@@ -875,10 +1033,63 @@ impl ProfileData {
         ])
     }
 
+    /// The unit `bullet_length` and `plastic_tip_length` are stored in, for a message: `mm` for a
+    /// metric profile, else `in`.
+    fn length_unit(&self) -> &'static str {
+        match self.unit_system() {
+            Ok(UnitSystem::Metric) => "mm",
+            _ => "in",
+        }
+    }
+
+    /// The stored `bullet_length` a run flies (0.54.0): `None` when there is none or it is 0 (no
+    /// length, as in a profile CSV: the run estimates one), the length when it is a finite length
+    /// above 0, and the refusal of a negative or non-finite one by the engine's one rule
+    /// ([`crate::stability::bullet_length_refusal`]), naming the field.
+    pub fn stored_bullet_length(&self) -> Result<Option<f64>, String> {
+        let Some(length) = self.bullet_length.filter(|length| *length != 0.0) else {
+            return Ok(None);
+        };
+        match crate::stability::bullet_length_refusal(length) {
+            None => Ok(Some(length)),
+            Some(reason) => Err(format!(
+                "profile field bullet_length = {length} {}: {reason}",
+                self.length_unit()
+            )),
+        }
+    }
+
+    /// The stored `plastic_tip_length` (0.54.0): `None` when there is none, the tip when the
+    /// stored bullet length ([`Self::stored_bullet_length`]) can carry it, and its refusal by the
+    /// engine's one rule ([`crate::stability::plastic_tip_length_refusal`]) otherwise, naming the
+    /// fields. A run that supplies its own bullet length checks the tip against that instead.
+    pub fn stored_plastic_tip_length(&self) -> Result<Option<f64>, String> {
+        let Some(tip) = self.plastic_tip_length else {
+            return Ok(None);
+        };
+        let unit = self.length_unit();
+        let length = self.stored_bullet_length()?;
+        match crate::stability::plastic_tip_length_refusal(tip, length.unwrap_or(0.0)) {
+            None => Ok(Some(tip)),
+            Some(reason) => Err(match length {
+                Some(length) => format!(
+                    "profile field plastic_tip_length = {tip} {unit} with bullet_length = \
+                     {length} {unit}: {reason}"
+                ),
+                None => format!(
+                    "profile field plastic_tip_length = {tip} {unit}: {reason}; store the \
+                     bullet_length too"
+                ),
+            }),
+        }
+    }
+
     /// The cheap invariants the CLI already applies to a saved profile, collected instead
     /// of short-circuited: the `units` string (`converted_to`'s gate), the stored humidity
     /// ([`Self::validate_humidity`], `load_profile`'s gate) and, when it is one, whether the
-    /// stored air can exist at all ([`Self::air_refusal`], every flight's gate), the MBA-1358
+    /// stored air can exist at all ([`Self::air_refusal`], every flight's gate), the stored
+    /// bullet length and plastic tip ([`Self::stored_bullet_length`] and
+    /// [`Self::stored_plastic_tip_length`], `trajectory`'s gates, 0.54.0), the MBA-1358
     /// tracking-CF band (`load_profile`'s gate), and the MBA-1348 turret/optic assembly +
     /// validation (`profile save`'s gate, including `parse_click_value` on the stored
     /// click graduations). No new physics checks — this is exactly the existing load/save
@@ -887,6 +1098,12 @@ impl ProfileData {
     pub fn validation_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Err(err) = self.unit_system() {
+            warnings.push(err);
+        }
+        // The tip's check reports a refused length too, so it is reported once.
+        if let Err(err) = self.stored_bullet_length() {
+            warnings.push(err);
+        } else if let Err(err) = self.stored_plastic_tip_length() {
             warnings.push(err);
         }
         if let Err(err) = self.validate_humidity() {
@@ -957,6 +1174,7 @@ mod tests {
         "twist_right": false,
         "use_bc_segments": true,
         "bullet_length": 30.48,
+        "plastic_tip_length": 2.54,
         "elevation_click": "0.1mil",
         "windage_click": "0.25moa",
         "bc_segments": [
@@ -1051,6 +1269,7 @@ mod tests {
         assert_eq!(second.twist_right, Some(false));
         assert_eq!(second.use_bc_segments, Some(true));
         assert_eq!(second.bullet_length, Some(30.48));
+        assert_eq!(second.plastic_tip_length, Some(2.54));
         assert_eq!(second.elevation_click.as_deref(), Some("0.1mil"));
         assert_eq!(second.windage_click.as_deref(), Some("0.25moa"));
         assert_eq!(
@@ -1136,6 +1355,77 @@ mod tests {
         assert_eq!(second.validation_warnings(), Vec::<String>::new());
     }
 
+    /// An unmarked stored omitted default flies the standard 1013.25 hPa in either unit system,
+    /// as the CLI flies its own default in its place; before 0.53.0 the stored 29.92 inHg flew
+    /// as stored here, 1013.2075 hPa. A marked 29.92 inHg is a reading and flies as typed.
+    #[test]
+    fn an_unmarked_stored_default_flies_the_standard_pressure() {
+        let station = |units: &str, pressure: f64, marked: bool, reference: &str| {
+            let text = format!(
+                r#"{{"name": "p", "velocity": 2700.0, "bc": 0.3, "mass": 175.0,
+                    "diameter": 0.308, "drag_model": "G7", "units": "{units}",
+                    "pressure": {pressure:?}, "pressure_supplied": {marked},
+                    "pressure_reference": "{reference}", "altitude": 0.0}}"#
+            );
+            let profile: ProfileData = serde_json::from_str(&text).unwrap();
+            profile.stored_station().unwrap().0.pressure
+        };
+        let qnh_standard = crate::atmosphere::reduce_qnh_to_station_pressure(1013.25, 0.0);
+        // 29.92 inHg as stored, and in hPa under the old factor and the new; 1013.25 hPa as
+        // stored, and in inHg under the old factor; the standard pressure in inHg.
+        for (units, stored) in [
+            ("imperial", 29.92),
+            ("imperial", crate::constants::STANDARD_PRESSURE_INHG),
+            (
+                "imperial",
+                1013.25 / crate::constants::PRE_0_53_HPA_PER_INHG,
+            ),
+            ("metric", 1013.25),
+            ("metric", 1_013.207_888),
+            ("metric", 29.92 * crate::constants::HPA_PER_INHG),
+        ] {
+            let absolute = station(units, stored, false, "absolute");
+            assert_eq!(
+                absolute.to_bits(),
+                1013.25_f64.to_bits(),
+                "{units} {stored}"
+            );
+            let qnh = station(units, stored, false, "qnh");
+            assert_eq!(qnh.to_bits(), qnh_standard.to_bits(), "{units} {stored}");
+        }
+        let typed = station("imperial", 29.92, true, "absolute");
+        assert_eq!(
+            typed.to_bits(),
+            (29.92 * crate::constants::HPA_PER_INHG).to_bits()
+        );
+        // An omitted pressure is filled with the document's units' placeholder, which flies the
+        // same standard pressure.
+        for units in ["imperial", "metric"] {
+            let text = format!(
+                r#"{{"name": "p", "velocity": 2700.0, "bc": 0.3, "mass": 175.0,
+                    "diameter": 0.308, "drag_model": "G7", "units": "{units}"}}"#
+            );
+            let profile: ProfileData = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                profile.stored_station().unwrap().0.pressure.to_bits(),
+                1013.25_f64.to_bits(),
+                "{units}"
+            );
+        }
+    }
+
+    /// Filling the omitted air after the derived parse buffers nothing, so a malformed field is
+    /// still reported at its own line and column, as the derived parser reports it.
+    #[test]
+    fn a_malformed_profile_field_is_reported_where_it_is() {
+        let text = r#"{"name": "p", "velocity": 800.0, "bc": 0.3, "mass": 10.0, "diameter": 7.8,
+            "drag_model": "G7", "units": "metric", "pressure": "x"}"#;
+        let error = serde_json::from_str::<ProfileData>(text)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("expected f64 at line 2 column"), "{error}");
+    }
+
     /// The minimal legacy (pre-v2) document: only the five mandatory fields. The four
     /// defaulted scalars fill in (imperial / 59 F / 29.92 inHg / 50%), every `Option`
     /// stays `None`, and — load-bearing for on-disk compatibility — re-serialization
@@ -1159,6 +1449,8 @@ mod tests {
         assert_eq!(profile.humidity.to_bits(), 50.0f64.to_bits());
         assert_eq!(profile.altitude.to_bits(), 0.0f64.to_bits());
         assert!(profile.bc_segments.is_none());
+        // A profile saved before 0.54.0 has no tip.
+        assert!(profile.plastic_tip_length.is_none());
         assert!(profile.zero_sets.is_none());
 
         let out: serde_json::Value =
@@ -1188,6 +1480,66 @@ mod tests {
         assert_eq!(profile.validation_warnings(), Vec::<String>::new());
     }
 
+    /// A stored bullet length of 0 is no length, as in a profile CSV, and a stored tip needs a
+    /// length to be part of; a negative or non-finite length, and a tip its length cannot carry,
+    /// are refused naming the fields, and `validation_warnings` reports each once (0.54.0).
+    #[test]
+    fn the_stored_bullet_length_and_tip_follow_the_engine_rules() {
+        let mut profile: ProfileData = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(profile.stored_bullet_length(), Ok(Some(30.48)));
+        assert_eq!(profile.stored_plastic_tip_length(), Ok(Some(2.54)));
+
+        profile.bullet_length = Some(0.0);
+        assert_eq!(profile.stored_bullet_length(), Ok(None));
+        let needs_length = "profile field plastic_tip_length = 2.54 mm: a plastic tip length \
+                            needs the bullet's whole length, tip included; store the \
+                            bullet_length too";
+        assert_eq!(
+            profile.stored_plastic_tip_length(),
+            Err(needs_length.to_string())
+        );
+        assert_eq!(
+            profile.validation_warnings(),
+            vec![needs_length.to_string()]
+        );
+
+        for (length, refusal) in [
+            (
+                -30.48,
+                "profile field bullet_length = -30.48 mm: the bullet length must not be negative",
+            ),
+            (
+                f64::NAN,
+                "profile field bullet_length = NaN mm: the bullet length must be a finite number",
+            ),
+        ] {
+            profile.bullet_length = Some(length);
+            assert_eq!(profile.stored_bullet_length(), Err(refusal.to_string()));
+            assert_eq!(
+                profile.stored_plastic_tip_length(),
+                Err(refusal.to_string())
+            );
+            assert_eq!(profile.validation_warnings(), vec![refusal.to_string()]);
+        }
+
+        profile.bullet_length = Some(30.48);
+        profile.plastic_tip_length = Some(30.48);
+        let too_long = "profile field plastic_tip_length = 30.48 mm with bullet_length = 30.48 \
+                        mm: the plastic tip must be shorter than the bullet (its length \
+                        includes the tip)";
+        assert_eq!(
+            profile.stored_plastic_tip_length(),
+            Err(too_long.to_string())
+        );
+        assert_eq!(profile.validation_warnings(), vec![too_long.to_string()]);
+
+        profile.plastic_tip_length = None;
+        profile.bullet_length = None;
+        assert_eq!(profile.stored_bullet_length(), Ok(None));
+        assert_eq!(profile.stored_plastic_tip_length(), Ok(None));
+        assert_eq!(profile.validation_warnings(), Vec::<String>::new());
+    }
+
     /// `validation_warnings` reports exactly the CLI's own gates: an out-of-band
     /// tracking CF (load gate), a bad units string (`converted_to` gate), and an
     /// incomplete turret pair / unparseable click (save gate) — and nothing for a
@@ -1208,9 +1560,66 @@ mod tests {
             warnings.iter().any(|w| w.contains("unsupported units")),
             "{warnings:?}"
         );
+        // The library names the profile's fields; only the CLI names its flags.
         assert!(
-            warnings.iter().any(|w| w.contains("--travel-down")),
+            warnings
+                .iter()
+                .any(|w| w.contains("elevation_travel_down_mil")),
             "{warnings:?}"
         );
+        assert!(
+            warnings.iter().all(|w| !w.contains("--travel")),
+            "{warnings:?}"
+        );
+    }
+
+    /// `ProfileData::deserialize` is the trait's, which fills the omitted air: no public
+    /// inherent function of that name deserializes past the fill and hands back NaN air.
+    #[test]
+    fn the_only_profile_deserializer_fills_the_omitted_air() {
+        let document = serde_json::json!({
+            "name": "m", "velocity": 800.0, "bc": 0.3, "mass": 10.0, "diameter": 7.0,
+            "drag_model": "G7", "units": "metric"
+        });
+        let profile = ProfileData::deserialize(document).expect("a profile document");
+        assert_eq!(profile.temperature, 15.0);
+        assert_eq!(profile.pressure, 1013.25);
+        let written = serde_json::to_value(&profile).expect("serializes");
+        assert_eq!(written["temperature"], 15.0);
+        let reread = ProfileData::deserialize(written).expect("round trip");
+        assert_eq!(reread.pressure, 1013.25);
+    }
+
+    /// A document with no temperature or pressure reads as the standard air of its own units,
+    /// and that air is no reading. Through 0.52.0 a metric document read as 59 °C and 29.92 hPa.
+    #[test]
+    fn omitted_air_is_the_standard_air_of_the_documents_units() {
+        let doc = |units: &str| {
+            format!(
+                r#"{{"name": "p", "velocity": 826.0, "bc": 0.326, "mass": 9.07,
+                    "diameter": 6.71, "drag_model": "G7", "units": "{units}"}}"#
+            )
+        };
+        let metric: ProfileData = serde_json::from_str(&doc("metric")).unwrap();
+        assert_eq!(metric.temperature.to_bits(), 15.0f64.to_bits());
+        assert_eq!(metric.pressure.to_bits(), 1013.25f64.to_bits());
+        assert!(!metric.temperature_supplied && !metric.pressure_supplied);
+        assert_eq!(metric.air_refusal().map(|r| r.message().to_string()), None);
+        let metric_any_case: ProfileData = serde_json::from_str(&doc(" Metric ")).unwrap();
+        assert_eq!(metric_any_case.temperature.to_bits(), 15.0f64.to_bits());
+        let imperial: ProfileData = serde_json::from_str(&doc("imperial")).unwrap();
+        assert_eq!(imperial.temperature.to_bits(), 59.0f64.to_bits());
+        assert_eq!(imperial.pressure.to_bits(), 29.92f64.to_bits());
+
+        // A stored value is kept whatever the units, and the document round-trips.
+        let stored: ProfileData = serde_json::from_str(
+            &doc("metric").replace("\"units\"", "\"temperature\": 59.0, \"units\""),
+        )
+        .unwrap();
+        assert_eq!(stored.temperature.to_bits(), 59.0f64.to_bits());
+        let again: ProfileData =
+            serde_json::from_str(&serde_json::to_string(&metric).unwrap()).unwrap();
+        assert_eq!(again.temperature.to_bits(), 15.0f64.to_bits());
+        assert_eq!(again.pressure.to_bits(), 1013.25f64.to_bits());
     }
 }

@@ -77,7 +77,8 @@ fn run_zero_metric() -> Value {
             "--temperature",
             "15",
             "--pressure",
-            "1013.207888",
+            // The imperial run's 29.92 inHg, converted with the CLI's own factor.
+            "1013.2074811900272",
             "--output",
             "json",
         ])

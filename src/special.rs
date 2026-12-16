@@ -149,6 +149,135 @@ pub fn ln_beta(a: f64, b: f64) -> f64 {
     ln_gamma(a) + ln_gamma(b) - ln_gamma(a + b)
 }
 
+/// Regularized lower incomplete gamma function `P(a, x) = gamma(a, x) / Gamma(a)`, for `a > 0`
+/// and `x >= 0`.
+///
+/// Series for `x < a + 1`, continued fraction (modified Lentz) above it (Numerical Recipes
+/// `gser`/`gcf`), with the prefactor `exp(-x + a ln x - ln Gamma(a))` taken from [`ln_gamma`].
+/// Returns NaN outside the domain (`a <= 0`, `x < 0`, or a NaN).
+pub fn gamma_p(a: f64, x: f64) -> f64 {
+    if a.is_nan() || x.is_nan() || a <= 0.0 || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x.is_infinite() {
+        return 1.0;
+    }
+    let ln_prefix = -x + a * x.ln() - ln_gamma(a);
+    if x < a + 1.0 {
+        let mut term = 1.0 / a;
+        let mut sum = term;
+        let mut ap = a;
+        for _ in 0..1_000_000 {
+            ap += 1.0;
+            term *= x / ap;
+            sum += term;
+            if term.abs() < sum.abs() * 1e-17 {
+                break;
+            }
+        }
+        (sum * ln_prefix.exp()).min(1.0)
+    } else {
+        const TINY: f64 = 1e-300;
+        let mut b = x + 1.0 - a;
+        let mut c = 1.0 / TINY;
+        let mut d = 1.0 / b;
+        let mut h = d;
+        for i in 1..1_000_000 {
+            let an = -(i as f64) * (i as f64 - a);
+            b += 2.0;
+            d = an * d + b;
+            if d.abs() < TINY {
+                d = TINY;
+            }
+            c = b + an / c;
+            if c.abs() < TINY {
+                c = TINY;
+            }
+            d = 1.0 / d;
+            let delta = d * c;
+            h *= delta;
+            if (delta - 1.0).abs() < 1e-16 {
+                break;
+            }
+        }
+        (1.0 - ln_prefix.exp() * h).max(0.0)
+    }
+}
+
+/// Chi-square cumulative distribution function with `df` degrees of freedom:
+/// `P(df / 2, x / 2)`. NaN for `df <= 0` or `x < 0`.
+pub fn chi_square_cdf(x: f64, df: f64) -> f64 {
+    gamma_p(df / 2.0, x / 2.0)
+}
+
+/// Chi-square quantile (inverse CDF): the `x` with `chi_square_cdf(x, df) = p`, for `p` in
+/// `(0, 1)` and `df > 0`. NaN outside that domain.
+///
+/// Wilson-Hilferty start, then a bracketed Newton iteration on [`chi_square_cdf`] (bisection
+/// whenever a Newton step leaves the bracket). Agrees with R's `qchisq` to 2e-15 relative at
+/// `df` 2 to 18 and 1.6e-13 at `df` 9998 (the test table), limited by [`ln_gamma`] at large `df`.
+pub fn chi_square_quantile(p: f64, df: f64) -> f64 {
+    if !(p > 0.0 && p < 1.0 && df > 0.0 && df.is_finite()) {
+        return f64::NAN;
+    }
+    let a = df / 2.0;
+    // Wilson-Hilferty cube approximation.
+    let z = normal_quantile_bisect(p);
+    let t = 2.0 / (9.0 * df);
+    let guess = df * (1.0 - t + z * t.sqrt()).powi(3);
+    let mut x = if guess.is_finite() && guess > 0.0 {
+        guess
+    } else {
+        df.max(1e-3)
+    };
+    let (mut lo, mut hi) = (0.0_f64, f64::INFINITY);
+    let ln_norm = -ln_gamma(a) - a * std::f64::consts::LN_2;
+    for _ in 0..200 {
+        let f = chi_square_cdf(x, df) - p;
+        if f == 0.0 {
+            return x;
+        }
+        if f > 0.0 {
+            hi = x;
+        } else {
+            lo = x;
+        }
+        // chi-square pdf at x
+        let pdf = (ln_norm + (a - 1.0) * x.ln() - x / 2.0).exp();
+        let mut next = x - f / pdf;
+        if !next.is_finite() || next <= lo || next >= hi {
+            next = if hi.is_finite() {
+                0.5 * (lo + hi)
+            } else {
+                x * 2.0
+            };
+        }
+        if (next - x).abs() <= 1e-15 * next.abs() {
+            return next;
+        }
+        x = next;
+    }
+    x
+}
+
+/// `z` with `normal_cdf(z) = p`, by bisection: only a starting guess for
+/// [`chi_square_quantile`], so speed and the last digits do not matter.
+fn normal_quantile_bisect(p: f64) -> f64 {
+    let (mut lo, mut hi) = (-40.0_f64, 40.0_f64);
+    for _ in 0..100 {
+        let mid = 0.5 * (lo + hi);
+        if normal_cdf(mid) < p {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +564,103 @@ mod tests {
         assert!((ln_beta(2.0, 3.0) - (-(12.0_f64).ln())).abs() < 1e-12);
         assert!((ln_beta(7.3, 0.4) - ln_beta(0.4, 7.3)).abs() < 1e-13);
         assert!(ln_beta(0.0, 1.0).is_nan());
+    }
+
+    /// R 4.x `qchisq(p, df)` printed with 17 digits; df 2 and 4 (small), 18, 198, 1998, 9998.
+    #[test]
+    #[allow(
+        clippy::excessive_precision,
+        reason = "R's 17-digit output, pasted as printed"
+    )]
+    fn chi_square_quantile_matches_r_qchisq() {
+        let ps = [0.025, 0.05, 0.5, 0.95, 0.975, 0.995];
+        let table: [(f64, [f64; 6]); 6] = [
+            (
+                2.0,
+                [
+                    0.050635615968579753,
+                    0.102586588775101073,
+                    1.386294361119890572,
+                    5.991464547107979932,
+                    7.377758908227870727,
+                    10.596634733096070846,
+                ],
+            ),
+            (
+                4.0,
+                [
+                    0.48441855708792975,
+                    0.71072302139732402,
+                    3.35669398003332198,
+                    9.48772903678115398,
+                    11.14328678187779786,
+                    14.86025900056024440,
+                ],
+            ),
+            (
+                18.0,
+                [
+                    8.2307461947566640,
+                    9.3904550806889819,
+                    17.3379023687407425,
+                    28.8692994303926298,
+                    31.5263784403866296,
+                    37.1564514566067459,
+                ],
+            ),
+            (
+                198.0,
+                [
+                    160.92462970839074,
+                    166.44364409599308,
+                    197.33373385847690,
+                    231.82916671052755,
+                    238.86122058627055,
+                    253.00586158938717,
+                ],
+            ),
+            (
+                1998.0,
+                [
+                    1876.0080371235351,
+                    1895.1717327629372,
+                    1997.3333728935049,
+                    2103.1022020458258,
+                    2123.7803018687646,
+                    2164.5828239248722,
+                ],
+            ),
+            (
+                9998.0,
+                [
+                    9722.7460973332745,
+                    9766.5483991263936,
+                    9997.3333412367265,
+                    10231.7256342141591,
+                    10277.0424599332146,
+                    10365.9966231227718,
+                ],
+            ),
+        ];
+        for (df, wants) in table {
+            for (p, want) in ps.iter().zip(wants) {
+                let got = chi_square_quantile(*p, df);
+                assert!(
+                    (got - want).abs() <= 1e-11 * want,
+                    "qchisq({p}, {df}) = {got} want {want}"
+                );
+                assert!((chi_square_cdf(got, df) - p).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn chi_square_domain_is_nan() {
+        assert!(chi_square_quantile(0.0, 4.0).is_nan());
+        assert!(chi_square_quantile(1.0, 4.0).is_nan());
+        assert!(chi_square_quantile(0.5, 0.0).is_nan());
+        assert!(chi_square_quantile(f64::NAN, 4.0).is_nan());
+        assert!(gamma_p(-1.0, 1.0).is_nan());
+        assert_eq!(gamma_p(2.0, 0.0), 0.0);
     }
 }

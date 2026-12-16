@@ -41,6 +41,7 @@ impl From<&ResolvedSolveRequestV1> for SolveRequestV1 {
                 mass_kg: r.projectile.mass_kg,
                 diameter_m: r.projectile.diameter_m,
                 length_m: r.projectile.length_m,
+                plastic_tip_length_m: r.projectile.plastic_tip_length_m,
                 drag_model: r.projectile.drag_model,
                 ballistic_coefficient: r.projectile.ballistic_coefficient,
                 drag_table: r.projectile.drag_table.clone(),
@@ -72,6 +73,11 @@ impl From<&ResolvedSolveRequestV1> for SolveRequestV1 {
                 zero_poi_up_m: r.shot.zero_poi_up_m,
                 zero_poi_right_m: r.shot.zero_poi_right_m,
                 drops_reference: r.shot.drops_reference,
+                // Carried as echoed: absent stays absent, and a `"level"` frame the service
+                // applied to an inclined zero stays `"level"` once `target_height_m` above is
+                // stated, so a re-zero (a perturbation that clears `muzzle_angle_rad`) zeroes
+                // the rifle level again rather than on the incline.
+                zero_frame: r.shot.zero_frame,
             },
             atmosphere: AtmosphereV1 {
                 altitude_m: Some(r.atmosphere.altitude_m),
@@ -126,6 +132,7 @@ fn wind_from_resolved(w: &ResolvedWindV1) -> WindV1 {
             direction_from_rad: Some(c.direction_from_rad),
             vertical_speed_mps: Some(c.vertical_speed_mps),
             segments: None,
+            layers: None,
             // See the module doc: direction_from_rad above is already shooter-relative;
             // echoing a "compass" reference back would re-reference it a second time.
             wind_reference: None,
@@ -145,6 +152,16 @@ fn wind_from_resolved(w: &ResolvedWindV1) -> WindV1 {
                     })
                     .collect(),
             ),
+            layers: None,
+            // See the module doc and the constant-wind arm above.
+            wind_reference: None,
+        },
+        ResolvedWindV1::Layered(l) => WindV1 {
+            speed_mps: None,
+            direction_from_rad: None,
+            vertical_speed_mps: None,
+            segments: None,
+            layers: Some(l.layers.clone()),
             // See the module doc and the constant-wind arm above.
             wind_reference: None,
         },

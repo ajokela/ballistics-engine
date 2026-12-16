@@ -168,7 +168,7 @@ fn trajectory_header_states_icao_air_when_none_is_supplied_at_altitude() {
 fn trajectory_header_states_icao_air_when_none_is_supplied_at_altitude_imperial() {
     let want = flown_header(
         15.0,
-        29.92 * 33.8639,
+        29.92 * ballistics_engine::constants::HPA_PER_INHG,
         5000.0 * 0.3048,
         PressureReferenceMode::Absolute,
         NEITHER,
@@ -239,9 +239,14 @@ fn trajectory_header_states_station_pressure_for_a_declared_qnh() {
 }
 
 /// Where the solve flies exactly what it was handed, the header is what it always was, digit
-/// for digit. 987.5 hPa and 30.245 inHg are readings whose unit round trip lands on the other
+/// for digit. 1006.5 hPa and 30.245 inHg are readings whose unit round trip lands on the other
 /// side of the printed rounding, so they fail if the header re-derives a figure it should keep.
 /// A density-altitude run hands the solve already-resolved air and is unchanged too.
+///
+/// 987.5 hPa was the metric such reading until 0.53.0: the rounded 33.863 9 hPa per inHg took it
+/// to 987.4999999999999 and back, which printed 987, where the exact inch of mercury returns
+/// 987.5, which prints 988. Its round trip no longer crosses the rounding, so 1006.5 hPa (to
+/// 1006.5000000000001, which prints 1007 where the reading itself prints 1006) took its place.
 #[test]
 fn trajectory_header_prints_sea_level_and_fully_stated_air_as_before() {
     for (air, want) in [
@@ -259,7 +264,11 @@ fn trajectory_header_prints_sea_level_and_fully_stated_air_as_before() {
         ),
         (
             &["--pressure", "987.5", "--temperature", "20.5"][..],
-            "DA:1539 ft Pressure:29.16/987 Temp:69",
+            "DA:1539 ft Pressure:29.16/988 Temp:69",
+        ),
+        (
+            &["--pressure", "1006.5", "--temperature", "20.5"][..],
+            "DA:889 ft Pressure:29.72/1007 Temp:69",
         ),
         (
             &["--density-altitude", "1500"][..],

@@ -81,8 +81,10 @@ fn default_run_gains_the_ci_line_and_is_reproducible_with_a_seed() {
 fn no_target_distance_means_no_hit_probability_and_no_ci_line() {
     let (out, err, ok) = run(&["-n", "20", "--seed", "1"]);
     assert!(ok, "stderr: {err}");
-    assert!(!out.contains("Hit Probability"), "{out}");
-    assert!(!out.contains("CI:"), "{out}");
+    // Case-insensitive: the point estimate reads "Hit Probability:" and its interval "Hit
+    // probability 95% CI:". The sigma interval's "Sigma 90% CI:" row is not about hit
+    // probability and prints with or without a target distance.
+    assert!(!out.to_lowercase().contains("hit probability"), "{out}");
 }
 
 /// The fixed-count JSON's additive `hit_probability_ci` key: present (as explicit `null`,

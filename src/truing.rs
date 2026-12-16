@@ -214,7 +214,7 @@ fn solve_truing_trajectory(
     let sight_height_m = sight_height_in * 0.0254;
     let altitude_m = altitude_ft * 0.3048;
     let temperature_c = (temperature_f - 32.0) * 5.0 / 9.0;
-    let pressure_hpa = pressure_inhg * 33.8639; // Convert inHg to hPa
+    let pressure_hpa = pressure_inhg * crate::constants::HPA_PER_INHG; // Convert inHg to hPa
 
     let drag_model_enum = match drag_model {
         DragModelArg::G1 => DragModel::G1,
@@ -476,11 +476,14 @@ pub(crate) fn calculate_drop_at_velocity(
     bc_segments: &Option<Vec<BCSegmentData>>,
     station_presence: StationAtmospherePresence,
 ) -> Result<f64, Box<dyn Error>> {
-    // Preserve the historical MIL contract by delegating to the shared linear-drop
-    // core (MBA-1316). `interpolate = false` reproduces the original "first point
-    // at or past the range" sampling, and the default environment (MBA-1392) is the
-    // calm/no-spin/no-Coriolis model this path has always used, so it stays
-    // byte-identical.
+    // The shared linear-drop core (MBA-1316), read exactly at the range: the drop is
+    // interpolated between the samples that bracket it, so it is a smooth function of the
+    // velocity the search below can converge on. (Read at the first sample past the range, as
+    // it was up to 0.52.0, it moved in steps of one integration step's travel: a whole band of
+    // velocities gave the same drop and the search stopped up to ~0.05 MIL away: 11 fps or
+    // more, with no tighter bound than that, since the fps a MIL step is worth depends on the load.)
+    // The default environment (MBA-1392) is the calm/no-spin/no-Coriolis model this path has
+    // always used.
     let (drop_m, downrange_m) = solve_trajectory_drop(
         velocity_fps,
         bc,
@@ -496,7 +499,7 @@ pub(crate) fn calculate_drop_at_velocity(
         altitude_ft,
         bc_segments,
         &TruingEnvironment::default(),
-        false,
+        true,
         station_presence,
     )?;
 
@@ -561,7 +564,7 @@ fn velocity_at_distance_fps(
     let diameter_m = diameter_in * 0.0254;
     let altitude_m = altitude_ft * 0.3048;
     let temperature_c = (temperature_f - 32.0) * 5.0 / 9.0;
-    let pressure_hpa = pressure_inhg * 33.8639; // inHg to hPa
+    let pressure_hpa = pressure_inhg * crate::constants::HPA_PER_INHG; // inHg to hPa
 
     let drag_model_enum = match drag_model {
         DragModelArg::G1 => DragModel::G1,
@@ -776,7 +779,7 @@ pub fn correct_chrono_velocity_fps_with_station_presence(
 pub struct TrueVelocityLocalResult {
     /// The fitted effective muzzle velocity, in feet per second.
     pub effective_velocity_fps: f64,
-    /// Number of binary-search iterations actually run.
+    /// Number of trajectory solves the bisection ran.
     pub iterations: i32,
     /// Signed residual at the returned velocity, in MIL:
     /// `calculated_drop_mil - measured_drop_mil`. Positive means the model still
@@ -785,9 +788,11 @@ pub struct TrueVelocityLocalResult {
     pub final_error_mil: f64,
     /// The model-predicted drop (MIL) at the returned velocity.
     pub calculated_drop_mil: f64,
-    /// Convergence quality: `"high"` (converged, |error| < 0.005 mil),
-    /// `"medium"` (converged within the 0.01 mil tolerance, or stopped early
-    /// with |error| < 0.1 mil), or `"low"` (did not converge; |error| >= 0.1 mil).
+    /// How well the returned velocity reproduces the measured drop: `"high"`
+    /// (|error| < 0.005 mil), `"medium"` (|error| < 0.01 mil, the tolerance), or
+    /// `"low"` (|error| >= 0.01 mil: no velocity between 1500 and 4500 fps reproduces the
+    /// drop, and the returned one is the nearest bound). A search that did not reach the
+    /// tolerance is never labelled better than `"low"`.
     pub confidence: String,
 }
 
@@ -877,23 +882,29 @@ pub fn calculate_true_velocity_local_with_station_presence(
         return Err("measured drop must be finite".into());
     }
 
-    // Binary search between velocity bounds
+    // Bisection between velocity bounds on the drop read exactly at the range, which falls
+    // smoothly as the velocity rises. It stops when the drop is reproduced to the solver's own
+    // precision or the bracket is narrower than the velocity the report prints, and returns
+    // the velocity whose drop it reports.
     let mut velocity_low = 1500.0;
     let mut velocity_high = 4500.0;
-    let tolerance_mil = 0.01; // 0.01 MIL tolerance
-    let max_iterations = 50;
+    // The drop a fit must reproduce to be called converged.
+    let tolerance_mil = 0.01;
+    // Close enough that another solve changes nothing a report prints.
+    let exact_mil = 1e-4;
+    let bracket_fps = 0.01;
+    let max_iterations = 60;
 
     let mut iterations = 0;
-    let mut last_error = 0.0;
-    let mut last_calculated_drop = 0.0;
+    let mut velocity = velocity_low;
+    let mut error = f64::INFINITY;
+    let mut calculated_drop = f64::NAN;
 
     for i in 0..max_iterations {
         iterations = i + 1;
-        let test_velocity = (velocity_low + velocity_high) / 2.0;
-
-        // Run trajectory at test velocity
-        let calculated_drop_mil = calculate_drop_at_velocity(
-            test_velocity,
+        velocity = (velocity_low + velocity_high) / 2.0;
+        calculated_drop = calculate_drop_at_velocity(
+            velocity,
             bc,
             drag_model,
             mass_gr,
@@ -908,59 +919,38 @@ pub fn calculate_true_velocity_local_with_station_presence(
             bc_segments,
             station_presence,
         )?;
-
-        last_calculated_drop = calculated_drop_mil;
-        let error = calculated_drop_mil - measured_drop_mil;
-        last_error = error;
-
-        if error.abs() < tolerance_mil {
-            // Converged
-            let confidence = if error.abs() < 0.005 {
-                "high"
-            } else {
-                "medium"
-            };
-
-            return Ok(TrueVelocityLocalResult {
-                effective_velocity_fps: test_velocity,
-                iterations,
-                final_error_mil: error,
-                calculated_drop_mil,
-                confidence: confidence.to_string(),
-            });
+        error = calculated_drop - measured_drop_mil;
+        if error.abs() < exact_mil {
+            break;
         }
 
-        // Higher calculated drop = bullet is slower = need higher velocity
-        // Lower calculated drop = bullet is faster = need lower velocity
-        if calculated_drop_mil > measured_drop_mil {
-            // Bullet dropping more than observed = slower than actual
-            // Need higher velocity
-            velocity_low = test_velocity;
+        // More drop than measured: the bullet is slower than this, so the answer is faster.
+        if calculated_drop > measured_drop_mil {
+            velocity_low = velocity;
         } else {
-            // Bullet dropping less = faster than actual
-            // Need lower velocity
-            velocity_high = test_velocity;
+            velocity_high = velocity;
         }
-
-        // Check for convergence issues
-        if (velocity_high - velocity_low).abs() < 0.5 {
+        if velocity_high - velocity_low < bracket_fps {
             break;
         }
     }
 
-    // Did not converge within tolerance, return best estimate
-    let final_velocity = (velocity_low + velocity_high) / 2.0;
-    let confidence = if last_error.abs() < 0.1 {
+    // The label says how well the returned velocity reproduces the measurement, and nothing
+    // better than "low" when it does not reproduce it to the tolerance: a drop no velocity
+    // between the bounds produces ends at a bound with the residual it has there.
+    let confidence = if error.abs() < 0.005 {
+        "high"
+    } else if error.abs() < tolerance_mil {
         "medium"
     } else {
         "low"
     };
 
     Ok(TrueVelocityLocalResult {
-        effective_velocity_fps: final_velocity,
+        effective_velocity_fps: velocity,
         iterations,
-        final_error_mil: last_error,
-        calculated_drop_mil: last_calculated_drop,
+        final_error_mil: error,
+        calculated_drop_mil: calculated_drop,
         confidence: confidence.to_string(),
     })
 }
@@ -1082,10 +1072,11 @@ pub(crate) fn default_truing_temperature_f() -> StationReading {
     StationReading::omitted(59.0)
 }
 
-/// The serde default of an absent truing `pressure_inhg`: an omitted 29.92 inHg, which the
-/// legacy rule resolves to the ICAO standard pressure at a real altitude.
+/// The serde default of an absent truing `pressure_inhg`: the omitted standard 1013.25 hPa in
+/// inHg (the rounded 29.92 inHg, 1013.2079 hPa, before 0.53.0), which the legacy rule resolves
+/// to the ICAO standard pressure at a real altitude.
 pub(crate) fn default_truing_pressure_inhg() -> StationReading {
-    StationReading::omitted(29.92)
+    StationReading::omitted(crate::constants::STANDARD_PRESSURE_INHG)
 }
 
 /// A present truing `temperature_f`: a number is a supplied reading, and `null` is the same as
@@ -1142,7 +1133,7 @@ pub(crate) fn truing_air_refusal(
     // The forward model's own conversions (`solve_trajectory_sample`).
     AtmosphericConditions {
         temperature: (temperature_f.value - 32.0) * 5.0 / 9.0,
-        pressure: pressure_inhg.value * 33.8639,
+        pressure: pressure_inhg.value * crate::constants::HPA_PER_INHG,
         humidity: humidity_pct,
         altitude: altitude_ft * 0.3048,
     }
@@ -1407,7 +1398,7 @@ impl TruingForwardModel<'_> {
         let sight_height_m = self.sight_in * 0.0254;
         let altitude_m = self.alt_ft * 0.3048;
         let temperature_c = (self.temp_f - 32.0) * 5.0 / 9.0;
-        let pressure_hpa = self.press_inhg * 33.8639;
+        let pressure_hpa = self.press_inhg * crate::constants::HPA_PER_INHG;
         let drag_model = match self.drag_model {
             DragModelArg::G1 => DragModel::G1,
             DragModelArg::G7 => DragModel::G7,
@@ -2298,12 +2289,12 @@ mod chrono_correction_tests {
             15.0 * 0.3048, // 15 ft screen distance, in meters
             0.475,         // BC
             DragModelArg::G7,
-            168.0,             // mass, grains
-            0.308,             // diameter, inches
-            59.0,              // temperature, F (== 15 C exactly)
-            1013.25 / 33.8639, // pressure, inHg (== 1013.25 hPa exactly)
-            0.0,               // humidity, % (dry air keeps the arithmetic exact)
-            0.0,               // altitude, ft
+            168.0,                                    // mass, grains
+            0.308,                                    // diameter, inches
+            59.0,                                     // temperature, F (== 15 C exactly)
+            1013.25 / crate::constants::HPA_PER_INHG, // pressure, inHg (== 1013.25 hPa exactly)
+            0.0, // humidity, % (dry air keeps the arithmetic exact)
+            0.0, // altitude, ft
             &None,
         )
         .expect("hand-computed case must converge");
@@ -2531,9 +2522,9 @@ mod station_presence_tests {
         }
     }
 
-    /// The metric CLI's omitted 1013.25 hPa reaches the truing core as 1013.25 / 33.8639 inHg.
+    /// The metric CLI's omitted 1013.25 hPa reaches the truing core as 1013.25 hPa in inHg.
     /// At or below 1 m the legacy rule flies an omitted value as itself, so the omitted reading
-    /// must carry THAT value, not the 29.92 inHg wire default (1013.2079 hPa). This is what
+    /// must carry THAT value, not the 29.92 inHg wire default (1013.2075 hPa). This is what
     /// `StationReading::omitted(value)` exists for: an `Option` would have moved metric
     /// sea-level output.
     #[test]
@@ -2542,24 +2533,31 @@ mod station_presence_tests {
         // station's water-vapour mole fraction, with a virtual-temperature lapse), old -> new:
         // 4.4299666258599775 -> 4.429966468756218 mil and 4.429966625855552 ->
         // 4.429966468751798 mil (both -3.5e-8).
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: 4.429966468756218 -> 4.4299663398102345 mil and
+        // 4.429966468751798 -> 4.429966339805827 mil (both -1.3e-7).
         for (altitude_ft, pinned) in [
             // captured at ab4eb0c
-            (0.0, 0x4011b8492146bcfe_u64),
+            (0.0, 0x4011b849189f768f_u64),
             // captured at ab4eb0c (0.5 m)
-            (0.5 / 0.3048, 0x4011b8492146a98d_u64),
+            (0.5 / 0.3048, 0x4011b849189f632d_u64),
         ] {
             let predict = |reading| {
                 model(reading, altitude_ft)
                     .with_forward_model(DropUnit::Mil, |m| m.predict(2700.0, 0.243, 600.0).unwrap())
             };
-            let omitted = predict(StationReading::omitted(1013.25 / 33.8639));
+            let omitted = predict(StationReading::omitted(
+                1013.25 / crate::constants::HPA_PER_INHG,
+            ));
             assert_eq!(
                 omitted.to_bits(),
                 pinned,
                 "alt {altitude_ft} ft: {omitted:?}"
             );
             // At these altitudes presence cannot change anything: the sentinel is inert.
-            let supplied = predict(StationReading::supplied(1013.25 / 33.8639));
+            let supplied = predict(StationReading::supplied(
+                1013.25 / crate::constants::HPA_PER_INHG,
+            ));
             assert_eq!(supplied.to_bits(), pinned);
             // ...but the value itself does: the wire default is a different pressure.
             assert_ne!(predict(StationReading::omitted(29.92)).to_bits(), pinned);
@@ -2582,8 +2580,11 @@ mod station_presence_tests {
         // default 50 % RH aloft now holds the station's water-vapour mole fraction, with a
         // virtual-temperature lapse), old -> new: the drop 4.419225638770966 -> 4.419225485334243
         // mil (-3.5e-8), the chrono velocity 2657.5285822920873 -> 2657.528582291956 fps (-4.9e-14).
-        const DROP_175_FT: u64 = 0x4011ad497214a426; // 4.419225485334243 mil at 600 yd
-        const CHRONO_7135_FT: u64 = 0x40a4c30ea2569264; // 2657.528582291956 fps
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: the drop 4.419225485334243 -> 4.419225357233721
+        // mil (-1.3e-7), the chrono velocity 2657.528582291956 -> 2657.5285818097855 fps (-4.8e-7).
+        const DROP_175_FT: u64 = 0x4011ad49697be418; // 4.419225357233721 mil at 600 yd
+        const CHRONO_7135_FT: u64 = 0x40a4c30ea2466494; // 2657.5285818097855 fps
         let (single, batched) =
             model(StationReading::omitted(29.92), 175.0).with_forward_model(DropUnit::Mil, |fm| {
                 (
@@ -2661,5 +2662,215 @@ mod station_presence_tests {
         assert_eq!(single.to_bits(), batched.to_bits());
         // Sea-level air at 5000 ft is far denser than ICAO there: more drop.
         assert!(single > omitted + 0.1, "{single} vs omitted {omitted}");
+    }
+}
+
+#[cfg(test)]
+mod zero_without_shot_coriolis_tests {
+    use super::*;
+
+    /// `trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --drag-model g1 --sight-height 2
+    /// --auto-zero 100 --enable-coriolis --latitude 45 --shot-direction 90 -o json` reports
+    /// `zero_angle_degrees` 0.07168966552845386, the same as without the Coriolis flags: the
+    /// CLI's zero never carries the shot's Coriolis.
+    const CLI_AUTO_ZERO_DEG: f64 = 0.07168966552845386;
+
+    const EARTH: TruingEarthFrame = TruingEarthFrame {
+        latitude_deg: 45.0,
+        shot_azimuth_deg: 90.0,
+    };
+    // 59 F and 29.92124356615747 inHg are 15 C and 1013.25 hPa exactly: ICAO sea level.
+    const TEMP_F: f64 = 59.0;
+    const PRESS_INHG: f64 = 29.92124356615747;
+
+    /// The truing forward model's flight for the load, with Coriolis, launched at `zero_rad`.
+    fn flown_from(zero_rad: f64, range_yd: f64) -> TruingSample {
+        let diameter_m = 0.308 * 0.0254;
+        let mass_kg = 168.0 * GRAINS_TO_KG;
+        let range_m = range_yd * 0.9144;
+        let mut inputs = BallisticInputs {
+            muzzle_velocity: 2700.0 * 0.3048,
+            bc_value: 0.475,
+            bc_type: DragModel::G1,
+            bullet_mass: mass_kg,
+            bullet_diameter: diameter_m,
+            bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
+            sight_height: 2.0 * 0.0254,
+            target_distance: range_m + 100.0,
+            use_rk4: true,
+            muzzle_angle: zero_rad,
+            ..Default::default()
+        };
+        TruingEnvironment {
+            earth: Some(EARTH),
+            ..Default::default()
+        }
+        .apply_to(&mut inputs);
+        let atmosphere = AtmosphericConditions {
+            temperature: (TEMP_F - 32.0) * 5.0 / 9.0,
+            pressure: PRESS_INHG * crate::constants::HPA_PER_INHG,
+            humidity: 50.0,
+            altitude: 0.0,
+        };
+        let mut solver = TrajectorySolver::new_with_station_presence(
+            inputs,
+            WindConditions::default(),
+            atmosphere,
+            StationAtmospherePresence::NEITHER,
+        );
+        solver.set_max_range(range_m + 100.0);
+        solver.set_time_step(0.0001);
+        sample_truing_result(&solver.solve().unwrap(), range_m, 2.0 * 0.0254, true).unwrap()
+    }
+
+    #[test]
+    fn an_earth_frame_flies_the_observed_shot_from_the_clis_zero() {
+        // The fitters see Coriolis on the observed shots only: the rifle was zeroed without it,
+        // as the CLI zeroes, so the forward model flies from the CLI's zero.
+        let env = TruingEnvironment {
+            earth: Some(EARTH),
+            ..Default::default()
+        };
+        let expected = flown_from(CLI_AUTO_ZERO_DEG.to_radians(), 600.0);
+        let single = solve_trajectory_sample(
+            2700.0,
+            0.475,
+            DragModelArg::G1,
+            168.0,
+            0.308,
+            100.0,
+            600.0,
+            2.0,
+            TEMP_F,
+            PRESS_INHG,
+            50.0,
+            0.0,
+            &None,
+            &env,
+            true,
+            StationAtmospherePresence::NEITHER,
+        )
+        .unwrap();
+        // The shot's Coriolis in the zero moved this drop by about 3 mm.
+        assert!(
+            (single.drop_m - expected.drop_m).abs() < 1e-6,
+            "single-range model: drop {} m, flown from the CLI's zero {} m",
+            single.drop_m,
+            expected.drop_m
+        );
+        assert!((single.lateral_m - expected.lateral_m).abs() < 1e-9);
+
+        let model = TruingForwardModel {
+            drag_model: DragModelArg::G1,
+            mass_gr: 168.0,
+            diameter_in: 0.308,
+            zero_yd: 100.0,
+            sight_in: 2.0,
+            temp_f: TEMP_F,
+            press_inhg: PRESS_INHG,
+            humidity: 50.0,
+            alt_ft: 0.0,
+            bc_segments: &None,
+            drop_unit: DropUnit::In,
+            env,
+            station_presence: StationAtmospherePresence::NEITHER,
+        };
+        let batched = model
+            .predict_many_in_unit(2700.0, 0.475, &[600.0], DropUnit::In)
+            .unwrap()[0]
+            .unwrap();
+        let expected_in = DropUnit::In.express_drop_m(expected.drop_m, expected.downrange_m);
+        assert!(
+            (batched - expected_in).abs() < 1e-4,
+            "batched model: drop {batched} in, flown from the CLI's zero {expected_in} in"
+        );
+    }
+}
+
+#[cfg(test)]
+mod single_observation_tests {
+    use super::*;
+
+    /// A .308 load: 168 gr, G1 0.462, 100 yd zero, 1.5 in sight, ICAO air.
+    fn true_velocity(measured_drop_mil: f64) -> TrueVelocityLocalResult {
+        calculate_true_velocity_local(
+            measured_drop_mil,
+            600.0,
+            0.462,
+            DragModelArg::G1,
+            168.0,
+            0.308,
+            100.0,
+            1.5,
+            59.0,
+            29.92,
+            50.0,
+            0.0,
+            &None,
+        )
+        .unwrap()
+    }
+
+    /// The forward model's drop at `velocity_fps`, read exactly at 600 yd.
+    fn drop_at(velocity_fps: f64) -> f64 {
+        let (drop_m, downrange_m) = solve_trajectory_drop(
+            velocity_fps,
+            0.462,
+            DragModelArg::G1,
+            168.0,
+            0.308,
+            100.0,
+            600.0,
+            1.5,
+            59.0,
+            29.92,
+            50.0,
+            0.0,
+            &None,
+            &TruingEnvironment::default(),
+            true,
+            StationAtmospherePresence::NEITHER,
+        )
+        .unwrap();
+        drop_m / downrange_m * 1000.0
+    }
+
+    /// The drop the model gives at a velocity comes back as that velocity. Read at the first
+    /// integration step past the range (0.52.0), the drop moved in steps, and the search
+    /// stopped at the first midpoint within 0.01 MIL: the audit's 4.66 MIL came back as
+    /// 2676.1 fps after 13 iterations, "medium", and 3.78 and 3.80 MIL both as 2921.1 fps.
+    ///
+    /// The forward model zeroes every candidate to the zero search's 0.1 mm, which leaves its
+    /// drop at 600 yd uneven by up to about 0.0015 MIL (2731.50 fps: 4.398389 MIL, 2731.75
+    /// fps: 4.398834), about 0.4 fps here; so the velocity is held to 0.5 fps and the drop it
+    /// reproduces to 0.001 MIL.
+    #[test]
+    fn a_drop_comes_back_as_the_velocity_that_flies_it() {
+        for velocity in [2665.0, 2700.0, 2731.5] {
+            let result = true_velocity(drop_at(velocity));
+            assert!(
+                (result.effective_velocity_fps - velocity).abs() < 0.5,
+                "{velocity} fps came back as {} fps",
+                result.effective_velocity_fps
+            );
+            assert!(result.final_error_mil.abs() < 0.001, "{result:?}");
+            assert_eq!(result.confidence, "high", "{result:?}");
+            // The residual reported is the returned velocity's own.
+            assert_eq!(
+                result.calculated_drop_mil,
+                drop_at(result.effective_velocity_fps)
+            );
+        }
+    }
+
+    /// A drop no velocity up to the 4500 fps bound reproduces ends at the bound, labelled
+    /// "low" with the residual it has there. Up to 0.52.0 a miss under 0.1 MIL was "medium",
+    /// and the residual came from a different velocity than the one returned.
+    #[test]
+    fn a_drop_out_of_reach_is_labelled_low() {
+        let result = true_velocity(drop_at(4500.0) - 0.05);
+        assert!(result.effective_velocity_fps > 4499.9, "{result:?}");
+        assert!((result.final_error_mil - 0.05).abs() < 0.001, "{result:?}");
+        assert_eq!(result.confidence, "low", "{result:?}");
     }
 }

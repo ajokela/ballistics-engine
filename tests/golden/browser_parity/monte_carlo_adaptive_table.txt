@@ -1,0 +1,11 @@
+Adaptive Monte Carlo (confidence-controlled sampling, MBA-1352)
+  method:            anytime_beta_binomial_mixture_cs_v1
+  confidence level:  95%
+  hit probability:   0.2980  (95% CI: [0.2484, 0.3509])
+  samples:           1000  (attempts: 1000, arrivals: 1000)
+  stop reason:       max_samples_reached
+  hit radius:        0.3281 yd
+  target distance:   300.0000 yd
+  impact velocity:   mean 1700.909 fps, std 146.211 fps
+  drop at target:    mean 0.6492 in, std 19.1491 in
+  drift at target:   mean -0.4085 in, std 9.5341 in

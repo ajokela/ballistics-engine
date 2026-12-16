@@ -393,3 +393,76 @@ fn cli_estimate_bc_names_the_actual_family_not_a_wildcard() {
         );
     }
 }
+
+/// `estimate-bc` without `--sight-height` fits a zeroed card with the 2 in (50 mm metric) sight
+/// height its help and every other command use. Imperial used to fit 0.05 m (1.9685 in): the
+/// CLI's own 2 in card for a G1 0.475 load (`range-table`'s 200/300/400 yd drops, zeroed at
+/// 100 yd) fitted G1 0.480 instead of 0.475.
+#[test]
+fn cli_estimate_bc_defaults_to_the_2_in_sight_height_its_help_states() {
+    let fit = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(cli())
+            .args(args)
+            .output()
+            .expect("run estimate-bc");
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid JSON")
+    };
+    let imperial = [
+        "estimate-bc",
+        "-v",
+        "2700",
+        "-m",
+        "168",
+        "-d",
+        "0.308",
+        "--zero-range",
+        "100",
+        "--data",
+        "200,3.527;300,13.476;400,30.937",
+        "-o",
+        "json",
+    ];
+    let omitted = fit(&imperial);
+    assert_eq!(
+        omitted,
+        fit(&[&imperial[..], &["--sight-height", "2"]].concat())
+    );
+    assert_ne!(
+        omitted,
+        fit(&[&imperial[..], &["--sight-height", "1.9685"]].concat())
+    );
+    let g1 = omitted["variants"]
+        .as_array()
+        .expect("variants")
+        .iter()
+        .find(|v| v["drag_model"] == "G1")
+        .expect("a G1 variant");
+    assert_eq!(g1["estimated_bc"], 0.475);
+
+    let metric = [
+        "--units",
+        "metric",
+        "estimate-bc",
+        "-v",
+        "823",
+        "-m",
+        "10.9",
+        "-d",
+        "7.82",
+        "--zero-range",
+        "100",
+        "--data",
+        "200,0.12012;300,0.44123;400,1.00113",
+        "-o",
+        "json",
+    ];
+    assert_eq!(
+        fit(&metric),
+        fit(&[&metric[..], &["--sight-height", "50"]].concat())
+    );
+}

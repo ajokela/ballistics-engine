@@ -145,7 +145,8 @@ jobs:
         run: |
           for f in wasm-zero wasm-lead wasm-monte-carlo wasm-truing wasm-estimate-bc \
                    wasm-bc-convert wasm-drag-curve wasm-reticle wasm-powder wasm-recoil \
-                   wasm-power-factor; do
+                   wasm-power-factor wasm-come-ups wasm-range-table wasm-compare \
+                   wasm-stability; do
             echo "::group::$f"
             cargo check --locked --target wasm32-unknown-unknown --no-default-features \
               --features "$f" --lib

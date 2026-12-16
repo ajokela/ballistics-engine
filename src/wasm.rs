@@ -11,8 +11,6 @@ use crate::bc_table_5d::Bc5dTable;
 use crate::cli_api::calculate_zero_range_from_angle_with_resolved_conditions;
 #[cfg(feature = "wasm-estimate-bc")]
 use crate::cli_api::estimate_bc_fit_with_station_presence;
-#[cfg(feature = "wasm-monte-carlo")]
-use crate::cli_api::run_monte_carlo_with_direction_std_dev;
 #[cfg(feature = "wasm-estimate-bc")]
 use crate::cli_api::BcFitMode;
 use crate::cli_api::{
@@ -20,8 +18,6 @@ use crate::cli_api::{
     BallisticInputs as InternalBallisticInputs, BcReferenceStandard, TrajectorySolver,
     WindConditions,
 };
-#[cfg(feature = "wasm-monte-carlo")]
-use crate::cli_api::{MonteCarloParams, BC_REFERENCE_STANDARD_INERT_WARNING};
 use crate::constants::GRAINS_PER_GRAM;
 use crate::drag_model::DragModel;
 #[cfg(feature = "wasm-lead")]
@@ -31,6 +27,21 @@ use crate::moving_target::mover_ring;
 use crate::power_factor::{evaluate_all as pf_evaluate_all, scored_power_factor};
 #[cfg(feature = "wasm-recoil")]
 use crate::recoil::{free_recoil, FirearmType, FreeRecoilInputs, GasVelocityModel, POUNDS_TO_KG};
+use crate::terminal_commands::boxes::{fixed, signed_fixed, signed_fixed_w};
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+use crate::terminal_commands::CommandOutput;
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+use crate::terminal_commands::{CommandFormat, FlownStation};
+use crate::trajectory_sampling::{TrajectoryFlag, TrajectorySample};
 use crate::truing_dsf::{apply_dsf, DsfPoint, DsfTable};
 use std::cell::RefCell;
 
@@ -222,7 +233,7 @@ pub(crate) fn lead_station_air(
 #[cfg(feature = "wasm-lead")]
 fn lead_pressure_hpa(pressure: f64, imperial: bool) -> f64 {
     if imperial {
-        pressure * 33.863886666667 // inHg to hPa
+        pressure * crate::constants::HPA_PER_INHG // inHg to hPa
     } else {
         pressure
     }
@@ -269,7 +280,11 @@ pub(crate) fn estimate_bc_station_air(
             .unwrap_or(15.0),
         pressure: pressure
             .map(|p| {
-                let p_hpa = if imperial { p * 33.8639 } else { p };
+                let p_hpa = if imperial {
+                    p * crate::constants::HPA_PER_INHG
+                } else {
+                    p
+                };
                 match pressure_type.unwrap_or(PressureReferenceMode::Absolute) {
                     PressureReferenceMode::Absolute => p_hpa,
                     PressureReferenceMode::Qnh => {
@@ -290,7 +305,7 @@ pub(crate) fn estimate_bc_station_air(
 #[cfg(any(feature = "wasm-truing", feature = "wasm-estimate-bc"))]
 fn display_pressure_hpa(pressure: f64, units: UnitSystem) -> f64 {
     match units {
-        UnitSystem::Imperial => pressure * 33.8639,
+        UnitSystem::Imperial => pressure * crate::constants::HPA_PER_INHG,
         UnitSystem::Metric => pressure,
     }
 }
@@ -310,6 +325,425 @@ fn qnh_display_to_station_display(pressure: f64, altitude: f64, units: UnitSyste
     let qnh_hpa = display_pressure_hpa(pressure, units);
     let station_hpa = crate::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, altitude_m);
     pressure * (station_hpa / qnh_hpa)
+}
+
+// ============================================================================
+// Argument helpers of the commands whose solve and output the library shares with the native
+// CLI (`come-ups`, `range-table`, `compare`, `stability`; `crate::terminal_commands`)
+// ============================================================================
+
+/// The station flags one of those commands typed, each `None` when not typed, in the
+/// terminal's display units: the station they fly is the library's
+/// [`FlownStation::from_flags`], the station the native CLI flies for the same flags with no
+/// saved profile (the CLI's tests hold the two equal), refused in the same words.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+#[derive(Debug, Default)]
+struct TypedAirFlags {
+    temperature: Option<f64>,
+    pressure: Option<f64>,
+    pressure_type: Option<PressureReferenceMode>,
+    humidity: Option<f64>,
+    altitude: Option<f64>,
+}
+
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+impl TypedAirFlags {
+    /// The station these flags fly, or the refusal of a typed reading in its flag's words.
+    fn station(&self, units: UnitSystem) -> Result<FlownStation, JsValue> {
+        FlownStation::from_flags(
+            self.temperature,
+            self.pressure,
+            self.pressure_type,
+            self.humidity,
+            self.altitude,
+            units.engine(),
+        )
+        .map_err(|refusal| JsValue::from_str(&refusal))
+    }
+}
+
+/// The CLI's `--flag=value` spelling split into `--flag value`, so a command line copied from
+/// the CLI runs here unchanged, on every command: clap takes both spellings. (A negative value
+/// typed as its own token, `--temperature -10`, has always been a value here; the CLI takes it
+/// too.)
+fn split_flag_values<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut split = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => {
+                split.push(flag);
+                split.push(value);
+            }
+            _ => split.push(arg),
+        }
+    }
+    split
+}
+
+/// The number typed after the flag at `args[i]`, naming the flag when it is missing or no
+/// number.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn number(command: &str, args: &[&str], i: usize) -> Result<f64, JsValue> {
+    parse_f64_arg(require_value(command, args, i)?, args[i])
+}
+
+/// [`number`] held to the native flag's own bounds (its clap `f64_range`), refused in that
+/// parser's words.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn bounded_number(
+    command: &str,
+    args: &[&str],
+    i: usize,
+    min: f64,
+    max: f64,
+) -> Result<f64, JsValue> {
+    let value = number(command, args, i)?;
+    if !value.is_finite() || value < min || value > max {
+        return Err(JsValue::from_str(&format!(
+            "Invalid value '{}' for {}: {value} is not in range {min:.6}..={max:.6}",
+            args[i + 1],
+            args[i]
+        )));
+    }
+    Ok(value)
+}
+
+/// The `--drag-model` typed after `args[i]`.
+#[cfg(any(feature = "wasm-come-ups", feature = "wasm-range-table"))]
+fn drag_model_value(command: &str, args: &[&str], i: usize) -> Result<DragModel, JsValue> {
+    let value = require_value(command, args, i)?;
+    DragModel::from_str(value).ok_or_else(|| {
+        JsValue::from_str(&format!(
+            "'{value}' is not a recognized drag model (g1, g2, g5, g6, g7, g8, gi, gs, ra4)"
+        ))
+    })
+}
+
+/// The `--adjustment-unit` / `--windage-unit` typed after `args[i]`.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn adjustment_unit_value(
+    command: &str,
+    args: &[&str],
+    i: usize,
+) -> Result<crate::adjustment::AdjustmentUnit, JsValue> {
+    use crate::adjustment::AdjustmentUnit;
+    let value = require_value(command, args, i)?;
+    match value.to_ascii_lowercase().as_str() {
+        "mil" => Ok(AdjustmentUnit::Mil),
+        "moa" => Ok(AdjustmentUnit::Moa),
+        "smoa" => Ok(AdjustmentUnit::Smoa),
+        "iphy" => Ok(AdjustmentUnit::Iphy),
+        "clicks" => Ok(AdjustmentUnit::Clicks),
+        _ => Err(JsValue::from_str(&format!(
+            "Invalid {} '{value}' (expected mil, moa, smoa, iphy, or clicks)",
+            args[i]
+        ))),
+    }
+}
+
+/// The `--wind-direction` typed after `args[i]`, in degrees: degrees or a clock position,
+/// through the native flag's own parser (MBA-1367).
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn wind_direction_value(command: &str, args: &[&str], i: usize) -> Result<f64, JsValue> {
+    let value = require_value(command, args, i)?;
+    crate::wind::parse_wind_direction_standalone(value)
+        .map(|parsed| parsed.degrees)
+        .map_err(|e| JsValue::from_str(&format!("Invalid value '{value}' for {}: {e}", args[i])))
+}
+
+/// The `-o` typed after `args[i]`: table, json or csv, and pdf, which `command` answers as the
+/// native CLI does (its table, or for `compare` the native refusal).
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn command_format_value(args: &[&str], i: usize, command: &str) -> Result<CommandFormat, JsValue> {
+    let value = require_value(command, args, i)?;
+    CommandFormat::parse(&value.to_ascii_lowercase()).ok_or_else(|| {
+        JsValue::from_str(&format!(
+            "Invalid output format '{value}' for {command} (expected table, json, or csv)"
+        ))
+    })
+}
+
+/// A flag (or word) the command does not take, refused in the CLI's words.
+fn unexpected_argument(argument: &str) -> JsValue {
+    JsValue::from_str(&crate::terminal_commands::usage::unexpected_argument(
+        argument,
+    ))
+}
+
+/// A flag the command cannot run without. Where the CLI adds "(or use --profile)", this
+/// terminal, which refuses `--profile`, does not.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-stability",
+    feature = "wasm-lead"
+))]
+fn required(flag: &str) -> JsValue {
+    JsValue::from_str(&format!("{flag} is required"))
+}
+
+/// `value` as the output format it names in lower case (`JSON` is `json`), as the CLI reads it,
+/// or as typed when it names none, for the caller's own refusal.
+#[cfg(any(
+    feature = "wasm-powder",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor"
+))]
+fn output_format_in_any_case(value: &str) -> &str {
+    ["table", "json", "csv", "pdf"]
+        .into_iter()
+        .find(|format| format.eq_ignore_ascii_case(value))
+        .unwrap_or(value)
+}
+
+/// The options one parse loop has read, to refuse an option given twice as the CLI refuses it:
+/// [`Occurrences::read`] runs at the top of each turn of the loop, where `args[i]` is an option
+/// or a word, before its arm parses it. Like the CLI it refuses the second occurrence before
+/// parsing its value, after the missing-value check (`-v 2700 -v` is a missing value), and
+/// leaves the options a command takes as a list ([`usage::repeatable`]) alone.
+///
+/// [`usage::repeatable`]: crate::terminal_commands::usage::repeatable
+struct Occurrences<'a> {
+    command: &'a str,
+    /// Each option read once so far, by its long flag, and where.
+    options: Vec<(&'a str, usize)>,
+    /// Every position the loop read an option or a word at; a position it skipped was a value.
+    read_at: Vec<usize>,
+}
+
+impl<'a> Occurrences<'a> {
+    fn new(command: &'a str) -> Self {
+        Occurrences {
+            command,
+            options: Vec::new(),
+            read_at: Vec::new(),
+        }
+    }
+
+    /// Notes `args[i]`, refusing it in the CLI's words if it repeats an option given once.
+    fn read(&mut self, args: &[&'a str], i: usize) -> Result<(), JsValue> {
+        use crate::terminal_commands::usage;
+        self.read_at.push(i);
+        let token = args[i];
+        let is_option = token.len() > 1
+            && token.starts_with('-')
+            && token[1..].starts_with(|c: char| c == '-' || c.is_ascii_alphabetic());
+        if !is_option || matches!(token, "-h" | "--help") {
+            return Ok(());
+        }
+        let long = usage::long_flag(self.command, token);
+        if usage::repeatable(self.command, long) {
+            return Ok(());
+        }
+        let Some(&(_, first)) = self.options.iter().find(|(seen, _)| *seen == long) else {
+            self.options.push((long, i));
+            return Ok(());
+        };
+        // The first occurrence took a value if the loop skipped the position after it.
+        let takes_value = !self.read_at.contains(&(first + 1));
+        let refusal = if takes_value {
+            require_value(self.command, args, i)?;
+            usage::used_multiple_times(self.command, token)
+        } else {
+            usage::flag_used_multiple_times(self.command, token)
+        };
+        Err(JsValue::from_str(&refusal))
+    }
+}
+
+/// Whether a parsed command line gave the option spelled any of `spellings`. Read once the line
+/// has parsed, where every value has been taken by its flag (a value is never a long flag, and a
+/// short flag's spelling as a value would not have parsed).
+#[cfg(any(
+    feature = "wasm-zero",
+    feature = "wasm-lead",
+    feature = "wasm-monte-carlo",
+    feature = "wasm-truing",
+    feature = "wasm-estimate-bc",
+    feature = "wasm-bc-convert",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn typed(args: &[&str], spellings: &[&str]) -> bool {
+    args.iter().any(|arg| spellings.contains(arg))
+}
+
+/// Refuses, in the CLI's words, the arguments a parsed line of `command` left out that the CLI
+/// requires: `required` in the order the CLI names them, each as its spellings (long flag first),
+/// then `group`, of which one is required and which is listed whole when none is given. Called
+/// right after the parse, where the CLI's parser refuses them, so this terminal never flies a
+/// default for an argument the CLI will not run without.
+#[cfg(any(
+    feature = "wasm-zero",
+    feature = "wasm-lead",
+    feature = "wasm-truing",
+    feature = "wasm-estimate-bc",
+    feature = "wasm-bc-convert",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn refuse_missing(
+    command: &str,
+    args: &[&str],
+    required: &[&[&str]],
+    group: &[&[&str]],
+) -> Result<(), JsValue> {
+    let mut missing: Vec<&str> = required
+        .iter()
+        .filter(|spellings| !typed(args, spellings))
+        .map(|spellings| spellings[0])
+        .collect();
+    if !group.is_empty() && !group.iter().any(|spellings| typed(args, spellings)) {
+        missing.extend(group.iter().map(|spellings| spellings[0]));
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(JsValue::from_str(
+            &crate::terminal_commands::usage::required_arguments_missing(command, &missing),
+        ))
+    }
+}
+
+/// One required argument left out, in the CLI's words (see [`refuse_missing`], which lists every
+/// one a line left out and runs first).
+#[cfg(any(
+    feature = "wasm-lead",
+    feature = "wasm-truing",
+    feature = "wasm-bc-convert",
+    feature = "wasm-recoil",
+    feature = "wasm-power-factor",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn missing_argument(command: &str, flag: &str) -> JsValue {
+    JsValue::from_str(
+        &crate::terminal_commands::usage::required_arguments_missing(command, &[flag]),
+    )
+}
+
+/// The CLI's `-v -b -m -d` spellings, in its order, for the commands that require all four.
+#[cfg(any(
+    feature = "wasm-zero",
+    feature = "wasm-lead",
+    feature = "wasm-monte-carlo",
+    feature = "wasm-truing"
+))]
+const LOAD_FLAGS: [&[&str]; 4] = [
+    &["--velocity", "-v"],
+    &["--bc", "-b"],
+    &["--mass", "-m"],
+    &["--diameter", "-d"],
+];
+
+/// `-o`/`--output` on a command whose browser output is its own table (`zero`, `estimate-bc`):
+/// the CLI's values (json, csv, table, pdf), read in any case. `table` is the browser's table
+/// (`Ok(None)`); a value outside the set is refused at once, in the CLI's words; `json` and `csv`,
+/// which only the installed CLI prints, and `pdf`, which neither prints (`report` names the
+/// report in the CLI's refusal), come back as the refusal to give once the line has parsed.
+#[cfg(any(feature = "wasm-zero", feature = "wasm-estimate-bc"))]
+fn table_only_output(command: &str, report: &str, value: &str) -> Result<Option<String>, JsValue> {
+    match value.to_ascii_lowercase().as_str() {
+        "table" => Ok(None),
+        format @ ("json" | "csv") => Ok(Some(format!(
+            "the browser terminal does not offer -o {format} for {command} (the installed CLI \
+             does)"
+        ))),
+        "pdf" => Ok(Some(format!("PDF output is not supported for {report}."))),
+        _ => Err(JsValue::from_str(
+            &crate::terminal_commands::usage::invalid_value(command, "--output", value),
+        )),
+    }
+}
+
+/// The refusal of a flag that reads a saved profile from disk: the browser terminal has no
+/// disk, and saved profiles are in the installed CLI. `instead` says what to type.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
+fn no_saved_profiles(flag: &str, instead: &str) -> JsValue {
+    JsValue::from_str(&format!(
+        "{flag} reads a saved profile from disk, which the browser terminal cannot do: saved \
+         profiles are in the installed `ballistics` CLI. Type {instead} instead"
+    ))
+}
+
+/// The refusal of `--zero-set`, which picks a zero set out of a saved profile.
+#[cfg(any(feature = "wasm-come-ups", feature = "wasm-range-table"))]
+fn no_saved_zero_sets() -> JsValue {
+    JsValue::from_str(
+        "--zero-set picks a zero set out of a saved profile, which the browser terminal cannot \
+         read: saved profiles and their zero sets are in the installed `ballistics` CLI",
+    )
+}
+
+/// What a card command returns: its stdout, exactly the native CLI's. For the table (and
+/// native's `-o pdf`, the same table) the lines the native CLI writes to stderr ride along
+/// where its terminal shows them: `before` ahead of the card, the card's warnings after it.
+/// JSON and CSV stay pure; JSON carries a truncation as its `truncated` block.
+#[cfg(any(
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare"
+))]
+fn terminal_text(format: CommandFormat, before: &str, output: CommandOutput) -> String {
+    match format {
+        CommandFormat::Table | CommandFormat::Pdf => {
+            let mut text = before.to_string();
+            text.push_str(&output.stdout);
+            for warning in &output.warnings {
+                text.push_str(warning);
+                text.push('\n');
+            }
+            text
+        }
+        CommandFormat::Json | CommandFormat::Csv => output.stdout,
+    }
 }
 
 #[wasm_bindgen]
@@ -360,7 +794,7 @@ fn refuse_truing_terminal_air(
     refuse_terminal_air(
         &AtmosphericConditions {
             temperature: (temp_f - 32.0) * 5.0 / 9.0,
-            pressure: press_inhg * 33.8639,
+            pressure: press_inhg * crate::constants::HPA_PER_INHG,
             humidity,
             altitude: alt_ft * 0.3048,
         },
@@ -504,13 +938,20 @@ fn refuse_resolved_terminal_air(
     }
 }
 
-/// Carry the same station labels into failures discovered by a flight or a search.
+/// Carry the same station labels into failures discovered by a flight or a search; a flight
+/// that left the modelled atmosphere names its speeds in the run's units.
 fn terminal_flight_error(
     error: &(dyn std::error::Error + 'static),
     units: UnitSystem,
     labels: [&str; 4],
     origin: Option<StationOrigin>,
 ) -> String {
+    if let Some(flight) = crate::atmosphere::FlightAboveAtmosphere::in_error(error) {
+        return error.to_string().replace(
+            &flight.to_string(),
+            &flight.message_in(units == UnitSystem::Imperial),
+        );
+    }
     match crate::atmosphere::AtmosphereError::in_error(error) {
         Some(air) => air
             .temperature_refusal_from(
@@ -541,13 +982,6 @@ impl UnitSystem {
             UnitSystem::Metric => crate::cli_api::UnitSystem::Metric,
         }
     }
-
-    fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "metric" => UnitSystem::Metric,
-            _ => UnitSystem::Imperial,
-        }
-    }
 }
 
 // Output format
@@ -556,16 +990,6 @@ enum OutputFormat {
     Table,
     Json,
     Csv,
-}
-
-impl OutputFormat {
-    fn from_str(s: &str) -> Self {
-        match s.to_lowercase().as_str() {
-            "json" => OutputFormat::Json,
-            "csv" => OutputFormat::Csv,
-            _ => OutputFormat::Table,
-        }
-    }
 }
 
 /// SMOA (a.k.a. IPHY) per MIL — the crate's locked MBA-724 dial-constant ratio
@@ -644,6 +1068,25 @@ fn parse_powder_temp_curve_str(
     Ok(pts)
 }
 
+/// A sampled row's Flags cell, as the CLI's sampled table writes it: `Zero`, `Mach` and `Apex`
+/// joined by commas, or `-` for none.
+fn sample_flags(sample: &TrajectorySample) -> String {
+    let flags: Vec<&str> = sample
+        .flags
+        .iter()
+        .map(|flag| match flag {
+            TrajectoryFlag::ZeroCrossing => "Zero",
+            TrajectoryFlag::MachTransition => "Mach",
+            TrajectoryFlag::Apex => "Apex",
+        })
+        .collect();
+    if flags.is_empty() {
+        "-".to_string()
+    } else {
+        flags.join(",")
+    }
+}
+
 /// Self-describing units/axes metadata for [`format_trajectory_json`]'s `-o json` output
 /// (MBA-1315), additive: appended as a third top-level key alongside the pre-existing
 /// `trajectory`/`summary` keys, which are unchanged. The WASM `-o json` fields already carry
@@ -694,8 +1137,8 @@ fn trajectory_json_legend(units: UnitSystem, target_drops: bool) -> serde_json::
 }
 
 /// Map the WASM terminal's session unit system onto the engine-side
-/// [`crate::cli_api::UnitSystem`] shared by the truing and WEZ cores (MBA-1343).
-#[cfg(any(feature = "wasm-truing", feature = "wasm-monte-carlo"))]
+/// [`crate::cli_api::UnitSystem`] shared by the truing cores (MBA-1343).
+#[cfg(feature = "wasm-truing")]
 fn engine_units(units: UnitSystem) -> crate::cli_api::UnitSystem {
     match units {
         UnitSystem::Imperial => crate::cli_api::UnitSystem::Imperial,
@@ -708,14 +1151,12 @@ fn engine_units(units: UnitSystem) -> crate::cli_api::UnitSystem {
 /// required" failure; the hand-rolled parsers previously skipped such a dangling
 /// flag silently, which corrupted fits (a dangling `--observed` silently fell
 /// back to single-observation truing — MBA-1343 review).
-fn require_value<'a>(args: &[&'a str], i: usize) -> Result<&'a str, JsValue> {
-    if i + 1 < args.len() {
-        Ok(args[i + 1])
-    } else {
-        Err(JsValue::from_str(&format!(
-            "Error: a value is required for '{}'",
-            args[i]
-        )))
+fn require_value<'a>(command: &str, args: &[&'a str], i: usize) -> Result<&'a str, JsValue> {
+    match args.get(i + 1) {
+        Some(value) if !value.starts_with("--") => Ok(value),
+        _ => Err(JsValue::from_str(
+            &crate::terminal_commands::usage::value_required(command, args[i]),
+        )),
     }
 }
 
@@ -729,12 +1170,33 @@ fn humidity_value(flag: &str, raw: &str) -> Result<f64, JsValue> {
     crate::atmosphere::parse_humidity_percent_arg(flag, raw).map_err(|e| JsValue::from_str(&e))
 }
 
+/// A `--twist-rate` value, held to the one twist rule every command applies
+/// ([`crate::terminal_commands::check_twist_rate`]: positive and finite), refused naming the
+/// flag and the value in the library's words, as the native CLI refuses it.
+fn twist_rate_value(raw: &str) -> Result<f64, JsValue> {
+    let value: f64 = raw.trim().parse().map_err(|_| {
+        JsValue::from_str(&format!(
+            "Invalid value '{raw}' for --twist-rate: '{raw}' is not a valid number"
+        ))
+    })?;
+    crate::terminal_commands::check_twist_rate(value).map_err(|reason| {
+        JsValue::from_str(&format!("Invalid value '{raw}' for --twist-rate: {reason}"))
+    })
+}
+
 /// Parse a numeric argument value, naming the flag it came from (MBA-1361).
 ///
 /// The house convention elsewhere in this file is a per-flag `.parse().map_err(...)` with a
 /// hand-written message; this is the same thing factored out, for handlers with enough
 /// numeric flags that repeating it would be the larger risk.
-#[cfg(any(feature = "wasm-bc-convert", feature = "wasm-reticle"))]
+#[cfg(any(
+    feature = "wasm-bc-convert",
+    feature = "wasm-reticle",
+    feature = "wasm-come-ups",
+    feature = "wasm-range-table",
+    feature = "wasm-compare",
+    feature = "wasm-stability"
+))]
 fn parse_f64_arg(value: &str, flag: &str) -> Result<f64, JsValue> {
     value
         .trim()
@@ -765,16 +1227,10 @@ fn cd_scale_range_warning(value: f64) -> Option<String> {
     }
 }
 
-/// `"{n} points, Mach {lo:.2}-{hi:.2}"` summary of a DSF table's points — mirrors native
-/// `main.rs`'s `dsf_table_summary` exactly (byte-identical wording), so the WASM
-/// terminal's "DSF table active (...)" note reads the same as the native CLI's
-/// (MBA-1411). Kept as a local copy since the native version is private to the binary
-/// crate. `points` empty reports Mach 0.00-0.00 rather than panicking.
-fn dsf_table_summary(points: &[DsfPoint]) -> String {
-    let lo = points.first().map(|p| p.mach).unwrap_or(0.0);
-    let hi = points.last().map(|p| p.mach).unwrap_or(0.0);
-    format!("{} points, Mach {:.2}-{:.2}", points.len(), lo, hi)
-}
+/// `"{n} points, Mach {lo:.2}-{hi:.2}"` summary of a DSF table's points: the library's, which
+/// the native CLI prints too, so the terminal's "DSF table active (...)" note reads the same as
+/// the native CLI's (MBA-1411).
+use crate::terminal_commands::dsf_table_summary;
 
 /// Parse every `--dsf-point MACH:DSF` occurrence into a validated [`DsfTable`] (MBA-1411:
 /// WASM has no saved-profile storage, so the DSF table is a per-call argument, mirroring
@@ -812,31 +1268,168 @@ fn parse_dsf_points(raw: &[String]) -> Result<Option<DsfTable>, JsValue> {
         .map_err(|e| JsValue::from_str(&e))
 }
 
-/// Local mirror of the native CLI's `MonteCarloOutput` modes for the WEZ path
-/// (MBA-1343 Phase C). The WASM `-o` spellings map onto these in
-/// `run_monte_carlo_wez`.
+// ============================================================================
+// `monte-carlo`'s flags, read as the CLI's parser reads them (the command itself is the
+// library's, `terminal_commands::monte_carlo`, which both surfaces run)
+// ============================================================================
+
+/// The command word every `monte-carlo` refusal names.
 #[cfg(feature = "wasm-monte-carlo")]
-enum WezOutputMode {
-    Summary,
-    Statistics,
-    Full,
+const MONTE_CARLO: &str = "monte-carlo";
+
+/// Every long flag `monte-carlo` takes, its aliases and the global ones included.
+#[cfg(feature = "wasm-monte-carlo")]
+const MONTE_CARLO_LONG_FLAGS: &[&str] = &[
+    "--velocity",
+    "--angle",
+    "--auto-zero",
+    "--bc",
+    "--drag-model",
+    "--bc-reference",
+    "--mass",
+    "--diameter",
+    "--num-sims",
+    "--velocity-std",
+    "--angle-std",
+    "--bc-std",
+    "--wind-std",
+    "--wind-direction-std",
+    "--wind-dir-std",
+    "--wind-speed",
+    "--wind-direction",
+    "--wind-ref",
+    "--shot-direction",
+    "--wind-vertical",
+    "--humidity",
+    "--target-distance",
+    "--target-radius",
+    "--drag-table",
+    "--cd-scale",
+    "--cant",
+    "--cant-angle",
+    "--sight-offset",
+    "--sight-height",
+    "--wez",
+    "--target-size",
+    "--wind-call-error",
+    "--wez-start",
+    "--wez-end",
+    "--wez-step",
+    "--adaptive",
+    "--confidence",
+    "--target-ci-half-width",
+    "--min-samples",
+    "--max-samples",
+    "--mc-batch-size",
+    "--seed",
+    "--output",
+    "--units",
+    "--help",
+];
+
+/// The short flags `monte-carlo` takes (`-v`, `-a`, `-b`, `-m`, `-d`, `-n`, `-o`), the global
+/// `-u` and `-h` included.
+#[cfg(feature = "wasm-monte-carlo")]
+const MONTE_CARLO_SHORT_FLAGS: &str = "vabmdnouh";
+
+/// The value typed after the `monte-carlo` option at `args[i]`, as the CLI's parser takes it: a
+/// word that starts with `-` is the next flag, not a value, unless the option takes a number
+/// (`negative_numbers`) and the word is a negative number. A flag the command takes leaves the
+/// option without its value (`-n -v`); any other is a word the command does not take (`-n -5`).
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_text<'a>(args: &[&'a str], i: usize, negative_numbers: bool) -> Result<&'a str, JsValue> {
+    use crate::terminal_commands::usage;
+    let missing = || JsValue::from_str(&usage::value_required(MONTE_CARLO, args[i]));
+    let &value = args.get(i + 1).ok_or_else(missing)?;
+    if value.len() < 2
+        || !value.starts_with('-')
+        || (negative_numbers && usage::is_negative_number(value))
+    {
+        return Ok(value);
+    }
+    let is_flag = match value.strip_prefix("--") {
+        // `--` ends the options.
+        Some("") => true,
+        Some(_) => MONTE_CARLO_LONG_FLAGS.contains(&value),
+        None => value[1..].starts_with(|c| MONTE_CARLO_SHORT_FLAGS.contains(c)),
+    };
+    Err(if is_flag {
+        missing()
+    } else {
+        unexpected_argument(value)
+    })
 }
 
-/// Dominant-bucket label shared by the WEZ summary-table and statistics-CSV
-/// renderers — replicates the native CLI's `wez_dominant_label` (main.rs) exactly.
+/// `value` refused for the option at `args[i]`, which takes one of a fixed set.
 #[cfg(feature = "wasm-monte-carlo")]
-fn wez_dominant_label(row: &crate::wez::WezRow) -> String {
-    if row.attribution_unavailable {
-        "n/a".to_string()
-    } else {
-        row.dominant_error_source
-            .map(|b| b.to_string())
-            .unwrap_or_else(|| "none".to_string())
+fn mc_invalid_value(args: &[&str], i: usize, value: &str) -> JsValue {
+    JsValue::from_str(&crate::terminal_commands::usage::invalid_value(
+        MONTE_CARLO,
+        args[i],
+        value,
+    ))
+}
+
+/// `value` refused for the option at `args[i]` by its parser, for `reason`.
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_invalid_value_because(args: &[&str], i: usize, value: &str, reason: &str) -> JsValue {
+    JsValue::from_str(&crate::terminal_commands::usage::invalid_value_because(
+        MONTE_CARLO,
+        args[i],
+        value,
+        reason,
+    ))
+}
+
+/// The number typed after the option at `args[i]`, refused as the CLI refuses it:
+/// `invalid value 'abc' for '--angle <ANGLE>': invalid float literal`.
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_value(args: &[&str], i: usize) -> Result<f64, JsValue> {
+    let value = mc_text(args, i, true)?;
+    value.parse().map_err(|e: std::num::ParseFloatError| {
+        mc_invalid_value_because(args, i, value, &e.to_string())
+    })
+}
+
+/// [`mc_value`] held to the CLI option's own bounds, refused in that option's words (it names
+/// the option by its argument id, `id`).
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_bounded(args: &[&str], i: usize, id: &str, min: f64, max: f64) -> Result<f64, JsValue> {
+    let value = mc_text(args, i, true)?;
+    crate::terminal_commands::usage::bounded_number(id, value, min, max)
+        .map_err(|refusal| JsValue::from_str(&refusal))
+}
+
+/// The whole number typed after the option at `args[i]` (as on the CLI, a negative one is a word
+/// the command does not take).
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_count<T>(args: &[&str], i: usize) -> Result<T, JsValue>
+where
+    T: std::str::FromStr<Err = std::num::ParseIntError>,
+{
+    let value = mc_text(args, i, false)?;
+    value.parse().map_err(|e: std::num::ParseIntError| {
+        mc_invalid_value_because(args, i, value, &e.to_string())
+    })
+}
+
+/// [`mc_count`] of at least 1, as the CLI's `--max-samples` and `--mc-batch-size` take it.
+#[cfg(feature = "wasm-monte-carlo")]
+fn mc_positive_count(args: &[&str], i: usize) -> Result<u64, JsValue> {
+    let count: u64 = mc_count(args, i)?;
+    if count == 0 {
+        return Err(mc_invalid_value_because(
+            args,
+            i,
+            "0",
+            &format!("0 is not in 1..{}", u64::MAX),
+        ));
     }
+    Ok(count)
 }
 
 /// Meters -> user distance units (native `UnitConverter::distance_from_metric`).
-#[cfg(any(feature = "wasm-monte-carlo", feature = "wasm-truing"))]
+#[cfg(feature = "wasm-truing")]
 fn distance_from_metric(val: f64, units: UnitSystem) -> f64 {
     match units {
         UnitSystem::Metric => val,
@@ -844,83 +1437,14 @@ fn distance_from_metric(val: f64, units: UnitSystem) -> f64 {
     }
 }
 
-/// m/s -> user wind units (native `UnitConverter::wind_from_metric`).
+/// The refusal of `--drag-table`: the CLI reads the table from a file, which the browser
+/// terminal cannot; a table loaded with `loadDragTable` is flown by every run instead.
 #[cfg(feature = "wasm-monte-carlo")]
-fn wind_from_metric(val: f64, units: UnitSystem) -> f64 {
-    match units {
-        UnitSystem::Metric => val,
-        UnitSystem::Imperial => val / 0.44704, // m/s to mph
-    }
-}
-
-/// `-o full`: the entire [`crate::wez::WezResult`] as pretty JSON — replicates the
-/// native `print_wez_full` (the 0.25.0 JSON contract) byte-for-byte, including the
-/// trailing newline native's `println!` emits.
-#[cfg(feature = "wasm-monte-carlo")]
-fn format_wez_full(result: &crate::wez::WezResult) -> Result<String, JsValue> {
-    let json = serde_json::to_string_pretty(result)
-        .map_err(|e| JsValue::from_str(&format!("Error serializing JSON: {e}")))?;
-    Ok(format!("{json}\n"))
-}
-
-/// `-o statistics`: one CSV row per range step — replicates the native
-/// `print_wez_statistics` byte-for-byte.
-#[cfg(feature = "wasm-monte-carlo")]
-fn format_wez_statistics(result: &crate::wez::WezResult, units: UnitSystem) -> String {
-    let mut out = String::new();
-    out.push_str("range,p_hit,dominant_error_source,wind_call_share,mv_sd_share,other_share\n");
-    for row in &result.rows {
-        out.push_str(&format!(
-            "{:.2},{:.4},{},{:.4},{:.4},{:.4}\n",
-            distance_from_metric(row.range_m, units),
-            row.p_hit,
-            wez_dominant_label(row),
-            row.wind_call_share,
-            row.mv_sd_share,
-            row.other_share
-        ));
-    }
-    out
-}
-
-/// Default `-o summary`: the human-readable sweep table — replicates the native
-/// `print_wez_summary` byte-for-byte.
-#[cfg(feature = "wasm-monte-carlo")]
-fn format_wez_summary(result: &crate::wez::WezResult, units: UnitSystem) -> String {
-    let dist_unit = match units {
-        UnitSystem::Imperial => "yd",
-        UnitSystem::Metric => "m",
-    };
-    let wind_unit = match units {
-        UnitSystem::Imperial => "mph",
-        UnitSystem::Metric => "m/s",
-    };
-    let mut out = String::new();
-    out.push_str(&format!(
-        "WEZ sweep: {} sims/step, wind call {:.2} {wind_unit} + wind std {:.2} {wind_unit} (quadrature) = {:.2} {wind_unit} effective\n",
-        result.num_sims_per_step,
-        wind_from_metric(result.wind_call_error_mps, units),
-        wind_from_metric(result.wind_speed_std_mps, units),
-        wind_from_metric(result.combined_wind_speed_std_mps, units),
-    ));
-    out.push_str("┌────────────┬──────────┬───────────────┬───────────┬───────────┬───────────┐\n");
-    out.push_str(&format!(
-        "│ Range ({dist_unit:>3}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │\n"
-    ));
-    out.push_str("├────────────┼──────────┼───────────────┼───────────┼───────────┼───────────┤\n");
-    for row in &result.rows {
-        out.push_str(&format!(
-            "│ {:>10.1} │ {:>7.1}% │ {:<13} │ {:>8.1}% │ {:>8.1}% │ {:>8.1}% │\n",
-            distance_from_metric(row.range_m, units),
-            row.p_hit * 100.0,
-            wez_dominant_label(row),
-            row.wind_call_share * 100.0,
-            row.mv_sd_share * 100.0,
-            row.other_share * 100.0,
-        ));
-    }
-    out.push_str("└────────────┴──────────┴───────────────┴───────────┴───────────┴───────────┘\n");
-    out
+fn no_drag_table_file() -> JsValue {
+    JsValue::from_str(
+        "--drag-table reads a drag table from a file, which the browser terminal cannot do: \
+         load the table with loadDragTable instead, and every run flies it",
+    )
 }
 
 /// Render a multi-observation truing report as table / JSON / CSV — replicates the
@@ -1049,11 +1573,11 @@ fn format_multi_truing_result(
             ));
             for (i, o) in report.observations.iter().enumerate() {
                 out.push_str(&format!(
-                    "{:.1},{:.4},{:.4},{:+.4}\n",
+                    "{:.1},{:.4},{:.4},{}\n",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed(report.residuals[i], 4)
                 ));
             }
             out.push('\n');
@@ -1098,11 +1622,15 @@ fn format_multi_truing_result(
             }
             if let Some(adj) = adj_display {
                 out.push_str(&format!(
-                    "  Adjustment from chrono: {:>+9.1} {}\n",
-                    adj, vel_unit
+                    "  Adjustment from chrono: {} {}\n",
+                    signed_fixed_w(adj, 9, 1),
+                    vel_unit
                 ));
                 if let Some(pct) = adj_pct {
-                    out.push_str(&format!("  Adjustment percentage:  {:>+9.2}%\n", pct));
+                    out.push_str(&format!(
+                        "  Adjustment percentage:  {}%\n",
+                        signed_fixed_w(pct, 9, 2)
+                    ));
                 }
             }
             out.push('\n');
@@ -1116,11 +1644,11 @@ fn format_multi_truing_result(
             out.push_str(&format!("  {}\n", "-".repeat(56)));
             for (i, o) in report.observations.iter().enumerate() {
                 out.push_str(&format!(
-                    "  {:>10.1}  {:>14.3}  {:>14.3}  {:>+12.3}\n",
+                    "  {:>10.1}  {:>14.3}  {:>14.3}  {}\n",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed_w(report.residuals[i], 12, 3)
                 ));
             }
             out.push_str(&format!("  {}\n", "-".repeat(56)));
@@ -1201,6 +1729,15 @@ fn format_true_velocity_result(
     output: OutputFormat,
     used_bc_table: bool,
 ) -> Result<String, JsValue> {
+    // As the CLI's `signed_fixed`: the sign always shown, and a zero as "+0.0", never "-0.0".
+    let signed_fixed = |value: f64, decimals: usize| {
+        let text = fixed(value, decimals);
+        if text.starts_with('-') {
+            text
+        } else {
+            format!("+{text}")
+        }
+    };
     let mut out = String::new();
     match output {
         OutputFormat::Json => {
@@ -1225,14 +1762,14 @@ fn format_true_velocity_result(
                 json_output["adjustment_percent"] = serde_json::json!(pct);
             }
             let s = serde_json::to_string_pretty(&json_output)
-                .map_err(|e| JsValue::from_str(&format!("Error serializing JSON: {e}")))?;
+                .map_err(|e| JsValue::from_str(&format!("could not serialize the JSON: {e}")))?;
             out.push_str(&s);
             out.push('\n');
         }
         OutputFormat::Csv => {
             out.push_str("effective_velocity,unit,adjustment,adjustment_pct,confidence,iterations,final_error_mil,calculated_drop_mil,used_bc_table\n");
             out.push_str(&format!(
-                "{:.1},{},{},{},{},{},{:.4},{:.2},{}\n",
+                "{:.1},{},{},{},{},{},{},{:.2},{}\n",
                 effective_vel,
                 vel_unit,
                 velocity_adjustment
@@ -1241,26 +1778,24 @@ fn format_true_velocity_result(
                             UnitSystem::Imperial => v,
                             UnitSystem::Metric => v * 0.3048,
                         };
-                        format!("{:.1}", adj)
+                        fixed(adj, 1)
                     })
                     .unwrap_or_default(),
-                adjustment_percent
-                    .map(|v| format!("{:.2}", v))
-                    .unwrap_or_default(),
+                adjustment_percent.map(|v| fixed(v, 2)).unwrap_or_default(),
                 confidence,
                 iterations,
-                final_error_mil,
+                fixed(final_error_mil, 4),
                 calculated_drop_mil,
                 used_bc_table,
             ));
         }
         OutputFormat::Table => {
             out.push('\n');
-            out.push_str("╔════════════════════════════════════════════════════════════╗\n");
-            out.push_str("║           VELOCITY TRUING RESULTS                          ║\n");
-            out.push_str("╠════════════════════════════════════════════════════════════╣\n");
-            out.push_str(&format!(
-                "║  Effective Muzzle Velocity: {:>8.1} {:>4}                 ║\n",
+            let mut summary_box = crate::terminal_commands::boxes::SummaryBox::new(60);
+            summary_box.line("           VELOCITY TRUING RESULTS");
+            summary_box.rule();
+            summary_box.line(format!(
+                "  Effective Muzzle Velocity: {:>8.1} {:>4}",
                 effective_vel, vel_unit
             ));
             if let Some(adj) = velocity_adjustment {
@@ -1268,43 +1803,39 @@ fn format_true_velocity_result(
                     UnitSystem::Imperial => adj,
                     UnitSystem::Metric => adj * 0.3048,
                 };
-                out.push_str(&format!(
-                    "║  Adjustment from Chrono:    {:>+8.1} {:>4}                 ║\n",
-                    adj_display, vel_unit
+                summary_box.line(format!(
+                    "  Adjustment from Chrono:    {:>8} {:>4}",
+                    signed_fixed(adj_display, 1),
+                    vel_unit
                 ));
                 if let Some(pct) = adjustment_percent {
-                    out.push_str(&format!(
-                        "║  Adjustment Percentage:     {:>+8.2}%                      ║\n",
-                        pct
+                    summary_box.line(format!(
+                        "  Adjustment Percentage:     {:>8}%",
+                        signed_fixed(pct, 2)
                     ));
                 }
             }
-            out.push_str("╠════════════════════════════════════════════════════════════╣\n");
-            out.push_str(&format!(
-                "║  Confidence:                {:>8}                        ║\n",
-                confidence
+            summary_box.rule();
+            summary_box.line(format!("  Confidence:                {:>8}", confidence));
+            summary_box.line(format!("  Iterations:                {:>8}", iterations));
+            // As the CLI prints it: never "-0.0000".
+            summary_box.line(format!(
+                "  Final Error:               {:>8} MIL",
+                fixed(final_error_mil, 4)
             ));
-            out.push_str(&format!(
-                "║  Iterations:                {:>8}                        ║\n",
-                iterations
-            ));
-            out.push_str(&format!(
-                "║  Final Error:               {:>8.4} MIL                  ║\n",
-                final_error_mil
-            ));
-            out.push_str(&format!(
-                "║  Calculated Drop:           {:>8.2} MIL                  ║\n",
+            summary_box.line(format!(
+                "  Calculated Drop:           {:>8.2} MIL",
                 calculated_drop_mil
             ));
-            out.push_str(&format!(
-                "║  Measured Drop:             {:>8.2} MIL                  ║\n",
+            summary_box.line(format!(
+                "  Measured Drop:             {:>8.2} MIL",
                 measured_drop
             ));
             if used_bc_table {
-                out.push_str("╠════════════════════════════════════════════════════════════╣\n");
-                out.push_str("║  BC5D Table:                     Yes                       ║\n");
+                summary_box.rule();
+                summary_box.line("  BC5D Table:                     Yes");
             }
-            out.push_str("╚════════════════════════════════════════════════════════════╝\n");
+            out.push_str(&summary_box.render());
             out.push('\n');
         }
     }
@@ -1441,9 +1972,15 @@ impl WasmBallistics {
         self.drag_table.borrow_mut().take().is_some()
     }
 
-    /// Run a command and return the output
+    /// Run a command and return the output. No reply carries a negative zero (`-0.00`), as no
+    /// line the CLI prints does.
     #[wasm_bindgen(js_name = runCommand)]
     pub fn run_command(&self, command: &str) -> Result<String, JsValue> {
+        self.run_command_text(command)
+            .map(|text| crate::terminal_commands::boxes::unsign_zero(&text).into_owned())
+    }
+
+    fn run_command_text(&self, command: &str) -> Result<String, JsValue> {
         // Handle quoted arguments properly
         let mut args: Vec<String> = Vec::new();
         let mut current_arg = String::new();
@@ -1472,6 +2009,7 @@ impl WasmBallistics {
         }
 
         let args: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let args = split_flag_values(&args);
 
         if args.is_empty() {
             return Ok(self.show_help());
@@ -1484,38 +2022,64 @@ impl WasmBallistics {
             &args[..]
         };
 
-        if args.is_empty() || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        if args.is_empty() || args == ["help"] || args[0] == "--help" || args[0] == "-h" {
             return Ok(self.show_help());
         }
 
-        // Parse global unit system first
+        // The global unit system. Like the CLI's, it takes `metric` or `imperial` in any case,
+        // and refuses a missing or other value rather than reading it as imperial.
+        //
+        // MBA-1289: `--units <system>` may appear anywhere, including BEFORE the command word,
+        // the order the help text advertises, so it is stripped here; otherwise the dispatch
+        // below would read `--units` as the command. As on the CLI it is given at most once
+        // before the command word and once after it, and the later one is the run's.
         let mut units = UnitSystem::Imperial;
-        for i in 0..args.len() {
-            if args[i] == "--units" || args[i] == "-u" {
-                if i + 1 < args.len() {
-                    units = UnitSystem::from_str(args[i + 1]);
-                }
-                break;
-            }
-        }
-
-        // MBA-1289: `--units <system>` may appear anywhere — including BEFORE the command
-        // word, the order the help text advertises. Units were already parsed from the
-        // full list above, so strip the flag and its value here; otherwise the dispatch
-        // below would read `--units` as the command and fail with "Unknown command".
+        let mut given = [false; 2];
         let mut stripped: Vec<&str> = Vec::with_capacity(args.len());
         let mut i = 0;
         while i < args.len() {
             if args[i] == "--units" || args[i] == "-u" {
-                i += 2; // skip the flag and its value (a dangling flag skips harmlessly)
+                let value = require_value("", args, i)?;
+                let given_here = &mut given[usize::from(!stripped.is_empty())];
+                if *given_here {
+                    return Err(JsValue::from_str(
+                        &crate::terminal_commands::usage::used_multiple_times("", args[i]),
+                    ));
+                }
+                *given_here = true;
+                units = match value.to_ascii_lowercase().as_str() {
+                    "metric" => UnitSystem::Metric,
+                    "imperial" => UnitSystem::Imperial,
+                    _ => {
+                        return Err(JsValue::from_str(
+                            &crate::terminal_commands::usage::invalid_value("", args[i], value),
+                        ))
+                    }
+                };
+                i += 2; // the flag and its value
             } else {
                 stripped.push(args[i]);
                 i += 1;
             }
         }
         let args = stripped;
-        if args.is_empty() {
-            return Ok(self.show_help());
+        // A command's own help, as the CLI prints it: `<command> --help` (or `-h`) anywhere
+        // after the command word, and `help <command>`, print that command's section of the
+        // help rather than the whole of it or a refusal of `--help`. A word that names no
+        // command this build runs falls through to the dispatch, which answers it as it
+        // answers the word alone.
+        let args = match args.as_slice() {
+            ["help", command, ..] => vec![*command, "--help"],
+            _ => args,
+        };
+        match args.first() {
+            None | Some(&"help" | &"--help" | &"-h") => return Ok(self.show_help()),
+            Some(command) if args[1..].iter().any(|arg| matches!(*arg, "-h" | "--help")) => {
+                if let Some(help) = self.command_help(command) {
+                    return Ok(help);
+                }
+            }
+            Some(_) => {}
         }
 
         // Route to appropriate command handler
@@ -1524,6 +2088,8 @@ impl WasmBallistics {
                 "Ballistics Engine v{}\nWASM Build\n",
                 env!("CARGO_PKG_VERSION")
             )),
+            // The CLI's version flags, in its words: `ballistics 0.52.0`.
+            "--version" | "-V" => Ok(format!("ballistics {}\n", env!("CARGO_PKG_VERSION"))),
             "trajectory" => self.handle_trajectory_command(&args[1..], units),
             #[cfg(feature = "wasm-zero")]
             "zero" => self.handle_zero_command(&args[1..], units),
@@ -1549,11 +2115,31 @@ impl WasmBallistics {
             "reticle" => Self::handle_reticle_command(&args[1..]),
             #[cfg(feature = "wasm-power-factor")]
             "power-factor" => self.handle_power_factor_command(&args[1..], units),
-            _ => Ok(format!(
-                "Error: Unknown command '{}'\n\n{}",
-                args[0],
-                self.show_help()
-            )),
+            #[cfg(feature = "wasm-come-ups")]
+            "come-ups" => self.handle_come_ups_command(&args[1..], units),
+            #[cfg(feature = "wasm-range-table")]
+            "range-table" => self.handle_range_table_command(&args[1..], units),
+            #[cfg(feature = "wasm-compare")]
+            "compare" => self.handle_compare_command(&args[1..], units),
+            #[cfg(feature = "wasm-stability")]
+            "stability" => self.handle_stability_command(&args[1..], units),
+            // A command of the installed CLI this terminal does not run (or was built
+            // without) says so and where to get the CLI; only a word the CLI does not know
+            // either is unknown. `terminal_commands::CLI_COMMANDS` is held to the CLI's own
+            // command enum by the CLI's tests, so a command added there is never "unknown" here.
+            //
+            // A word neither knows is refused, thrown as every refusal here is, in the CLI's
+            // words and without its `error: ` prefix (the page showing it adds its own): an
+            // unknown flag as an unexpected argument, any other word as an unrecognized
+            // subcommand. It was returned as "Error: Unknown command ..." text, which read as
+            // a success and carried a prefix of its own.
+            other => match crate::terminal_commands::cli_command(other) {
+                Some(command) => Ok(crate::terminal_commands::not_in_browser_message(command)),
+                None if other.starts_with('-') => Err(unexpected_argument(other)),
+                None => Err(JsValue::from_str(
+                    &crate::terminal_commands::usage::unrecognized_subcommand(other),
+                )),
+            },
         }
     }
 
@@ -1562,17 +2148,20 @@ impl WasmBallistics {
         args: &[&str],
         units: UnitSystem,
     ) -> Result<String, JsValue> {
-        // Default values based on unit system
-        let (default_velocity, default_mass, default_diameter, default_temp, default_pressure) =
-            match units {
-                UnitSystem::Imperial => (2700.0, 168.0, 0.308, 59.0, 29.92),
-                UnitSystem::Metric => (823.0, 10.9, 7.82, 15.0, 1013.25),
-            };
+        // Default values based on unit system. The velocity, BC and maximum range are the
+        // native CLI's own fallbacks (`terminal_commands`), so an omitted flag flies the same
+        // load on both surfaces; they used to be 2700 fps / 823 m/s, 0.475 and 914.4 m.
+        let (default_mass, default_diameter, default_temp, default_pressure) = match units {
+            UnitSystem::Imperial => (168.0, 0.308, 59.0, crate::constants::STANDARD_PRESSURE_INHG),
+            UnitSystem::Metric => (10.9, 7.82, 15.0, crate::constants::STANDARD_PRESSURE_HPA),
+        };
+        let default_velocity =
+            crate::terminal_commands::trajectory_default_velocity(units.engine());
 
         // Initialize all parameters with defaults
         let mut velocity = default_velocity;
         let mut angle = 0.0;
-        let mut bc = 0.475;
+        let mut bc = crate::terminal_commands::TRAJECTORY_DEFAULT_BC;
         // MBA-1365: which standard atmosphere `bc` is referenced to. `Icao` is a no-op —
         // applied exactly once, in `TrajectorySolver::new`, byte-identical to today when
         // this flag is never passed.
@@ -1584,11 +2173,7 @@ impl WasmBallistics {
         // / CD_SCALE_REQUIRES_DRAG_TABLE above). None until parsed; resolved against
         // self.drag_table once the arg-parse loop is done.
         let mut cd_scale: Option<f64> = None;
-        let mut max_range = if units == UnitSystem::Imperial {
-            1000.0
-        } else {
-            914.4
-        };
+        let mut max_range = crate::terminal_commands::TRAJECTORY_DEFAULT_MAX_RANGE;
         let mut time_step = 0.001;
         let mut wind_speed = 0.0;
         // f64 is required: `wind_direction.to_radians()` below needs a known receiver
@@ -1602,6 +2187,10 @@ impl WasmBallistics {
         // Raw "SPEED:ANGLE:UNTIL" strings; every --wind-segment occurrence is collected
         // (the parse loop visits all args, so repeats accumulate here).
         let mut wind_segment_strs: Vec<String> = Vec::new();
+        // --wind-layer SPEED:ANGLE:HEIGHT, for --wind-shear-model custom_layers.
+        let mut wind_layer_strs: Vec<String> = Vec::new();
+        // Whether --wind-direction was given, which a layered wind refuses as the CLI does.
+        let mut wind_direction_supplied = false;
         // Raw "VMIN:VMAX:BC" strings from every --bc-segment occurrence (manual
         // velocity-keyed BC segments; take precedence over a loaded BC5D table).
         let mut bc_segment_strs: Vec<String> = Vec::new();
@@ -1644,11 +2233,7 @@ impl WasmBallistics {
         // two terminal charts after the table, exactly like the native CLI.
         let mut plot: Option<crate::terminal_plot::CanvasStyle> = None;
         let mut auto_zero: Option<f64> = None;
-        let mut sight_height = if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            50.0
-        }; // inches or mm
+        let mut sight_height = crate::terminal_commands::default_sight_height(units.engine()); // inches or mm
         let mut muzzle_height = if units == UnitSystem::Imperial {
             60.0
         } else {
@@ -1663,6 +2248,8 @@ impl WasmBallistics {
         let mut use_rk4_fixed = false; // Use fixed-step RK4 instead of adaptive RK45
         let mut enable_spin_drift = false;
         let mut enable_wind_shear = false;
+        // The CLI's --wind-shear-model default; used only with --enable-wind-shear.
+        let mut wind_shear_model = "power_law";
         let mut sample_trajectory = false;
         let mut sample_interval = 10.0;
         let mut enable_pitch_damping = false;
@@ -1700,6 +2287,9 @@ impl WasmBallistics {
         let mut windage_click_value: Option<&str> = None;
 
         // Additional parameters
+        // Bullet length and plastic tip, inches / mm as typed (the CLI's flags, 0.54.0).
+        let mut bullet_length: Option<f64> = None;
+        let mut plastic_tip_length: Option<f64> = None;
         let mut twist_rate: Option<f64> = None;
         let mut twist_right = true;
         let mut latitude: Option<f64> = None;
@@ -1759,208 +2349,228 @@ impl WasmBallistics {
         let mut windage_cf: f64 = 1.0;
 
         // Parse arguments
+        let mut seen = Occurrences::new("trajectory");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-a" | "--angle" => {
-                    if i + 1 < args.len() {
-                        angle = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid angle"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    angle = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid angle"))?;
+                    i += 1;
                 }
                 "-b" | "--bc" => {
-                    if i + 1 < args.len() {
-                        bc = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    bc = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
+                    i += 1;
                 }
                 "--bc-reference" => {
-                    if i + 1 < args.len() {
-                        bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    drag_model = args[i + 1];
+                    i += 1;
                 }
                 "--cd-scale" => {
-                    if i + 1 < args.len() {
-                        cd_scale = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    cd_scale = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
+                    );
+                    i += 1;
                 }
                 "--max-range" => {
-                    if i + 1 < args.len() {
-                        max_range = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid max range"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    max_range = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid max range"))?;
+                    i += 1;
                 }
                 "--time-step" => {
-                    if i + 1 < args.len() {
-                        time_step = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid time step"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    time_step = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid time step"))?;
+                    i += 1;
                 }
                 "--wind-speed" => {
-                    if i + 1 < args.len() {
-                        wind_speed = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind speed"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    wind_speed = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid wind speed"))?;
+                    i += 1;
                 }
                 "--wind-direction" => {
-                    if i + 1 < args.len() {
-                        // MBA-1367: the shared helper accepts degrees (unchanged) plus
-                        // the marked clock forms (3oc, 10h30, 10:30).
-                        let parsed = crate::wind::parse_wind_direction_standalone(args[i + 1])
-                            .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
-                        wind_direction = parsed.degrees;
-                        wind_direction_was_clock = parsed.was_clock;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    // MBA-1367: the shared helper accepts degrees (unchanged) plus
+                    // the marked clock forms (3oc, 10h30, 10:30).
+                    let parsed = crate::wind::parse_wind_direction_standalone(args[i + 1])
+                        .map_err(|e| {
+                            JsValue::from_str(&format!(
+                                "{}: {e}",
+                                crate::terminal_commands::usage::invalid_value(
+                                    "trajectory",
+                                    args[i],
+                                    args[i + 1]
+                                )
+                            ))
+                        })?;
+                    wind_direction = parsed.degrees;
+                    wind_direction_was_clock = parsed.was_clock;
+                    wind_direction_supplied = true;
+                    i += 1;
                 }
                 "--wind-ref" => {
                     // MBA-1368 (require_value pattern for new arms per the MBA-1343
                     // hardening direction — the neighboring legacy arms are raw i+1).
-                    let value = require_value(args, i)?;
-                    wind_ref = crate::wind::WindReference::parse(value)
-                        .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?;
+                    let value = require_value("trajectory", args, i)?;
+                    wind_ref = crate::wind::WindReference::parse(value).map_err(|_| {
+                        JsValue::from_str(&crate::terminal_commands::usage::invalid_value(
+                            "trajectory",
+                            args[i],
+                            value,
+                        ))
+                    })?;
                     i += 1;
                 }
                 "--wind-vertical" => {
-                    if i + 1 < args.len() {
-                        wind_vertical = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind vertical"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    wind_vertical = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid wind vertical"))?;
+                    i += 1;
                 }
                 "--wind-segment" => {
-                    if i + 1 < args.len() {
-                        wind_segment_strs.push(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    wind_segment_strs.push(args[i + 1].to_string());
+                    i += 1;
+                }
+                "--wind-layer" => {
+                    let value = require_value("trajectory", args, i)?;
+                    wind_layer_strs.push(value.to_string());
+                    i += 1;
                 }
                 "--bc-segment" => {
-                    if i + 1 < args.len() {
-                        bc_segment_strs.push(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    bc_segment_strs.push(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--dsf-point" => {
-                    if i + 1 < args.len() {
-                        dsf_point_strs.push(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    dsf_point_strs.push(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        temperature = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", temperature, units)?;
-                        temperature_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    temperature = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", temperature, units)?;
+                    temperature_supplied = true;
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?;
-                        pressure_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    pressure = check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?;
+                    pressure_supplied = true;
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = parse_pressure_type_arg(args[i + 1])?;
-                        pressure_type_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    pressure_type = parse_pressure_type_arg(args[i + 1])?;
+                    pressure_type_supplied = true;
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = humidity_value(args[i], args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    humidity = humidity_value(args[i], args[i + 1])?;
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    altitude = check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?;
+                    i += 1;
                 }
                 "--density-altitude" => {
-                    if i + 1 < args.len() {
-                        density_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--density-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid density altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    density_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--density-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid density altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        output_format = OutputFormat::from_str(args[i + 1]);
-                        i += 1;
-                    }
+                    let value = require_value("trajectory", args, i)?;
+                    // Refused, never read as a table: the PDF dope card is a file the CLI
+                    // writes (`--output-file`), and any other word is not a format.
+                    output_format = match value.to_ascii_lowercase().as_str() {
+                        "table" => OutputFormat::Table,
+                        "json" => OutputFormat::Json,
+                        "csv" => OutputFormat::Csv,
+                        "pdf" => {
+                            return Err(JsValue::from_str(
+                                "-o pdf writes the dope card to a file (--output-file), which \
+                                 the browser terminal cannot do; use -o table, -o json, or -o csv",
+                            ))
+                        }
+                        _ => {
+                            return Err(JsValue::from_str(
+                                &crate::terminal_commands::usage::invalid_value(
+                                    "trajectory",
+                                    args[i],
+                                    value,
+                                ),
+                            ))
+                        }
+                    };
+                    i += 1;
                 }
                 "--plot" => {
                     // clap parity (num_args 0..=1, default_missing_value "braille"):
@@ -1969,15 +2579,16 @@ impl WasmBallistics {
                     // hard error, exactly like the native CLI.
                     plot = Some(crate::terminal_plot::CanvasStyle::Braille);
                     if i + 1 < args.len() && !args[i + 1].starts_with('-') {
-                        match args[i + 1] {
+                        match args[i + 1].to_ascii_lowercase().as_str() {
                             "braille" => i += 1,
                             "ascii" => {
                                 plot = Some(crate::terminal_plot::CanvasStyle::Ascii);
                                 i += 1;
                             }
-                            other => {
+                            _ => {
                                 return Err(JsValue::from_str(&format!(
-                                    "Invalid value '{other}' for --plot (expected braille or ascii)"
+                                    "Invalid value '{}' for --plot (expected braille or ascii)",
+                                    args[i + 1]
                                 )));
                             }
                         }
@@ -1986,41 +2597,37 @@ impl WasmBallistics {
                 "--full" => full = true,
                 "--csv-summary" => csv_summary = true,
                 "--with-drag-coefficient" => with_drag_coefficient = true,
-                "--auto-zero" | "-z" => {
-                    if i + 1 < args.len() {
-                        auto_zero = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero distance"))?,
-                        );
-                        i += 1;
-                    }
+                "--auto-zero" => {
+                    require_value("trajectory", args, i)?;
+                    auto_zero = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero distance"))?,
+                    );
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    sight_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sight height"))?;
+                    i += 1;
                 }
                 // MBA-1339: --bore-height is the native CLI's name for this same parameter,
                 // now on identical inches/mm units — accept both names on both surfaces.
                 "--muzzle-height" | "--bore-height" => {
-                    if i + 1 < args.len() {
-                        muzzle_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid muzzle height"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    muzzle_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid muzzle height"))?;
+                    i += 1;
                 }
                 "--target-height" => {
-                    if i + 1 < args.len() {
-                        target_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target height"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    target_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target height"))?;
+                    i += 1;
                 }
                 "--enable-magnus" => enable_magnus = true,
                 "--enable-coriolis" => enable_coriolis = true,
@@ -2028,14 +2635,34 @@ impl WasmBallistics {
                 "--use-rk4-fixed" => use_rk4_fixed = true,
                 "--enable-spin-drift" => enable_spin_drift = true,
                 "--enable-wind-shear" => enable_wind_shear = true,
+                // The CLI's values and aliases, in any case.
+                "--wind-shear-model" => {
+                    let value = require_value("trajectory", args, i)?;
+                    wind_shear_model = match value.to_ascii_lowercase().as_str() {
+                        "none" => "none",
+                        "logarithmic" => "logarithmic",
+                        "power_law" | "power-law" | "powerlaw" | "exponential" => "power_law",
+                        "ekman_spiral" | "ekman-spiral" | "ekman" => "ekman_spiral",
+                        "custom_layers" | "custom-layers" | "custom" => "custom_layers",
+                        _ => {
+                            return Err(JsValue::from_str(
+                                &crate::terminal_commands::usage::invalid_value(
+                                    "trajectory",
+                                    args[i],
+                                    value,
+                                ),
+                            ))
+                        }
+                    };
+                    i += 1;
+                }
                 "--sample-trajectory" => sample_trajectory = true,
                 "--sample-interval" => {
-                    if i + 1 < args.len() {
-                        sample_interval = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sample interval"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    sample_interval = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sample interval"))?;
+                    i += 1;
                 }
                 "--enable-pitch-damping" => enable_pitch_damping = true,
                 "--enable-precession" => enable_precession = true,
@@ -2044,203 +2671,199 @@ impl WasmBallistics {
                 "--ignore-ground-impact" => ignore_ground_impact = true,
                 "--print-bc-segments" => print_bc_segments = true,
                 "--target-speed" => {
-                    if i + 1 < args.len() {
-                        target_speed = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target speed"))?;
-                        // Same bound the native flags enforce via f64_range(0.0, 300.0)
-                        // (review fix M1) — reject, never silently clamp.
-                        if !(0.0..=300.0).contains(&target_speed) {
-                            return Err(JsValue::from_str(&format!(
-                                "--target-speed must be between 0 and 300 (mph/m/s), got {}",
-                                target_speed
-                            )));
-                        }
-                        i += 1;
+                    require_value("trajectory", args, i)?;
+                    target_speed = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target speed"))?;
+                    // Same bound the native flags enforce via f64_range(0.0, 300.0)
+                    // (review fix M1) — reject, never silently clamp.
+                    if !(0.0..=300.0).contains(&target_speed) {
+                        return Err(JsValue::from_str(&format!(
+                            "--target-speed must be between 0 and 300 (mph/m/s), got {}",
+                            target_speed
+                        )));
                     }
+                    i += 1;
                 }
                 "--adjustment-unit" => {
-                    if i + 1 < args.len() {
-                        adjustment_unit = args[i + 1];
-                        adjustment_unit_supplied = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    adjustment_unit = args[i + 1];
+                    adjustment_unit_supplied = true;
+                    i += 1;
                 }
                 "--elevation-click-value" => {
-                    if i + 1 < args.len() {
-                        elevation_click_value = Some(args[i + 1]);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    elevation_click_value = Some(args[i + 1]);
+                    i += 1;
                 }
                 "--windage-click-value" => {
-                    if i + 1 < args.len() {
-                        windage_click_value = Some(args[i + 1]);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    windage_click_value = Some(args[i + 1]);
+                    i += 1;
                 }
                 "--twist-rate" => {
-                    if i + 1 < args.len() {
-                        twist_rate = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid twist rate"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    twist_rate = Some(twist_rate_value(args[i + 1])?);
+                    i += 1;
                 }
-                "--twist-right" => {
-                    if i + 1 < args.len() {
-                        twist_right = args[i + 1]
+                "--bullet-length" => {
+                    require_value("trajectory", args, i)?;
+                    bullet_length = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid bullet length"))?,
+                    );
+                    i += 1;
+                }
+                "--plastic-tip-length" => {
+                    require_value("trajectory", args, i)?;
+                    plastic_tip_length = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid plastic tip length"))?,
+                    );
+                    i += 1;
+                }
+                // Like the CLI's, the value is optional: a bare `--twist-right` is right-hand.
+                "--twist-right" => match args.get(i + 1) {
+                    Some(value) if !value.starts_with('-') => {
+                        twist_right = value
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid twist direction"))?;
                         i += 1;
                     }
-                }
+                    _ => twist_right = true,
+                },
                 "--latitude" => {
-                    if i + 1 < args.len() {
-                        latitude = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid latitude"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    latitude = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid latitude"))?,
+                    );
+                    i += 1;
                 }
                 "--shot-direction" => {
-                    if i + 1 < args.len() {
-                        shot_direction = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid shot-direction"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    shot_direction = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid shot-direction"))?,
+                    );
+                    i += 1;
                 }
                 "--shooting-angle" => {
-                    if i + 1 < args.len() {
-                        shooting_angle = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid shooting angle"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    shooting_angle = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid shooting angle"))?;
+                    i += 1;
                 }
                 "--cant" | "--cant-angle" => {
-                    if i + 1 < args.len() {
-                        cant_angle_deg = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid cant angle"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    cant_angle_deg = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid cant angle"))?;
+                    i += 1;
                 }
                 "--powder-temp-sensitivity" => {
-                    if i + 1 < args.len() {
-                        powder_temp_sensitivity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    powder_temp_sensitivity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
+                    i += 1;
                 }
                 "--powder-temp" => {
-                    if i + 1 < args.len() {
-                        powder_temp = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
-                        powder_temp_provided = true;
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    powder_temp = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
+                    powder_temp_provided = true;
+                    i += 1;
                 }
                 "--powder-temp-curve" => {
-                    if i + 1 < args.len() {
-                        powder_temp_curve_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    powder_temp_curve_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--zero-velocity" => {
-                    if i + 1 < args.len() {
-                        zero_velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero velocity"))?,
+                    );
+                    i += 1;
                 }
                 "--zero-temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid zero temperature"))?;
-                        check_temperature_flag_js("--zero-temperature", value, units)?;
-                        zero_temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid zero temperature"))?;
+                    check_temperature_flag_js("--zero-temperature", value, units)?;
+                    zero_temperature = Some(value);
+                    i += 1;
                 }
                 "--zero-pressure" => {
-                    if i + 1 < args.len() {
-                        zero_pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--zero-pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--zero-pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--zero-pressure-type" => {
-                    if i + 1 < args.len() {
-                        zero_pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--zero-humidity" => {
-                    if i + 1 < args.len() {
-                        zero_humidity = Some(humidity_value(args[i], args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_humidity = Some(humidity_value(args[i], args[i + 1])?);
+                    i += 1;
                 }
                 "--zero-density-altitude" => {
-                    if i + 1 < args.len() {
-                        zero_density_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--zero-density-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero-density-altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_density_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--zero-density-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero-density-altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--zero-altitude" => {
-                    if i + 1 < args.len() {
-                        zero_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--zero-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--zero-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--zero-powder-temp" => {
-                    if i + 1 < args.len() {
-                        zero_powder_temp = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero powder temp"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("trajectory", args, i)?;
+                    zero_powder_temp = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero powder temp"))?,
+                    );
+                    i += 1;
                 }
                 // MBA-1359: new arms follow the require_value hardening contract (MBA-1343)
                 // — a dangling flag is an error, never a silent skip.
                 "--zero-poi-up" => {
                     zero_poi_up = Some(
-                        require_value(args, i)?
+                        require_value("trajectory", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid zero POI up offset"))?,
                     );
@@ -2248,7 +2871,7 @@ impl WasmBallistics {
                 }
                 "--zero-poi-right" => {
                     zero_poi_right = Some(
-                        require_value(args, i)?
+                        require_value("trajectory", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid zero POI right offset"))?,
                     );
@@ -2256,7 +2879,7 @@ impl WasmBallistics {
                 }
                 "--sight-offset" => {
                     sight_offset = Some(
-                        require_value(args, i)?
+                        require_value("trajectory", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid sight offset"))?,
                     );
@@ -2264,13 +2887,14 @@ impl WasmBallistics {
                 }
                 // MBA-1403: sampled-drop reference toggle (los | target).
                 "--drops-reference" => {
-                    drops_reference_target = match require_value(args, i)? {
+                    let value = require_value("trajectory", args, i)?;
+                    drops_reference_target = match value.to_ascii_lowercase().as_str() {
                         "los" => false,
                         "target" => true,
-                        other => {
+                        _ => {
                             return Err(JsValue::from_str(&format!(
                                 "Invalid drops reference '{}': expected 'los' or 'target'",
-                                other
+                                value
                             )))
                         }
                     };
@@ -2279,7 +2903,7 @@ impl WasmBallistics {
                 // MBA-1358: scope tracking correction factors, same accepted band as the
                 // native CLI (strictly between 0.5 and 1.5, shared bound).
                 "--elevation-cf" => {
-                    elevation_cf = require_value(args, i)?
+                    elevation_cf = require_value("trajectory", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid elevation CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(elevation_cf) {
@@ -2291,7 +2915,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--windage-cf" => {
-                    windage_cf = require_value(args, i)?
+                    windage_cf = require_value("trajectory", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid windage CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(windage_cf) {
@@ -2308,17 +2932,29 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+
+        // Wind shear the solver cannot fly is refused in the CLI's words, before anything else
+        // is checked.
+        crate::terminal_commands::check_trajectory_wind_shear(
+            crate::terminal_commands::TrajectoryWindShearFlags {
+                enable_wind_shear,
+                model: wind_shear_model,
+                latitude_deg: latitude,
+                layer_count: wind_layer_strs.len(),
+                entered_wind: wind_speed != 0.0 || wind_direction_supplied || wind_vertical != 0.0,
+                wind_segments: !wind_segment_strs.is_empty(),
+            },
+        )
+        .map_err(|error| JsValue::from_str(&error))?;
+        // Coriolis needs a latitude, which has no default: refused in the CLI's words.
+        crate::terminal_commands::check_trajectory_coriolis(enable_coriolis, latitude)
+            .map_err(|error| JsValue::from_str(&error))?;
 
         // MBA-1433: --csv-summary changes the shape of a CSV document and has no meaning for
         // the other two formats. Refuse it rather than accept-and-ignore, which is how the
@@ -2379,14 +3015,47 @@ impl WasmBallistics {
                 UnitSystem::Metric => v * 0.001,    // millimeters to meters
             };
         }
-        // MBA-1135: mass-based length estimate (mirrors CLI/FFI), replacing the mass-blind
+        // The typed --bullet-length (inches / mm, as the CLI reads it), else the MBA-1135
+        // mass-based length estimate (mirrors CLI/FFI), which replaced the mass-blind
         // 4.5-caliber heuristic. WASM otherwise left it at the struct default regardless of the
         // supplied caliber/weight, skewing the Miller Sg / Litz spin drift / Magnus.
-        inputs.bullet_length =
-            crate::stability::estimate_bullet_length_m(inputs.bullet_diameter, inputs.bullet_mass);
-        if inputs.bullet_length <= 0.0 {
-            inputs.bullet_length = inputs.bullet_diameter * 4.5;
-        }
+        // A typed length must be a finite length above 0, the CLI's rule (0.54.0): up to 0.53.0
+        // a 0 or negative one flew a Miller Sg of 0 or below.
+        let bullet_length = bullet_length
+            .map(|length| {
+                crate::terminal_commands::check_bullet_length(
+                    length,
+                    units.engine(),
+                    "--bullet-length",
+                )
+            })
+            .transpose()
+            .map_err(|e| JsValue::from_str(&e))?;
+        inputs.bullet_length = match bullet_length {
+            Some(length) => match units {
+                UnitSystem::Imperial => length * 0.0254,
+                UnitSystem::Metric => length * 0.001,
+            },
+            None => {
+                let estimated = crate::stability::estimate_bullet_length_m(
+                    inputs.bullet_diameter,
+                    inputs.bullet_mass,
+                );
+                if estimated > 0.0 {
+                    estimated
+                } else {
+                    inputs.bullet_diameter * 4.5
+                }
+            }
+        };
+        // A plastic tip is part of the typed length and shorter than it (the CLI's rule).
+        inputs.plastic_tip_length = crate::terminal_commands::resolve_plastic_tip_length_m(
+            plastic_tip_length.map(|tip| (tip, "--plastic-tip-length")),
+            bullet_length,
+            units.engine(),
+            "--bullet-length",
+        )
+        .map_err(|e| JsValue::from_str(&e))?;
 
         inputs.bc_value = bc;
         inputs.bc_reference_standard = bc_reference_standard;
@@ -2477,6 +3146,23 @@ impl WasmBallistics {
         }
         inputs.use_enhanced_spin_drift = enable_spin_drift;
         inputs.enable_wind_shear = enable_wind_shear;
+        // As the CLI hands it over: the model with --enable-wind-shear, none without. The
+        // inputs' own default is none, which left --enable-wind-shear without any shear here.
+        inputs.wind_shear_model = if enable_wind_shear {
+            wind_shear_model
+        } else {
+            "none"
+        }
+        .to_string();
+        // --wind-layer, each angle in --wind-ref's frame as --wind-direction's (the CLI's
+        // parser and resolver).
+        inputs.wind_layers = crate::terminal_commands::parse_wind_layer_flags(
+            &wind_layer_strs,
+            matches!(units, UnitSystem::Imperial),
+            wind_ref,
+            shot_direction,
+        )
+        .map_err(|error| JsValue::from_str(&error))?;
         inputs.enable_trajectory_sampling = sample_trajectory;
         inputs.sample_interval = sample_interval;
         // MBA-1403: sampled-drop reference. Los (the default) is byte-identical to the
@@ -2499,7 +3185,7 @@ impl WasmBallistics {
         // the solver compares against fps, so convert.
         let vel_to_fps = match units {
             UnitSystem::Imperial => 1.0,
-            UnitSystem::Metric => 3.280_839_895,
+            UnitSystem::Metric => crate::constants::MPS_TO_FPS,
         };
         let mut manual_bc_segments: Vec<crate::BCSegmentData> = Vec::new();
         for s in &bc_segment_strs {
@@ -2558,7 +3244,10 @@ impl WasmBallistics {
                     .map_err(|e| JsValue::from_str(&e.to_string()))?;
                 let (weight_grains, muzzle_fps) = match units {
                     UnitSystem::Imperial => (mass, velocity),
-                    UnitSystem::Metric => (mass * GRAINS_PER_GRAM, velocity * 3.280839895),
+                    UnitSystem::Metric => (
+                        mass * GRAINS_PER_GRAM,
+                        velocity * crate::constants::MPS_TO_FPS,
+                    ),
                 };
                 // MBA-1386: generate_segment_schedule types anything non-G7 as G1
                 // (bc_table_5d.rs); surface the coercion like the native aux paths do.
@@ -2576,6 +3265,16 @@ impl WasmBallistics {
                     inputs.bc_segments_data = Some(schedule.segments);
                     inputs.bc_value = schedule.fallback_bc;
                 }
+            } else if !drag_model.eq_ignore_ascii_case("g1")
+                && !drag_model.eq_ignore_ascii_case("g7")
+            {
+                // No table: the solver flies the ladder it estimates from the bullet (0.53.0),
+                // which types anything non-G7 as G1, as the CLI's `--use-bc-segments` says.
+                bc5d_coercion_warning = Some(format!(
+                    "warning: --use-bc-segments' estimator supports G1/G7 only; treating drag \
+                     model '{}' as G1\n\n",
+                    drag_model.to_uppercase()
+                ));
             }
         }
 
@@ -2634,21 +3333,14 @@ impl WasmBallistics {
         // converted value. Shooter mode leaves the entered degrees untouched
         // (bit-identical). Clock positions are shooter-relative by definition and are
         // rejected in compass mode; an absent --shot-direction is a hard error (never
-        // a silent treat-as-shooter-relative).
-        if wind_ref == crate::wind::WindReference::Compass {
-            if wind_direction_was_clock {
-                return Err(JsValue::from_str(
-                    "Error: clock positions are shooter-relative by definition; use                      degrees with --wind-ref compass",
-                ));
-            }
-            let Some(azimuth) = shot_direction else {
-                return Err(JsValue::from_str(
-                    "Error: --wind-ref compass requires --shot-direction (earth-fixed                      wind bearings are re-referenced against the shot azimuth)",
-                ));
-            };
-            wind_direction =
-                crate::wind::compass_bearing_to_shooter_relative_deg(wind_direction, azimuth);
-        }
+        // a silent treat-as-shooter-relative). The CLI's resolver, so its words.
+        wind_direction = crate::terminal_commands::resolve_wind_reference(
+            wind_ref,
+            wind_direction,
+            wind_direction_was_clock,
+            shot_direction,
+        )
+        .map_err(|error| JsValue::from_str(&error))?;
         // WindConditions.direction is RADIANS (0=North, PI/2=East); --wind-direction is degrees.
         // Convert (matches native CLI); previously a 90-degree crosswind was fed as 90 radians.
         wind.direction = wind_direction.to_radians();
@@ -2658,7 +3350,7 @@ impl WasmBallistics {
         match units {
             UnitSystem::Imperial => {
                 atmosphere.temperature = (temperature - 32.0) * 5.0 / 9.0; // F to C
-                atmosphere.pressure = pressure * 33.863886666667; // inHg to hPa
+                atmosphere.pressure = pressure * crate::constants::HPA_PER_INHG; // inHg to hPa
                 atmosphere.altitude = altitude * 0.3048; // feet to meters
             }
             UnitSystem::Metric => {
@@ -2800,16 +3492,12 @@ impl WasmBallistics {
             // the zero, which is the wrong physics (Bero's PRS report).
             zero_inputs.shooting_angle = 0.0;
             zero_inputs.cant_angle = 0.0;
-            // Fix-half of MBA-1384: the native CLI zero solve never carries
-            // Coriolis — its zero_inputs literal ends in Default::default()
-            // (enable_coriolis=false, latitude=None, shot_azimuth=0), while this
-            // clone runs after the shot's Coriolis fields are set. Strip them so
-            // the terminal and the CLI agree on the rifle zero. Zero-day opt-in
-            // flags (--zero-latitude/--zero-azimuth) are the deferred feature
-            // half of MBA-1384.
-            zero_inputs.enable_coriolis = false;
-            zero_inputs.latitude = None;
-            zero_inputs.shot_azimuth = 0.0;
+            // Fix-half of MBA-1384: a rifle zero never carries the shot's Coriolis, as
+            // the native CLI's zero_inputs literal never has, while this clone runs after
+            // the shot's Coriolis fields are set. The one shared rule strips them (the
+            // engine's zero trials apply it too). Zero-day opt-in flags
+            // (--zero-latitude/--zero-azimuth) are the deferred feature half of MBA-1384.
+            zero_inputs.clear_shot_coriolis();
             let mut zero_atmosphere = atmosphere.clone();
             let mut zero_day_overridden = false;
             if let Some(zv) = zero_velocity {
@@ -2835,7 +3523,7 @@ impl WasmBallistics {
             }
             if let Some(zp) = zero_pressure {
                 let p_hpa = match units {
-                    UnitSystem::Imperial => zp * 33.863886666667, // inHg to hPa
+                    UnitSystem::Imperial => zp * crate::constants::HPA_PER_INHG, // inHg to hPa
                     UnitSystem::Metric => zp,
                 };
                 zero_atmosphere.pressure = p_hpa;
@@ -3082,14 +3770,9 @@ impl WasmBallistics {
                 }
                 // Thrown, not returned as text: a returned "Error ..." string is a
                 // success to a caller, and under -o json it is not JSON. The air was refused
-                // above, so what fails here is the zero itself, which a shorter zero distance
-                // can fix.
-                Err(e) => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error calculating zero: {}\n\nTry a shorter zero distance or check your ballistic parameters.",
-                        e
-                    )));
-                }
+                // above, so what fails here is the zero itself. In the CLI's words: the
+                // error alone, which names what failed ("Cannot find zero angle: ...").
+                Err(e) => return Err(JsValue::from_str(&e.to_string())),
             }
         }
 
@@ -3142,22 +3825,13 @@ impl WasmBallistics {
                 let (mut seg, was_clock) =
                     crate::wind::parse_wind_segment_str_detailed(s, imperial)
                         .map_err(|err| JsValue::from_str(&err))?;
-                if wind_ref == crate::wind::WindReference::Compass {
-                    if was_clock {
-                        return Err(JsValue::from_str(
-                            "Error: clock positions are shooter-relative by definition;                              use degrees with --wind-ref compass",
-                        ));
-                    }
-                    let Some(azimuth) = shot_direction else {
-                        return Err(JsValue::from_str(
-                            "Error: --wind-ref compass requires --shot-direction                              (earth-fixed wind bearings are re-referenced against the                              shot azimuth)",
-                        ));
-                    };
-                    seg.angle_deg = crate::wind::compass_bearing_to_shooter_relative_deg(
-                        seg.angle_deg,
-                        azimuth,
-                    );
-                }
+                seg.angle_deg = crate::terminal_commands::resolve_wind_reference(
+                    wind_ref,
+                    seg.angle_deg,
+                    was_clock,
+                    shot_direction,
+                )
+                .map_err(|error| JsValue::from_str(&error))?;
                 segments.push(seg);
             }
             solver.set_wind_segments(segments);
@@ -3189,6 +3863,12 @@ impl WasmBallistics {
         // graduation (--elevation-click-value or nothing else — WASM has no --profile),
         // mirroring native's resolve_click_values/reject_clicks_out_of_scope split
         // (trajectory is one of the two commands where clicks actually resolves).
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
         let adjustment_unit_lower = adjustment_unit.to_lowercase();
         let ring_unit = match adjustment_unit_lower.as_str() {
             "mil" => RingDisplayUnit::Factor(1.0, "mil"),
@@ -3247,6 +3927,20 @@ impl WasmBallistics {
                 } else {
                     None
                 };
+                // Why the flight ended short of --max-range, by the rule the CLI uses: the
+                // table's closing line and the JSON's `truncated` block. The CSV stays pure, as
+                // every CSV here does.
+                let short = crate::terminal_commands::short_flight(
+                    &result,
+                    max_range_m,
+                    inputs.muzzle_height,
+                );
+                // --sample-trajectory: the solver's samples at --sample-interval (meters, as on
+                // the CLI) are the table's and the CSV's rows. The JSON keeps every point.
+                let samples = result
+                    .sampled_points
+                    .as_deref()
+                    .filter(|_| sample_trajectory);
                 let output = match output_format {
                     OutputFormat::Table => self.format_trajectory_table(
                         &result,
@@ -3258,6 +3952,8 @@ impl WasmBallistics {
                         ring_unit,
                         target_drops_cos,
                         windage_cf,
+                        short,
+                        samples.map(|samples| (samples, sample_interval)),
                     ),
                     OutputFormat::Json => self.format_trajectory_json(
                         &result,
@@ -3268,6 +3964,7 @@ impl WasmBallistics {
                         with_drag_coefficient,
                         target_drops_cos,
                         windage_cf,
+                        short,
                     ),
                     // MBA-1433: two CSV forms, as native has — the point table by default
                     // (unchanged), the `metric,value,unit` summary under --csv-summary.
@@ -3282,6 +3979,7 @@ impl WasmBallistics {
                         target_speed_mps,
                         target_drops_cos,
                         windage_cf,
+                        samples,
                     ),
                 };
                 // JSON/CSV must stay pure machine output: the human-readable "Rifle zeroed
@@ -3394,12 +4092,17 @@ impl WasmBallistics {
                         // reusing result.points' raw per-step velocity_magnitude/
                         // kinetic_energy (McCoy SI values). Conversion factors match
                         // this handler's own CSV/JSON velocity/energy columns
-                        // (3.28084 m/s->fps, 0.737562149 J->ft-lb; e.g. the
+                        // (MPS_TO_FPS m/s->fps, FOOT_POUNDS_PER_JOULE J->ft-lb; e.g. the
                         // "energy_ftlb" JSON field and the CSV "Energy(ft-lb)"
                         // column elsewhere in this file) so labels always follow
                         // --units the same way the rest of this command does.
                         let (vel_mul, vel_unit_label, energy_mul, energy_unit_label) = match units {
-                            UnitSystem::Imperial => (3.28084, "fps", 0.737562149, "ft-lb"),
+                            UnitSystem::Imperial => (
+                                crate::constants::MPS_TO_FPS,
+                                "fps",
+                                crate::constants::FOOT_POUNDS_PER_JOULE,
+                                "ft-lb",
+                            ),
                             UnitSystem::Metric => (1.0, "m/s", 1.0, "J"),
                         };
 
@@ -3447,7 +4150,7 @@ impl WasmBallistics {
             Err(e) => {
                 // Air that cannot exist aloft, found in flight, in the terminal's words.
                 let e = terminal_flight_error(&e, units, shot_labels, shot_origin);
-                let mut combined = format!("Error: {}", e);
+                let mut combined = e.to_string();
                 // MBA-1386 (0.28.1 sweep): the Ok arm above prepends bc5d_coercion_warning
                 // (table-only, like every other human-readable block here); the Err arm was
                 // dropping it entirely instead of carrying it the same way.
@@ -3475,14 +4178,16 @@ impl WasmBallistics {
         inputs: &InternalBallisticInputs,
         units: UnitSystem,
     ) -> String {
-        match inputs.bc_segments_data.as_ref().filter(|s| !s.is_empty()) {
+        // The schedule the solver flies: the typed or BC5D one, else under --use-bc-segments the
+        // one it estimates from the bullet (0.53.0).
+        match inputs.velocity_bc_schedule() {
             Some(segments) => {
                 let (fps_to_display, unit_label) = match units {
                     UnitSystem::Imperial => (1.0, "fps"),
                     UnitSystem::Metric => (0.3048, "m/s"),
                 };
                 let mut block = String::from("\nBC Segments (active)\n=====================\n");
-                for seg in segments {
+                for seg in &segments {
                     let mach_min = seg.velocity_min * 0.3048 / crate::constants::SPEED_OF_SOUND_MPS;
                     let mach_max = seg.velocity_max * 0.3048 / crate::constants::SPEED_OF_SOUND_MPS;
                     block.push_str(&format!(
@@ -3519,11 +4224,7 @@ impl WasmBallistics {
         } else {
             100.0
         };
-        let mut sight_height = if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            50.0
-        };
+        let mut sight_height = crate::terminal_commands::default_sight_height(units.engine());
         // Heights above GROUND (--muzzle-height / --target-height) do NOT change the zero ANGLE —
         // for a same-elevation target they cancel — so they are intentionally not parsed here
         // (silently ignored by the catch-all arm below). The SIGHT height IS honored: the zero
@@ -3555,96 +4256,90 @@ impl WasmBallistics {
         let mut density_altitude: Option<f64> = None;
 
         // Parse arguments
+        // `-o`: the browser prints its own table; json, csv and pdf are refused once parsed.
+        let mut output_refusal: Option<String> = None;
+        let mut seen = Occurrences::new("zero");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-b" | "--bc" => {
-                    if i + 1 < args.len() {
-                        bc = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    bc = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
+                    i += 1;
                 }
                 "--bc-reference" => {
-                    if i + 1 < args.len() {
-                        bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    bc_reference_standard = parse_bc_reference_arg(args[i + 1])?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--target-distance" => {
-                    if i + 1 < args.len() {
-                        target_distance = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target distance"))?;
-                        target_distance_explicit = true;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    target_distance = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target distance"))?;
+                    target_distance_explicit = true;
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    sight_height = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid sight height"))?;
+                    i += 1;
                 }
                 // MBA-1402: inverse mode — a stored bore angle in DEGREES, in place of
                 // --target-distance.
                 "--from-angle" => {
-                    if i + 1 < args.len() {
-                        from_angle = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid from-angle"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    from_angle = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid from-angle"))?,
+                    );
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    drag_model = args[i + 1];
+                    i += 1;
                 }
                 "--cd-scale" => {
-                    if i + 1 < args.len() {
-                        cd_scale = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    cd_scale = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
+                    );
+                    i += 1;
                 }
                 // MBA-1358: elevation tracking CF for the dial-unit banner values (new
                 // arm — require_value hardening per MBA-1343, unlike the legacy arms).
                 "--elevation-cf" => {
-                    elevation_cf = require_value(args, i)?
+                    elevation_cf = require_value("zero", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid elevation CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(elevation_cf) {
@@ -3662,76 +4357,79 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", value, units)?;
-                        temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", value, units)?;
+                    temperature = Some(value);
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = Some(humidity_value(args[i], args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    humidity = Some(humidity_value(args[i], args[i + 1])?);
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--density-altitude" => {
-                    if i + 1 < args.len() {
-                        density_altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--density-altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid density-altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("zero", args, i)?;
+                    density_altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--density-altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid density-altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
+                "-o" | "--output" => {
+                    require_value("zero", args, i)?;
+                    output_refusal = table_only_output("zero", "zero calculation", args[i + 1])?;
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
+        }
+        refuse_missing(
+            "zero",
+            args,
+            &LOAD_FLAGS,
+            &[&["--target-distance"], &["--from-angle"]],
+        )?;
+        if let Some(refusal) = output_refusal {
+            return Err(JsValue::from_str(&refusal));
         }
 
         // Build inputs
@@ -3751,7 +4449,7 @@ impl WasmBallistics {
         }
         if let Some(p) = pressure {
             let p_hpa = match units {
-                UnitSystem::Imperial => p * 33.863886666667, // inHg to hPa
+                UnitSystem::Imperial => p * crate::constants::HPA_PER_INHG, // inHg to hPa
                 UnitSystem::Metric => p,
             };
             // The RAW declared pressure is stored; a declared QNH is reduced when the station
@@ -3982,12 +4680,7 @@ impl WasmBallistics {
                     )
                 }
                 // Thrown, not returned as text, like every other refusal here.
-                Err(e) => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error calculating zero range: {}",
-                        e
-                    )))
-                }
+                Err(e) => return Err(JsValue::from_str(&e.to_string())),
             }
         } else {
             let target_distance_m = match units {
@@ -4041,7 +4734,7 @@ impl WasmBallistics {
                     )
                 }
                 // Thrown, not returned as text, like every other refusal here.
-                Err(e) => return Err(JsValue::from_str(&format!("Error calculating zero: {}", e))),
+                Err(e) => return Err(JsValue::from_str(&e.to_string())),
             }
         };
         // MBA-1356: table-only prepend, same pattern as the trajectory/monte-carlo handlers —
@@ -4067,11 +4760,8 @@ impl WasmBallistics {
         let mut mass = default_mass;
         let mut diameter = default_diameter;
         let mut drag_model = "G1";
-        let mut sight_height = if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            50.0
-        };
+        // Flown, never typed: `--sight-height` is refused (lead solves no zero).
+        let sight_height = crate::terminal_commands::default_sight_height(units.engine());
         let mut target_speed: Option<f64> = None;
         let mut target_angle = 90.0;
         let mut range = 500.0;
@@ -4118,10 +4808,10 @@ impl WasmBallistics {
         // Parsed as Option — an ABSENT flag leaves the pre-existing default objects
         // (WindConditions::default(), AtmosphericConditions::default(), BallisticInputs::
         // default()'s env fields) completely untouched, so a no-env-flag run stays
-        // byte-identical to the pre-flag build by construction. (A display-unit default
-        // like trajectory's 29.92 inHg would NOT: 29.92 x 33.863886666667 = 1013.2075 hPa,
-        // whereas this command has always solved at AtmosphericConditions::default()'s
-        // 1013.25.) Explicit values convert exactly like handle_trajectory_command's.
+        // byte-identical to the pre-flag build by construction. (Trajectory's imperial
+        // default was the rounded 29.92 inHg, 1013.21 hPa, before 0.53.0, where this command
+        // has always solved at AtmosphericConditions::default()'s 1013.25; both are 1013.25
+        // now.) Explicit values convert exactly like handle_trajectory_command's.
         let mut temperature: Option<f64> = None;
         let mut pressure: Option<f64> = None;
         let mut humidity: Option<f64> = None;
@@ -4133,207 +4823,199 @@ impl WasmBallistics {
         let mut wind_direction: Option<f64> = None;
 
         // Parse arguments
+        let mut sight_height_typed = false;
+        let mut seen = Occurrences::new("lead");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-b" | "--bc" => {
-                    if i + 1 < args.len() {
-                        bc = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    bc = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    drag_model = args[i + 1];
+                    i += 1;
                 }
                 "--cd-scale" => {
-                    if i + 1 < args.len() {
-                        cd_scale = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    cd_scale = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
+                    );
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid sight height"))?;
-                        i += 1;
-                    }
+                    // Refused as native refuses it: lead solves no zero, so no sight height
+                    // can change its answer. Like the CLI, the line parses first (a missing
+                    // value, a second --sight-height, a missing --target-speed are refused as
+                    // such), then this is refused, before the load is checked.
+                    require_value("lead", args, i)?;
+                    sight_height_typed = true;
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", value, units)?;
-                        temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", value, units)?;
+                    temperature = Some(value);
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = Some(humidity_value(args[i], args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    humidity = Some(humidity_value(args[i], args[i + 1])?);
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = Some(check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    altitude = Some(check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--wind-speed" => {
-                    if i + 1 < args.len() {
-                        wind_speed = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid wind speed"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    wind_speed = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid wind speed"))?,
+                    );
+                    i += 1;
                 }
                 "--wind-direction" => {
-                    if i + 1 < args.len() {
-                        // MBA-1367: shared degrees+clock helper (same as trajectory's).
-                        wind_direction = Some(
-                            crate::wind::parse_wind_direction_standalone(args[i + 1])
-                                .map_err(|e| JsValue::from_str(&format!("Error: {e}")))?
-                                .degrees,
-                        );
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    // MBA-1367: shared degrees+clock helper (same as trajectory's).
+                    wind_direction = Some(
+                        crate::wind::parse_wind_direction_standalone(args[i + 1])
+                            .map_err(|e| {
+                                JsValue::from_str(&format!(
+                                    "{}: {e}",
+                                    crate::terminal_commands::usage::invalid_value(
+                                        "lead",
+                                        args[i],
+                                        args[i + 1]
+                                    )
+                                ))
+                            })?
+                            .degrees,
+                    );
+                    i += 1;
                 }
                 "--target-speed" => {
-                    if i + 1 < args.len() {
-                        let speed: f64 = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target speed"))?;
-                        // Same bound native lead enforces via f64_range(0.0, 300.0)
-                        // (review fix M1) — reject, never silently clamp.
-                        if !(0.0..=300.0).contains(&speed) {
-                            return Err(JsValue::from_str(&format!(
-                                "--target-speed must be between 0 and 300 (mph/m/s), got {}",
-                                speed
-                            )));
-                        }
-                        target_speed = Some(speed);
-                        i += 1;
+                    require_value("lead", args, i)?;
+                    let speed: f64 = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target speed"))?;
+                    // Same bound native lead enforces via f64_range(0.0, 300.0)
+                    // (review fix M1) — reject, never silently clamp.
+                    if !(0.0..=300.0).contains(&speed) {
+                        return Err(JsValue::from_str(&format!(
+                            "--target-speed must be between 0 and 300 (mph/m/s), got {}",
+                            speed
+                        )));
                     }
+                    target_speed = Some(speed);
+                    i += 1;
                 }
                 "--target-angle" => {
-                    if i + 1 < args.len() {
-                        target_angle = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid target angle"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    target_angle = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid target angle"))?;
+                    i += 1;
                 }
                 "--range" => {
-                    if i + 1 < args.len() {
-                        range = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid range"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    range = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid range"))?;
+                    i += 1;
                 }
                 "--use-powder-sensitivity" => use_powder_sensitivity = true,
                 "--powder-temp-sensitivity" => {
-                    if i + 1 < args.len() {
-                        powder_temp_sensitivity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    powder_temp_sensitivity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?;
+                    i += 1;
                 }
                 "--powder-temp" => {
-                    if i + 1 < args.len() {
-                        powder_temp = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
-                        powder_temp_provided = true;
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    powder_temp = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid powder temp"))?;
+                    powder_temp_provided = true;
+                    i += 1;
                 }
                 "--powder-temp-curve" => {
-                    if i + 1 < args.len() {
-                        powder_temp_curve_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    powder_temp_curve_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--adjustment-unit" => {
-                    if i + 1 < args.len() {
-                        adjustment_unit = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    adjustment_unit = args[i + 1];
+                    i += 1;
                 }
                 "--windage-click-value" => {
-                    if i + 1 < args.len() {
-                        windage_click_value = Some(args[i + 1]);
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    windage_click_value = Some(args[i + 1]);
+                    i += 1;
                 }
                 // MBA-1358: new arm — require_value hardening per MBA-1343, unlike the
                 // legacy raw-i+1 arms around it. Same accepted band as native.
                 "--windage-cf" => {
-                    windage_cf = require_value(args, i)?
+                    windage_cf = require_value("lead", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid windage CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(windage_cf) {
@@ -4345,10 +5027,9 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        lead_output = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("lead", args, i)?;
+                    lead_output = args[i + 1];
+                    i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
                 // pre-scans it to set the unit system before dispatch. Skip it here so
@@ -4356,20 +5037,26 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing("lead", args, &[&["--target-speed"]], &[])?;
+        if sight_height_typed {
+            return Err(JsValue::from_str(
+                crate::terminal_commands::LEAD_SIGHT_HEIGHT_REFUSAL,
+            ));
+        }
+        // The load the CLI requires unless a saved profile gives it (which this terminal
+        // refuses), in its order and words.
+        if let Some(spellings) = LOAD_FLAGS.iter().find(|spellings| !typed(args, spellings)) {
+            return Err(required(spellings[0]));
+        }
 
         let target_speed =
-            target_speed.ok_or_else(|| JsValue::from_str("--target-speed is required"))?;
+            target_speed.ok_or_else(|| missing_argument("lead", "--target-speed"))?;
 
         // MBA-1355: smoa/iphy join mil/moa as real display units (mirrors native
         // handle_lead's Smoa|Iphy match arm — sol.lead_mil * smoa_per_mil()). MBA-1410:
@@ -4377,6 +5064,9 @@ impl WasmBallistics {
         // --windage-click-value -- lead's single column is windage-like (a horizontal
         // hold), same axis native resolves it against. WASM has no --profile, so there is
         // no elevation_click/profile fallback here, only the explicit flag.
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[windage_click_value])
+            .map_err(|e| JsValue::from_str(&e))?;
         let adjustment_unit_lower = adjustment_unit.to_lowercase();
         let windage_click: Option<crate::adjustment::ClickValue> = match adjustment_unit_lower
             .as_str()
@@ -4399,11 +5089,13 @@ impl WasmBallistics {
             }
         };
 
+        // Read in any case, as the CLI reads it; the refusal names the value in lower case, so
+        // `CSV` is refused in `csv`'s words.
         let lead_output_lower = lead_output.to_lowercase();
         if lead_output_lower != "table" && lead_output_lower != "json" {
             return Err(JsValue::from_str(&format!(
                 "Invalid --output '{}' (expected table or json)",
-                lead_output
+                lead_output_lower
             )));
         }
 
@@ -4561,11 +5253,13 @@ impl WasmBallistics {
                     UnitSystem::Metric => ("m", "m/s"),
                 };
                 let lead_disp = match units {
-                    UnitSystem::Imperial => sol.lead_m * 1.09361, // m to yards
+                    UnitSystem::Imperial => sol.lead_m * crate::constants::YARDS_PER_METER, // m to yards
                     UnitSystem::Metric => sol.lead_m,
                 };
                 let intercept_disp = match units {
-                    UnitSystem::Imperial => sol.corrected_range_m * 1.09361,
+                    UnitSystem::Imperial => {
+                        sol.corrected_range_m * crate::constants::YARDS_PER_METER
+                    }
                     UnitSystem::Metric => sol.corrected_range_m,
                 };
                 // Requested --adjustment-unit is listed first; MIL is always shown second
@@ -4647,203 +5341,248 @@ impl WasmBallistics {
                 ))
             }
             // Air that cannot exist aloft, found in flight, in the terminal's words.
-            Err(crate::moving_target::LeadError::Solver(e)) => Err(JsValue::from_str(&format!(
-                "Error calculating lead: {}",
-                crate::moving_target::LeadError::Solver(
-                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
+            Err(crate::moving_target::LeadError::Solver(e)) => Err(JsValue::from_str(
+                &crate::moving_target::LeadError::Solver(
+                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1]),
                 )
-            ))),
-            Err(e) => Err(JsValue::from_str(&format!("Error calculating lead: {}", e))),
+                .to_string(),
+            )),
+            Err(e) => Err(JsValue::from_str(&e.to_string())),
         }
     }
 
+    /// `monte-carlo`: the CLI's command, run and printed by the library both surfaces share
+    /// ([`crate::terminal_commands::monte_carlo`]), so the same flags draw the same shots from
+    /// the same `--seed` and print the same bytes. This parses the line as the CLI's parser
+    /// does: every flag it takes, its defaults, and its refusals in its words. A loaded drag
+    /// table (`loadDragTable`) is the CLI's `--drag-table`, which reads a file and is refused.
+    ///
+    /// The summary carries the lines the CLI writes to stderr ahead of it, where its terminal
+    /// shows them; `-o json` and `-o statistics` stay pure.
     #[cfg(feature = "wasm-monte-carlo")]
     fn handle_monte_carlo_command(
         &self,
         args: &[&str],
         units: UnitSystem,
     ) -> Result<String, JsValue> {
-        // Default values
-        let (default_velocity, default_mass, default_diameter) = match units {
-            UnitSystem::Imperial => (2700.0, 168.0, 0.308),
-            UnitSystem::Metric => (823.0, 10.9, 7.82),
+        use crate::terminal_commands::monte_carlo::{
+            monte_carlo, monte_carlo_sight_height_note, parse_confidence_level,
+            parse_positive_half_width, MonteCarloAdaptive, MonteCarloFormat, MonteCarloMode,
+            MonteCarloRequest, MonteCarloWez,
         };
+        use crate::terminal_commands::usage;
 
-        let mut velocity = default_velocity;
-        let mut angle = 0.0;
-        let mut bc = 0.475;
-        let mut bc_reference_standard = BcReferenceStandard::Icao;
-        let mut mass = default_mass;
-        let mut diameter = default_diameter;
-        let mut num_sims = 1000;
-        // The two std-dev flags stay unset until parsed: the base (non-WEZ) path keeps
-        // this handler's historical defaults (10 fps / 3 m/s velocity std, 2 mph /
-        // 0.5 m/s wind std), while the --wez path uses the native CLI's clap defaults
-        // (1.0 each, user units) so a WEZ sweep with identical args is byte-identical
-        // to the native binary (MBA-1343 Phase C).
-        let mut velocity_std: Option<f64> = None;
-        let mut angle_std = 0.1;
-        let mut bc_std = 0.01;
-        let mut wind_speed_std: Option<f64> = None;
-        let mut wind_direction_std = 0.0;
-        let mut drag_model = "G1";
-        // MBA-1356: whole-curve drag scale for a custom drag table. None until parsed;
-        // resolved against self.drag_table once the arg-parse loop is done, shared by both
-        // the base and --wez dispatch below.
+        // The load is required (refused below when left out); every other flag starts at the
+        // CLI's default.
+        let mut request = MonteCarloRequest::new(0.0, 0.0, 0.0, 0.0);
+        let mut wez = MonteCarloWez::default();
+        let mut adaptive = MonteCarloAdaptive::default();
+        // `--wez` and `--adaptive` in the order typed, and where a flag only one of them takes
+        // was first typed: the CLI refuses the pair together, and either's own flags without it.
+        let mut modes: Vec<&str> = Vec::new();
+        let mut wez_flag_at: Option<usize> = None;
+        let mut adaptive_flag_at: Option<usize> = None;
         let mut cd_scale: Option<f64> = None;
-        // Relative humidity, PERCENT (validated at parse); native `monte-carlo --humidity`.
-        let mut humidity = crate::atmosphere::DEFAULT_HUMIDITY_PERCENT;
-        // MBA-1343 Phase C: WEZ (Weapon Employment Zone) sweep mode, mirroring the
-        // native `monte-carlo --wez` flag set (MBA-1317). The wez-only flags are kept
-        // as Options so using one without --wez can be rejected (native clap's
-        // `requires = "wez"`), not silently ignored.
-        let mut wez = false;
-        let mut target_size: Option<String> = None;
-        let mut wind_call_error: Option<f64> = None;
-        let mut wez_start: Option<f64> = None;
-        let mut wez_end: Option<f64> = None;
-        let mut wez_step: Option<f64> = None;
-        let mut output = "summary";
 
-        // Parse arguments. Every value-taking flag goes through `require_value`, so a
-        // flag dangling at the end of the line is an error, never a silent skip; bare
-        // non-flag tokens are rejected like native clap's "unexpected argument".
+        let mut seen = Occurrences::new(MONTE_CARLO);
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    velocity = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    request.velocity = mc_bounded(args, i, "velocity", 0.0, 6000.0)?;
                     i += 1;
                 }
                 "-a" | "--angle" => {
-                    angle = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid angle"))?;
+                    request.angle = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--auto-zero" => {
+                    request.auto_zero = Some(mc_bounded(args, i, "auto_zero", 0.001, 100000.0)?);
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid BC"))?;
-                    i += 1;
-                }
-                "--bc-reference" => {
-                    bc_reference_standard = parse_bc_reference_arg(require_value(args, i)?)?;
-                    i += 1;
-                }
-                "-m" | "--mass" => {
-                    mass = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                    i += 1;
-                }
-                "-d" | "--diameter" => {
-                    diameter = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                    i += 1;
-                }
-                "-n" | "--num-sims" => {
-                    num_sims = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid number of simulations"))?;
-                    i += 1;
-                }
-                "--velocity-std" => {
-                    velocity_std = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity std"))?,
-                    );
-                    i += 1;
-                }
-                "--angle-std" => {
-                    angle_std = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid angle std"))?;
-                    i += 1;
-                }
-                "--bc-std" => {
-                    bc_std = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid BC std"))?;
-                    i += 1;
-                }
-                // --wind-std is the native CLI's name for this flag; accept both so a
-                // native command line pastes into the terminal unchanged.
-                "--wind-speed-std" | "--wind-std" => {
-                    wind_speed_std = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind speed std"))?,
-                    );
-                    i += 1;
-                }
-                "--wind-direction-std" | "--wind-dir-std" => {
-                    wind_direction_std = require_value(args, i)?
-                        .parse()
-                        .map_err(|_| JsValue::from_str("Invalid wind direction std"))?;
+                    request.bc = mc_bounded(args, i, "bc", 0.001, 2.0)?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value(args, i)?;
+                    let value = mc_text(args, i, false)?;
+                    request.drag_model = DragModel::from_str(value)
+                        .ok_or_else(|| mc_invalid_value(args, i, value))?;
                     i += 1;
                 }
-                "--cd-scale" => {
-                    cd_scale = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid cd-scale"))?,
-                    );
+                "--bc-reference" => {
+                    let value = mc_text(args, i, false)?;
+                    request.bc_reference = match value.to_ascii_lowercase().as_str() {
+                        "icao" => BcReferenceStandard::Icao,
+                        "army-standard-metro" => BcReferenceStandard::ArmyStandardMetro,
+                        _ => return Err(mc_invalid_value(args, i, value)),
+                    };
+                    i += 1;
+                }
+                "-m" | "--mass" => {
+                    request.mass = mc_bounded(args, i, "mass", 0.1, 2000.0)?;
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    request.diameter = mc_bounded(args, i, "diameter", 0.01, 60.0)?;
+                    i += 1;
+                }
+                "-n" | "--num-sims" => {
+                    request.num_sims = mc_count(args, i)?;
+                    i += 1;
+                }
+                "--velocity-std" => {
+                    request.velocity_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--angle-std" => {
+                    request.angle_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--bc-std" => {
+                    request.bc_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-std" => {
+                    request.wind_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction-std" | "--wind-dir-std" => {
+                    request.wind_direction_std = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    request.wind_speed = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    let value = mc_text(args, i, true)?;
+                    request.wind_direction = crate::wind::parse_wind_direction_standalone(value)
+                        .map_err(|e| mc_invalid_value_because(args, i, value, &e.to_string()))?;
+                    i += 1;
+                }
+                "--wind-ref" => {
+                    let value = mc_text(args, i, false)?;
+                    request.wind_reference = crate::wind::WindReference::parse(value)
+                        .map_err(|_| mc_invalid_value(args, i, value))?;
+                    i += 1;
+                }
+                "--shot-direction" => {
+                    request.shot_direction = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--wind-vertical" => {
+                    request.wind_vertical = mc_bounded(args, i, "wind_vertical", -100.0, 100.0)?;
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value(args, i)?)?;
+                    let value = mc_text(args, i, true)?;
+                    request.humidity = crate::atmosphere::parse_humidity_percent_text(value)
+                        .map(crate::atmosphere::RelativeHumidity::percent)
+                        .map_err(|reason| {
+                            // A number is echoed as the CLI echoes it (`2e2` as `200`).
+                            let shown = value
+                                .trim()
+                                .parse::<f64>()
+                                .map(crate::atmosphere::echo_number)
+                                .unwrap_or_else(|_| value.to_string());
+                            mc_invalid_value_because(args, i, &shown, &reason)
+                        })?;
                     i += 1;
                 }
-                "--wez" => {
-                    wez = true;
+                "--target-distance" => {
+                    request.target_distance = Some(mc_value(args, i)?);
+                    i += 1;
                 }
+                "--target-radius" => {
+                    request.target_radius = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                // The CLI reads the table from a file; here a table is loaded with
+                // loadDragTable, and every run flies it.
+                "--drag-table" => return Err(no_drag_table_file()),
+                "--cd-scale" => {
+                    cd_scale = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--cant" | "--cant-angle" => {
+                    request.cant = mc_value(args, i)?;
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    request.sight_offset = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    request.sight_height = Some(mc_value(args, i)?);
+                    i += 1;
+                }
+                "--wez" => modes.push("--wez"),
                 "--target-size" => {
-                    target_size = Some(require_value(args, i)?.to_string());
+                    wez.target_size = Some(mc_text(args, i, false)?.to_string());
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wind-call-error" => {
-                    wind_call_error = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wind call error"))?,
-                    );
+                    wez.wind_call_error = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wez-start" => {
-                    wez_start = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wez start range"))?,
-                    );
+                    wez.start = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wez-end" => {
-                    wez_end = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wez end range"))?,
-                    );
+                    wez.end = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
                     i += 1;
                 }
                 "--wez-step" => {
-                    wez_step = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid wez step"))?,
+                    wez.step = mc_value(args, i)?;
+                    wez_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--adaptive" => modes.push("--adaptive"),
+                "--confidence" => {
+                    let value = mc_text(args, i, false)?;
+                    request.confidence = Some(
+                        parse_confidence_level(value)
+                            .map_err(|reason| mc_invalid_value_because(args, i, value, &reason))?,
                     );
                     i += 1;
                 }
+                "--target-ci-half-width" => {
+                    let value = mc_text(args, i, true)?;
+                    adaptive.target_half_width = parse_positive_half_width(value)
+                        .map_err(|reason| mc_invalid_value_because(args, i, value, &reason))?;
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--min-samples" => {
+                    adaptive.min_samples = Some(mc_count(args, i)?);
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--max-samples" => {
+                    adaptive.max_samples = Some(mc_positive_count(args, i)?);
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--mc-batch-size" => {
+                    adaptive.batch_size = mc_positive_count(args, i)?;
+                    adaptive_flag_at.get_or_insert(i);
+                    i += 1;
+                }
+                "--seed" => {
+                    request.seed = Some(mc_count(args, i)?);
+                    i += 1;
+                }
                 "-o" | "--output" => {
-                    output = require_value(args, i)?;
+                    let value = mc_text(args, i, false)?;
+                    request.format = MonteCarloFormat::parse(value)
+                        .ok_or_else(|| mc_invalid_value(args, i, value))?;
                     i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
@@ -4852,499 +5591,107 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                // Bare non-flag tokens are equally errors (native clap: "unexpected
-                // argument"): silently ignoring them made e.g. a mistyped flag value
-                // look like a successful run (MBA-1343 review).
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error: unexpected argument '{other}'"
-                    )));
-                }
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
-
-        // MBA-1356: --cd-scale requires a loaded drag table, mirroring the native CLI's
-        // --cd-scale/--drag-table pairing requirement. Validate before any solve — shared by
-        // both the --wez and base dispatch below, since both read the same self.drag_table.
-        if cd_scale.is_some() && self.drag_table.borrow().is_none() {
-            return Err(JsValue::from_str(CD_SCALE_REQUIRES_DRAG_TABLE));
+        // As the CLI's parser refuses them once the line has parsed: --wez with --adaptive
+        // first, then the required load and the flags another flag needs, in one list.
+        if let [first, second, ..] = modes[..] {
+            return Err(JsValue::from_str(&usage::cannot_be_used_with(
+                first, second,
+            )));
         }
-
-        // MBA-1343 Phase C: WEZ sweep mode. Mirrors the native dispatch
-        // (Commands::MonteCarlo with `wez: true` in main.rs): convert to metric, run
-        // the shared seeded compute (ballistics_engine::wez::compute_wez_with_humidity), and render
-        // summary / statistics / full exactly as the native printers do.
-        if wez {
-            return self.run_monte_carlo_wez(
-                units,
-                velocity,
-                angle,
-                bc,
-                bc_reference_standard,
-                mass,
-                diameter,
-                num_sims,
-                velocity_std,
-                angle_std,
-                bc_std,
-                wind_speed_std,
-                wind_direction_std,
-                wind_call_error,
-                target_size.as_deref(),
-                wez_start,
-                wez_end,
-                wez_step,
-                drag_model,
-                cd_scale,
-                humidity,
-                output,
-            );
+        let mut missing: Vec<&str> = LOAD_FLAGS
+            .iter()
+            .filter(|spellings| !typed(args, spellings))
+            .map(|spellings| spellings[0])
+            .collect();
+        let is_wez = modes.contains(&"--wez");
+        let is_adaptive = modes.contains(&"--adaptive");
+        // The switch a typed flag needs, in the order the flags were first typed. The CLI's
+        // parser lets one go missing when the other switch is given (the two conflict), and the
+        // line runs with the given one; it lists it all the same when something else is missing.
+        let mut needed: Vec<(usize, &str)> = [
+            (wez_flag_at, "--wez", is_wez),
+            (adaptive_flag_at, "--adaptive", is_adaptive),
+        ]
+        .into_iter()
+        .filter_map(|(at, switch, given)| Some((at?, switch)).filter(|_| !given))
+        .collect();
+        needed.sort_unstable();
+        // (Only the switch not given can be needed, so one given excuses every need.)
+        if !missing.is_empty() || (!needed.is_empty() && !is_wez && !is_adaptive) {
+            missing.extend(needed.iter().map(|&(_, switch)| switch));
+            return Err(JsValue::from_str(&usage::required_arguments_missing(
+                MONTE_CARLO,
+                &missing,
+            )));
         }
-        // The wez-only flags mirror native clap's `requires = "wez"`: using one
-        // without --wez is an error, never a silent no-op.
-        if target_size.is_some() {
-            return Err(JsValue::from_str("--target-size requires --wez"));
-        }
-        if wind_call_error.is_some() {
-            return Err(JsValue::from_str("--wind-call-error requires --wez"));
-        }
-        if wez_start.is_some() {
-            return Err(JsValue::from_str("--wez-start requires --wez"));
-        }
-        if wez_end.is_some() {
-            return Err(JsValue::from_str("--wez-end requires --wez"));
-        }
-        if wez_step.is_some() {
-            return Err(JsValue::from_str("--wez-step requires --wez"));
-        }
-        // Base monte-carlo has a single (summary) output format on the WASM surface;
-        // the statistics/full modes native supports there remain a documented gap.
-        match output.to_lowercase().as_str() {
-            "summary" | "table" => {}
-            other => {
-                return Err(JsValue::from_str(&format!(
-                    "-o {other} requires --wez in the WASM terminal (base monte-carlo has a single summary output)"
-                )));
-            }
-        }
-        // Historical base-path defaults (pre-WEZ behavior, unchanged).
-        let velocity_std = velocity_std.unwrap_or(if units == UnitSystem::Imperial {
-            10.0
+        request.mode = if is_wez {
+            MonteCarloMode::Wez(wez)
+        } else if is_adaptive {
+            MonteCarloMode::Adaptive(adaptive)
         } else {
-            3.0
-        });
-        let wind_speed_std = wind_speed_std.unwrap_or(if units == UnitSystem::Imperial {
-            2.0
-        } else {
-            0.5
-        });
-
-        // Build inputs
-        let mut inputs = InternalBallisticInputs::default();
-
-        // Convert units
-        match units {
-            UnitSystem::Imperial => {
-                inputs.muzzle_velocity = velocity * 0.3048;
-                inputs.bullet_mass = mass * crate::constants::GRAINS_TO_KG;
-                inputs.bullet_diameter = diameter * 0.0254;
-            }
-            UnitSystem::Metric => {
-                inputs.muzzle_velocity = velocity;
-                inputs.bullet_mass = mass * 0.001;
-                inputs.bullet_diameter = diameter * 0.001;
-            }
-        }
-
-        // MBA-1135: mass-based length estimate (mirrors CLI/FFI); replaces the mass-blind
-        // 4.5-caliber heuristic. WASM otherwise left it at the struct default.
-        inputs.bullet_length =
-            crate::stability::estimate_bullet_length_m(inputs.bullet_diameter, inputs.bullet_mass);
-        if inputs.bullet_length <= 0.0 {
-            inputs.bullet_length = inputs.bullet_diameter * 4.5;
-        }
-
-        inputs.bc_value = bc;
-        inputs.bc_reference_standard = bc_reference_standard;
-        // Honor --drag-model (mirrors the trajectory/zero handlers); previously the Monte
-        // Carlo path silently always used the G1 default even when G7 was intended.
-        let drag_model_parsed = DragModel::from_str(drag_model)
-            .ok_or_else(|| JsValue::from_str("Invalid drag model"))?;
-        inputs.bc_type = drag_model_parsed;
-        // Custom drag table (MBA-1328): see handle_trajectory_command for the rationale —
-        // applied unconditionally, no gate flag, mirrors native --drag-table on `monte-carlo`.
-        // Note: with a table active, --bc-std dispersion becomes a no-op for drag (the table
-        // fixes Cd directly) — same documented caveat as native (CLI_USAGE.md).
-        if let Some(table) = self.drag_table.borrow().as_ref() {
-            inputs.custom_drag_table = Some(table.clone());
-        }
-        // MBA-1356: pairing already validated (before any solve, above); just apply. The
-        // warning is prepended to the result string below, table-only.
-        if let Some(scale) = cd_scale {
-            inputs.cd_scale = scale;
-        }
-        let cd_scale_warning = cd_scale.and_then(cd_scale_range_warning);
-        // MBA-1365: table-only, same rationale as handle_trajectory_command.
-        let bc_reference_warning = inputs
-            .bc_reference_standard_inert_warning()
-            .map(|w| format!("{w}\n\n"));
-        inputs.muzzle_angle = angle * std::f64::consts::PI / 180.0;
-        inputs.muzzle_height = 1.5;
-        inputs.ground_threshold = 0.0;
-        // The sampler builds every trial's atmosphere from these inputs.
-        inputs.humidity_percent = humidity;
-
-        // Create Monte Carlo parameters
-        let params = MonteCarloParams {
-            num_simulations: num_sims,
-            velocity_std_dev: velocity_std
-                * (if units == UnitSystem::Imperial {
-                    0.3048
-                } else {
-                    1.0
-                }),
-            angle_std_dev: angle_std * std::f64::consts::PI / 180.0,
-            bc_std_dev: bc_std,
-            wind_speed_std_dev: wind_speed_std
-                * (if units == UnitSystem::Imperial {
-                    0.44704
-                } else {
-                    1.0
-                }),
-            base_wind_speed: 0.0,
-            base_wind_direction: 0.0,
-            azimuth_std_dev: 0.001,
-            target_distance: None,
+            MonteCarloMode::Fixed
         };
 
-        let body = match run_monte_carlo_with_direction_std_dev(
-            inputs,
-            params,
-            wind_direction_std * std::f64::consts::PI / 180.0,
+        // What the CLI says and refuses before the run, in its order: the sight height, then
+        // the drag table and its --cd-scale.
+        let engine_units = units.engine();
+        let mut notes: Vec<String> = Vec::new();
+        let sight_height_m = crate::terminal_commands::UnitConverter::sight_height_to_metric(
+            request
+                .sight_height
+                .unwrap_or_else(|| crate::terminal_commands::default_sight_height(engine_units)),
+            engine_units,
+        );
+        if !sight_height_m.is_finite() {
+            return Err(JsValue::from_str("--sight-height must be a finite number"));
+        }
+        if let Some(note) = monte_carlo_sight_height_note(
+            request.sight_height.is_some(),
+            request.cant,
+            is_wez,
+            request.auto_zero.is_some(),
         ) {
-            Ok(results) => {
-                // Calculate statistics
-                let mean_range: f64 =
-                    results.ranges.iter().sum::<f64>() / results.ranges.len() as f64;
-                let mean_velocity: f64 = results.impact_velocities.iter().sum::<f64>()
-                    / results.impact_velocities.len() as f64;
-
-                let range_std = {
-                    let variance: f64 = results
-                        .ranges
-                        .iter()
-                        .map(|r| (r - mean_range).powi(2))
-                        .sum::<f64>()
-                        / results.ranges.len() as f64;
-                    variance.sqrt()
-                };
-
-                let velocity_std = {
-                    let variance: f64 = results
-                        .impact_velocities
-                        .iter()
-                        .map(|v| (v - mean_velocity).powi(2))
-                        .sum::<f64>()
-                        / results.impact_velocities.len() as f64;
-                    variance.sqrt()
-                };
-
-                // Convert back to display units
-                let (range_unit, velocity_unit) = match units {
-                    UnitSystem::Imperial => ("yards", "fps"),
-                    UnitSystem::Metric => ("meters", "m/s"),
-                };
-
-                let display_mean_range = match units {
-                    UnitSystem::Imperial => mean_range * 1.09361,
-                    UnitSystem::Metric => mean_range,
-                };
-
-                let display_range_std = match units {
-                    UnitSystem::Imperial => range_std * 1.09361,
-                    UnitSystem::Metric => range_std,
-                };
-
-                let display_mean_velocity = match units {
-                    UnitSystem::Imperial => mean_velocity * 3.28084,
-                    UnitSystem::Metric => mean_velocity,
-                };
-
-                let display_velocity_std = match units {
-                    UnitSystem::Imperial => velocity_std * 3.28084,
-                    UnitSystem::Metric => velocity_std,
-                };
-
-                format!(
-                    "Monte Carlo Simulation Results\n\
-                     ==============================\n\
-                     Simulations Run: {}\n\n\
-                     Range Statistics:\n\
-                     - Mean: {:.1} {}\n\
-                     - Std Dev: {:.1} {}\n\
-                     - Min: {:.1} {}\n\
-                     - Max: {:.1} {}\n\n\
-                     Impact Velocity Statistics:\n\
-                     - Mean: {:.0} {}\n\
-                     - Std Dev: {:.0} {}\n\
-                     - Min: {:.0} {}\n\
-                     - Max: {:.0} {}",
-                    num_sims,
-                    display_mean_range,
-                    range_unit,
-                    display_range_std,
-                    range_unit,
-                    results
-                        .ranges
-                        .iter()
-                        .min_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            1.09361
-                        } else {
-                            1.0
-                        }),
-                    range_unit,
-                    results
-                        .ranges
-                        .iter()
-                        .max_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            1.09361
-                        } else {
-                            1.0
-                        }),
-                    range_unit,
-                    display_mean_velocity,
-                    velocity_unit,
-                    display_velocity_std,
-                    velocity_unit,
-                    results
-                        .impact_velocities
-                        .iter()
-                        .min_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            3.28084
-                        } else {
-                            1.0
-                        }),
-                    velocity_unit,
-                    results
-                        .impact_velocities
-                        .iter()
-                        .max_by(|a, b| a.partial_cmp(b).unwrap())
-                        .unwrap()
-                        * (if units == UnitSystem::Imperial {
-                            3.28084
-                        } else {
-                            1.0
-                        }),
-                    velocity_unit,
-                )
-            }
-            // Thrown, not returned as text, like every other refusal here; air that cannot exist
-            // aloft in the terminal's words.
-            Err(e) => {
-                return Err(JsValue::from_str(&format!(
-                    "Error running Monte Carlo simulation: {}",
-                    e.in_terminal_words(units.engine(), SHOT_AIR_FLAGS[1])
-                )))
-            }
-        };
-        // MBA-1356: table-only prepend, same pattern as the trajectory handler — this
-        // command has no JSON/CSV output mode to protect from contamination.
-        Ok(format!(
-            "{}{}{}",
-            cd_scale_warning.as_deref().unwrap_or(""),
-            bc_reference_warning.as_deref().unwrap_or(""),
-            body
-        ))
-    }
-
-    /// Native `monte-carlo --wez` parity path (MBA-1343 Phase C): unit conversions
-    /// mirror the native dispatch factor-for-factor, the compute is the shared
-    /// per-step-seeded [`crate::wez::compute_wez_with_humidity`] core (deterministic, so outputs
-    /// are directly comparable to the native binary), and the three renderers replicate the native
-    /// printers byte-for-byte.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
-    )]
-    #[cfg(feature = "wasm-monte-carlo")]
-    fn run_monte_carlo_wez(
-        &self,
-        units: UnitSystem,
-        velocity: f64,
-        angle: f64,
-        bc: f64,
-        bc_reference_standard: BcReferenceStandard,
-        mass: f64,
-        diameter: f64,
-        num_sims: usize,
-        velocity_std: Option<f64>,
-        angle_std: f64,
-        bc_std: f64,
-        wind_speed_std: Option<f64>,
-        wind_direction_std: f64,
-        wind_call_error: Option<f64>,
-        target_size: Option<&str>,
-        wez_start: Option<f64>,
-        wez_end: Option<f64>,
-        wez_step: Option<f64>,
-        drag_model: &str,
-        cd_scale: Option<f64>,
-        humidity: f64,
-        output: &str,
-    ) -> Result<String, JsValue> {
-        // Native clap defaults: --velocity-std 1.0, --wind-std 1.0, --wind-call-error
-        // 0.0, --wez-start 200, --wez-end 1000, --wez-step 100 — all in user units.
-        // (The base WASM monte-carlo keeps its own historical std defaults; see
-        // handle_monte_carlo_command.)
-        let velocity_std = velocity_std.unwrap_or(1.0);
-        let wind_speed_std = wind_speed_std.unwrap_or(1.0);
-        let wind_call_error = wind_call_error.unwrap_or(0.0);
-        let wez_start = wez_start.unwrap_or(200.0);
-        let wez_end = wez_end.unwrap_or(1000.0);
-        let wez_step = wez_step.unwrap_or(100.0);
-
-        // Native MonteCarloOutput mode names first; the WASM terminal's conventional
-        // table/csv/json spellings map onto the same three modes (table -> summary,
-        // csv -> statistics, json -> full).
-        let output = match output.to_lowercase().as_str() {
-            "summary" | "table" => WezOutputMode::Summary,
-            "statistics" | "csv" => WezOutputMode::Statistics,
-            "full" | "json" => WezOutputMode::Full,
-            other => {
-                return Err(JsValue::from_str(&format!(
-                    "Invalid --output '{other}' (expected summary, statistics, or full; \
-                     table/csv/json are accepted aliases)"
-                )))
-            }
-        };
-
-        let target_size_spec = target_size.ok_or_else(|| {
-            JsValue::from_str("--target-size is required with --wez (e.g. --target-size 18x30)")
-        })?;
-        let target_size_parsed = crate::wez::parse_target_size(target_size_spec)
-            .map_err(|e| JsValue::from_str(&format!("--target-size: {e}")))?;
-        let target_size_metric = target_size_parsed.to_metric(engine_units(units));
-
-        // Unit conversions, mirroring the native dispatch (UnitConverter::*_to_metric).
-        let (velocity_metric, mass_metric, diameter_metric) = match units {
-            UnitSystem::Imperial => (
-                velocity * 0.3048,
-                mass * crate::constants::GRAINS_TO_KG,
-                diameter * 0.0254,
-            ),
-            UnitSystem::Metric => (velocity, mass * 0.001, diameter * 0.001),
-        };
-        let velocity_std_metric = match units {
-            UnitSystem::Imperial => velocity_std * 0.3048, // fps to m/s
-            UnitSystem::Metric => velocity_std,
-        };
-        let to_wind = |v: f64| match units {
-            UnitSystem::Imperial => v * 0.44704, // mph to m/s
-            UnitSystem::Metric => v,
-        };
-        let to_distance = |v: f64| match units {
-            UnitSystem::Imperial => v * 0.9144, // yards to meters
-            UnitSystem::Metric => v,
-        };
-
-        // Custom drag table (MBA-1328): applied unconditionally when loaded, mirroring
-        // native --drag-table on `monte-carlo` (see handle_monte_carlo_command).
-        let custom_drag_table = self.drag_table.borrow().as_ref().cloned();
-
-        // --drag-model (a WASM-surface extension; the native `monte-carlo` has no such
-        // flag and always sweeps G1). Same validation/message as the base path below.
-        let drag_model = DragModel::from_str(drag_model)
-            .ok_or_else(|| JsValue::from_str("Invalid drag model"))?;
-
-        // MBA-1356: pairing already validated by the caller (handle_monte_carlo_command,
-        // before any solve); just resolve the value and the out-of-range nudge here.
-        let cd_scale_warning = cd_scale.and_then(cd_scale_range_warning);
-        let cd_scale = cd_scale.unwrap_or(1.0);
-        // MBA-1365: table-only, same rationale as handle_trajectory_command.
-        // `compute_wez_with_humidity` has no `BallisticInputs` to ask, so check the same two
-        // primitives directly.
-        let bc_reference_warning = if custom_drag_table.is_some()
-            && matches!(
-                bc_reference_standard,
-                BcReferenceStandard::ArmyStandardMetro
-            ) {
-            Some(format!("{BC_REFERENCE_STANDARD_INERT_WARNING}\n\n"))
-        } else {
-            None
-        };
-
-        // MBA-1365: `compute_wez_with_humidity` owns its own solve plumbing (no
-        // `BcReferenceStandard` field), so apply the one ASM->ICAO multiply here instead — to both
-        // the mean and its std dev, linear-equivalent to converting every sampled BC downstream.
-        let bc_metric = match bc_reference_standard {
-            BcReferenceStandard::Icao => bc,
-            BcReferenceStandard::ArmyStandardMetro => bc * crate::constants::ASM_TO_ICAO_BC,
-        };
-        let bc_std_metric = match bc_reference_standard {
-            BcReferenceStandard::Icao => bc_std,
-            BcReferenceStandard::ArmyStandardMetro => bc_std * crate::constants::ASM_TO_ICAO_BC,
-        };
-
-        // Flags the WASM monte-carlo surface does not (yet) expose keep the native
-        // defaults: base wind (--wind-speed / --wind-direction / --wind-vertical) and
-        // --cant are all 0.
-        let result = crate::wez::compute_wez_with_humidity(
-            velocity_metric,
-            angle,
-            bc_metric,
-            mass_metric,
-            diameter_metric,
-            num_sims,
-            velocity_std_metric,
-            angle_std,
-            bc_std_metric,
-            to_wind(wind_speed_std),
-            wind_direction_std,
-            0.0, // wind_speed
-            0.0, // wind_direction
-            0.0, // wind_vertical
-            to_wind(wind_call_error),
-            target_size_metric,
-            to_distance(wez_start),
-            to_distance(wez_end),
-            to_distance(wez_step),
-            drag_model,
-            custom_drag_table,
-            cd_scale,
-            0.0, // cant
-            0.0, // sight_offset_lateral_m (not exposed on this surface, like cant)
-            // Validated when --humidity was parsed; this cannot fail.
-            crate::atmosphere::RelativeHumidity::try_percent(humidity)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?,
-        )
-        .map_err(|e| JsValue::from_str(&e.to_string()))?;
-
-        match output {
-            // JSON/CSV must stay pure machine output — the cd_scale nudge is table-only,
-            // same convention as every other prepended warning in this file.
-            WezOutputMode::Full => format_wez_full(&result),
-            WezOutputMode::Statistics => Ok(format_wez_statistics(&result, units)),
-            WezOutputMode::Summary => Ok(format!(
-                "{}{}{}",
-                cd_scale_warning.as_deref().unwrap_or(""),
-                bc_reference_warning.as_deref().unwrap_or(""),
-                format_wez_summary(&result, units)
-            )),
+            notes.push(note.to_string());
         }
+        // A table loaded with loadDragTable is the CLI's --drag-table: every shot and the
+        // sweep fly it (MBA-1328), and --cd-scale needs it (MBA-1356).
+        request.custom_drag_table = self.drag_table.borrow().clone();
+        if let Some(scale) = cd_scale {
+            if request.custom_drag_table.is_none() {
+                return Err(JsValue::from_str(CD_SCALE_REQUIRES_DRAG_TABLE));
+            }
+            if let Some(warning) = cd_scale_range_warning(scale) {
+                notes.push(warning.trim_end().to_string());
+            }
+            request.cd_scale = scale;
+        }
+
+        let format = request.format;
+        let stdout = monte_carlo(request, engine_units, &mut |note| {
+            notes.push(note.to_string())
+        })
+        .map_err(|e| {
+            // Thrown, like every refusal here; air that cannot exist aloft in the terminal's
+            // words, as the CLI words it.
+            JsValue::from_str(
+                &crate::terminal_commands::in_terminal_words(e, engine_units, SHOT_AIR_FLAGS[1])
+                    .to_string(),
+            )
+        })?;
+        Ok(match format {
+            MonteCarloFormat::Summary => {
+                let mut text: String = notes.iter().map(|note| format!("{note}\n")).collect();
+                text.push_str(&stdout);
+                text
+            }
+            MonteCarloFormat::Json | MonteCarloFormat::Statistics => stdout,
+        })
     }
 
     /// `true-velocity` (MBA-1343 Phase C): the native command's local compute paths on
@@ -5399,12 +5746,14 @@ impl WasmBallistics {
         // tokens are rejected like native clap's "unexpected argument" (a space-
         // separated second observation, e.g. `--observed 600:4.8 700:5.9`, used to
         // silently drop the second point and corrupt the fit — MBA-1343 review).
+        let mut seen = Occurrences::new("true-velocity");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--measured-drop" => {
                     measured_drop = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid measured drop"))?,
                     );
@@ -5412,24 +5761,24 @@ impl WasmBallistics {
                 }
                 "--range" => {
                     range = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid range"))?,
                     );
                     i += 1;
                 }
                 "--observed" => {
-                    observed.push(require_value(args, i)?.to_string());
+                    observed.push(require_value("true-velocity", args, i)?.to_string());
                     i += 1;
                 }
                 "--drop-unit" => {
-                    drop_unit = DropUnit::parse(require_value(args, i)?)
+                    drop_unit = DropUnit::parse(require_value("true-velocity", args, i)?)
                         .map_err(|e| JsValue::from_str(&e))?;
                     i += 1;
                 }
                 // MBA-1358: same accepted band as the native CLI (shared bound).
                 "--elevation-cf" => {
-                    elevation_cf = require_value(args, i)?
+                    elevation_cf = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid elevation CF"))?;
                     if !crate::adjustment::tracking_cf_in_range(elevation_cf) {
@@ -5441,30 +5790,30 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value(args, i)?
+                    bc = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid BC"))?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value(args, i)?;
+                    drag_model = require_value("true-velocity", args, i)?;
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = require_value(args, i)?
+                    mass = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid mass"))?;
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = require_value(args, i)?
+                    diameter = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid diameter"))?;
                     i += 1;
                 }
                 "--chrono-velocity" => {
                     chrono_velocity = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid chrono velocity"))?,
                     );
@@ -5472,21 +5821,21 @@ impl WasmBallistics {
                 }
                 "--chrono-distance" => {
                     chrono_distance = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid chrono distance"))?,
                     );
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = require_value(args, i)?
+                    zero_distance = require_value("true-velocity", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid zero distance"))?;
                     i += 1;
                 }
                 "--sight-height" => {
                     sight_height = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid sight height"))?,
                     );
@@ -5494,7 +5843,7 @@ impl WasmBallistics {
                 }
                 "--temperature" => {
                     temperature = Some(
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid temperature"))?,
                     );
@@ -5504,7 +5853,7 @@ impl WasmBallistics {
                     pressure = Some(check_station_flag_js(
                         StationQuantity::Pressure,
                         "--pressure",
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid pressure"))?,
                         units,
@@ -5512,20 +5861,24 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value(args, i)?)?;
+                    humidity = humidity_value(args[i], require_value("true-velocity", args, i)?)?;
                     i += 1;
                 }
                 "--pressure-type" => {
                     // This parser is hardened (MBA-1343): every value flag goes through
                     // require_value so a dangling flag errors instead of silently skipping.
-                    pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "true-velocity",
+                        args,
+                        i,
+                    )?)?);
                     i += 1;
                 }
                 "--altitude" => {
                     altitude = check_station_flag_js(
                         StationQuantity::Altitude,
                         "--altitude",
-                        require_value(args, i)?
+                        require_value("true-velocity", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid altitude"))?,
                         units,
@@ -5533,7 +5886,7 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    output = require_value(args, i)?;
+                    output = require_value("true-velocity", args, i)?;
                     i += 1;
                 }
                 // Native's --offline forces the local calculation; the WASM terminal is
@@ -5545,25 +5898,28 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them (this
-                // includes the native online/BC5D flags this surface does not support).
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                // Bare non-flag tokens are equally errors (native clap: "unexpected
-                // argument").
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error: unexpected argument '{other}'"
-                    )));
-                }
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing(
+            "true-velocity",
+            args,
+            &[
+                &["--measured-drop"],
+                &["--range"],
+                &["--bc", "-b"],
+                &["--mass", "-m"],
+                &["--diameter", "-d"],
+            ],
+            &[],
+        )?;
 
         let measured_drop =
-            measured_drop.ok_or_else(|| JsValue::from_str("--measured-drop is required"))?;
-        let range = range.ok_or_else(|| JsValue::from_str("--range is required"))?;
+            measured_drop.ok_or_else(|| missing_argument("true-velocity", "--measured-drop"))?;
+        let range = range.ok_or_else(|| missing_argument("true-velocity", "--range"))?;
 
         let drag_model_arg = match drag_model.to_lowercase().as_str() {
             "g1" => DragModelArg::G1,
@@ -5587,17 +5943,17 @@ impl WasmBallistics {
         // finite (or NaN) value here.
         if !(0.001..=2.0).contains(&bc) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{bc}' for '--bc': must be in range 0.001..=2"
+                "invalid value '{bc}' for '--bc': must be in range 0.001..=2"
             )));
         }
         if !(0.1..=2000.0).contains(&mass) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
+                "invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
             )));
         }
         if !(0.01..=60.0).contains(&diameter) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
+                "invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
             )));
         }
 
@@ -5616,8 +5972,8 @@ impl WasmBallistics {
             }
         };
         let pressure = match (pressure, units) {
-            (None, UnitSystem::Imperial) => 29.92,
-            (None, UnitSystem::Metric) => 1013.25,
+            (None, UnitSystem::Imperial) => crate::constants::STANDARD_PRESSURE_INHG,
+            (None, UnitSystem::Metric) => crate::constants::STANDARD_PRESSURE_HPA,
             // Held to the one station-pressure rule where it was parsed.
             (Some(v), _) => v,
         };
@@ -5655,10 +6011,7 @@ impl WasmBallistics {
             UnitSystem::Imperial => zero_distance,
             UnitSystem::Metric => zero_distance / 0.9144,
         };
-        let sight_height_default = match units {
-            UnitSystem::Imperial => 2.0,
-            UnitSystem::Metric => 50.0,
-        };
+        let sight_height_default = crate::terminal_commands::default_sight_height(units.engine());
         let sight_height = sight_height.unwrap_or(sight_height_default);
         let sight_in = match units {
             UnitSystem::Imperial => sight_height,
@@ -5670,7 +6023,7 @@ impl WasmBallistics {
         };
         let press_inhg = match units {
             UnitSystem::Imperial => pressure,
-            UnitSystem::Metric => pressure / 33.8639, // hPa to inHg
+            UnitSystem::Metric => pressure / crate::constants::HPA_PER_INHG, // hPa to inHg
         };
         let alt_ft = match units {
             UnitSystem::Imperial => altitude,
@@ -5895,47 +6248,45 @@ impl WasmBallistics {
         // exception and deliberately so: native clap declares it `num_args = 0..=1`, i.e.
         // its value is genuinely optional, so a bare flag means "right-hand" and a
         // following flag is left for the loop rather than swallowed.
+        let mut seen = Occurrences::new("true-wind");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--miss" => {
-                    miss.push(require_value(args, i)?.to_string());
+                    miss.push(require_value("true-wind", args, i)?.to_string());
                     i += 1;
                 }
                 "-v" | "--velocity" => {
-                    velocity = require_value(args, i)?
+                    velocity = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid velocity"))?;
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    bc = require_value(args, i)?
+                    bc = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid BC"))?;
                     i += 1;
                 }
                 "--drag-model" => {
-                    drag_model = require_value(args, i)?;
+                    drag_model = require_value("true-wind", args, i)?;
                     i += 1;
                 }
                 "-m" | "--mass" => {
-                    mass = require_value(args, i)?
+                    mass = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid mass"))?;
                     i += 1;
                 }
                 "-d" | "--diameter" => {
-                    diameter = require_value(args, i)?
+                    diameter = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid diameter"))?;
                     i += 1;
                 }
                 "--twist-rate" => {
-                    twist_rate = Some(
-                        require_value(args, i)?
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid twist rate"))?,
-                    );
+                    twist_rate = Some(twist_rate_value(require_value("true-wind", args, i)?)?);
                     i += 1;
                 }
                 "--twist-right" => match args.get(i + 1) {
@@ -5949,7 +6300,7 @@ impl WasmBallistics {
                 },
                 "--latitude" => {
                     latitude = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid latitude"))?,
                     );
@@ -5957,7 +6308,7 @@ impl WasmBallistics {
                 }
                 "--shot-direction" => {
                     shot_direction = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid shot direction"))?,
                     );
@@ -5965,21 +6316,21 @@ impl WasmBallistics {
                 }
                 "--called-wind" => {
                     called_wind = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid called wind"))?,
                     );
                     i += 1;
                 }
                 "--zero-distance" => {
-                    zero_distance = require_value(args, i)?
+                    zero_distance = require_value("true-wind", args, i)?
                         .parse()
                         .map_err(|_| JsValue::from_str("Invalid zero distance"))?;
                     i += 1;
                 }
                 "--sight-height" => {
                     sight_height = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid sight height"))?,
                     );
@@ -5987,7 +6338,7 @@ impl WasmBallistics {
                 }
                 "--temperature" => {
                     temperature = Some(
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid temperature"))?,
                     );
@@ -5997,7 +6348,7 @@ impl WasmBallistics {
                     pressure = Some(check_station_flag_js(
                         StationQuantity::Pressure,
                         "--pressure",
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid pressure"))?,
                         units,
@@ -6005,18 +6356,22 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--pressure-type" => {
-                    pressure_type = Some(parse_pressure_type_arg(require_value(args, i)?)?);
+                    pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "true-wind",
+                        args,
+                        i,
+                    )?)?);
                     i += 1;
                 }
                 "--humidity" => {
-                    humidity = humidity_value(args[i], require_value(args, i)?)?;
+                    humidity = humidity_value(args[i], require_value("true-wind", args, i)?)?;
                     i += 1;
                 }
                 "--altitude" => {
                     altitude = check_station_flag_js(
                         StationQuantity::Altitude,
                         "--altitude",
-                        require_value(args, i)?
+                        require_value("true-wind", args, i)?
                             .parse()
                             .map_err(|_| JsValue::from_str("Invalid altitude"))?,
                         units,
@@ -6024,40 +6379,37 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    output = require_value(args, i)?;
+                    output = require_value("true-wind", args, i)?;
                     i += 1;
                 }
-                // Native's --offline forces the local calculation; this command is local
-                // on both surfaces, so accept it as a harmless no-op for parity.
-                "--offline" => {}
                 // --units/-u (+ its value) is consumed globally in run_command.
                 "--units" | "-u" => {
                     i += 1;
                 }
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
-                }
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Error: unexpected argument '{other}'"
-                    )));
-                }
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing(
+            "true-wind",
+            args,
+            &[
+                &["--miss"],
+                LOAD_FLAGS[0],
+                LOAD_FLAGS[1],
+                LOAD_FLAGS[2],
+                LOAD_FLAGS[3],
+                &["--twist-rate", "-t"],
+            ],
+            &[],
+        )?;
 
         if miss.is_empty() {
-            return Err(JsValue::from_str(
-                "--miss RANGE:RIGHT[:SIGMA] is required (repeatable)",
-            ));
+            return Err(missing_argument("true-wind", "--miss"));
         }
-        let twist_rate = twist_rate.ok_or_else(|| {
-            JsValue::from_str(
-                "--twist-rate is required: spin drift is a lateral effect of the same order \
-                 as a light wind at long range, so without it the fit would report spin \
-                 drift as wind",
-            )
-        })?;
+        let twist_rate = twist_rate.ok_or_else(|| missing_argument("true-wind", "--twist-rate"))?;
 
         let drag_model_arg = match drag_model.to_lowercase().as_str() {
             "g1" => DragModelArg::G1,
@@ -6079,32 +6431,27 @@ impl WasmBallistics {
         // Native clap's f64_range validators (same bounds under either unit system).
         if !(0.0..=6000.0).contains(&velocity) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{velocity}' for '--velocity': must be in range 0..=6000"
+                "invalid value '{velocity}' for '--velocity': must be in range 0..=6000"
             )));
         }
         if !(0.001..=2.0).contains(&bc) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{bc}' for '--bc': must be in range 0.001..=2"
+                "invalid value '{bc}' for '--bc': must be in range 0.001..=2"
             )));
         }
         if !(0.1..=2000.0).contains(&mass) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
+                "invalid value '{mass}' for '--mass': must be in range 0.1..=2000"
             )));
         }
         if !(0.01..=60.0).contains(&diameter) {
             return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
-            )));
-        }
-        if !(0.1..=1000.0).contains(&twist_rate) {
-            return Err(JsValue::from_str(&format!(
-                "Error: invalid value '{twist_rate}' for '--twist-rate': must be in range 0.1..=1000"
+                "invalid value '{diameter}' for '--diameter': must be in range 0.01..=60"
             )));
         }
         if latitude.is_some_and(|v| !(-90.0..=90.0).contains(&v)) {
             return Err(JsValue::from_str(
-                "Error: invalid value for '--latitude': must be in range -90..=90",
+                "invalid value for '--latitude': must be in range -90..=90",
             ));
         }
 
@@ -6122,8 +6469,8 @@ impl WasmBallistics {
             }
         };
         let pressure = match (pressure, units) {
-            (None, UnitSystem::Imperial) => 29.92,
-            (None, UnitSystem::Metric) => 1013.25,
+            (None, UnitSystem::Imperial) => crate::constants::STANDARD_PRESSURE_INHG,
+            (None, UnitSystem::Metric) => crate::constants::STANDARD_PRESSURE_HPA,
             // Held to the one station-pressure rule where it was parsed.
             (Some(v), _) => v,
         };
@@ -6154,10 +6501,7 @@ impl WasmBallistics {
             UnitSystem::Imperial => zero_distance,
             UnitSystem::Metric => zero_distance / 0.9144,
         };
-        let sight_height_default = match units {
-            UnitSystem::Imperial => 2.0,
-            UnitSystem::Metric => 50.0,
-        };
+        let sight_height_default = crate::terminal_commands::default_sight_height(units.engine());
         let sight_height = sight_height.unwrap_or(sight_height_default);
         let sight_in = match units {
             UnitSystem::Imperial => sight_height,
@@ -6169,7 +6513,7 @@ impl WasmBallistics {
         };
         let press_inhg = match units {
             UnitSystem::Imperial => pressure,
-            UnitSystem::Metric => pressure / 33.8639,
+            UnitSystem::Metric => pressure / crate::constants::HPA_PER_INHG,
         };
         let alt_ft = match units {
             UnitSystem::Imperial => altitude,
@@ -6275,6 +6619,9 @@ impl WasmBallistics {
         let mut diameter = default_diameter;
         let mut data_points: Vec<(f64, f64)> = Vec::new();
         let mut vel_points: Vec<(f64, f64)> = Vec::new();
+        // The CLI's two-point drop input: --distance1/--drop1/--distance2/--drop2, which
+        // stand in for --data when all four are given.
+        let mut legacy_drop = [None::<f64>; 4];
         let mut drag_model_str = String::from("both");
         let mut zero_range: Option<f64> = None;
         let mut sight_height: Option<f64> = None;
@@ -6313,120 +6660,124 @@ impl WasmBallistics {
         }
 
         // Parse arguments
+        // `-o`: the browser prints its own table; json, csv and pdf are refused once parsed.
+        let mut output_refusal: Option<String> = None;
+        let mut seen = Occurrences::new("estimate-bc");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid velocity"))?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    velocity = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid velocity"))?;
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid mass"))?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    mass = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid mass"))?;
+                    i += 1;
                 }
                 "-d" | "--diameter" => {
-                    if i + 1 < args.len() {
-                        diameter = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid diameter"))?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    diameter = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid diameter"))?;
+                    i += 1;
                 }
                 "--data" => {
                     // Drop data: distance,drop pairs.
-                    if i + 1 < args.len() {
-                        data_points = parse_pairs(args[i + 1])?;
-                        i += 1;
-                    }
+                    data_points = parse_pairs(require_value("estimate-bc", args, i)?)?;
+                    i += 1;
+                }
+                flag @ ("--distance1" | "--drop1" | "--distance2" | "--drop2") => {
+                    let slot = match flag {
+                        "--distance1" => 0,
+                        "--drop1" => 1,
+                        "--distance2" => 2,
+                        _ => 3,
+                    };
+                    require_value("estimate-bc", args, i)?;
+                    legacy_drop[slot] = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str(&format!("Invalid {}", &flag[2..])))?,
+                    );
+                    i += 1;
                 }
                 "--velocity-data" => {
                     // Velocity-retention data: distance,velocity pairs.
-                    if i + 1 < args.len() {
-                        vel_points = parse_pairs(args[i + 1])?;
-                        i += 1;
-                    }
+                    vel_points = parse_pairs(require_value("estimate-bc", args, i)?)?;
+                    i += 1;
                 }
                 "--drag-model" => {
-                    if i + 1 < args.len() {
-                        drag_model_str = args[i + 1].to_lowercase();
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    drag_model_str = args[i + 1].to_lowercase();
+                    i += 1;
                 }
                 "--zero-range" => {
-                    if i + 1 < args.len() {
-                        zero_range = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid zero-range"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    zero_range = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid zero-range"))?,
+                    );
+                    i += 1;
                 }
                 "--sight-height" => {
-                    if i + 1 < args.len() {
-                        sight_height = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid sight-height"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    sight_height = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid sight-height"))?,
+                    );
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        let value = args[i + 1]
-                            .parse()
-                            .map_err(|_| JsValue::from_str("Invalid temperature"))?;
-                        check_temperature_flag_js("--temperature", value, units)?;
-                        temperature = Some(value);
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    let value = args[i + 1]
+                        .parse()
+                        .map_err(|_| JsValue::from_str("Invalid temperature"))?;
+                    check_temperature_flag_js("--temperature", value, units)?;
+                    temperature = Some(value);
+                    i += 1;
                 }
                 "--pressure" => {
-                    if i + 1 < args.len() {
-                        pressure = Some(check_station_flag_js(
-                            StationQuantity::Pressure,
-                            "--pressure",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid pressure"))?,
-                            units,
-                        )?);
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    pressure = Some(check_station_flag_js(
+                        StationQuantity::Pressure,
+                        "--pressure",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid pressure"))?,
+                        units,
+                    )?);
+                    i += 1;
                 }
                 "--humidity" => {
-                    if i + 1 < args.len() {
-                        humidity = humidity_value(args[i], args[i + 1])?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    humidity = humidity_value(args[i], args[i + 1])?;
+                    i += 1;
                 }
                 "--pressure-type" => {
-                    if i + 1 < args.len() {
-                        pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    pressure_type = Some(parse_pressure_type_arg(args[i + 1])?);
+                    i += 1;
                 }
                 "--altitude" => {
-                    if i + 1 < args.len() {
-                        altitude = check_station_flag_js(
-                            StationQuantity::Altitude,
-                            "--altitude",
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid altitude"))?,
-                            units,
-                        )?;
-                        i += 1;
-                    }
+                    require_value("estimate-bc", args, i)?;
+                    altitude = check_station_flag_js(
+                        StationQuantity::Altitude,
+                        "--altitude",
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid altitude"))?,
+                        units,
+                    )?;
+                    i += 1;
                 }
                 // --units/-u (+ its value) is consumed globally in run_command, which
                 // pre-scans it to set the unit system before dispatch. Skip it here so
@@ -6434,22 +6785,43 @@ impl WasmBallistics {
                 "--units" | "-u" => {
                     i += 1;
                 }
-                // Reject unrecognized flags instead of silently ignoring them, so a
-                // typo or a flag that isn't wired into this WASM surface is caught
-                // immediately rather than looking like a no-op. (The native CLI's clap
-                // parser already does this; the hand-rolled WASM parser did not.)
-                other if other.starts_with('-') => {
-                    return Err(JsValue::from_str(&format!("Unknown flag: {}", other)));
+                "-o" | "--output" => {
+                    require_value("estimate-bc", args, i)?;
+                    output_refusal =
+                        table_only_output("estimate-bc", "BC estimation", args[i + 1])?;
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing(
+            "estimate-bc",
+            args,
+            &[
+                &["--velocity", "-v"],
+                &["--mass", "-m"],
+                &["--diameter", "-d"],
+            ],
+            &[],
+        )?;
+        if let Some(refusal) = output_refusal {
+            return Err(JsValue::from_str(&refusal));
+        }
 
+        // Refused, as the CLI refuses it, and thrown without a prefix like every refusal here
+        // (it was returned as "Error: ..." text, which read as a success).
+        if data_points.is_empty() {
+            if let [Some(d1), Some(dr1), Some(d2), Some(dr2)] = legacy_drop {
+                data_points = vec![(d1, dr1), (d2, dr2)];
+            }
+        }
         if data_points.is_empty() && vel_points.is_empty() {
-            return Ok("Error: No data provided. Use --data \"dist,drop;...\" and/or \
-                 --velocity-data \"dist,vel;...\".\nExample: --data \"300,29.0;500,89.9;700,204.6\""
-                .to_string());
+            return Err(JsValue::from_str(
+                crate::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL,
+            ));
         }
 
         // Select drag models to estimate. `both`/`all` fits G1 + G7; any other recognized
@@ -6507,19 +6879,21 @@ impl WasmBallistics {
             UnitSystem::Imperial => z * 0.9144,
             UnitSystem::Metric => z,
         });
-        let sight_m = sight_height
-            .map(|s| match units {
-                UnitSystem::Imperial => s * 0.0254,
-                UnitSystem::Metric => s / 1000.0,
-            })
-            .unwrap_or(0.05);
+        // An omitted sight height is every command's 2 in / 50 mm, as native's is.
+        let sight_height = sight_height
+            .unwrap_or_else(|| crate::terminal_commands::default_sight_height(units.engine()));
+        let sight_m = match units {
+            UnitSystem::Imperial => sight_height * 0.0254,
+            UnitSystem::Metric => sight_height / 1000.0,
+        };
 
-        // Convert both series to metric (drop -> m, velocity -> m/s; metric drop input is mm).
+        // Convert both series to metric (drop -> m, velocity -> m/s). A metric drop is in
+        // metres, as native's is (it was read as mm here, a thousandth of what was typed).
         let drop_metric: Vec<(f64, f64)> = data_points
             .iter()
             .map(|(dist, drop)| match units {
                 UnitSystem::Imperial => (*dist * 0.9144, *drop * 0.0254),
-                UnitSystem::Metric => (*dist, *drop * 0.001),
+                UnitSystem::Metric => (*dist, *drop),
             })
             .collect();
         let vel_metric: Vec<(f64, f64)> = vel_points
@@ -6679,6 +7053,11 @@ impl WasmBallistics {
         // dialed quantity, divided by the CF); /1.0 is bit-exact — byte-identical
         // without a CF.
         ring_windage_cf: f64,
+        // Why the flight ended short of --max-range (the shared rule): the closing line.
+        short: Option<crate::terminal_commands::ShortFlight>,
+        // `--sample-trajectory`: the solver's samples and `--sample-interval` (meters), which
+        // replace the table's own row spacing. None: the rows as they always were.
+        sampled: Option<(&[TrajectorySample], f64)>,
     ) -> String {
         // Mover ring (MBA-1325): additive "Ring" column, only when --target-speed > 0.
         let ring_enabled = target_speed_mps > 0.0;
@@ -6693,6 +7072,17 @@ impl WasmBallistics {
         let mut output = String::new();
         output.push_str("Trajectory Calculation Results\n");
         output.push_str("==============================\n\n");
+        // `--sample-trajectory` names its spacing as the CLI's sampled table does, in the
+        // run's distance unit: 10 m (the default) is "every 11 yd", 91.44 m "every 100 yd".
+        if let Some((_, interval_m)) = sampled {
+            let (interval, unit) = match units {
+                UnitSystem::Imperial => (interval_m / 0.9144, "yd"),
+                UnitSystem::Metric => (interval_m, "m"),
+            };
+            output.push_str(&format!(
+                "Sampled Trajectory (every {interval:.0} {unit})\n"
+            ));
+        }
         // MBA-1403: the Drop column header carries the active drops reference. The LOS
         // arm keeps the historical header bytes (which the ballistics.rs terminal's
         // chart parser arms on) untouched.
@@ -6701,143 +7091,218 @@ impl WasmBallistics {
         } else {
             "Drop"
         };
+        // Sampled rows carry the CLI's Flags column (Zero, Mach, Apex) last; the columns
+        // before it keep their places, so the chart parser reads them as before.
+        let (flags_hdr, flags_rule) = if sampled.is_some() {
+            (" | Flags", "|------")
+        } else {
+            ("", "")
+        };
         if ring_enabled {
             output.push_str(&format!(
-                "Range | {} | Drift | Velocity | Energy | Time | Ring({})\n",
-                drop_hdr, ring_hdr_unit
+                "Range | {} | Drift | Velocity | Energy | Time | Ring({}){}\n",
+                drop_hdr, ring_hdr_unit, flags_hdr
             ));
-            output.push_str("------|------|-------|----------|--------|------|------\n");
+            output.push_str(&format!(
+                "------|------|-------|----------|--------|------|------{}\n",
+                flags_rule
+            ));
         } else {
             output.push_str(&format!(
-                "Range | {} | Drift | Velocity | Energy | Time\n",
-                drop_hdr
+                "Range | {} | Drift | Velocity | Energy | Time{}\n",
+                drop_hdr, flags_hdr
             ));
-            output.push_str("------|------|-------|----------|--------|------\n");
+            output.push_str(&format!(
+                "------|------|-------|----------|--------|------{}\n",
+                flags_rule
+            ));
         }
 
-        // Determine sampling interval based on max range and full flag
-        let max_range_display = match units {
-            UnitSystem::Imperial => result.max_range * 1.09361, // m to yards
-            UnitSystem::Metric => result.max_range,
+        // One row from its range, drop, drift, velocity and energy cells; the Ring cell from
+        // the row's time and downrange distance, and the Flags cell for a sampled row.
+        let row = |cells: [String; 5], time: f64, downrange_m: f64, flags: Option<String>| {
+            let [range_str, drop_str, drift_str, velocity_str, energy_str] = cells;
+            let mut line = format!(
+                "{:6} | {:6} | {:7} | {:10} | {:8} | {:.3} s",
+                range_str, drop_str, drift_str, velocity_str, energy_str, time
+            );
+            if ring_enabled {
+                let (_, ring_mil) = mover_ring(target_speed_mps, time, downrange_m);
+                // MBA-1358: divide the mil angle by the windage CF BEFORE
+                // unit/click conversion, mirroring native run_trajectory's Ring cell.
+                let ring_str = match ring_mil.map(|mil| mil / ring_windage_cf) {
+                    Some(mil) => match ring_unit {
+                        RingDisplayUnit::Factor(f, label) => {
+                            format!("{:.2} {}", mil * f, label)
+                        }
+                        // clicks_for(drop_yd, range_yd, click) only needs the
+                        // drop_yd/range_yd RATIO — passing (mil, 1000.0) reuses it
+                        // directly on an already-computed mil angle (ring_mil is
+                        // `ring_m / downrange_m * 1000`), same trick native's
+                        // RingUnit::Clicks arm uses (main.rs run_trajectory).
+                        RingDisplayUnit::Clicks(click) => {
+                            format!("{}", crate::adjustment::clicks_for(mil, 1000.0, &click))
+                        }
+                    },
+                    None => "-".to_string(),
+                };
+                line.push_str(&format!(" | {}", ring_str));
+            }
+            if let Some(flags) = flags {
+                line.push_str(&format!(" | {}", flags));
+            }
+            line.push('\n');
+            line
         };
 
-        let sample_interval = if full {
-            if max_range_display < 100.0 {
-                10.0
-            } else {
-                25.0
+        if let Some((samples, _)) = sampled {
+            // The solver's samples, as the CLI prints them: already relative to the line of
+            // sight (and to the target plane under --drops-reference target), interpolated at
+            // each multiple of the interval, out to where the flight ended.
+            for sample in samples {
+                let cells = match units {
+                    UnitSystem::Imperial => [
+                        format!(
+                            "{:.0} yd",
+                            sample.distance_m * crate::constants::YARDS_PER_METER
+                        ),
+                        format!(
+                            "{} in",
+                            fixed(sample.drop_m * crate::constants::INCHES_PER_METER, 1)
+                        ),
+                        format!(
+                            "{} in",
+                            fixed(sample.wind_drift_m * crate::constants::INCHES_PER_METER, 1)
+                        ),
+                        format!(
+                            "{:.0} fps",
+                            sample.velocity_mps * crate::constants::MPS_TO_FPS
+                        ),
+                        format!(
+                            "{:.0} ft-lb",
+                            sample.energy_j * crate::constants::FOOT_POUNDS_PER_JOULE
+                        ),
+                    ],
+                    UnitSystem::Metric => [
+                        format!("{:.0} m", sample.distance_m),
+                        format!("{} cm", fixed(sample.drop_m * 100.0, 1)),
+                        format!("{} cm", fixed(sample.wind_drift_m * 100.0, 1)),
+                        format!("{:.0} m/s", sample.velocity_mps),
+                        format!("{:.0} J", sample.energy_j),
+                    ],
+                };
+                output.push_str(&row(
+                    cells,
+                    sample.time_s,
+                    sample.distance_m,
+                    Some(sample_flags(sample)),
+                ));
             }
         } else {
-            if max_range_display < 500.0 {
-                50.0
-            } else {
-                100.0
-            }
-        };
-
-        let mut current_range = 0.0;
-
-        // The line of sight sits muzzle_height + sight_height above ground at EVERY
-        // cant angle (the scope stays on the fixed LOS; the bore rotates around it).
-        // Deriving it from points[0].y + sight_height double-counted the canted
-        // bore's vertical rise sh*(1-cos c) — Bero's 90-degree report (MBA-1297):
-        // reported drop was true miss + one full sight height.
-        let los_height = los_height_m;
-
-        for (idx, point) in result.points.iter().enumerate() {
-            // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
-            let range_display = match units {
-                UnitSystem::Imperial => point.position.x * 1.09361, // X is downrange (McCoy), m to yards
-                UnitSystem::Metric => point.position.x,             // X is downrange (McCoy)
+            // Determine sampling interval based on max range and full flag
+            let max_range_display = match units {
+                UnitSystem::Imperial => result.max_range * crate::constants::YARDS_PER_METER, // m to yards
+                UnitSystem::Metric => result.max_range,
             };
 
-            let is_last_point = idx == result.points.len() - 1;
+            let sample_interval = if full {
+                if max_range_display < 100.0 {
+                    10.0
+                } else {
+                    25.0
+                }
+            } else {
+                if max_range_display < 500.0 {
+                    50.0
+                } else {
+                    100.0
+                }
+            };
 
-            // Show point if it's at the sampling interval OR if it's the last point OR if it's the zero distance
-            let should_show = range_display >= current_range
-                || is_last_point
-                || (zero_distance.is_some()
-                    && (range_display - zero_distance.unwrap()).abs() < 1.0);
+            let mut current_range = 0.0;
 
-            if should_show {
-                // MBA-1403: /1.0 in LOS mode is bit-exact, so the default stays
-                // byte-identical; target mode divides by cos(shooting angle).
-                let drop = (los_height - point.position.y) / target_drops_cos.unwrap_or(1.0);
-                let drift = point.position.z; // Z is lateral (windage, McCoy)
-                let velocity = point.velocity_magnitude;
+            // The line of sight sits muzzle_height + sight_height above ground at EVERY
+            // cant angle (the scope stays on the fixed LOS; the bore rotates around it).
+            // Deriving it from points[0].y + sight_height double-counted the canted
+            // bore's vertical rise sh*(1-cos c) — Bero's 90-degree report (MBA-1297):
+            // reported drop was true miss + one full sight height.
+            let los_height = los_height_m;
 
-                // Format values based on unit system
-                let (range_str, drop_str, drift_str, velocity_str, energy_str) = match units {
-                    UnitSystem::Imperial => {
-                        let energy_ftlb = 0.5
-                            * (result.points[0].kinetic_energy / 0.5)
-                            * (velocity / result.points[0].velocity_magnitude).powi(2)
-                            * 0.737562149;
-                        (
-                            format!("{:.0} yd", range_display),
-                            format!("{:.1} in", drop * 39.3701),
-                            format!("{:.1} in", drift * 39.3701),
-                            format!("{:.0} fps", velocity * 3.28084),
-                            format!("{:.0} ft-lb", energy_ftlb),
-                        )
-                    }
-                    UnitSystem::Metric => (
-                        format!("{:.0} m", range_display),
-                        format!("{:.1} cm", drop * 100.0),
-                        format!("{:.1} cm", drift * 100.0),
-                        format!("{:.0} m/s", velocity),
-                        format!("{:.0} J", point.kinetic_energy),
-                    ),
+            for (idx, point) in result.points.iter().enumerate() {
+                // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
+                let range_display = match units {
+                    UnitSystem::Imperial => point.position.x * crate::constants::YARDS_PER_METER, // X is downrange (McCoy), m to yards
+                    UnitSystem::Metric => point.position.x, // X is downrange (McCoy)
                 };
 
-                if ring_enabled {
-                    let (_, ring_mil) = mover_ring(target_speed_mps, point.time, point.position.x);
-                    // MBA-1358: divide the mil angle by the windage CF BEFORE
-                    // unit/click conversion, mirroring native run_trajectory's Ring cell.
-                    let ring_str = match ring_mil.map(|mil| mil / ring_windage_cf) {
-                        Some(mil) => match ring_unit {
-                            RingDisplayUnit::Factor(f, label) => {
-                                format!("{:.2} {}", mil * f, label)
-                            }
-                            // clicks_for(drop_yd, range_yd, click) only needs the
-                            // drop_yd/range_yd RATIO — passing (mil, 1000.0) reuses it
-                            // directly on an already-computed mil angle (ring_mil is
-                            // `ring_m / downrange_m * 1000`), same trick native's
-                            // RingUnit::Clicks arm uses (main.rs run_trajectory).
-                            RingDisplayUnit::Clicks(click) => {
-                                format!("{}", crate::adjustment::clicks_for(mil, 1000.0, &click))
-                            }
-                        },
-                        None => "-".to_string(),
-                    };
-                    output.push_str(&format!(
-                        "{:6} | {:6} | {:7} | {:10} | {:8} | {:.3} s | {}\n",
-                        range_str,
-                        drop_str,
-                        drift_str,
-                        velocity_str,
-                        energy_str,
-                        point.time,
-                        ring_str
-                    ));
-                } else {
-                    output.push_str(&format!(
-                        "{:6} | {:6} | {:7} | {:10} | {:8} | {:.3} s\n",
-                        range_str, drop_str, drift_str, velocity_str, energy_str, point.time
-                    ));
-                }
+                let is_last_point = idx == result.points.len() - 1;
 
-                if range_display >= current_range {
-                    current_range += sample_interval;
+                // Show point if it's at the sampling interval OR if it's the last point OR if it's the zero distance
+                let should_show = range_display >= current_range
+                    || is_last_point
+                    || (zero_distance.is_some()
+                        && (range_display - zero_distance.unwrap()).abs() < 1.0);
+
+                if should_show {
+                    // MBA-1403: /1.0 in LOS mode is bit-exact, so the default stays
+                    // byte-identical; target mode divides by cos(shooting angle).
+                    let drop = (los_height - point.position.y) / target_drops_cos.unwrap_or(1.0);
+                    let drift = point.position.z; // Z is lateral (windage, McCoy)
+                    let velocity = point.velocity_magnitude;
+
+                    // Format values based on unit system
+                    let cells = match units {
+                        UnitSystem::Imperial => {
+                            let energy_ftlb = 0.5
+                                * (result.points[0].kinetic_energy / 0.5)
+                                * (velocity / result.points[0].velocity_magnitude).powi(2)
+                                * crate::constants::FOOT_POUNDS_PER_JOULE;
+                            [
+                                format!("{:.0} yd", range_display),
+                                format!(
+                                    "{} in",
+                                    fixed(drop * crate::constants::INCHES_PER_METER, 1)
+                                ),
+                                format!(
+                                    "{} in",
+                                    fixed(drift * crate::constants::INCHES_PER_METER, 1)
+                                ),
+                                format!("{:.0} fps", velocity * crate::constants::MPS_TO_FPS),
+                                format!("{:.0} ft-lb", energy_ftlb),
+                            ]
+                        }
+                        UnitSystem::Metric => [
+                            format!("{:.0} m", range_display),
+                            format!("{} cm", fixed(drop * 100.0, 1)),
+                            format!("{} cm", fixed(drift * 100.0, 1)),
+                            format!("{:.0} m/s", velocity),
+                            format!("{:.0} J", point.kinetic_energy),
+                        ],
+                    };
+                    output.push_str(&row(cells, point.time, point.position.x, None));
+
+                    if range_display >= current_range {
+                        current_range += sample_interval;
+                    }
                 }
             }
+        }
+
+        // A sampled table says where the line of sight is crossed, exactly, as the CLI does.
+        if sampled.is_some() {
+            output.push('\n');
+            output.push_str(&crate::terminal_commands::boxes::crossings_line(
+                &result.line_of_sight_crossings_m,
+                units == UnitSystem::Imperial,
+            ));
+            output.push('\n');
         }
 
         // Add summary
         output.push_str(&format!(
             "\nMax Range: {:.0} {}\n",
             if units == UnitSystem::Imperial {
-                result.max_range * 1.09361
+                result.max_range * crate::constants::YARDS_PER_METER
             } else {
                 result.max_range
             },
@@ -6848,50 +7313,31 @@ impl WasmBallistics {
             }
         ));
 
-        // Check termination reason
-        if let Some(last_point) = result.points.last() {
-            // Debug info about last point
-            // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
-            let last_height = last_point.position.y;
+        // Termination: what actually ended the flight (the shared rule, the CLI's), not the
+        // last point's height. That heuristic missed a ground strike whose last point sat a
+        // hair above 0.01 m, and called a full-range --ignore-ground-impact flight that ended
+        // below the ground plane a ground strike.
+        if let (Some(short), Some(last_point)) = (short, result.points.last()) {
             let last_range = last_point.position.x; // X is downrange (McCoy)
-            let last_time = last_point.time;
-
-            // Ground threshold is typically around 0.01m (1cm), so if y is close to or below that, it hit ground
-            if last_height <= 0.01 {
-                output.push_str(&format!(
-                    "Bullet struck ground at {:.0} {}\n",
-                    if units == UnitSystem::Imperial {
-                        last_range * 1.09361
-                    } else {
-                        last_range
-                    },
-                    if units == UnitSystem::Imperial {
-                        "yards"
-                    } else {
-                        "meters"
-                    }
-                ));
-            } else if last_time >= 99.0 {
-                output.push_str(&format!(
-                    "Trajectory timeout at {:.0} {} (time limit reached)\n",
-                    if units == UnitSystem::Imperial {
-                        last_range * 1.09361
-                    } else {
-                        last_range
-                    },
-                    if units == UnitSystem::Imperial {
-                        "yards"
-                    } else {
-                        "meters"
-                    }
-                ));
-            }
+            let (range, unit) = if units == UnitSystem::Imperial {
+                (last_range * crate::constants::YARDS_PER_METER, "yards")
+            } else {
+                (last_range, "meters")
+            };
+            output.push_str(&match short.cause {
+                crate::terminal_commands::ShortFlightCause::Ground => {
+                    format!("Bullet struck ground at {range:.0} {unit}\n")
+                }
+                crate::terminal_commands::ShortFlightCause::TimeCap => {
+                    format!("Trajectory timeout at {range:.0} {unit} (time limit reached)\n")
+                }
+            });
         }
 
         output.push_str(&format!(
             "Max Height: {:.1} {}\n",
             if units == UnitSystem::Imperial {
-                result.max_height * 39.3701
+                result.max_height * crate::constants::INCHES_PER_METER
             } else {
                 result.max_height * 100.0
             },
@@ -6908,7 +7354,7 @@ impl WasmBallistics {
         output.push_str(&format!(
             "Impact Velocity: {:.0} {}\n",
             if units == UnitSystem::Imperial {
-                result.impact_velocity * 3.28084
+                result.impact_velocity * crate::constants::MPS_TO_FPS
             } else {
                 result.impact_velocity
             },
@@ -6938,12 +7384,6 @@ impl WasmBallistics {
             format_bc_conversion_report, BcConversionFormat, BcConversionReportV1,
         };
 
-        if args.iter().any(|arg| matches!(*arg, "-h" | "--help")) {
-            return Ok(self.show_help());
-        }
-
-        let duplicate =
-            |flag: &str| JsValue::from_str(&format!("{flag} cannot be used multiple times"));
         let parse_bounded = |value: &str, flag: &str, min: f64, max: f64| -> Result<f64, JsValue> {
             let parsed = parse_f64_arg(value, flag)?;
             if !parsed.is_finite() || parsed < min || parsed > max {
@@ -6971,45 +7411,47 @@ impl WasmBallistics {
         let mut segment_values: Vec<&str> = Vec::new();
         let mut speed_of_sound = None;
         let mut output = BcConversionFormat::Table;
-        let mut output_seen = false;
 
+        let mut seen = Occurrences::new("bc-convert");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--source-model" => {
-                    if source_model.is_some() {
-                        return Err(duplicate("--source-model"));
-                    }
-                    source_model = Some(parse_model(require_value(args, i)?, "--source-model")?);
+                    source_model = Some(parse_model(
+                        require_value("bc-convert", args, i)?,
+                        "--source-model",
+                    )?);
                     i += 1;
                 }
                 "--target-model" => {
-                    if target_model.is_some() {
-                        return Err(duplicate("--target-model"));
-                    }
-                    target_model = Some(parse_model(require_value(args, i)?, "--target-model")?);
+                    target_model = Some(parse_model(
+                        require_value("bc-convert", args, i)?,
+                        "--target-model",
+                    )?);
                     i += 1;
                 }
                 "-b" | "--bc" => {
-                    if bc.is_some() {
-                        return Err(duplicate("--bc"));
-                    }
-                    bc = Some(parse_bounded(require_value(args, i)?, "--bc", 0.001, 2.0)?);
+                    bc = Some(parse_bounded(
+                        require_value("bc-convert", args, i)?,
+                        "--bc",
+                        0.001,
+                        2.0,
+                    )?);
                     i += 1;
                 }
                 "--mach" => {
-                    if mach.is_some() {
-                        return Err(duplicate("--mach"));
-                    }
-                    mach = Some(parse_bounded(require_value(args, i)?, "--mach", 0.0, 5.0)?);
+                    mach = Some(parse_bounded(
+                        require_value("bc-convert", args, i)?,
+                        "--mach",
+                        0.0,
+                        5.0,
+                    )?);
                     i += 1;
                 }
                 "--velocity" => {
-                    if velocity.is_some() {
-                        return Err(duplicate("--velocity"));
-                    }
                     velocity = Some(parse_bounded(
-                        require_value(args, i)?,
+                        require_value("bc-convert", args, i)?,
                         "--velocity",
                         0.001,
                         6000.0,
@@ -7017,15 +7459,12 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "--bc-segment" => {
-                    segment_values.push(require_value(args, i)?);
+                    segment_values.push(require_value("bc-convert", args, i)?);
                     i += 1;
                 }
                 "--speed-of-sound" => {
-                    if speed_of_sound.is_some() {
-                        return Err(duplicate("--speed-of-sound"));
-                    }
                     speed_of_sound = Some(parse_bounded(
-                        require_value(args, i)?,
+                        require_value("bc-convert", args, i)?,
                         "--speed-of-sound",
                         0.001,
                         6000.0,
@@ -7033,11 +7472,10 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    if output_seen {
-                        return Err(duplicate("--output"));
-                    }
-                    output_seen = true;
-                    output = match require_value(args, i)?.to_ascii_lowercase().as_str() {
+                    output = match require_value("bc-convert", args, i)?
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
                         "table" => BcConversionFormat::Table,
                         "json" => BcConversionFormat::Json,
                         "csv" => BcConversionFormat::Csv,
@@ -7054,22 +7492,24 @@ impl WasmBallistics {
                     };
                     i += 1;
                 }
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "unexpected bc-convert argument '{other}'"
-                    )));
-                }
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing(
+            "bc-convert",
+            args,
+            &[&["--source-model"], &["--target-model"]],
+            &[&["--bc", "-b"], &["--bc-segment"]],
+        )?;
 
-        let source_model = source_model
-            .ok_or_else(|| JsValue::from_str("--source-model is required for bc-convert"))?;
-        let target_model = target_model
-            .ok_or_else(|| JsValue::from_str("--target-model is required for bc-convert"))?;
+        let source_model =
+            source_model.ok_or_else(|| missing_argument("bc-convert", "--source-model"))?;
+        let target_model =
+            target_model.ok_or_else(|| missing_argument("bc-convert", "--target-model"))?;
         let velocity_to_fps = match units {
             UnitSystem::Imperial => 1.0,
-            UnitSystem::Metric => 3.280_839_895,
+            UnitSystem::Metric => crate::constants::MPS_TO_FPS,
         };
         let speed_of_sound_fps = speed_of_sound.map_or_else(
             || crate::constants::SPEED_OF_SOUND_MPS / crate::constants::FPS_TO_MPS,
@@ -7182,13 +7622,13 @@ impl WasmBallistics {
         let mut drag_model = DragModel::G7; // native's default
         let mut output = "table".to_string();
 
+        let mut seen = Occurrences::new("drag-curve");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "--drag-model" => {
-                    if i + 1 >= args.len() {
-                        return Err(JsValue::from_str("--drag-model requires a value"));
-                    }
+                    require_value("drag-curve", args, i)?;
                     drag_model = DragModel::from_str(args[i + 1]).ok_or_else(|| {
                         JsValue::from_str(&format!(
                             "'{}' is not a recognized drag model (g1, g2, g5, g6, g7, g8, gi, \
@@ -7199,17 +7639,10 @@ impl WasmBallistics {
                     i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 >= args.len() {
-                        return Err(JsValue::from_str("--output requires a value"));
-                    }
-                    output = args[i + 1].to_lowercase();
+                    output = require_value("drag-curve", args, i)?.to_lowercase();
                     i += 1;
                 }
-                other => {
-                    return Err(JsValue::from_str(&format!(
-                        "Unknown drag-curve argument '{other}'"
-                    )));
-                }
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -7287,6 +7720,22 @@ impl WasmBallistics {
                     ));
                 };
                 let layout_args = &rest[1..];
+                // The CLI's layouts are subcommands, each with its own flags: a flag before
+                // the layout, an unknown layout, or one layout's flag given to another is
+                // refused in its words.
+                let layout_flags: &[&str] = match *layout {
+                    "mil-grid" => &["--spacing", "--extent"],
+                    "tree" => &["--rows", "--row-spacing", "--spread-step"],
+                    "bdc" => &["--drop"],
+                    flag if flag.starts_with('-') => return Err(unexpected_argument(flag)),
+                    other => {
+                        return Err(JsValue::from_str(
+                            &crate::terminal_commands::usage::unrecognized_subcommand(other),
+                        ))
+                    }
+                };
+                let command = format!("reticle generate {layout}");
+                let command = command.as_str();
 
                 let mut spacing = 1.0_f64;
                 let mut extent = 10.0_f64;
@@ -7299,19 +7748,38 @@ impl WasmBallistics {
                 let mut reference_mag = 1.0_f64;
                 let mut format = ReticleFormat::Table;
 
+                let mut seen = Occurrences::new(command);
                 let mut i = 0;
                 while i < layout_args.len() {
-                    match layout_args[i] {
+                    seen.read(layout_args, i)?;
+                    let flag = layout_args[i];
+                    const LAYOUT_ONLY: [&str; 6] = [
+                        "--spacing",
+                        "--extent",
+                        "--rows",
+                        "--row-spacing",
+                        "--spread-step",
+                        "--drop",
+                    ];
+                    if LAYOUT_ONLY.contains(&flag) && !layout_flags.contains(&flag) {
+                        return Err(unexpected_argument(flag));
+                    }
+                    match flag {
                         "--spacing" => {
-                            spacing = parse_f64_arg(require_value(layout_args, i)?, "--spacing")?;
+                            spacing = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--spacing",
+                            )?;
                             i += 1;
                         }
                         "--extent" => {
-                            extent = parse_f64_arg(require_value(layout_args, i)?, "--extent")?;
+                            extent =
+                                parse_f64_arg(require_value(command, layout_args, i)?, "--extent")?;
                             i += 1;
                         }
                         "--rows" => {
-                            let value = parse_f64_arg(require_value(layout_args, i)?, "--rows")?;
+                            let value =
+                                parse_f64_arg(require_value(command, layout_args, i)?, "--rows")?;
                             if !value.is_finite() || value < 1.0 || value.fract() != 0.0 {
                                 return Err(JsValue::from_str(
                                     "--rows must be a whole number of at least 1",
@@ -7321,17 +7789,21 @@ impl WasmBallistics {
                             i += 1;
                         }
                         "--row-spacing" => {
-                            row_spacing =
-                                parse_f64_arg(require_value(layout_args, i)?, "--row-spacing")?;
+                            row_spacing = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--row-spacing",
+                            )?;
                             i += 1;
                         }
                         "--spread-step" => {
-                            spread_step =
-                                parse_f64_arg(require_value(layout_args, i)?, "--spread-step")?;
+                            spread_step = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--spread-step",
+                            )?;
                             i += 1;
                         }
                         "--drop" => {
-                            let token = require_value(layout_args, i)?;
+                            let token = require_value(command, layout_args, i)?;
                             let parts: Vec<&str> = token.split(':').collect();
                             if parts.len() != 2 {
                                 return Err(JsValue::from_str(&format!(
@@ -7344,36 +7816,36 @@ impl WasmBallistics {
                             i += 1;
                         }
                         "--name" => {
-                            name = Some(require_value(layout_args, i)?.to_string());
+                            name = Some(require_value(command, layout_args, i)?.to_string());
                             i += 1;
                         }
                         "--focal-plane" => {
-                            focal_plane =
-                                match require_value(layout_args, i)?.to_lowercase().as_str() {
-                                    "ffp" => FocalPlane::First,
-                                    "sfp" => FocalPlane::Second,
-                                    other => {
-                                        return Err(JsValue::from_str(&format!(
-                                            "invalid --focal-plane '{other}' (expected ffp or sfp)"
-                                        )))
-                                    }
-                                };
+                            focal_plane = match require_value(command, layout_args, i)?
+                                .to_lowercase()
+                                .as_str()
+                            {
+                                "ffp" => FocalPlane::First,
+                                "sfp" => FocalPlane::Second,
+                                other => {
+                                    return Err(JsValue::from_str(&format!(
+                                        "invalid --focal-plane '{other}' (expected ffp or sfp)"
+                                    )))
+                                }
+                            };
                             i += 1;
                         }
                         "--reference-mag" => {
-                            reference_mag =
-                                parse_f64_arg(require_value(layout_args, i)?, "--reference-mag")?;
+                            reference_mag = parse_f64_arg(
+                                require_value(command, layout_args, i)?,
+                                "--reference-mag",
+                            )?;
                             i += 1;
                         }
                         "-o" | "--output" => {
-                            format = parse_format(require_value(layout_args, i)?)?;
+                            format = parse_format(require_value(command, layout_args, i)?)?;
                             i += 1;
                         }
-                        other => {
-                            return Err(JsValue::from_str(&format!(
-                                "Unknown reticle generate argument '{other}'"
-                            )));
-                        }
+                        other => return Err(unexpected_argument(other)),
                     }
                     i += 1;
                 }
@@ -7384,16 +7856,15 @@ impl WasmBallistics {
                     &"bdc" => {
                         if drops.is_empty() {
                             return Err(JsValue::from_str(
-                                "reticle generate bdc requires at least one --drop RANGE:DROP_MIL",
+                                &crate::terminal_commands::usage::required_arguments_missing(
+                                    command,
+                                    &["--drop"],
+                                ),
                             ));
                         }
                         ReticleDescription::bdc_from_drops(&drops)
                     }
-                    other => {
-                        return Err(JsValue::from_str(&format!(
-                            "Unknown reticle layout '{other}' (expected mil-grid, tree, or bdc)"
-                        )))
-                    }
+                    _ => unreachable!("validated above"),
                 }
                 .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -7415,27 +7886,36 @@ impl WasmBallistics {
                 let mut mag = 10.0_f64;
                 let mut format = ReticleFormat::Table;
 
+                let mut seen = Occurrences::new("reticle hold");
                 let mut i = 0;
                 while i < rest.len() {
+                    seen.read(rest, i)?;
                     match rest[i] {
                         "--reticle-json" => {
-                            reticle_json = Some(require_value(rest, i)?.to_string());
+                            reticle_json =
+                                Some(require_value("reticle hold", rest, i)?.to_string());
                             i += 1;
                         }
                         "--drop-mil" => {
-                            drop_mil = Some(parse_f64_arg(require_value(rest, i)?, "--drop-mil")?);
+                            drop_mil = Some(parse_f64_arg(
+                                require_value("reticle hold", rest, i)?,
+                                "--drop-mil",
+                            )?);
                             i += 1;
                         }
                         "--wind-mil" => {
-                            wind_mil = parse_f64_arg(require_value(rest, i)?, "--wind-mil")?;
+                            wind_mil = parse_f64_arg(
+                                require_value("reticle hold", rest, i)?,
+                                "--wind-mil",
+                            )?;
                             i += 1;
                         }
                         "--mag" => {
-                            mag = parse_f64_arg(require_value(rest, i)?, "--mag")?;
+                            mag = parse_f64_arg(require_value("reticle hold", rest, i)?, "--mag")?;
                             i += 1;
                         }
                         "-o" | "--output" => {
-                            format = parse_format(require_value(rest, i)?)?;
+                            format = parse_format(require_value("reticle hold", rest, i)?)?;
                             i += 1;
                         }
                         "--range" => {
@@ -7451,11 +7931,7 @@ impl WasmBallistics {
                                  inline with --reticle-json '<JSON>'",
                             ));
                         }
-                        other => {
-                            return Err(JsValue::from_str(&format!(
-                                "Unknown reticle hold argument '{other}'"
-                            )));
-                        }
+                        other => return Err(unexpected_argument(other)),
                     }
                     i += 1;
                 }
@@ -7479,9 +7955,10 @@ impl WasmBallistics {
                 Ok(format_reticle_hold(&hold, &description, mag, format))
             }
 
-            other => Err(JsValue::from_str(&format!(
-                "Unknown reticle subcommand '{other}' (expected hold or generate)"
-            ))),
+            flag if flag.starts_with('-') => Err(unexpected_argument(flag)),
+            other => Err(JsValue::from_str(
+                &crate::terminal_commands::usage::unrecognized_subcommand(other),
+            )),
         }
     }
 
@@ -7499,6 +7976,8 @@ impl WasmBallistics {
         // MBA-1358: windage tracking CF for mover_ring_mil (dial-unit, divided by
         // the CF); mover_ring_m stays raw meters. /1.0 is bit-exact.
         ring_windage_cf: f64,
+        // A flight that ended short of --max-range: appended as `truncated`, as native does.
+        short: Option<crate::terminal_commands::ShortFlight>,
     ) -> String {
         // LOS height is cant-invariant (see format_trajectory_table).
         let los_height = los_height_m;
@@ -7516,11 +7995,11 @@ impl WasmBallistics {
                 let mut point = match units {
                     UnitSystem::Imperial => {
                         serde_json::json!({
-                            "range_yards": p.position.x * 1.09361,  // X is downrange (McCoy)
-                            "drop_inches": (los_height - p.position.y) / drop_denominator * 39.3701,
-                            "drift_inches": p.position.z * 39.3701,  // Z is lateral (windage, McCoy)
-                            "velocity_fps": p.velocity_magnitude * 3.28084,
-                            "energy_ftlb": p.kinetic_energy * 0.737562149,
+                            "range_yards": p.position.x * crate::constants::YARDS_PER_METER,  // X is downrange (McCoy)
+                            "drop_inches": (los_height - p.position.y) / drop_denominator * crate::constants::INCHES_PER_METER,
+                            "drift_inches": p.position.z * crate::constants::INCHES_PER_METER,  // Z is lateral (windage, McCoy)
+                            "velocity_fps": p.velocity_magnitude * crate::constants::MPS_TO_FPS,
+                            "energy_ftlb": p.kinetic_energy * crate::constants::FOOT_POUNDS_PER_JOULE,
                             "time_seconds": p.time
                         })
                     }
@@ -7567,10 +8046,10 @@ impl WasmBallistics {
         let summary = match units {
             UnitSystem::Imperial => {
                 serde_json::json!({
-                    "max_range_yards": result.max_range * 1.09361,
-                    "max_height_inches": result.max_height * 39.3701,
+                    "max_range_yards": result.max_range * crate::constants::YARDS_PER_METER,
+                    "max_height_inches": result.max_height * crate::constants::INCHES_PER_METER,
                     "time_of_flight_seconds": result.time_of_flight,
-                    "impact_velocity_fps": result.impact_velocity * 3.28084
+                    "impact_velocity_fps": result.impact_velocity * crate::constants::MPS_TO_FPS
                 })
             }
             UnitSystem::Metric => {
@@ -7600,9 +8079,8 @@ impl WasmBallistics {
         // `impact_energy`) finds them here with native's meaning. The parity stops
         // there. Native's `stability_coefficient` and `spin_drift` are not emitted (this
         // surface computes neither; see `format_trajectory_csv_summary`), `trajectory[]`
-        // and `legend` keep this surface's own shape, and imperial values can differ
-        // from native's from about the seventh significant digit, because this surface
-        // converts inHg with 33.863886666667 where native uses 33.8639. Converters are
+        // and `legend` keep this surface's own shape. Both convert inHg with
+        // `constants::HPA_PER_INHG` (they differed in the seventh digit before 0.53.0). Converters are
         // the same inlined native ones the CSV branch below already uses -- native
         // converts the HEIGHT with its distance converter, so `max_height` is in the
         // range unit here too, however odd that looks beside `max_height_inches`.
@@ -7617,7 +8095,7 @@ impl WasmBallistics {
         };
         let flat_energy = |v: f64| match units {
             UnitSystem::Metric => v,
-            UnitSystem::Imperial => v * 0.737562,
+            UnitSystem::Imperial => v * crate::constants::FOOT_POUNDS_PER_JOULE,
         };
 
         let mut output = serde_json::json!({
@@ -7640,6 +8118,11 @@ impl WasmBallistics {
         if let Some(degrees) = zero_angle_degrees {
             output["zero_angle_degrees"] = serde_json::json!(degrees);
         }
+        // Last, and only on a flight that ended short of --max-range, so every document of a
+        // flight that reached its range is byte-identical.
+        if let Some(short) = short {
+            output["truncated"] = short.json(units.engine());
+        }
 
         serde_json::to_string_pretty(&output)
             .unwrap_or_else(|_| "Error formatting JSON".to_string())
@@ -7657,8 +8140,8 @@ impl WasmBallistics {
     /// separate document, not a header.
     ///
     /// The rows are native's, byte for byte: same names, same order, same precision, and
-    /// deliberately native's own conversion factors (`/0.3048` for velocity, `*0.737562` for
-    /// energy) rather than the slightly different ones the point-table rows above use —
+    /// deliberately native's own conversion arithmetic (`/0.3048` for velocity,
+    /// `*FOOT_POUNDS_PER_JOULE` for energy) rather than the point-table rows' (`*MPS_TO_FPS`) —
     /// `UnitConverter::*_from_metric` is what produces native's bytes, and a summary that
     /// disagreed with native in the last digit would be a worse answer than no summary.
     /// `max_height` is in yards/meters here and inches/centimeters in the point table for
@@ -7695,7 +8178,7 @@ impl WasmBallistics {
         };
         let energy = |v: f64| match units {
             UnitSystem::Metric => v,
-            UnitSystem::Imperial => v * 0.737562,
+            UnitSystem::Imperial => v * crate::constants::FOOT_POUNDS_PER_JOULE,
         };
 
         let mut output = String::new();
@@ -7746,6 +8229,9 @@ impl WasmBallistics {
         // MBA-1358: windage tracking CF for the ring_mil column (divided by the CF);
         // /1.0 is bit-exact.
         ring_windage_cf: f64,
+        // `--sample-trajectory`: the solver's samples, which replace the CSV's own row
+        // spacing as they replace the table's. None: the rows as they always were.
+        samples: Option<&[TrajectorySample]>,
     ) -> String {
         let mut output = String::new();
         // Mover ring (MBA-1325): extra column, header carries the unit; only emitted
@@ -7775,14 +8261,68 @@ impl WasmBallistics {
             }
         }
         if ring_enabled {
-            output.push_str(",Ring(mil)\n");
-        } else {
-            output.push('\n');
+            output.push_str(",Ring(mil)");
+        }
+        // Sampled rows carry their flags as the last column, as the CLI's sampled CSV does.
+        if samples.is_some() {
+            output.push_str(",Flags");
+        }
+        output.push('\n');
+
+        // One row, with its ring_mil cell from the row's time and downrange distance.
+        // `flags`: a sampled row's flags, the last column (`;`-joined, the CLI's names).
+        let mut push_row = |row: String, time: f64, downrange_m: f64, flags: Option<String>| {
+            let mut line = row;
+            if ring_enabled {
+                let (_, ring_mil) = mover_ring(target_speed_mps, time, downrange_m);
+                match ring_mil {
+                    // MBA-1358: dialed quantity — divided by the windage CF
+                    // (/1.0 exact).
+                    Some(mil) => line.push_str(&format!(",{}", fixed(mil / ring_windage_cf, 3))),
+                    None => line.push(','),
+                }
+            }
+            if let Some(flags) = flags {
+                line.push(',');
+                line.push_str(&flags);
+            }
+            line.push('\n');
+            output.push_str(&line);
+        };
+
+        if let Some(samples) = samples {
+            // The solver's samples at --sample-interval, already relative to the line of
+            // sight (and the target plane), as the CLI's sampled CSV holds them.
+            for sample in samples {
+                let row = match units {
+                    UnitSystem::Imperial => format!(
+                        "{},{},{},{},{},{}",
+                        fixed(sample.distance_m * crate::constants::YARDS_PER_METER, 1),
+                        fixed(sample.drop_m * crate::constants::INCHES_PER_METER, 2),
+                        fixed(sample.wind_drift_m * crate::constants::INCHES_PER_METER, 2),
+                        fixed(sample.velocity_mps * crate::constants::MPS_TO_FPS, 0),
+                        fixed(sample.energy_j * crate::constants::FOOT_POUNDS_PER_JOULE, 0),
+                        fixed(sample.time_s, 3)
+                    ),
+                    UnitSystem::Metric => format!(
+                        "{},{},{},{},{},{}",
+                        fixed(sample.distance_m, 1),
+                        fixed(sample.drop_m * 100.0, 2),
+                        fixed(sample.wind_drift_m * 100.0, 2),
+                        fixed(sample.velocity_mps, 0),
+                        fixed(sample.energy_j, 0),
+                        fixed(sample.time_s, 3)
+                    ),
+                };
+                let flags: Vec<String> = sample.flags.iter().map(|flag| flag.to_string()).collect();
+                push_row(row, sample.time_s, sample.distance_m, Some(flags.join(";")));
+            }
+            return output;
         }
 
         // Determine sampling interval
         let max_range_display = match units {
-            UnitSystem::Imperial => result.max_range * 1.09361,
+            UnitSystem::Imperial => result.max_range * crate::constants::YARDS_PER_METER,
             UnitSystem::Metric => result.max_range,
         };
 
@@ -7807,8 +8347,8 @@ impl WasmBallistics {
         for (idx, point) in result.points.iter().enumerate() {
             // McCoy coordinate system: X=downrange, Y=vertical, Z=lateral
             let range_display = match units {
-                UnitSystem::Imperial => point.position.x * 1.09361, // X is downrange (McCoy)
-                UnitSystem::Metric => point.position.x,             // X is downrange (McCoy)
+                UnitSystem::Imperial => point.position.x * crate::constants::YARDS_PER_METER, // X is downrange (McCoy)
+                UnitSystem::Metric => point.position.x, // X is downrange (McCoy)
             };
 
             let is_last_point = idx == result.points.len() - 1;
@@ -7819,42 +8359,39 @@ impl WasmBallistics {
 
                 let row = match units {
                     UnitSystem::Imperial => {
-                        let energy_ftlb = point.kinetic_energy * 0.737562149;
+                        let energy_ftlb =
+                            point.kinetic_energy * crate::constants::FOOT_POUNDS_PER_JOULE;
                         format!(
-                            "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                            range_display,
-                            drop * 39.3701,
-                            point.position.z * 39.3701, // Z is lateral (windage, McCoy)
-                            point.velocity_magnitude * 3.28084,
-                            energy_ftlb,
-                            point.time
+                            "{},{},{},{},{},{}",
+                            fixed(range_display, 1),
+                            fixed(drop * crate::constants::INCHES_PER_METER, 2),
+                            fixed(point.position.z * crate::constants::INCHES_PER_METER, 2),
+                            fixed(
+                                // Z is lateral (windage, McCoy)
+                                point.velocity_magnitude * crate::constants::MPS_TO_FPS,
+                                0
+                            ),
+                            fixed(energy_ftlb, 0),
+                            fixed(point.time, 3)
                         )
                     }
                     UnitSystem::Metric => format!(
-                        "{:.1},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                        range_display,
-                        drop * 100.0,
-                        point.position.z * 100.0, // Z is lateral (windage, McCoy)
-                        point.velocity_magnitude,
-                        point.kinetic_energy,
-                        point.time
+                        "{},{},{},{},{},{}",
+                        fixed(range_display, 1),
+                        fixed(drop * 100.0, 2),
+                        fixed(point.position.z * 100.0, 2),
+                        fixed(
+                            // Z is lateral (windage, McCoy)
+                            point.velocity_magnitude,
+                            0
+                        ),
+                        fixed(point.kinetic_energy, 0),
+                        fixed(point.time, 3)
                     ),
                 };
-                if ring_enabled {
-                    // Downrange is position.x (McCoy frame) regardless of the CSV's
-                    // lateral/downrange column swap above.
-                    let (_, ring_mil) = mover_ring(target_speed_mps, point.time, point.position.x);
-                    match ring_mil {
-                        // MBA-1358: dialed quantity — divided by the windage CF
-                        // (/1.0 exact).
-                        Some(mil) => {
-                            output.push_str(&format!("{},{:.3}\n", row, mil / ring_windage_cf))
-                        }
-                        None => output.push_str(&format!("{},\n", row)),
-                    }
-                } else {
-                    output.push_str(&format!("{}\n", row));
-                }
+                // Downrange is position.x (McCoy frame) regardless of the CSV's
+                // lateral/downrange column swap above.
+                push_row(row, point.time, point.position.x, None);
 
                 if range_display >= current_range {
                     current_range += sample_interval;
@@ -7885,77 +8422,73 @@ impl WasmBallistics {
         let mut out_fmt = "table";
 
         // Parse arguments
+        let mut seen = Occurrences::new("powder");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid velocity"))?,
+                    );
+                    i += 1;
                 }
                 "--temperature" => {
-                    if i + 1 < args.len() {
-                        temperature = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid temperature"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    temperature = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid temperature"))?,
+                    );
+                    i += 1;
                 }
                 "--powder-temp-sensitivity" => {
-                    if i + 1 < args.len() {
-                        powder_temp_sensitivity =
-                            Some(args[i + 1].parse().map_err(|_| {
-                                JsValue::from_str("Invalid powder temp sensitivity")
-                            })?);
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    powder_temp_sensitivity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid powder temp sensitivity"))?,
+                    );
+                    i += 1;
                 }
                 "--powder-temp" => {
-                    if i + 1 < args.len() {
-                        powder_temp = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid powder temperature"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    powder_temp = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid powder temperature"))?,
+                    );
+                    i += 1;
                 }
                 "--powder-temp-curve" => {
-                    if i + 1 < args.len() {
-                        powder_temp_curve_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    powder_temp_curve_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "--sweep" => {
-                    if i + 1 < args.len() {
-                        sweep_str = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    sweep_str = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "-m" | "--mass" => {
-                    if i + 1 < args.len() {
-                        mass = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid mass"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("powder", args, i)?;
+                    mass = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid mass"))?,
+                    );
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        out_fmt = args[i + 1];
-                        i += 1;
-                    }
+                    out_fmt = output_format_in_any_case(require_value("powder", args, i)?);
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
@@ -8057,7 +8590,7 @@ impl WasmBallistics {
             mass_kg.map(|m| {
                 let e_j = 0.5 * m * v_mps * v_mps;
                 match units {
-                    UnitSystem::Imperial => e_j * 0.737562, // Joules to ft-lbs
+                    UnitSystem::Imperial => e_j * crate::constants::FOOT_POUNDS_PER_JOULE, // Joules to ft-lbs
                     UnitSystem::Metric => e_j,
                 }
             })
@@ -8222,8 +8755,10 @@ impl WasmBallistics {
                     ));
                     match r.shift_display {
                         Some(s) => out.push_str(&format!(
-                            "  Resolved velocity:  {:.1} {}  ({:+.1})\n",
-                            r.velocity_display, vel_unit, s
+                            "  Resolved velocity:  {:.1} {}  ({})\n",
+                            r.velocity_display,
+                            vel_unit,
+                            signed_fixed(s, 1)
                         )),
                         None => out.push_str(&format!(
                             "  Resolved velocity:  {:.1} {}\n",
@@ -8282,85 +8817,91 @@ impl WasmBallistics {
         let mut gas_velocity: Option<f64> = None;
         let mut out_fmt = "table";
 
+        let mut seen = Occurrences::new("recoil");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-b" | "--bullet-weight" => {
-                    if i + 1 < args.len() {
-                        bullet_weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid bullet weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    bullet_weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid bullet weight"))?,
+                    );
+                    i += 1;
                 }
                 "-c" | "--charge-weight" => {
-                    if i + 1 < args.len() {
-                        charge_weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid charge weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    charge_weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid charge weight"))?,
+                    );
+                    i += 1;
                 }
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid velocity"))?,
+                    );
+                    i += 1;
                 }
                 "-f" | "--firearm-weight" => {
-                    if i + 1 < args.len() {
-                        firearm_weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid firearm weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    firearm_weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid firearm weight"))?,
+                    );
+                    i += 1;
                 }
                 "--firearm-type" => {
-                    if i + 1 < args.len() {
-                        firearm_type_str = args[i + 1];
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    firearm_type_str = args[i + 1];
+                    i += 1;
                 }
                 "--gas-velocity-factor" => {
-                    if i + 1 < args.len() {
-                        gas_velocity_factor = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid gas velocity factor"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    gas_velocity_factor = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid gas velocity factor"))?,
+                    );
+                    i += 1;
                 }
                 "--gas-velocity" => {
-                    if i + 1 < args.len() {
-                        gas_velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid gas velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("recoil", args, i)?;
+                    gas_velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid gas velocity"))?,
+                    );
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        out_fmt = args[i + 1];
-                        i += 1;
-                    }
+                    out_fmt = output_format_in_any_case(require_value("recoil", args, i)?);
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing(
+            "recoil",
+            args,
+            &[
+                &["--bullet-weight", "-b"],
+                &["--charge-weight", "-c"],
+                &["--velocity", "-v"],
+                &["--firearm-weight", "-f"],
+            ],
+            &[],
+        )?;
         if !matches!(out_fmt, "table" | "json" | "csv") {
             return Err(JsValue::from_str(
                 "Invalid output format for recoil (expected table, json, or csv)",
@@ -8368,12 +8909,12 @@ impl WasmBallistics {
         }
 
         let bullet_weight =
-            bullet_weight.ok_or_else(|| JsValue::from_str("--bullet-weight is required"))?;
+            bullet_weight.ok_or_else(|| missing_argument("recoil", "--bullet-weight"))?;
         let charge_weight =
-            charge_weight.ok_or_else(|| JsValue::from_str("--charge-weight is required"))?;
-        let velocity = velocity.ok_or_else(|| JsValue::from_str("--velocity is required"))?;
+            charge_weight.ok_or_else(|| missing_argument("recoil", "--charge-weight"))?;
+        let velocity = velocity.ok_or_else(|| missing_argument("recoil", "--velocity"))?;
         let firearm_weight =
-            firearm_weight.ok_or_else(|| JsValue::from_str("--firearm-weight is required"))?;
+            firearm_weight.ok_or_else(|| missing_argument("recoil", "--firearm-weight"))?;
 
         // Same numeric ranges the native clap definition enforces (f64_range).
         if !(0.1..=2000.0).contains(&bullet_weight) {
@@ -8485,7 +9026,9 @@ impl WasmBallistics {
             UnitSystem::Metric => result.recoil_velocity_mps,
         };
         let recoil_energy_display = match units {
-            UnitSystem::Imperial => result.recoil_energy_j * 0.737562,
+            UnitSystem::Imperial => {
+                result.recoil_energy_j * crate::constants::FOOT_POUNDS_PER_JOULE
+            }
             UnitSystem::Metric => result.recoil_energy_j,
         };
         let impulse_display = match units {
@@ -8606,53 +9149,58 @@ impl WasmBallistics {
         let mut organization: Option<String> = None;
         let mut out_fmt = "table";
 
+        let mut seen = Occurrences::new("power-factor");
         let mut i = 0;
         while i < args.len() {
+            seen.read(args, i)?;
             match args[i] {
                 "-w" | "--weight" => {
-                    if i + 1 < args.len() {
-                        weight = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid weight"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    weight = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid weight"))?,
+                    );
+                    i += 1;
                 }
                 "-v" | "--velocity" => {
-                    if i + 1 < args.len() {
-                        velocity = Some(
-                            args[i + 1]
-                                .parse()
-                                .map_err(|_| JsValue::from_str("Invalid velocity"))?,
-                        );
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    velocity = Some(
+                        args[i + 1]
+                            .parse()
+                            .map_err(|_| JsValue::from_str("Invalid velocity"))?,
+                    );
+                    i += 1;
                 }
                 "--organization" => {
-                    if i + 1 < args.len() {
-                        organization = Some(args[i + 1].to_string());
-                        i += 1;
-                    }
+                    require_value("power-factor", args, i)?;
+                    organization = Some(args[i + 1].to_string());
+                    i += 1;
                 }
                 "-o" | "--output" => {
-                    if i + 1 < args.len() {
-                        out_fmt = args[i + 1];
-                        i += 1;
-                    }
+                    out_fmt = output_format_in_any_case(require_value("power-factor", args, i)?);
+                    i += 1;
                 }
-                _ => {}
+                // Anything else is refused as the CLI refuses it: a flag this command does not
+                // take, or a word where it takes none.
+                other => return Err(unexpected_argument(other)),
             }
             i += 1;
         }
+        refuse_missing(
+            "power-factor",
+            args,
+            &[&["--weight", "-w"], &["--velocity", "-v"]],
+            &[],
+        )?;
         if !matches!(out_fmt, "table" | "json" | "csv") {
             return Err(JsValue::from_str(
                 "Invalid output format for power-factor (expected table, json, or csv)",
             ));
         }
 
-        let weight = weight.ok_or_else(|| JsValue::from_str("--weight is required"))?;
-        let velocity = velocity.ok_or_else(|| JsValue::from_str("--velocity is required"))?;
+        let weight = weight.ok_or_else(|| missing_argument("power-factor", "--weight"))?;
+        let velocity = velocity.ok_or_else(|| missing_argument("power-factor", "--velocity"))?;
         if !(0.1..=2000.0).contains(&weight) {
             return Err(JsValue::from_str("Weight must be between 0.1 and 2000"));
         }
@@ -8784,6 +9332,859 @@ impl WasmBallistics {
         Ok(out)
     }
 
+    /// `come-ups` in the browser terminal: the come-up (elevation adjustment) table.
+    ///
+    /// Parses the native CLI's flags and hands the resolved values to the library's
+    /// [`crate::terminal_commands::come_ups`], which the native CLI runs too, so the same flags
+    /// print the same table, CSV and JSON on both surfaces, byte for byte. The steps between
+    /// mirror the native dispatch, in its order and its words: the station flags (typed, else
+    /// the defaults), the inert `--windage-click-value` warning, the tracking CF, the click
+    /// graduation, the load. `--profile` and `--zero-set` read a saved profile from disk and are
+    /// refused; native come-ups takes a drag curve, BC segments or a DSF table only from a saved
+    /// profile, so none applies here (a table loaded with `loadDragTable` included).
+    ///
+    /// A warning the native CLI writes to stderr rides the table output, where the native
+    /// terminal shows it (the inert-flag warning before the table, a truncation after it); JSON
+    /// and CSV stay pure, and JSON carries a truncation as its `truncated` block.
+    #[cfg(feature = "wasm-come-ups")]
+    fn handle_come_ups_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
+        use crate::terminal_commands::{
+            come_ups, come_ups_wind_column, resolve_click_flags, resolve_tracking_cf,
+            sight_offset_display_to_metric, windage_click_value_noop_warning,
+            zero_poi_display_to_metric, ComeUpsRequest,
+        };
+
+        let mut velocity: Option<f64> = None;
+        let mut bc: Option<f64> = None;
+        let mut mass: Option<f64> = None;
+        let mut diameter: Option<f64> = None;
+        let mut drag_model = DragModel::G1;
+        let mut zero_distance: Option<f64> = None;
+        let mut start = 100.0;
+        let mut end = 1200.0;
+        let mut step = 50.0;
+        let mut adjustment_unit = crate::adjustment::AdjustmentUnit::Mil;
+        let mut elevation_click_value: Option<&str> = None;
+        let mut windage_click_value: Option<&str> = None;
+        let mut elevation_cf: Option<f64> = None;
+        let mut windage_cf: Option<f64> = None;
+        let mut sight_height: Option<f64> = None;
+        let mut zero_poi_up: Option<f64> = None;
+        let mut zero_poi_right: Option<f64> = None;
+        let mut sight_offset: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut wind_speed = 0.0;
+        let mut wind_direction = 0.0;
+        let mut format = CommandFormat::Table;
+
+        let mut seen = Occurrences::new("come-ups");
+        let mut i = 0;
+        while i < args.len() {
+            seen.read(args, i)?;
+            match args[i] {
+                "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
+                "--zero-set" => return Err(no_saved_zero_sets()),
+                "-v" | "--velocity" => {
+                    velocity = Some(bounded_number("come-ups", args, i, 0.0, 6000.0)?);
+                    i += 1;
+                }
+                "-b" | "--bc" => {
+                    bc = Some(bounded_number("come-ups", args, i, 0.001, 2.0)?);
+                    i += 1;
+                }
+                "-m" | "--mass" => {
+                    mass = Some(bounded_number("come-ups", args, i, 0.1, 2000.0)?);
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    diameter = Some(bounded_number("come-ups", args, i, 0.01, 60.0)?);
+                    i += 1;
+                }
+                "--drag-model" => {
+                    drag_model = drag_model_value("come-ups", args, i)?;
+                    i += 1;
+                }
+                "--zero-distance" => {
+                    zero_distance = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--start" => {
+                    start = number("come-ups", args, i)?;
+                    i += 1;
+                }
+                "--end" => {
+                    end = number("come-ups", args, i)?;
+                    i += 1;
+                }
+                "--step" => {
+                    step = bounded_number("come-ups", args, i, 0.001, 100000.0)?;
+                    i += 1;
+                }
+                "--adjustment-unit" => {
+                    adjustment_unit = adjustment_unit_value("come-ups", args, i)?;
+                    i += 1;
+                }
+                "--elevation-click-value" => {
+                    elevation_click_value = Some(require_value("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--windage-click-value" => {
+                    windage_click_value = Some(require_value("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--elevation-cf" => {
+                    elevation_cf = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--windage-cf" => {
+                    windage_cf = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    sight_height = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-up" => {
+                    zero_poi_up = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-right" => {
+                    zero_poi_right = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    sight_offset = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "come-ups", args, i,
+                    )?)?);
+                    i += 1;
+                }
+                "--humidity" => {
+                    air.humidity = Some(humidity_value(
+                        "--humidity",
+                        require_value("come-ups", args, i)?,
+                    )?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number("come-ups", args, i)?);
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    wind_speed = number("come-ups", args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    wind_direction = wind_direction_value("come-ups", args, i)?;
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "come-ups")?;
+                    i += 1;
+                }
+                other => return Err(unexpected_argument(other)),
+            }
+            i += 1;
+        }
+        refuse_missing("come-ups", args, &[&["--zero-distance"]], &[])?;
+        let zero_distance =
+            zero_distance.ok_or_else(|| missing_argument("come-ups", "--zero-distance"))?;
+        let station = air.station(units)?;
+
+        let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
+        let windage_cf = resolve_tracking_cf(windage_cf, None, "--windage-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        // The windage graduation (falling back to the elevation one) dials the Wind column.
+        let (elevation_click, windage_click) =
+            if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+                let (elevation, windage) =
+                    resolve_click_flags(elevation_click_value, windage_click_value)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                (Some(elevation), Some(windage))
+            } else {
+                (None, None)
+            };
+        let velocity = velocity.ok_or_else(|| required("--velocity"))?;
+        let bc = bc.ok_or_else(|| required("--bc"))?;
+        let mass = mass.ok_or_else(|| required("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required("--diameter"))?;
+        let engine_units = units.engine();
+        let zero_poi_horizontal_m = zero_poi_right
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let sight_offset_lateral_m = sight_offset
+            .map(|v| sight_offset_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+
+        let mut before = String::new();
+        if let Some(warning) = windage_click_value_noop_warning(
+            windage_click_value,
+            come_ups_wind_column(
+                wind_speed,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+                0.0,
+            ),
+        ) {
+            before.push_str(&warning);
+            before.push('\n');
+        }
+
+        let output = come_ups(
+            ComeUpsRequest {
+                velocity,
+                bc,
+                mass,
+                diameter,
+                drag_model,
+                zero_distance,
+                start,
+                end,
+                step,
+                adjustment_unit,
+                elevation_click,
+                windage_click,
+                elevation_cf,
+                windage_cf,
+                zero_set_elevation_bias_mil: 0.0,
+                zero_set_windage_bias_mil: 0.0,
+                sight_height: sight_height.unwrap_or(
+                    crate::terminal_commands::default_sight_height(units.engine()),
+                ),
+                zero_poi_vertical_m: zero_poi_up
+                    .map(|v| zero_poi_display_to_metric(v, engine_units))
+                    .unwrap_or(0.0),
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+                wind_speed,
+                wind_direction,
+                drag: crate::hold_curve::LoadDrag::default(),
+            },
+            &station,
+            engine_units,
+            format,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(terminal_text(format, &before, output))
+    }
+
+    /// `range-table` in the browser terminal: drop, wind, velocity, energy and time of flight
+    /// at each range.
+    ///
+    /// Parses the native CLI's flags and hands the resolved values to the library's
+    /// [`crate::terminal_commands::range_table`], which the native CLI runs too, so the same
+    /// flags print the same bytes on both surfaces; the steps between mirror the native
+    /// dispatch, in its order and its words. `--profile` and `--zero-set` read a saved profile
+    /// and are refused. Warnings ride the table output as for `come-ups`.
+    #[cfg(feature = "wasm-range-table")]
+    fn handle_range_table_command(
+        &self,
+        args: &[&str],
+        units: UnitSystem,
+    ) -> Result<String, JsValue> {
+        use crate::terminal_commands::{
+            range_table, resolve_click_flags, resolve_tracking_cf, resolve_windage_unit,
+            sight_offset_display_to_metric, zero_poi_display_to_metric, RangeTableRequest,
+        };
+
+        let mut velocity: Option<f64> = None;
+        let mut bc: Option<f64> = None;
+        let mut mass: Option<f64> = None;
+        let mut diameter: Option<f64> = None;
+        let mut drag_model = DragModel::G1;
+        let mut zero_distance: Option<f64> = None;
+        let mut start = 100.0;
+        let mut end = 1200.0;
+        let mut step = 50.0;
+        let mut wind_speed = 10.0;
+        let mut wind_direction = 90.0;
+        let mut adjustment_unit = crate::adjustment::AdjustmentUnit::Mil;
+        let mut windage_unit: Option<crate::adjustment::AdjustmentUnit> = None;
+        let mut elevation_click_value: Option<&str> = None;
+        let mut windage_click_value: Option<&str> = None;
+        let mut elevation_cf: Option<f64> = None;
+        let mut windage_cf: Option<f64> = None;
+        let mut sight_height: Option<f64> = None;
+        let mut zero_poi_up: Option<f64> = None;
+        let mut zero_poi_right: Option<f64> = None;
+        let mut sight_offset: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut format = CommandFormat::Table;
+
+        let mut seen = Occurrences::new("range-table");
+        let mut i = 0;
+        while i < args.len() {
+            seen.read(args, i)?;
+            match args[i] {
+                "--profile" => return Err(no_saved_profiles("--profile", "-v, -b, -m and -d")),
+                "--zero-set" => return Err(no_saved_zero_sets()),
+                "-v" | "--velocity" => {
+                    velocity = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "-b" | "--bc" => {
+                    bc = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "-m" | "--mass" => {
+                    mass = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    diameter = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--drag-model" => {
+                    drag_model = drag_model_value("range-table", args, i)?;
+                    i += 1;
+                }
+                "--zero-distance" => {
+                    zero_distance = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--start" => {
+                    start = number("range-table", args, i)?;
+                    i += 1;
+                }
+                "--end" => {
+                    end = number("range-table", args, i)?;
+                    i += 1;
+                }
+                "--step" => {
+                    step = bounded_number("range-table", args, i, 0.001, 100000.0)?;
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    wind_speed = number("range-table", args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    wind_direction = wind_direction_value("range-table", args, i)?;
+                    i += 1;
+                }
+                "--adjustment-unit" => {
+                    adjustment_unit = adjustment_unit_value("range-table", args, i)?;
+                    i += 1;
+                }
+                "--windage-unit" => {
+                    windage_unit = Some(adjustment_unit_value("range-table", args, i)?);
+                    i += 1;
+                }
+                "--elevation-click-value" => {
+                    elevation_click_value = Some(require_value("range-table", args, i)?);
+                    i += 1;
+                }
+                "--windage-click-value" => {
+                    windage_click_value = Some(require_value("range-table", args, i)?);
+                    i += 1;
+                }
+                "--elevation-cf" => {
+                    elevation_cf = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--windage-cf" => {
+                    windage_cf = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    sight_height = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-up" => {
+                    zero_poi_up = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-right" => {
+                    zero_poi_right = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    sight_offset = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "range-table",
+                        args,
+                        i,
+                    )?)?);
+                    i += 1;
+                }
+                "--humidity" => {
+                    air.humidity = Some(humidity_value(
+                        "--humidity",
+                        require_value("range-table", args, i)?,
+                    )?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number("range-table", args, i)?);
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "range-table")?;
+                    i += 1;
+                }
+                other => return Err(unexpected_argument(other)),
+            }
+            i += 1;
+        }
+        refuse_missing("range-table", args, &[&["--zero-distance"]], &[])?;
+        let zero_distance =
+            zero_distance.ok_or_else(|| missing_argument("range-table", "--zero-distance"))?;
+        let station = air.station(units)?;
+
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
+        let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let (elevation_click, windage_click) =
+            if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+                let (elevation, windage) =
+                    resolve_click_flags(elevation_click_value, windage_click_value)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                (Some(elevation), Some(windage))
+            } else {
+                (None, None)
+            };
+        let velocity = velocity.ok_or_else(|| required("--velocity"))?;
+        let bc = bc.ok_or_else(|| required("--bc"))?;
+        let mass = mass.ok_or_else(|| required("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required("--diameter"))?;
+        let engine_units = units.engine();
+        let zero_poi_vertical_m = zero_poi_up
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let zero_poi_horizontal_m = zero_poi_right
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let sight_offset_lateral_m = sight_offset
+            .map(|v| sight_offset_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        let windage_cf = resolve_tracking_cf(windage_cf, None, "--windage-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        let output = range_table(
+            RangeTableRequest {
+                velocity,
+                bc,
+                mass,
+                diameter,
+                drag_model,
+                zero_distance,
+                start,
+                end,
+                step,
+                wind_speed,
+                wind_direction,
+                adjustment_unit,
+                windage_unit,
+                elevation_click,
+                windage_click,
+                elevation_cf,
+                windage_cf,
+                zero_set_elevation_bias_mil: 0.0,
+                zero_set_windage_bias_mil: 0.0,
+                sight_height: sight_height.unwrap_or(
+                    crate::terminal_commands::default_sight_height(units.engine()),
+                ),
+                zero_poi_vertical_m,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+                // The browser terminal has no saved profiles.
+                drag: crate::hold_curve::LoadDrag::default(),
+            },
+            &station,
+            engine_units,
+            format,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(terminal_text(format, "", output))
+    }
+
+    /// `compare` in the browser terminal: 2 to 8 loads side by side at the same conditions.
+    ///
+    /// Parses the native CLI's flags and hands the resolved loads to the library's
+    /// [`crate::terminal_commands::compare`], which the native CLI runs too, so the same flags
+    /// print the same bytes on both surfaces; the steps between mirror the native dispatch, in
+    /// its order and its words. Loads come from `--load NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER]`;
+    /// `--profile` reads a saved profile and is refused. Every load flies the typed station
+    /// flags, else the defaults. Warnings ride the table output as for `come-ups`.
+    #[cfg(feature = "wasm-compare")]
+    fn handle_compare_command(&self, args: &[&str], units: UnitSystem) -> Result<String, JsValue> {
+        use crate::terminal_commands::{
+            check_compare_loads, compare, default_sight_height, parse_compare_load_spec,
+            resolve_click_flags, resolve_tracking_cf, resolve_windage_unit,
+            sight_offset_display_to_metric, zero_poi_display_to_metric, CompareRequest,
+        };
+
+        let mut load_specs: Vec<&str> = Vec::new();
+        let mut zero_distance: Option<f64> = None;
+        let mut start = 100.0;
+        let mut end = 500.0;
+        let mut step = 100.0;
+        let mut wind_speed = 10.0;
+        let mut wind_direction = 90.0;
+        let mut adjustment_unit = crate::adjustment::AdjustmentUnit::Mil;
+        let mut windage_unit: Option<crate::adjustment::AdjustmentUnit> = None;
+        let mut elevation_click_value: Option<&str> = None;
+        let mut windage_click_value: Option<&str> = None;
+        let mut elevation_cf: Option<f64> = None;
+        let mut windage_cf: Option<f64> = None;
+        let mut sight_height: Option<f64> = None;
+        let mut zero_poi_up: Option<f64> = None;
+        let mut zero_poi_right: Option<f64> = None;
+        let mut sight_offset: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut format = CommandFormat::Table;
+
+        let mut seen = Occurrences::new("compare");
+        let mut i = 0;
+        while i < args.len() {
+            seen.read(args, i)?;
+            match args[i] {
+                "--profile" => {
+                    return Err(no_saved_profiles(
+                        "--profile",
+                        "--load NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER] for each load",
+                    ))
+                }
+                "--load" => {
+                    load_specs.push(require_value("compare", args, i)?);
+                    i += 1;
+                }
+                "--zero-distance" => {
+                    zero_distance = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--start" => {
+                    start = number("compare", args, i)?;
+                    i += 1;
+                }
+                "--end" => {
+                    end = number("compare", args, i)?;
+                    i += 1;
+                }
+                "--step" => {
+                    step = bounded_number("compare", args, i, 0.001, 100000.0)?;
+                    i += 1;
+                }
+                "--wind-speed" => {
+                    wind_speed = number("compare", args, i)?;
+                    i += 1;
+                }
+                "--wind-direction" => {
+                    wind_direction = wind_direction_value("compare", args, i)?;
+                    i += 1;
+                }
+                "--adjustment-unit" => {
+                    adjustment_unit = adjustment_unit_value("compare", args, i)?;
+                    i += 1;
+                }
+                "--windage-unit" => {
+                    windage_unit = Some(adjustment_unit_value("compare", args, i)?);
+                    i += 1;
+                }
+                "--elevation-click-value" => {
+                    elevation_click_value = Some(require_value("compare", args, i)?);
+                    i += 1;
+                }
+                "--windage-click-value" => {
+                    windage_click_value = Some(require_value("compare", args, i)?);
+                    i += 1;
+                }
+                "--elevation-cf" => {
+                    elevation_cf = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--windage-cf" => {
+                    windage_cf = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--sight-height" => {
+                    sight_height = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-up" => {
+                    zero_poi_up = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--zero-poi-right" => {
+                    zero_poi_right = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--sight-offset" => {
+                    sight_offset = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type =
+                        Some(parse_pressure_type_arg(require_value("compare", args, i)?)?);
+                    i += 1;
+                }
+                "--humidity" => {
+                    air.humidity = Some(humidity_value(
+                        "--humidity",
+                        require_value("compare", args, i)?,
+                    )?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number("compare", args, i)?);
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "compare")?;
+                    i += 1;
+                }
+                other => return Err(unexpected_argument(other)),
+            }
+            i += 1;
+        }
+        refuse_missing("compare", args, &[&["--zero-distance"]], &[])?;
+        let zero_distance =
+            zero_distance.ok_or_else(|| missing_argument("compare", "--zero-distance"))?;
+        let shared_air = air.station(units)?;
+        let engine_units = units.engine();
+
+        // A malformed click graduation is refused whatever the unit, in the CLI's words.
+        crate::terminal_commands::check_click_value_flags(&[
+            elevation_click_value,
+            windage_click_value,
+        ])
+        .map_err(|e| JsValue::from_str(&e))?;
+        let windage_unit = resolve_windage_unit(adjustment_unit, windage_unit)
+            .map_err(|e| JsValue::from_str(&e))?;
+        let (elevation_click, windage_click) =
+            if adjustment_unit == crate::adjustment::AdjustmentUnit::Clicks {
+                let (elevation, windage) =
+                    resolve_click_flags(elevation_click_value, windage_click_value)
+                        .map_err(|e| JsValue::from_str(&e))?;
+                (Some(elevation), Some(windage))
+            } else {
+                (None, None)
+            };
+        let loads = load_specs
+            .iter()
+            .map(|spec| parse_compare_load_spec(spec, engine_units))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        check_compare_loads(loads.len(), start, end, false).map_err(|e| JsValue::from_str(&e))?;
+        let zero_poi_vertical_m = zero_poi_up
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let zero_poi_horizontal_m = zero_poi_right
+            .map(|v| zero_poi_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let sight_offset_lateral_m = sight_offset
+            .map(|v| sight_offset_display_to_metric(v, engine_units))
+            .unwrap_or(0.0);
+        let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+        let windage_cf = resolve_tracking_cf(windage_cf, None, "--windage-cf")
+            .map_err(|e| JsValue::from_str(&e))?;
+
+        // A note that the loads fly different air needs saved profiles, which this surface
+        // has none of; one would ride the table output ahead of the card.
+        let mut notes = Vec::new();
+        let output = compare(
+            CompareRequest {
+                loads,
+                zero_distance,
+                start,
+                end,
+                step,
+                wind_speed,
+                wind_direction,
+                adjustment_unit,
+                windage_unit,
+                elevation_click,
+                windage_click,
+                elevation_cf,
+                windage_cf,
+                sight_height: sight_height.unwrap_or_else(|| default_sight_height(engine_units)),
+                zero_poi_vertical_m,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+            },
+            &shared_air,
+            engine_units,
+            format,
+            &mut notes,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let before: String = notes.iter().map(|note| format!("{note}\n")).collect();
+        Ok(terminal_text(format, &before, output))
+    }
+
+    /// `stability` in the browser terminal: the Miller gyroscopic stability factor.
+    ///
+    /// Parses the native CLI's flags and hands the resolved values to the library's
+    /// [`crate::terminal_commands::stability`], which the native CLI runs too, so the same
+    /// flags print the same bytes on both surfaces. The air is checked first, as native checks
+    /// it: dry, since the Miller correction is. `--profile` reads a saved profile and is
+    /// refused.
+    #[cfg(feature = "wasm-stability")]
+    fn handle_stability_command(
+        &self,
+        args: &[&str],
+        units: UnitSystem,
+    ) -> Result<String, JsValue> {
+        use crate::terminal_commands::{stability, StabilityRequest};
+
+        let mut mass: Option<f64> = None;
+        let mut diameter: Option<f64> = None;
+        let mut length: Option<f64> = None;
+        let mut plastic_tip_length: Option<f64> = None;
+        let mut twist_rate: Option<f64> = None;
+        let mut velocity: Option<f64> = None;
+        let mut air = TypedAirFlags::default();
+        let mut format = CommandFormat::Table;
+
+        let mut seen = Occurrences::new("stability");
+        let mut i = 0;
+        while i < args.len() {
+            seen.read(args, i)?;
+            match args[i] {
+                "--profile" => return Err(no_saved_profiles("--profile", "-m and -d")),
+                "-m" | "--mass" => {
+                    mass = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "-d" | "--diameter" => {
+                    diameter = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "-l" | "--length" => {
+                    length = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "--plastic-tip-length" => {
+                    plastic_tip_length = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "-t" | "--twist-rate" => {
+                    twist_rate = Some(twist_rate_value(require_value("stability", args, i)?)?);
+                    i += 1;
+                }
+                "-v" | "--velocity" => {
+                    velocity = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "--temperature" => {
+                    air.temperature = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "--pressure" => {
+                    air.pressure = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "--pressure-type" => {
+                    air.pressure_type = Some(parse_pressure_type_arg(require_value(
+                        "stability",
+                        args,
+                        i,
+                    )?)?);
+                    i += 1;
+                }
+                "--altitude" => {
+                    air.altitude = Some(number("stability", args, i)?);
+                    i += 1;
+                }
+                "-o" | "--output" => {
+                    format = command_format_value(args, i, "stability")?;
+                    i += 1;
+                }
+                other => return Err(unexpected_argument(other)),
+            }
+            i += 1;
+        }
+        refuse_missing(
+            "stability",
+            args,
+            &[&["--length", "-l"], &["--twist-rate", "-t"]],
+            &[],
+        )?;
+        let length = length.ok_or_else(|| missing_argument("stability", "--length"))?;
+        let twist_rate = twist_rate.ok_or_else(|| missing_argument("stability", "--twist-rate"))?;
+        let engine_units = units.engine();
+        // The Miller correction is dry, so no humidity is read and the air is checked dry.
+        let station = air.station(units)?;
+        station
+            .refuse(
+                &AtmosphericConditions {
+                    humidity: 0.0,
+                    ..station.metric(engine_units)
+                },
+                engine_units,
+            )
+            .map_err(|e| JsValue::from_str(&e))?;
+        let mass = mass.ok_or_else(|| required("--mass"))?;
+        let diameter = diameter.ok_or_else(|| required("--diameter"))?;
+        let velocity = velocity.unwrap_or(match units {
+            UnitSystem::Imperial => 2700.0,
+            UnitSystem::Metric => 823.0,
+        });
+
+        stability(
+            StabilityRequest {
+                mass,
+                diameter,
+                length,
+                plastic_tip_length: plastic_tip_length.unwrap_or(0.0),
+                twist_rate,
+                velocity,
+                temperature: station.temperature,
+                pressure: station.pressure,
+                altitude: station.altitude,
+                presence: station.presence,
+            },
+            engine_units,
+            format,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     fn show_help(&self) -> String {
         // Split per command so a gated-out command's help text (and its examples) leave
         // the binary with it. The chunks concatenate back to the original text exactly.
@@ -8800,6 +10201,26 @@ Commands:
         help.push_str(
             r#"
   zero           Calculate sight adjustment for zero"#,
+        );
+        #[cfg(feature = "wasm-come-ups")]
+        help.push_str(
+            r#"
+  come-ups       Generate come-up (elevation adjustment) table"#,
+        );
+        #[cfg(feature = "wasm-range-table")]
+        help.push_str(
+            r#"
+  range-table    Generate comprehensive range table (drop, wind, velocity, energy, ToF)"#,
+        );
+        #[cfg(feature = "wasm-compare")]
+        help.push_str(
+            r#"
+  compare        Compare 2-8 loads side by side at the same conditions"#,
+        );
+        #[cfg(feature = "wasm-stability")]
+        help.push_str(
+            r#"
+  stability      Analyze gyroscopic stability (Miller stability factor)"#,
         );
         #[cfg(feature = "wasm-monte-carlo")]
         help.push_str(
@@ -8860,6 +10281,11 @@ Commands:
             r#"
   help           Show this help message
 
+The installed `ballistics` CLI has more commands (mpbr, wind-card, profile,
+hold-corridor, ...); they run there, not here. Typing one here says so. Download
+the CLI for your system at https://ballistics.zip, or install it with
+`cargo install ballistics-engine`.
+
 Global Options:
   -u, --units <SYSTEM>  Unit system (imperial/metric) [default: imperial]
 
@@ -8879,10 +10305,11 @@ Host API (JavaScript, not a CLI flag):
 
 Trajectory Command:
   ballistics trajectory [OPTIONS]
-  
+
   Basic Options:
-    -v, --velocity <VEL>         Muzzle velocity (fps/m/s)
-    -b, --bc <BC>                Ballistic coefficient
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2800 fps /
+                                 853.44 m/s]
+    -b, --bc <BC>                Ballistic coefficient [default: 0.5]
     --bc-reference <REF>         BC reference standard: icao (default) or
                                  army-standard-metro (an Army Standard Metro BC,
                                  converted to ICAO before the solve)
@@ -8893,8 +10320,8 @@ Trajectory Command:
     --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
                                  drag table (loadDragTable)
-    --max-range <RANGE>          Maximum range (yards/meters)
-    -z, --auto-zero <DIST>       Auto-zero at distance
+    --max-range <RANGE>          Maximum range (yards/meters) [default: 1000]
+    --auto-zero <DIST>           Auto-zero at distance
     --zero-poi-up <OFFSET>       Deliberate POI offset AT the zero range (in/cm, signed;
                                  positive = zeroed to impact HIGH). Angular zero-state
                                  bias; needs --auto-zero (MBA-1359)
@@ -8956,6 +10383,9 @@ Trajectory Command:
                                  ANGLE also takes colon-free clock forms (10:3oc:400).
                                  Optional 4th field is ALWAYS m/s updraft-positive, unlike
                                  speed which follows --units
+    --wind-layer <S:A:H>         Wind layer speed:angle:height above ground (mph & ft /
+                                 m/s & m; repeatable) for --wind-shear-model custom_layers:
+                                 the layers are the wind, interpolated between heights
     --temperature <TEMP>         Temperature (F/C)
     --pressure <PRESSURE>        Pressure (inHg/hPa)
     --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
@@ -8983,20 +10413,30 @@ Trajectory Command:
                                  --powder-temp-curve lookup (F/C) [default: an
                                  explicit --zero-temperature, else the shot day's
                                  --powder-temp]
-    
+
   Advanced Physics:
     --enable-magnus              Enable Magnus effect
-    --enable-coriolis            Enable Coriolis effect
+    --enable-coriolis            Enable Coriolis effect (needs --latitude;
+                                 --shot-direction defaults to 0, north)
     --enable-spin-drift          Enable empirical Litz spin drift
     --enable-wind-shear          Enable altitude-dependent wind
+    --wind-shear-model <MODEL>   Shear model with --enable-wind-shear: power_law,
+                                 logarithmic, ekman_spiral (needs --latitude),
+                                 custom_layers (needs --wind-layer) or none
+                                 [default: power_law]
     --enable-pitch-damping       Enable transonic stability
     --enable-precession          Enable angular motion physics
     --use-euler                  Use Euler integration (less accurate)
     --use-rk4-fixed              Use fixed-step RK4 (default: adaptive RK45)
     --time-step <SECONDS>        Integration time step (seconds) [default: 0.001]
-    --sample-trajectory          Enable trajectory sampling
-    --sample-interval <DIST>     Trajectory sampling interval (yards/meters) [default: 10]
-    --use-bc-segments            Use velocity-based BC (from a loaded BC5D table)
+    --sample-trajectory          Print the rows at --sample-interval, with Zero/Mach/
+                                 Apex flags, instead of the table's own spacing
+                                 (table and csv)
+    --sample-interval <DIST>     Row spacing for --sample-trajectory, in METERS under
+                                 either unit system, as on the CLI (91.44 = 100 yd)
+                                 [default: 10]
+    --use-bc-segments            Use velocity-based BC: from a loaded BC5D table, else
+                                 estimated from the bullet
     --bc-segment <VMIN:VMAX:BC>  Manual velocity-keyed BC segment (repeatable; fps/m/s per --units)
     --print-bc-segments          Print the active BC segment ladder (velocity/Mach span + BC)
                                  applied to this run, or a note when none are active
@@ -9010,8 +10450,13 @@ Trajectory Command:
 
   Additional Parameters:
     --twist-rate <RATE>          Barrel twist (inches/turn imperial, mm/turn metric)
+    --bullet-length <LEN>        Bullet length, plastic tip included (inches/mm,
+                                 above 0), for stability and spin drift [default:
+                                 estimated from mass and diameter]
+    --plastic-tip-length <LEN>   Plastic tip length (inches/mm): the Courtney &
+                                 Miller correction; needs --bullet-length
     --twist-right <BOOL>         Right-hand twist (true/false)
-    --latitude <LAT>             Latitude for Coriolis (degrees)
+    --latitude <LAT>             Latitude for Coriolis and ekman_spiral (degrees)
     --shot-direction <DEG>       Compass bearing of the shot for Coriolis (0=N, 90=E)
     --shooting-angle <ANGLE>     Uphill/downhill angle (degrees)
     --cant <DEGREES>             Rifle cant angle (degrees; --cant-angle also
@@ -9037,21 +10482,23 @@ Trajectory Command:
             r#"
 
 Zero Command:
-  ballistics zero [OPTIONS]
-  
+  ballistics zero -v <VEL> -b <BC> -m <MASS> -d <DIA>
+                  (--target-distance <DIST> | --from-angle <DEGREES>) [OPTIONS]
+
   Options:
-    -v, --velocity <VEL>         Muzzle velocity
-    -b, --bc <BC>                Ballistic coefficient
+    -v, --velocity <VEL>         Muzzle velocity [required]
+    -b, --bc <BC>                Ballistic coefficient [required]
     --bc-reference <REF>         BC reference standard: icao (default) or
                                  army-standard-metro (an Army Standard Metro BC,
                                  converted to ICAO before the solve)
-    -m, --mass <MASS>            Mass
-    -d, --diameter <DIA>         Diameter
+    -m, --mass <MASS>            Mass [required]
+    -d, --diameter <DIA>         Diameter [required]
     --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
     --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
                                  drag table (loadDragTable)
-    --target-distance <DIST>     Target distance for zero
+    --target-distance <DIST>     Target distance for zero (this or --from-angle
+                                 is required)
     --from-angle <DEGREES>       Inverse: solve the zero RANGE(S) a stored bore
                                  angle produces. Reports BOTH line-of-sight
                                  crossings (near, ascending; far, descending)
@@ -9070,7 +10517,9 @@ Zero Command:
                                  reading up to 5 outside is read as 0 or 100
     --altitude <ALT>             Zero-day altitude (ft/m)
     --density-altitude <DA>      Single-value atmosphere entry (ft/m); supersedes
-                                 --altitude and --pressure/--pressure-type"#,
+                                 --altitude and --pressure/--pressure-type
+    -o, --output <FORMAT>        table (json and csv are in the installed CLI;
+                                 neither prints a PDF)"#,
         );
         #[cfg(feature = "wasm-drag-curve")]
         help.push_str(
@@ -9144,60 +10593,112 @@ Reticle Command:
             r#"
 
 Monte Carlo Command:
-  ballistics monte-carlo [OPTIONS]
+  ballistics monte-carlo -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
+
+  The CLI's command: the same flags, defaults and output, and the same shots
+  from the same --seed.
 
   Options:
-    -v, --velocity <VEL>         Base velocity
-    -b, --bc <BC>                Base BC
+    -v, --velocity <VEL>         Base velocity (fps/m/s) [required]
+    -a, --angle <ANGLE>          Launch angle (degrees): the bore held level by
+                                 default, 1.5 m (4.9 ft) above the ground, so
+                                 a far --target-distance falls short.
+                                 --auto-zero overrides it [default: 0]
+    --auto-zero <RANGE>          Zero the rifle at this range first (yd/m), as
+                                 trajectory --auto-zero does: every shot and the
+                                 --wez sweep disperse about that bore angle.
+                                 Overrides --angle
+    -b, --bc <BC>                Base BC [required]
+    --drag-model <MODEL>         Drag model --bc is referenced to
+                                 (G1/G2/G5/G6/G7/G8/GI/GS/RA4) [default: g1]
     --bc-reference <REF>         BC reference standard: icao (default) or
                                  army-standard-metro (an Army Standard Metro BC,
                                  converted to ICAO before the solve)
-    -m, --mass <MASS>            Mass
-    -d, --diameter <DIA>         Diameter
-    --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
+    -m, --mass <MASS>            Mass (gr/g) [required]
+    -d, --diameter <DIA>         Diameter (in/mm) [required]
+    -n, --num-sims <N>           Number of simulations [default: 1000]
+    --velocity-std <STD>         Velocity std deviation (fps/m/s) [default: 1]
+    --angle-std <STD>            Angle std deviation (degrees) [default: 0.1]
+    --bc-std <STD>               BC std deviation [default: 0.01]
+    --wind-std <STD>             Wind speed std deviation (mph/m/s) [default: 1]
+    --wind-direction-std <STD>   Wind direction std deviation (degrees;
+                                 --wind-dir-std also accepted) [default: 0]
+    --wind-speed <SPEED>         Base wind speed (mph/m/s) [default: 0]
+    --wind-direction <DIR>       Wind direction: degrees (wind-FROM: 0=headwind,
+                                 90=from right) or a clock position (3oc, 10h30;
+                                 12oc = headwind) [default: 0]
+    --wind-ref <REF>             shooter (default) or compass (an earth-fixed
+                                 bearing, 0 = north; needs --shot-direction)
+    --shot-direction <DEG>       Compass bearing of the shot (0 = north), read
+                                 only by --wind-ref compass
+    --wind-vertical <SPEED>      Base vertical wind (mph/m/s); positive = updraft
+                                 [default: 0]
+    --humidity <H>               Relative humidity (0-100%), flown by every shot
+                                 and the WEZ sweep [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --target-distance <DIST>     Target distance (yd/m): adds the CEP, the
+                                 target shortfall and the hit probability
+    --target-radius <R>          Hit-zone radius around the point of aim at the
+                                 target (yd/m) [default: 0.3 m]
+    --drag-table <FILE>          CLI only: it reads a file. Load the table with
+                                 loadDragTable instead: every run flies it
     --cd-scale <FACTOR>          Whole-curve drag scale for a loaded drag table
                                  (1.0 = neutral, typical 0.90-1.10). Requires a
                                  drag table (loadDragTable)
-    -n, --num-sims <N>           Number of simulations
-    --velocity-std <STD>         Velocity std deviation
-    --angle-std <STD>            Angle std deviation
-    --bc-std <STD>               BC std deviation
-    --wind-speed-std <STD>       Wind speed std deviation (--wind-std also accepted)
-    --wind-direction-std <STD>   Wind direction std deviation (degrees;
-                                 --wind-dir-std also accepted)
-    --humidity <H>               Relative humidity (0-100%), flown by every
-                                 simulation and the WEZ sweep [default: 50]; a
-                                 sensor reading up to 5 outside is read as 0 or 100
+    --cant <DEGREES>             Rifle cant, positive = clockwise (--cant-angle
+                                 also accepted): POI moves right and low
+                                 [default: 0]
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm; positive =
+                                 sight right of bore)
+    --sight-height <H>           Sight height above bore (in/mm) [default: 2/50].
+                                 Without --auto-zero no zero is solved, so it
+                                 acts through --cant and the --wez target box
+    --confidence <LEVEL>         Confidence level of the hit-probability interval:
+                                 90, 95 or 99 [default: 95]
+    --seed <SEED>                Seed the random draws: the same seed gives the
+                                 same shots and the same output, here and in
+                                 the CLI
+    -o, --output <FORMAT>        summary (default), json (or full) or statistics.
+                                 json and statistics are SI whatever --units
 
   WEZ (Weapon Employment Zone) sweep:
     --wez                        WEZ sweep mode: hit probability vs range for a
                                  target size instead of a single summary
-    -a, --angle <ANGLE>          Launch (elevation) angle in degrees, held for
-                                 every sweep step (from `ballistics zero`,
-                                 typically) [default: 0]
-    --target-size <WxH|R>        WEZ target size: WIDTHxHEIGHT (inches imperial,
-                                 cm metric; e.g. 18x30) for a rectangle centered
-                                 on the point of aim, or a single number for a
-                                 circular radius. Required with --wez
+    --target-size <WxH|circle:D> WEZ target size (inches imperial, cm metric),
+                                 centered on the point of aim: WIDTHxHEIGHT or
+                                 rect:WIDTHxHEIGHT (e.g. 18x30), or
+                                 circle:DIAMETER (e.g. circle:24). A bare number
+                                 is refused (it was a radius: 12 is circle:24).
+                                 Required with --wez
     --wind-call-error <ERR>      Shooter's wind CALL error (mph/m/s): uncertainty
                                  in the shooter's own wind estimate, composed with
                                  the wind std in quadrature [default: 0]
     --wez-start <DIST>           Sweep start range (yd/m) [default: 200]
     --wez-end <DIST>             Sweep end range, inclusive (yd/m) [default: 1000]
     --wez-step <DIST>            Sweep step (yd/m) [default: 100]
-    -o, --output <FORMAT>        WEZ output format: summary/statistics/full
-                                 (table/csv/json accepted as aliases)
-                                 [default: summary]
 
-  Browser note: a WEZ sweep runs num-sims full trajectory solves per range step
-  (deterministic but heavy) — prefer -n 300 or fewer for interactive use."#,
+  Confidence-controlled sampling:
+    --adaptive                   Run in batches until the hit probability's
+                                 interval is as narrow as --target-ci-half-width
+                                 (or --max-samples is reached) instead of
+                                 --num-sims shots. Not with --wez or -o statistics
+    --target-ci-half-width <W>   Stop at this half-width, in probability units
+                                 [default: 0.02]
+    --min-samples <N>            Never stop before this many shots [default: 1000]
+    --max-samples <N>            Never fire more than this many [default: 100000]
+    --mc-batch-size <N>          Shots between convergence checks [default: 500]
+
+  Browser note: every shot is a full trajectory solve, -n per range step on a
+  WEZ sweep and up to --max-samples under --adaptive: prefer -n 300 or fewer,
+  and a lower --max-samples, for interactive use."#,
         );
         #[cfg(feature = "wasm-truing")]
         help.push_str(
             r#"
 
 True Velocity Command:
-  ballistics true-velocity --range <DIST> --measured-drop <DROP> [OPTIONS]
+  ballistics true-velocity --range <DIST> --measured-drop <DROP> -b <BC> -m <MASS>
+                           -d <DIA> [OPTIONS]
 
   Calculates the effective muzzle velocity that reproduces an observed drop.
   With one or more --observed impacts it fits muzzle velocity and (when the
@@ -9222,10 +10723,10 @@ True Velocity Command:
                                  values are shown back in scope units (/CF). 'in'
                                  drops never scale. Strictly between 0.5 and 1.5
     -b, --bc <BC>                Ballistic coefficient (starting value; fitted
-                                 when the observations allow)
+                                 when the observations allow). Required
     --drag-model <MODEL>         Drag model (G1/G7) [default: g1]
-    -m, --mass <MASS>            Bullet weight (grains/grams)
-    -d, --diameter <DIA>         Bullet diameter (inches/mm)
+    -m, --mass <MASS>            Bullet weight (grains/grams). Required
+    -d, --diameter <DIA>         Bullet diameter (inches/mm). Required
     --chrono-velocity <VEL>      Chronograph velocity for comparison (fps/m/s)
     --chrono-distance <DIST>     Distance --chrono-velocity was measured at,
                                  downrange of the muzzle (ft/m). Nonzero
@@ -9252,7 +10753,8 @@ True Velocity Command:
             r#"
 
 True Wind Command:
-  ballistics true-wind --miss <RANGE:RIGHT> --twist-rate <TWIST> [OPTIONS]
+  ballistics true-wind --miss <RANGE:RIGHT> -v <VEL> -b <BC> -m <MASS> -d <DIA>
+                       --twist-rate <TWIST> [OPTIONS]
 
   Back-solves the effective crosswind from an observed horizontal miss, so wind
   CALLS can be calibrated instead of guessed at. Spin drift is always modelled
@@ -9271,12 +10773,11 @@ True Wind Command:
                                  600:8.5 or 600:8.5:0.75). RANGE follows --units,
                                  RIGHT/SIGMA are inches in BOTH unit systems.
                                  Required. Supply SIGMA on every --miss or none
-    -v, --velocity <VEL>         Known muzzle velocity (fps/m/s) [default:
-                                 2700/823]
-    -b, --bc <BC>                Ballistic coefficient [default: 0.475]
+    -v, --velocity <VEL>         Known muzzle velocity (fps/m/s). Required
+    -b, --bc <BC>                Ballistic coefficient. Required
     --drag-model <MODEL>         Drag model (G1/G7) [default: g1]
-    -m, --mass <MASS>            Bullet weight (grains/grams)
-    -d, --diameter <DIA>         Bullet diameter (inches/mm)
+    -m, --mass <MASS>            Bullet weight (grains/grams). Required
+    -d, --diameter <DIA>         Bullet diameter (inches/mm). Required
     --twist-rate <TWIST>         Barrel twist (in/turn imperial, mm/turn metric).
                                  Required: without it spin drift would be read
                                  as wind
@@ -9330,24 +10831,30 @@ BC Convert Command:
         help.push_str(r#"
 
 Estimate BC Command:
-  ballistics estimate-bc [OPTIONS]
+  ballistics estimate-bc -v <VEL> -m <MASS> -d <DIA> [OPTIONS]
 
   Options:
-    -v, --velocity <VEL>         Muzzle velocity (fps/m/s)
-    -m, --mass <MASS>            Mass (grains/grams)
-    -d, --diameter <DIA>         Diameter (inches/mm)
-    --data <PAIRS>               Drop data: "dist,drop;..." (yd,in / m,mm)
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
+    -m, --mass <MASS>            Mass (grains/grams) [required]
+    -d, --diameter <DIA>         Diameter (inches/mm) [required]
+    --data <PAIRS>               Drop data: "dist,drop;..." (yd,in / m,m)
+    --distance1 <DIST>           Two-point alternative to --data: first distance (yd/m)
+    --drop1 <DROP>               Drop at distance 1 (in/m)
+    --distance2 <DIST>           Second distance (yd/m)
+    --drop2 <DROP>               Drop at distance 2 (in/m)
     --velocity-data <PAIRS>      Velocity data: "dist,vel;..." (yd,fps / m,m/s)
     --drag-model <MODEL>         g1, g7, both, or any single family (g2/g5/g6/g8/gi/gs/ra4) [default: both]
     --zero-range <DIST>          Zero range of the drop data (yd/m). Dope cards are
                                  zeroed — pass this so drop is fit below line of sight.
-    --sight-height <H>           Sight height above bore (in/mm) for the zeroed fit
+    --sight-height <H>           Sight height above bore (in/mm) for the zeroed fit [2/50]
     --temperature <T>            Air temp the data was measured at (°F/°C) [59/15]
     --pressure <P>               Pressure the data was measured at (inHg/hPa) [29.92/1013.25]
     --pressure-type <TYPE>       absolute (default) or qnh (reduced vs --altitude)
     --humidity <H>               Relative humidity (0-100%) [50]; a sensor
                                  reading up to 5 outside is read as 0 or 100
     --altitude <A>               Altitude the data was measured at (ft/m) [0]
+    -o, --output <FORMAT>        table (json and csv are in the installed CLI;
+                                 neither prints a PDF)
 
   Prints a BC for each drag model x data basis you supply. For a DOPE CARD, pass
   --zero-range (drop is below line of sight) and set the atmosphere it was made at.
@@ -9359,18 +10866,17 @@ Estimate BC Command:
             r#"
 
 Lead Command:
-  ballistics lead --target-speed <SPEED> [OPTIONS]
+  ballistics lead --target-speed <SPEED> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
 
   Options:
-    -v, --velocity <VEL>          Muzzle velocity (fps/m/s)
-    -b, --bc <BC>                 Ballistic coefficient
-    -m, --mass <MASS>             Mass (grains/grams)
-    -d, --diameter <DIA>          Diameter (inches/mm)
+    -v, --velocity <VEL>          Muzzle velocity (fps/m/s) [required]
+    -b, --bc <BC>                 Ballistic coefficient [required]
+    -m, --mass <MASS>             Mass (grains/grams) [required]
+    -d, --diameter <DIA>          Diameter (inches/mm) [required]
     --drag-model <MODEL>          Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
     --cd-scale <FACTOR>            Whole-curve drag scale for a loaded drag table
                                   (1.0 = neutral, typical 0.90-1.10). Requires a
                                   drag table (loadDragTable)
-    --sight-height <HEIGHT>       Sight height above bore (inches/mm)
     --temperature <T>             Air temperature (°F/°C). Omitted: ICAO standard at
                                   --altitude; a typed value flies as typed
     --pressure <P>                Barometric pressure (inHg/hPa). Omitted: ICAO
@@ -9406,7 +10912,9 @@ Lead Command:
     -o, --output <FORMAT>         Output format (table/json) [default: table]
 
   Time of flight is solved under the supplied wind/atmosphere (wind-aware lead);
-  the lead figure itself is pure target motion — wind hold stays separate."#,
+  the lead figure itself is pure target motion — wind hold stays separate.
+  --sight-height is refused: lead solves no zero, so a sight height cannot
+  change its answer."#,
         );
         #[cfg(feature = "wasm-powder")]
         help.push_str(
@@ -9440,7 +10948,7 @@ Powder Command:
             r#"
 
 Recoil Command:
-  ballistics recoil [OPTIONS]
+  ballistics recoil -b <WEIGHT> -c <CHARGE> -v <VEL> -f <FIREARM> [OPTIONS]
 
   Free recoil energy, velocity, and impulse from a SAAMI momentum balance: ejecta
   (bullet) + propellant gas recoiling against the firearm. Gas velocity defaults to
@@ -9465,7 +10973,7 @@ Recoil Command:
             r#"
 
 Power Factor Command:
-  ballistics power-factor [OPTIONS]
+  ballistics power-factor -w <WEIGHT> -v <VEL> [OPTIONS]
 
   Power factor (weight x velocity / 1000) with per-organization pass/fail against a
   DATA TABLE of published rulebook minimums (USPSA, IDPA, SASS). A load exactly ON a
@@ -9479,6 +10987,220 @@ Power Factor Command:
                                   [default: all]
     -o, --output <FORMAT>         Output format (table/json/csv) [default: table]"#,
         );
+        #[cfg(feature = "wasm-come-ups")]
+        help.push_str(
+            r#"
+
+Come-Ups Command:
+  ballistics come-ups --zero-distance <DIST> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
+
+  Each range's elevation dial value and its change from the row before, and
+  its windage when a wind or an offset moves the bullet sideways. The same
+  command as the installed CLI: the same flags print the same table, CSV and
+  JSON.
+
+  Options:
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
+    -b, --bc <BC>                Ballistic coefficient [required]
+    -m, --mass <MASS>            Bullet mass (grains/grams) [required]
+    -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
+    --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
+                                 [default: g1]
+    --zero-distance <DIST>       Zero distance (yards/meters) [required]
+    --start <RANGE>              First row (yards/meters) [default: 100]
+    --end <RANGE>                Last row (yards/meters) [default: 1200]
+    --step <STEP>                Row spacing (yards/meters) [default: 50]
+    --adjustment-unit <UNIT>     mil, moa, smoa, iphy or clicks [default: mil]
+    --elevation-click-value <S>  Turret click, e.g. 0.25moa or 0.1mil; required
+                                 with --adjustment-unit clicks
+    --windage-click-value <S>    Windage turret click for the Wind column with
+                                 --adjustment-unit clicks [default: the
+                                 elevation click]
+    --elevation-cf <FACTOR>      Scope tracking correction factor from a
+                                 tall-target test (actual/dialed, strictly
+                                 between 0.5 and 1.5); dial values are divided
+                                 by it
+    --windage-cf <FACTOR>        The same for the windage axis: the Wind
+                                 column's values are divided by it
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm)
+                                 [default: 2 in / 50 mm]
+    --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
+                                 positive = high)
+    --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
+                                 positive = right); moves the Wind column
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
+                                 sight right of bore); moves the Wind column
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 0]; its drift
+                                 prints in a Wind column (+ = drifts right)
+    --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
+                                 or a clock position (3oc, 10h30) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile and --zero-set read a saved profile (and any drag
+  curve, BC segments or DSF table it carries) from disk; saved profiles are in
+  the installed CLI. A table loaded with loadDragTable is not applied here,
+  as the CLI's come-ups takes a drag curve only from a saved profile."#,
+        );
+        #[cfg(feature = "wasm-range-table")]
+        help.push_str(
+            r#"
+
+Range Table Command:
+  ballistics range-table --zero-distance <DIST> -v <VEL> -b <BC> -m <MASS> -d <DIA> [OPTIONS]
+
+  Drop and wind (linear and dial), velocity, energy and time of flight at each
+  range. The same command as the installed CLI: the same flags print the same
+  table, CSV and JSON.
+
+  Options:
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [required]
+    -b, --bc <BC>                Ballistic coefficient [required]
+    -m, --mass <MASS>            Bullet mass (grains/grams) [required]
+    -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
+    --drag-model <MODEL>         Drag model (G1/G2/G5/G6/G7/G8/GI/GS/RA4)
+                                 [default: g1]
+    --zero-distance <DIST>       Zero distance (yards/meters) [required]
+    --start <RANGE>              First row (yards/meters) [default: 100]
+    --end <RANGE>                Last row (yards/meters) [default: 1200]
+    --step <STEP>                Row spacing (yards/meters) [default: 50]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 10]
+    --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
+                                 or a clock position (3oc, 10h30) [default: 90]
+    --adjustment-unit <UNIT>     Drop column: mil, moa, smoa, iphy or clicks
+                                 [default: mil]
+    --windage-unit <UNIT>        Wind column [default: --adjustment-unit];
+                                 clicks only with --adjustment-unit clicks
+    --elevation-click-value <S>  Turret elevation click, e.g. 0.25moa; required
+                                 with --adjustment-unit clicks
+    --windage-click-value <S>    Turret windage click [default: the elevation
+                                 click]
+    --elevation-cf <FACTOR>      Elevation tracking correction factor
+                                 (actual/dialed, strictly between 0.5 and 1.5)
+    --windage-cf <FACTOR>        Windage tracking correction factor (same bounds)
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm)
+                                 [default: 2 in / 50 mm]
+    --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
+                                 positive = high)
+    --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
+                                 positive = right)
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
+                                 sight right of bore)
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile and --zero-set read a saved profile from disk; saved
+  profiles are in the installed CLI."#,
+        );
+        #[cfg(feature = "wasm-compare")]
+        help.push_str(
+            r#"
+
+Compare Command:
+  ballistics compare --load <SPEC> --load <SPEC> --zero-distance <DIST> [OPTIONS]
+
+  2 to 8 loads side by side, each zeroed at the same distance and flown through
+  the same wind and air. JSON and CSV add linear drop and drift, energy, time of
+  flight and each row's difference from the first load. The same command as the
+  installed CLI: the same flags print the same table, CSV and JSON.
+
+  Options:
+    --load <SPEC>                NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER], one per
+                                 load (repeat 2-8 times). DRAG is g1|g2|g5|g6|
+                                 g7|g8|gi|gs|ra4; MASS grains/grams; VELOCITY
+                                 fps/m/s; DIAMETER in/mm [default: .308 in /
+                                 7.82 mm]. NAME must not contain ':'
+    --zero-distance <DIST>       Shared zero distance (yards/meters) [required]
+    --start <RANGE>              First row (yards/meters) [default: 100]
+    --end <RANGE>                Last row (yards/meters) [default: 500]
+    --step <STEP>                Row spacing (yards/meters) [default: 100]
+    --wind-speed <SPEED>         Wind speed (mph/m/s) [default: 10]
+    --wind-direction <DIR>       Wind direction (deg; 0=headwind, 90=from right)
+                                 or a clock position (3oc, 10h30) [default: 90]
+    --adjustment-unit <UNIT>     Drop column: mil, moa, smoa, iphy or clicks
+                                 [default: mil]
+    --windage-unit <UNIT>        Drift column [default: --adjustment-unit];
+                                 clicks only with --adjustment-unit clicks
+    --elevation-click-value <S>  Turret elevation click, e.g. 0.25moa; required
+                                 with --adjustment-unit clicks
+    --windage-click-value <S>    Turret windage click [default: the elevation
+                                 click]
+    --elevation-cf <FACTOR>      Elevation tracking correction factor, every load
+                                 (actual/dialed, strictly between 0.5 and 1.5)
+    --windage-cf <FACTOR>        Windage tracking correction factor, every load
+    --sight-height <HEIGHT>      Sight height above bore (inches/mm) [default: 2 in /
+                                 50 mm]
+    --zero-poi-up <OFFSET>       Deliberate POI offset at the zero range (in/cm,
+                                 positive = high), every load
+    --zero-poi-right <OFFSET>    Deliberate POI offset at the zero range (in/cm,
+                                 positive = right), every load
+    --sight-offset <OFFSET>      Lateral sight-to-bore offset (in/mm, positive =
+                                 sight right of bore), every load
+    --temperature <TEMP>         Temperature (F/C), every load [default: ICAO
+                                 standard at --altitude]
+    --pressure <PRESSURE>        Pressure (inHg/hPa), every load [default: ICAO
+                                 standard at --altitude]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --humidity <HUMIDITY>        Humidity (0-100%) [default: 50]; a sensor
+                                 reading up to 5 outside is read as 0 or 100
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile (a saved profile as a load) reads it from disk; saved
+  profiles are in the installed CLI."#,
+        );
+        #[cfg(feature = "wasm-stability")]
+        help.push_str(
+            r#"
+
+Stability Command:
+  ballistics stability -m <MASS> -d <DIA> -l <LENGTH> -t <TWIST> [OPTIONS]
+
+  The Miller gyroscopic stability factor (Sg) at a twist, and the slowest
+  twists that keep Sg at 1.5 and 1.0. The same command as the installed CLI:
+  the same flags print the same table, CSV and JSON.
+
+  Options:
+    -m, --mass <MASS>            Bullet mass (grains/grams) [required]
+    -d, --diameter <DIA>         Bullet diameter (inches/mm) [required]
+    -l, --length <LENGTH>        Bullet length, plastic tip included
+                                 (inches/mm, above 0) [required]
+    --plastic-tip-length <LEN>   Plastic tip length (inches/mm), shorter than
+                                 --length: the Courtney & Miller correction
+    -t, --twist-rate <TWIST>     Barrel twist (inches/mm per turn, positive)
+                                 [required]
+    -v, --velocity <VEL>         Muzzle velocity (fps/m/s) [default: 2700 fps /
+                                 823 m/s]
+    --temperature <TEMP>         Temperature (F/C) [default: ICAO standard at
+                                 --altitude, 59 F / 15 C at sea level]
+    --pressure <PRESSURE>        Pressure (inHg/hPa) [default: ICAO standard at
+                                 --altitude, 29.92 inHg / 1013.25 hPa at sea
+                                 level]
+    --pressure-type <TYPE>       absolute (default) or qnh: a QNH altimeter
+                                 setting is reduced against --altitude
+    --altitude <ALT>             Altitude (feet/meters) [default: 0]
+    -o, --output <FORMAT>        table (default), json or csv
+
+  Native-only: --profile reads a saved profile from disk; saved profiles are
+  in the installed CLI."#,
+        );
         help.push_str(
             r#"
 
@@ -9490,7 +11212,28 @@ Examples:
         #[cfg(feature = "wasm-zero")]
         help.push_str(
             r#"
-  ballistics zero --target-distance 300"#,
+  ballistics zero -v 2700 -b 0.475 -m 168 -d 0.308 --target-distance 300"#,
+        );
+        #[cfg(feature = "wasm-come-ups")]
+        help.push_str(
+            r#"
+  ballistics come-ups -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 --end 1000"#,
+        );
+        #[cfg(feature = "wasm-range-table")]
+        help.push_str(
+            r#"
+  ballistics range-table -v 2700 -b 0.475 -m 168 -d 0.308 --zero-distance 100 -o csv"#,
+        );
+        #[cfg(feature = "wasm-compare")]
+        help.push_str(
+            r#"
+  ballistics compare --load "175 SMK:g7:0.243:175:2650" \
+    --load "168 ELD-M:g7:0.523:168:2700" --zero-distance 100 --end 800"#,
+        );
+        #[cfg(feature = "wasm-stability")]
+        help.push_str(
+            r#"
+  ballistics stability -m 168 -d 0.308 -l 1.215 -t 10"#,
         );
         #[cfg(feature = "wasm-bc-convert")]
         help.push_str(
@@ -9509,7 +11252,7 @@ Examples:
         #[cfg(feature = "wasm-monte-carlo")]
         help.push_str(
             r#"
-  ballistics monte-carlo -n 1000 --velocity-std 10
+  ballistics monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 -n 1000 --velocity-std 10
   ballistics monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 --wez \
     --target-size 18x30 -n 300 --wez-start 200 --wez-end 500 --wez-step 100"#,
         );
@@ -9542,6 +11285,76 @@ Examples:
   ballistics power-factor -w 147 -v 900 --organization uspsa"#,
         );
         help
+    }
+
+    /// One command's help, as `ballistics <command> --help` prints it on the CLI: the command's
+    /// `<Title> Command:` section of [`Self::show_help`], the global options, and the command's
+    /// examples. Cut from the full help rather than kept beside it, so the two cannot drift and
+    /// a command built out of this module has no section to print. `None` for a word that names
+    /// no command of this build.
+    fn command_help(&self, command: &str) -> Option<String> {
+        let (name, title) = match command {
+            "trajectory" => ("trajectory", "Trajectory"),
+            "zero" => ("zero", "Zero"),
+            "monte-carlo" | "montecarlo" => ("monte-carlo", "Monte Carlo"),
+            "true-velocity" => ("true-velocity", "True Velocity"),
+            "true-wind" => ("true-wind", "True Wind"),
+            "bc-convert" => ("bc-convert", "BC Convert"),
+            "estimate-bc" => ("estimate-bc", "Estimate BC"),
+            "lead" => ("lead", "Lead"),
+            "powder" => ("powder", "Powder"),
+            "recoil" => ("recoil", "Recoil"),
+            "drag-curve" => ("drag-curve", "Drag Curve"),
+            "reticle" => ("reticle", "Reticle"),
+            "power-factor" => ("power-factor", "Power Factor"),
+            "come-ups" => ("come-ups", "Come-Ups"),
+            "range-table" => ("range-table", "Range Table"),
+            "compare" => ("compare", "Compare"),
+            "stability" => ("stability", "Stability"),
+            _ => return None,
+        };
+        let help = self.show_help();
+        // A block of the help: from its first line to the blank line before the next line that
+        // starts in the first column (the next section's title, or `Examples:`).
+        let block = |first_line: &str| -> Option<&str> {
+            let start = help.find(&format!("\n\n{first_line}\n"))? + 2;
+            let rest = &help[start..];
+            let end = rest
+                .match_indices("\n\n")
+                .map(|(at, _)| at)
+                .find(|&at| rest[at + 2..].starts_with(|c: char| !c.is_whitespace()))
+                .unwrap_or(rest.len());
+            Some(&rest[..end])
+        };
+        let mut text = format!("{}\n\n", block(&format!("{title} Command:"))?);
+        if let Some(global) = block("Global Options:") {
+            text.push_str(global);
+            text.push_str("\n\n");
+        }
+        // The command's examples: each one whose command word (after any `--units`) is this
+        // command, with its indented continuation lines.
+        let mut examples = String::new();
+        let mut taking = false;
+        for line in block("Examples:").unwrap_or_default().lines().skip(1) {
+            if let Some(example) = line.strip_prefix("  ballistics ") {
+                let mut words = example.split_whitespace();
+                let mut word = words.next();
+                while matches!(word, Some("--units" | "-u")) {
+                    words.next();
+                    word = words.next();
+                }
+                taking = word == Some(name);
+            }
+            if taking {
+                examples.push_str(line);
+                examples.push('\n');
+            }
+        }
+        if !examples.is_empty() {
+            text.push_str("Examples:\n");
+            text.push_str(&examples);
+        }
+        Some(text.trim_end().to_string())
     }
 }
 
@@ -9607,15 +11420,18 @@ impl Calculator {
     /// air that cannot exist, `setTemperature = NaN °F: must be finite`,
     /// `setPressure = -1 inHg: pressure must be greater than 0` or `setAltitude = NaN: must be
     /// finite` for a reading the station refuses on its own. The air is the terminal
-    /// `trajectory` command's for the flags `calculateTrajectory` passes it (59 °F and
-    /// 29.92 inHg when unset, flown by the omitted-value rule), so this refuses exactly what
+    /// `trajectory` command's for the flags `calculateTrajectory` passes it (59 °F and the
+    /// standard 1013.25 hPa when unset, flown by the omitted-value rule), so this refuses exactly what
     /// that command's solve would, in this API's words rather than the terminal's or the
     /// solver's (`--humidity`, `atmosphere.temperature`).
     fn refuse_air(&self) -> Result<(), JsValue> {
         use crate::atmosphere::{AirField, AirUnits};
         let atmosphere = AtmosphericConditions {
             temperature: (self.temperature_f.unwrap_or(59.0) - 32.0) * 5.0 / 9.0,
-            pressure: self.pressure_inhg.unwrap_or(29.92) * 33.863886666667,
+            pressure: self
+                .pressure_inhg
+                .unwrap_or(crate::constants::STANDARD_PRESSURE_INHG)
+                * crate::constants::HPA_PER_INHG,
             humidity: self.humidity_percent,
             altitude: self.altitude_ft * 0.3048,
         };
@@ -10193,10 +12009,12 @@ impl Calculator {
 /// is a single entry point onto every command the build actually contains, and it
 /// costs nothing but serde, which is already a core dependency.
 ///
-/// It is the ONLY route from JavaScript to `corrections.bc5d_table_path` and
-/// `atmosphere.pressure_reference`, and the only one that validates
-/// `effects.wind_shear_model` against a typed enum rather than silently resolving
-/// an unrecognised name to the power law.
+/// It validates what the terminal validates, in its own envelope: an unknown
+/// `effects.wind_shear_model` is an `invalid_value` here, as `--wind-shear-model bogus`
+/// is refused there, and `atmosphere.pressure_reference` is the terminal's
+/// `--pressure-type`. `corrections.bc5d_table_path` names a file, which this build
+/// cannot read, so it is refused as `invalid_value`; a BC5D table reaches a solve
+/// through the terminal's `loadBc5dTable` and `trajectory --use-bc-segments`.
 ///
 /// Failures arrive INSIDE the returned JSON — this never throws. Ask
 /// `meta.capabilities` for the command list, which depends on what this build

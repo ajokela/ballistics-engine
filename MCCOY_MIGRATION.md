@@ -166,7 +166,8 @@ sound speed cannot disagree about it.
 `KernelAtmosphere` station's altitude, not from `inputs.altitude`, so `pos.y` is a height above
 the station. A caller that passes an absolute altitude in `pos.y` (with `inputs.altitude` at 0)
 subtracts the station's altitude, `StationAir::altitude_m()`, from it; then a dry flight's
-acceleration is 0.49.0's to the bit. `air_at` itself takes the absolute altitude:
+acceleration is 0.49.0's, to the bit up to 0.52.0 and to within 1e-7 of itself since 0.53.0's
+exact unit constants. `air_at` itself takes the absolute altitude:
 
 ```rust
 // rockets-engine's shape: an absolute altitude in the state, the pad as the station.
@@ -254,7 +255,9 @@ same humid ratio at `RelativeHumidity::DRY`:
 `KernelAtmosphere::from_legacy_params((alt, t, p, ratio), RelativeHumidity::DRY)` flies
 0.49.0's half-humid air (the humid density with a dry sound speed). It was checked bit for bit
 against the 0.49.0 build on `try_integrate_trajectory` and `fast_integrate`, for a flight with
-no `AtmoSock` zones or only dry ones. A zone with a humidity above 0 now flies its own moist
+no `AtmoSock` zones or only dry ones. Since 0.53.0, whose exact unit constants (an m/s is
+1 / 0.3048 ft/s, where it was the rounded 3.28084) move every flight's drag, it rebuilds 0.49.0
+to within 2e-6 of each figure, no longer to the bit. A zone with a humidity above 0 now flies its own moist
 sound speed and lapse, at its own height too, and no API reproduces 0.49.0 there; migrate a
 zoned caller with `StationAir::new` at the station's humidity, so the station and its zones fly
 one model.

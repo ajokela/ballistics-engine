@@ -177,7 +177,7 @@ pub fn free_recoil(inputs: FreeRecoilInputs) -> Result<FreeRecoilResult, String>
 /// convert firearm weight (pounds, imperial units) to the SI mass [`free_recoil`] needs --
 /// the only pound-denominated input in this crate (bullet/charge weight use grains, via
 /// `constants::GRAINS_TO_KG`).
-pub const POUNDS_TO_KG: f64 = 0.45359237;
+pub const POUNDS_TO_KG: f64 = crate::constants::KG_PER_POUND;
 
 #[cfg(test)]
 mod tests {
@@ -185,7 +185,6 @@ mod tests {
     use crate::constants::GRAINS_TO_KG;
 
     const FPS_TO_MPS: f64 = 0.3048;
-    const J_TO_FTLB: f64 = 0.737562;
 
     /// SAAMI's own worked example (source PDF, page 3): a 7 lb average-length shotgun
     /// firing a 12ga 2-3/4"-3-1/2" No. 4 shot load.
@@ -225,7 +224,7 @@ mod tests {
         .expect("valid inputs");
 
         let recoil_velocity_fps = result.recoil_velocity_mps / FPS_TO_MPS;
-        let recoil_energy_ftlb = result.recoil_energy_j * J_TO_FTLB;
+        let recoil_energy_ftlb = result.recoil_energy_j * crate::constants::FOOT_POUNDS_PER_JOULE;
 
         assert!(
             (recoil_velocity_fps - 16.653).abs() < 0.01,

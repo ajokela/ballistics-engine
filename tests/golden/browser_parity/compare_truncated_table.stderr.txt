@@ -1,0 +1,1 @@
+warning: load '22lr': card truncated at 1000 yd: 1200 yd was requested, but this load's solved flight reaches only 1014 yd; the rows past that are left out rather than filled in from a range the bullet does reach

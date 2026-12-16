@@ -463,7 +463,7 @@ mod max_ordinate_containment {
             "turned-over CSV must carry the max_ordinate row: {csv_g1}"
         );
         let table_g1 = run_raw(&["--output", "table"]);
-        assert!(table_g1.contains("Max Ordinate:") && !table_g1.contains("still climbing"));
+        assert!(table_g1.contains("Max Ord. above LOS:") && !table_g1.contains("still climbing"));
 
         // G7 is still climbing: row omitted, table says so.
         let csv_g7 = run_raw(&["--output", "csv", "--drag-model", "g7"]);

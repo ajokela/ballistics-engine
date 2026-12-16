@@ -76,14 +76,20 @@ fn write_temp_csv(content: &str, tag: &str) -> PathBuf {
 /// 2199.3005312520913 -> 2199.3002948186117 (-1.1e-7) and `impact_energy` 406301.51744832145 ->
 /// 406301.43009029556 (-2.1e-7). Nothing else in the output moved, and the table baseline below
 /// rounds the change away. Both still pin "absent --density-altitude is inert".
+/// Re-captured again in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048, an inch
+/// 0.0254 m exactly; the old baseline held with the rounded factors). Old -> new:
+/// `time_of_flight` 0.12333721176904215 -> 0.12333721092692401 (-6.8e-9), `impact_velocity`
+/// 2199.3002948186117 -> 2199.3003236734503 (+1.3e-8), `impact_energy` 406301.43009029556 ->
+/// 406301.44075165206 (+2.6e-8) and `stability_coefficient` 2.0961431820049854 ->
+/// 2.096143182004986 (one ulp).
 const PINNED_JSON_BASELINE: &str = r#"{
   "units": "metric",
   "max_range": 300.0,
   "max_height": 1.5,
-  "time_of_flight": 0.12333721176904215,
-  "impact_velocity": 2199.3002948186117,
-  "impact_energy": 406301.43009029556,
-  "stability_coefficient": 2.0961431820049854,
+  "time_of_flight": 0.12333721092692401,
+  "impact_velocity": 2199.3003236734503,
+  "impact_energy": 406301.44075165206,
+  "stability_coefficient": 2.096143182004986,
   "spin_drift": null,
   "trajectory": [],
   "legend": {
@@ -100,14 +106,20 @@ const PINNED_JSON_BASELINE: &str = r#"{
   }
 }"#;
 
+// The four value lines below were one column short of the box's right border until the
+// summary boxes were made to line up; one space before each `║` is the only change since the
+// pre-MBA-1366 capture, apart from the impact. That moved in 0.53.0, when the omitted imperial
+// pressure this run flies became the standard 1013.25 hPa (it was the rounded 29.92 inHg,
+// 1013.2075 hPa): 1912.6731869893006 -> 1912.6467186200443 fps (-1.4e-5) and
+// 1364.4482622613464 -> 1364.4104989144275 ft-lb (-2.8e-5).
 const PINNED_TABLE_BASELINE: &str = "╔════════════════════════════════════════╗
 ║         TRAJECTORY RESULTS             ║
 ╠════════════════════════════════════════╣
-║ Max Range:           446.23 yd        ║
-║ Max Height:            1.67 yd        ║
+║ Max Range:           446.23 yd         ║
+║ Max Height:            1.67 yd         ║
 ║ Time of Flight:       0.589 s          ║
-║ Impact Velocity:    1912.67 fps       ║
-║ Impact Energy:      1364.45 ft-lb     ║
+║ Impact Velocity:    1912.65 fps        ║
+║ Impact Energy:      1364.41 ft-lb      ║
 ╠════════════════════════════════════════╣
 ║ Stability (SG):        2.00            ║
 ║ Status:             assumed            ║
@@ -619,11 +631,14 @@ mod density_altitude_on_zero_surfaces {
         let via_shot_day_air = (baseline - shot_day).abs();
         assert!(
             via_zero_angle < 0.01,
-            "a zero-day density altitude moved the shot-day trajectory by {via_zero_angle} fps,              far more than the bore-angle coupling can explain — it is reaching the shot-day              atmosphere"
+            "a zero-day density altitude moved the shot-day trajectory by {via_zero_angle} fps, \
+             far more than the bore-angle coupling can explain — it is reaching the shot-day \
+             atmosphere"
         );
         assert!(
             via_shot_day_air > 1.0,
-            "a shot-day density altitude should move the shot-day trajectory substantially;              got only {via_shot_day_air} fps"
+            "a shot-day density altitude should move the shot-day trajectory substantially; \
+             got only {via_shot_day_air} fps"
         );
     }
 

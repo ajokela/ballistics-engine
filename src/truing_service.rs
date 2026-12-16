@@ -47,8 +47,8 @@ use crate::optic::{
 };
 use crate::truing::{DropUnit, TruingModelInputsV1};
 use crate::truing_dsf::{
-    dsf_observation_warrants_90pct_warning, interpolate_position_and_velocity,
-    mach_1_crossing_range_m, DsfSolveInputs, DSF_MACH_CEILING,
+    dsf_flight_warrants_90pct_warning, interpolate_position_and_velocity, DsfSolveInputs,
+    DSF_MACH_CEILING,
 };
 
 /// Request for a tall-target correction-factor computation.
@@ -186,9 +186,12 @@ pub enum DsfServiceErrorV1 {
     Atmosphere(#[source] crate::atmosphere::AtmosphereError),
     #[error("invalid dsf request: {0}")]
     InvalidInput(String),
+    /// Worded for every surface (through 0.52.0 it said "use true.fit", a bridge command the
+    /// CLI and the bindings do not have): a supersonic miss is the muzzle velocity's to explain.
     #[error(
-        "observation at Mach {mach:.2} is supersonic (ceiling {ceiling:.2}); \
-         use true.fit to correct muzzle velocity instead"
+        "observation at Mach {mach:.2} is supersonic (the DSF ceiling is Mach {ceiling:.2}); \
+         calibrate the muzzle velocity first, then derive DSF points at Mach {ceiling:.2} or \
+         below"
     )]
     Supersonic { mach: f64, ceiling: f64 },
     #[error("trajectory does not reach {range_yd:.0} yd (solved to {solved_yd:.0} yd)")]
@@ -281,9 +284,10 @@ pub fn derive_dsf_point_v1(
 /// from the CLI exactly:
 /// - A supersonic observation (`mach > DSF_MACH_CEILING`) is an error — that's
 ///   `true-velocity`'s job, not DSF's.
-/// - The "beyond Mach 1 AND beyond 90% of the solved range" case (a COMPOUND condition,
-///   not the 90% ratio alone) is a warning appended to the result's `warnings`, not a
-///   failure.
+/// - The "flight ended short of its solve envelope, AND the observation is beyond Mach 1 AND
+///   beyond 90% of where it ended" case (a COMPOUND condition, not the 90% ratio alone; see
+///   [`crate::truing_dsf::dsf_flight_warrants_90pct_warning`]) is a warning appended to the
+///   result's `warnings`, not a failure.
 /// - A zero or non-finite predicted drop is an error; no DSF ratio exists.
 pub fn derive_dsf_point_from_solve_v1(
     result: &TrajectoryResult,
@@ -314,12 +318,11 @@ pub fn derive_dsf_point_from_solve_v1(
         });
     }
 
-    // Gate 2: warn when the observation is BOTH beyond the trajectory's Mach-1.0 crossing
-    // AND beyond 90% of the solved max range (a compound condition, not the 90% ratio
-    // alone — see dsf_observation_warrants_90pct_warning's own doc comment).
+    // Gate 2: warn when the flight ended short of its solve envelope AND the observation is
+    // beyond both the trajectory's Mach-1.0 crossing and 90% of where it ended (a compound
+    // condition, not the 90% ratio alone — see dsf_flight_warrants_90pct_warning).
     let mut warnings = Vec::new();
-    let crossing_m = mach_1_crossing_range_m(result);
-    if dsf_observation_warrants_90pct_warning(range_m, crossing_m, result.max_range) {
+    if dsf_flight_warrants_90pct_warning(range_m, result) {
         warnings.push(format!(
             "observation at {range_yd:.0} yd is beyond 90% of the solved range; solution \
              reliability degrades past this point"
@@ -479,16 +482,11 @@ mod tests {
 
     // ---- dsf derivation (MBA-1357 Task 9) ----
     //
-    // DsfSolveInputs (like the historical profile-driven solve it replaced) hardcodes a
-    // 60-inch bore/muzzle height with ground-impact detection at height 0 (see
-    // solve_for_dsf's own doc comment) — a typical supersonic rifle load hits that
-    // "ground" well before it decelerates into the DSF table's Mach < 1.2 domain, so a
-    // muzzle velocity picked to be transonic-quickly (~Mach 1.4 at the muzzle) is needed
-    // to reach BOTH a clearly-supersonic short-range point and a transonic longer-range
-    // point within the solved envelope. Confirmed empirically (not asserted blind): at
-    // this load, Mach crosses 1.2 around 186 yd and the trajectory reaches "ground" around
-    // 327 yd, so 50 yd (Mach ~1.37) and 200 yd (Mach ~1.18) below exercise exactly the two
-    // gates without ever hitting `OutOfRange`.
+    // A muzzle velocity picked to be transonic-quickly (~Mach 1.4 at the muzzle), so 50 yd
+    // (Mach ~1.37) and 200 yd (Mach ~1.18) below exercise exactly the two gates: Mach
+    // crosses 1.2 around 186 yd. It was chosen when the DSF flight still ended at the
+    // ground under its 60 in bore height (around 327 yd for this load), which a typical
+    // supersonic load hit before it went transonic; the flight no longer stops there.
     use crate::truing::DragModelArg;
 
     fn test_model() -> TruingModelInputsV1 {

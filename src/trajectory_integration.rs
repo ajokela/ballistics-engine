@@ -10,9 +10,10 @@ use crate::gravity::Gravity;
 use nalgebra::{Vector3, Vector6};
 use std::collections::HashMap;
 
-use crate::atmosphere::{AtmosphereError, KernelAtmosphere};
+use crate::atmosphere::{AloftRefusal, AtmosphereError, FlightAboveAtmosphere, KernelAtmosphere};
 use crate::derivatives::compute_derivatives_with_gravity;
 use crate::wind::{WindSegment, WindSegmentError};
+use crate::wind_shear::{KernelShear, WindLayer, WindShearError};
 use crate::BallisticInputs;
 use crate::DragModel;
 
@@ -23,9 +24,103 @@ pub enum KernelInputError {
     /// A malformed wind segment (MBA-1338).
     #[error(transparent)]
     Wind(#[from] WindSegmentError),
-    /// A downrange atmosphere zone that [`crate::AtmoSock::validate`] refuses.
+    /// A downrange atmosphere zone that [`crate::AtmoSock::validate`] refuses, or air that cannot
+    /// exist aloft, which the flight found.
     #[error(transparent)]
     Atmosphere(#[from] AtmosphereError),
+    /// A flight that left the atmosphere this engine models: its muzzle velocity or wind is
+    /// wrong (0.53.0; up to 0.52.0 refused as [`Self::Atmosphere`] on the temperature).
+    #[error(transparent)]
+    FlightAboveAtmosphere(#[from] FlightAboveAtmosphere),
+    /// Wind shear that cannot be flown: an unknown model name, `ekman_spiral` without a usable
+    /// latitude, `custom_layers` without valid layers or beside a nonzero wind segment, or
+    /// layers with another model (0.52.0).
+    #[error(transparent)]
+    WindShear(#[from] WindShearError),
+    /// An integration method the kernel does not have (0.53.0). It flies `"RK4"` and `"RK45"`,
+    /// in any ASCII case; up to 0.52.0 any other name, `"Euler"` and a typo included, silently
+    /// flew RK45.
+    #[error("unknown integration method {0:?}: the kernel flies \"RK4\" or \"RK45\"")]
+    UnknownMethod(String),
+    /// A [`TrajectoryParams::plastic_tip_length`] that cannot be flown on its `bullet_length`
+    /// (0.54.0), for the reason [`crate::stability::plastic_tip_length_refusal`] gives.
+    #[error(
+        "plastic_tip_length = {plastic_tip_length_m} m with bullet_length = {bullet_length_m} m: {reason}"
+    )]
+    PlasticTip {
+        /// The tip, in metres.
+        plastic_tip_length_m: f64,
+        /// The bullet's whole length, in metres.
+        bullet_length_m: f64,
+        /// Why it cannot be flown.
+        reason: &'static str,
+    },
+}
+
+/// The refusal of `params`' plastic tip, if it cannot be flown on its bullet length.
+fn plastic_tip_refusal(params: &TrajectoryParams) -> Option<KernelInputError> {
+    crate::stability::plastic_tip_length_refusal(params.plastic_tip_length, params.bullet_length)
+        .map(|reason| KernelInputError::PlasticTip {
+            plastic_tip_length_m: params.plastic_tip_length,
+            bullet_length_m: params.bullet_length,
+            reason,
+        })
+}
+
+/// The launch-state Miller Sg the Litz spin drift of a flight from `initial_state` reads, when
+/// `params` asks for spin drift: the bullet's geometry and tip, the launch speed and the station's
+/// temperature and pressure, through [`crate::spin_drift::effective_sg_from_inputs`] exactly as
+/// `fast_integrate_with_segments` forms it.
+fn litz_spin_drift_sg(params: &TrajectoryParams, initial_state: &[f64; 6]) -> Option<f64> {
+    if !params.enable_spin_drift {
+        return None;
+    }
+    let launch_speed = Vector3::new(initial_state[3], initial_state[4], initial_state[5]).norm();
+    let inputs = build_inputs(params, launch_speed);
+    let (temperature_c, pressure_hpa) =
+        crate::fast_trajectory::spin_drift_station(&params.atmosphere);
+    Some(crate::spin_drift::effective_sg_from_inputs(
+        &inputs,
+        temperature_c,
+        pressure_hpa,
+    ))
+}
+
+/// Add the Litz spin drift for `sg` to the lateral position of every state, at its time since
+/// `launch_time`.
+fn add_litz_spin_drift(
+    trajectory: &mut [(f64, Vector6<f64>)],
+    launch_time: f64,
+    sg: f64,
+    is_twist_right: bool,
+) {
+    for (t, state) in trajectory.iter_mut() {
+        let time_of_flight = *t - launch_time;
+        if time_of_flight > 0.0 {
+            state[2] += crate::spin_drift::litz_drift_meters(sg, time_of_flight, is_twist_right);
+        }
+    }
+}
+
+/// The integration method a kernel caller names: `"RK4"` (fixed 1 ms steps) or `"RK45"`
+/// (adaptive Dormand-Prince), in any ASCII case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelMethod {
+    Rk4,
+    Rk45,
+}
+
+impl KernelMethod {
+    /// `method` as a kernel method, or [`KernelInputError::UnknownMethod`].
+    fn parse(method: &str) -> Result<Self, KernelInputError> {
+        if method.eq_ignore_ascii_case("RK4") {
+            Ok(Self::Rk4)
+        } else if method.eq_ignore_ascii_case("RK45") {
+            Ok(Self::Rk45)
+        } else {
+            Err(KernelInputError::UnknownMethod(method.to_string()))
+        }
+    }
 }
 
 const RK45_MIN_STEP: f64 = 1e-6;
@@ -50,13 +145,15 @@ struct Rk45AcceptedStep {
     trials: usize,
 }
 
-fn wind_vector_for_range(range_m: f64, wind_segments: &[WindSegment]) -> Vector3<f64> {
+/// The level-frame wind of the first segment in `wind_segments` (sorted by distance) whose
+/// `until_m` lies beyond `range_m`, or calm past them all.
+pub(crate) fn wind_vector_for_range(range_m: f64, wind_segments: &[WindSegment]) -> Vector3<f64> {
     if range_m.is_nan() {
         return Vector3::zeros();
     }
     for seg in wind_segments {
         if range_m < seg.until_m {
-            let wind_speed_mps = seg.speed_kmh * 0.2777778; // km/h to m/s
+            let wind_speed_mps = seg.speed_kmh * crate::constants::MPS_PER_KMH; // km/h to m/s
             let wind_angle_rad = seg.angle_deg.to_radians();
             // MBA-728: per-segment vertical passes straight through (not derived from
             // speed/angle), matching wind::WindSock::calc_vec.
@@ -73,26 +170,35 @@ fn rk4_step_with_gravity(
     dt: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     gravity: Gravity,
 ) -> Vector6<f64> {
     // RK4 integration
-    let k1 = compute_derivatives_vec_with_gravity(state, t, params, inputs, gravity);
-    let k2 = compute_derivatives_vec_with_gravity(
+    let k1 = compute_derivatives_vec_with_shear(state, t, params, inputs, shear, gravity);
+    let k2 = compute_derivatives_vec_with_shear(
         &(state + dt * 0.5 * k1),
         t + dt * 0.5,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k3 = compute_derivatives_vec_with_gravity(
+    let k3 = compute_derivatives_vec_with_shear(
         &(state + dt * 0.5 * k2),
         t + dt * 0.5,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k4 =
-        compute_derivatives_vec_with_gravity(&(state + dt * k3), t + dt, params, inputs, gravity);
+    let k4 = compute_derivatives_vec_with_shear(
+        &(state + dt * k3),
+        t + dt,
+        params,
+        inputs,
+        shear,
+        gravity,
+    );
 
     state + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 }
@@ -125,6 +231,7 @@ fn rk45_step_with_gravity(
     dt: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     tol: f64,
     gravity: Gravity,
 ) -> (Vector6<f64>, f64, f64) {
@@ -166,47 +273,53 @@ fn rk45_step_with_gravity(
     const B7_ERR: f64 = 1.0 / 40.0;
 
     // Compute stages
-    let k1 = compute_derivatives_vec_with_gravity(state, t, params, inputs, gravity);
-    let k2 = compute_derivatives_vec_with_gravity(
+    let k1 = compute_derivatives_vec_with_shear(state, t, params, inputs, shear, gravity);
+    let k2 = compute_derivatives_vec_with_shear(
         &(state + dt * A21 * k1),
         t + dt * 0.2,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k3 = compute_derivatives_vec_with_gravity(
+    let k3 = compute_derivatives_vec_with_shear(
         &(state + dt * (A31 * k1 + A32 * k2)),
         t + dt * 0.3,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k4 = compute_derivatives_vec_with_gravity(
+    let k4 = compute_derivatives_vec_with_shear(
         &(state + dt * (A41 * k1 + A42 * k2 + A43 * k3)),
         t + dt * 0.8,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k5 = compute_derivatives_vec_with_gravity(
+    let k5 = compute_derivatives_vec_with_shear(
         &(state + dt * (A51 * k1 + A52 * k2 + A53 * k3 + A54 * k4)),
         t + dt * 8.0 / 9.0,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k6 = compute_derivatives_vec_with_gravity(
+    let k6 = compute_derivatives_vec_with_shear(
         &(state + dt * (A61 * k1 + A62 * k2 + A63 * k3 + A64 * k4 + A65 * k5)),
         t + dt,
         params,
         inputs,
+        shear,
         gravity,
     );
-    let k7 = compute_derivatives_vec_with_gravity(
+    let k7 = compute_derivatives_vec_with_shear(
         &(state + dt * (A71 * k1 + A73 * k3 + A74 * k4 + A75 * k5 + A76 * k6)),
         t + dt,
         params,
         inputs,
+        shear,
         gravity,
     );
 
@@ -243,6 +356,7 @@ fn adaptive_rk45_step_with_gravity(
     initial_dt: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     control: Rk45Control,
     gravity: Gravity,
 ) -> Result<Rk45AcceptedStep, usize> {
@@ -255,6 +369,7 @@ fn adaptive_rk45_step_with_gravity(
             trial_dt,
             params,
             inputs,
+            shear,
             control.tolerance,
             gravity,
         );
@@ -298,6 +413,14 @@ pub struct TrajectoryParams {
     /// Earth rotation in level downrange/up/lateral axes. The derivative kernel projects it into
     /// the inclined shot frame using `shooting_angle` before applying Coriolis acceleration.
     pub omega_vector: Option<Vector3<f64>>,
+    /// Litz spin drift (0.54.0): [`try_integrate_trajectory`] and [`integrate_trajectory`] add
+    /// `1.25 (Sg + 1.2) t^1.83` inches to every state's lateral position, `t` the time since the
+    /// launch state, with the launch-state Miller Sg of this bullet (its geometry, its
+    /// `plastic_tip_length`, the launch speed held at the 1120 ft/s floor, and the station's
+    /// temperature and pressure), as every solver applies it. As there, the flight then flies no
+    /// Magnus force even with `enable_magnus`: the empirical drift already includes the lateral
+    /// throw Magnus and the yaw of repose produce, so flying both would count it twice. Up to
+    /// 0.53.0 this switch added no drift on these two entry points and only turned Magnus off.
     pub enable_spin_drift: bool,
     pub enable_magnus: bool,
     pub enable_coriolis: bool,
@@ -307,17 +430,35 @@ pub struct TrajectoryParams {
     /// point, taken as 1.5 m above the ground. `fast_integrate_with_segments` instead measures y
     /// from its inputs' `muzzle_height` datum.
     pub enable_wind_shear: bool,
+    /// The shear model's name ([`crate::wind_shear::WindShearModel::from_name`]), read only
+    /// with `enable_wind_shear` set. `ekman_spiral` turns and scales each wind segment's wind
+    /// by [`crate::wind_shear::EkmanBoundaryLayer`] for that segment's speed at `latitude_deg`;
+    /// `custom_layers` replaces the horizontal wind with `wind_layers`.
     pub wind_shear_model: String,
     /// Site elevation above sea level, kept for API compatibility: nothing in this kernel reads
     /// it, and boundary-layer shear is relative to the local ground.
     pub shooter_altitude_m: f64,
+    /// The latitude, degrees north positive, that `ekman_spiral` shear needs (0.52.0). Coriolis
+    /// is `omega_vector`'s, not this.
+    pub latitude_deg: Option<f64>,
+    /// The wind layers `custom_layers` shear flies (0.52.0): heights above the ground, in any
+    /// order. They are the wind, so every wind segment must be calm.
+    pub wind_layers: Vec<WindLayer>,
     pub is_twist_right: bool, // True for right-hand twist, false for left-hand
     pub shooting_angle: f64,  // uphill/downhill angle in radians
     // MBA-717: real bullet geometry so spin-drift / Magnus / stability on this fast/MC
     // path use the actual bullet instead of hardcoded .308 / 1.24in / 10-twist placeholders.
-    pub bullet_diameter: f64,                              // meters
-    pub bullet_length: f64, // meters (0.0 -> derivatives falls back to the 4.5-caliber heuristic)
-    pub twist_rate: f64,    // inches per turn
+    pub bullet_diameter: f64, // meters
+    pub bullet_length: f64,   // meters (0.0 -> derivatives falls back to the 4.5-caliber heuristic)
+    /// The plastic tip's length in metres, part of `bullet_length` (0.54.0); 0.0 is no tip. The
+    /// Miller Sg of the Magnus yaw of repose and of the Litz spin drift take the Courtney & Miller
+    /// metal length, as [`crate::BallisticInputs::plastic_tip_length`] does on every solver. A tip
+    /// that [`crate::stability::plastic_tip_length_refusal`] refuses (negative, non-finite, or not
+    /// shorter than a positive `bullet_length`) is refused by [`try_integrate_trajectory`]
+    /// ([`KernelInputError::PlasticTip`]) and flies only the launch state on
+    /// [`integrate_trajectory`].
+    pub plastic_tip_length: f64,
+    pub twist_rate: f64,                                   // inches per turn
     pub custom_drag_table: Option<crate::drag::DragTable>, // Custom Drag Model (CDM) data
     /// MBA-1356: whole-curve scale for the custom deck (1.0 = neutral). Threaded so the
     /// binding entry point (fast_integrate_with_segments) cannot silently drop it.
@@ -391,6 +532,8 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         muzzle_velocity: muzzle_velocity_mps,
         bullet_diameter: params.bullet_diameter, // MBA-717: real geometry, not placeholders
         bullet_length: params.bullet_length,
+        // The tip the in-flight Magnus Sg and the Litz spin drift's Sg take the metal length for.
+        plastic_tip_length: params.plastic_tip_length,
         twist_rate: params.twist_rate,
         is_twist_right: params.is_twist_right,
         enable_advanced_effects: params.enable_spin_drift
@@ -407,7 +550,7 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         target_distance: 1000.0, // default
         muzzle_angle: 0.0,
         wind_speed: if !params.wind_segments.is_empty() {
-            params.wind_segments[0].speed_kmh * 0.2777778 // km/h -> m/s
+            params.wind_segments[0].speed_kmh * crate::constants::MPS_PER_KMH // km/h -> m/s
         } else {
             0.0
         },
@@ -445,6 +588,7 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
         bullet_model: None,
         enable_wind_shear: false,
         wind_shear_model: "none".to_string(),
+        wind_layers: Vec::new(),
         use_cluster_bc: false,
         bullet_cluster: None,
         custom_drag_table: params.custom_drag_table.clone(),
@@ -493,12 +637,51 @@ pub(crate) fn build_inputs(params: &TrajectoryParams, muzzle_velocity_mps: f64) 
     inputs
 }
 
-/// Convert state to Vector6 and call compute_derivatives
+/// The wind shear `params` asks for, resolved once per flight, or why it cannot be flown:
+/// [`KernelShear::resolve`] on its model, latitude and layers, and custom layers refused beside
+/// any wind segment with a nonzero speed (the layers are the wind).
+pub(crate) fn resolve_params_shear(
+    params: &TrajectoryParams,
+) -> Result<Option<KernelShear>, WindShearError> {
+    let shear = KernelShear::resolve(
+        params.enable_wind_shear,
+        &params.wind_shear_model,
+        params.latitude_deg,
+        &params.wind_layers,
+    )?;
+    if matches!(shear, Some(KernelShear::Layers(_)))
+        && params
+            .wind_segments
+            .iter()
+            .any(|segment| segment.speed_kmh != 0.0)
+    {
+        return Err(WindShearError::LayersWithEnteredWind);
+    }
+    Ok(shear)
+}
+
+/// Convert state to Vector6 and call compute_derivatives, resolving `params`' shear for this
+/// one call (an unflyable shear as none). The integrators resolve it once per flight and call
+/// [`compute_derivatives_vec_with_shear`]; the tests call this.
+#[cfg(test)]
 pub(crate) fn compute_derivatives_vec_with_gravity(
     state: &Vector6<f64>,
     t: f64,
     params: &TrajectoryParams,
     inputs: &BallisticInputs,
+    gravity: Gravity,
+) -> Vector6<f64> {
+    let shear = resolve_params_shear(params).ok().flatten();
+    compute_derivatives_vec_with_shear(state, t, params, inputs, shear.as_ref(), gravity)
+}
+
+/// [`compute_derivatives_vec_with_gravity`] with the flight's resolved shear.
+pub(crate) fn compute_derivatives_vec_with_shear(
+    state: &Vector6<f64>,
+    t: f64,
+    params: &TrajectoryParams,
+    inputs: &BallisticInputs,
+    shear: Option<&KernelShear>,
     gravity: Gravity,
 ) -> Vector6<f64> {
     let pos = Vector3::new(state[0], state[1], state[2]);
@@ -510,19 +693,20 @@ pub(crate) fn compute_derivatives_vec_with_gravity(
     // launch point (`inputs.muzzle_height` 0, which every direct TrajectoryParams caller gets;
     // see integrate_trajectory_with_gravity). The ground is the one the ground_threshold check
     // uses, parallel to the line of sight, so the shooting angle does not enter. Site elevation
-    // (`shooter_altitude_m`) is MSL and does not enter shear.
-    let wind_vector = if !params.wind_segments.is_empty() {
-        if params.enable_wind_shear && params.wind_shear_model != "none" {
-            crate::wind_shear::apply_boundary_layer_shear_agl(
-                wind_vector_for_range(pos.x, &params.wind_segments),
-                crate::wind_shear::shear_height_agl_m(pos.y, inputs.muzzle_height),
-                crate::wind_shear::boundary_layer_model_from_name(&params.wind_shear_model),
-            )
-        } else {
-            wind_vector_for_range(pos.x, &params.wind_segments)
-        }
-    } else {
-        Vector3::zeros()
+    // (`shooter_altitude_m`) is MSL and does not enter shear. Custom layers are the wind, so
+    // they apply with or without (calm) segments.
+    let height_agl = || crate::wind_shear::shear_height_agl_m(pos.y, inputs.muzzle_height);
+    let wind_vector = match shear {
+        Some(layers @ KernelShear::Layers(_)) => layers.apply(
+            wind_vector_for_range(pos.x, &params.wind_segments),
+            height_agl(),
+        ),
+        _ if params.wind_segments.is_empty() => Vector3::zeros(),
+        Some(shear) => shear.apply(
+            wind_vector_for_range(pos.x, &params.wind_segments),
+            height_agl(),
+        ),
+        None => wind_vector_for_range(pos.x, &params.wind_segments),
     };
 
     // Call compute_derivatives - returns [f64; 6] directly. `inputs` is built once per
@@ -577,13 +761,28 @@ fn interpolate_target_crossing(
 /// ([`KernelInputError::Atmosphere`], from [`crate::AtmoSock::validate`]) **before** sorting,
 /// vector precomputation, or producing any trajectory points, so a caller can never receive a
 /// poisoned trajectory. A wind error's `index` refers to the caller's own segment ordering.
-/// The station itself is valid by construction ([`KernelAtmosphere`]).
+/// The station itself is valid by construction ([`KernelAtmosphere`]). Wind shear that cannot
+/// be flown is refused too ([`KernelInputError::WindShear`]): an unknown model name,
+/// `ekman_spiral` without a latitude at least 5 degrees from the equator, `custom_layers`
+/// without valid layers or beside a wind segment with a nonzero speed, or layers with another
+/// model. [`integrate_trajectory`], unchecked, returns only the launch state for such shear.
+/// So is a plastic tip that cannot be flown ([`KernelInputError::PlasticTip`], 0.54.0).
+///
+/// With `enable_spin_drift`, every state carries the Litz spin drift (see
+/// [`TrajectoryParams::enable_spin_drift`]; 0.54.0).
 ///
 /// A flight that reaches air that cannot exist aloft (the station's, or a zone's, lapse takes
 /// it to absolute zero at a height the flight gets to) is refused too, at the step that gets
 /// there: [`KernelInputError::Atmosphere`] with
 /// [`crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero`] on the temperature. A flight that
 /// stays below that height is [`integrate_trajectory`]'s, bit for bit.
+///
+/// `method` is `"RK4"` or `"RK45"`, in any ASCII case; any other name is refused
+/// ([`KernelInputError::UnknownMethod`], 0.53.0), where up to 0.52.0 it silently flew RK45.
+/// Either method's trajectory ends with the state its flight ended at: the target crossing, the
+/// end of `t_span`, the first state below the ground threshold, or the last state before a
+/// failed step (RK45 returned none of the last three before 0.53.0, only its last range-spaced
+/// save before them).
 pub fn try_integrate_trajectory(
     initial_state: [f64; 6],
     t_span: (f64, f64),
@@ -592,10 +791,17 @@ pub fn try_integrate_trajectory(
     tolerance: f64,
     max_step: f64,
 ) -> Result<Vec<(f64, Vector6<f64>)>, KernelInputError> {
+    KernelMethod::parse(method)?;
     crate::wind::validate_wind_segments(&params.wind_segments)?;
+    resolve_params_shear(&params)?;
     if let Some(sock) = &params.atmo_sock {
         sock.validate()?;
     }
+    if let Some(refusal) = plastic_tip_refusal(&params) {
+        return Err(refusal);
+    }
+    let spin_drift =
+        litz_spin_drift_sg(&params, &initial_state).map(|sg| (sg, params.is_twist_right));
     let flight = integrate_trajectory_flight(
         initial_state,
         t_span,
@@ -607,8 +813,15 @@ pub fn try_integrate_trajectory(
         0.0,
     );
     match flight.refusal {
-        Some(refusal) => Err(KernelInputError::Atmosphere(refusal)),
-        None => Ok(flight.trajectory),
+        Some(AloftRefusal::Air(refusal)) => Err(KernelInputError::Atmosphere(refusal)),
+        Some(AloftRefusal::Flight(flight)) => Err(KernelInputError::FlightAboveAtmosphere(flight)),
+        None => {
+            let mut trajectory = flight.trajectory;
+            if let Some((sg, is_twist_right)) = spin_drift {
+                add_litz_spin_drift(&mut trajectory, t_span.0, sg, is_twist_right);
+            }
+            Ok(trajectory)
+        }
     }
 }
 
@@ -623,6 +836,14 @@ pub fn try_integrate_trajectory(
 /// A step that fails to a non-finite state (the RK4 method's; RK45 never accepts one) ends the
 /// trajectory at the state before it, as RK45 always did, so no NaN state is returned; when that
 /// is air that cannot exist aloft, [`try_integrate_trajectory`] says so.
+///
+/// Wind shear that cannot be flown (see [`try_integrate_trajectory`], which says why) is never
+/// flown as some other shear or as none: the trajectory is the launch state alone. So is a
+/// `method` other than `"RK4"` or `"RK45"` (in any ASCII case) since 0.53.0, which up to 0.52.0
+/// silently flew RK45, and a plastic tip that cannot be flown (0.54.0).
+///
+/// With `enable_spin_drift`, every state carries the Litz spin drift (see
+/// [`TrajectoryParams::enable_spin_drift`]; 0.54.0).
 pub fn integrate_trajectory(
     initial_state: [f64; 6],
     t_span: (f64, f64),
@@ -684,7 +905,11 @@ pub(crate) fn integrate_trajectory_from_muzzle_height(
     gravity: Gravity,
     muzzle_height_m: f64,
 ) -> Vec<(f64, Vector6<f64>)> {
-    integrate_trajectory_flight(
+    // The Litz spin drift `enable_spin_drift` asks for. `integrate_trajectory_flight` never adds
+    // it: `fast_integrate_with_segments` flies it and adds its own, from its caller's inputs.
+    let spin_drift =
+        litz_spin_drift_sg(&params, &initial_state).map(|sg| (sg, params.is_twist_right));
+    let mut trajectory = integrate_trajectory_flight(
         initial_state,
         t_span,
         params,
@@ -694,7 +919,11 @@ pub(crate) fn integrate_trajectory_from_muzzle_height(
         gravity,
         muzzle_height_m,
     )
-    .trajectory
+    .trajectory;
+    if let Some((sg, is_twist_right)) = spin_drift {
+        add_litz_spin_drift(&mut trajectory, t_span.0, sg, is_twist_right);
+    }
+    trajectory
 }
 
 /// A flight from [`integrate_trajectory_flight`]: the trajectory it flew, and how it ended when a
@@ -704,8 +933,19 @@ pub(crate) struct Flight {
     pub(crate) trajectory: Vec<(f64, Vector6<f64>)>,
     /// Whether a step failed to a non-finite state, ending the flight before it, for any cause.
     pub(crate) failed_step: bool,
-    /// When that step failed because it reached air that cannot exist aloft, its refusal.
-    pub(crate) refusal: Option<AtmosphereError>,
+    /// When that step failed because it reached air that cannot exist aloft, or left the
+    /// modelled atmosphere, its refusal.
+    pub(crate) refusal: Option<AloftRefusal>,
+}
+
+/// The largest RK45 step, in seconds, a flight with wind shear takes to `target_distance_m`:
+/// 10 ms past 800 m, 20 ms within it. It only ever lowers the caller's `max_step`.
+fn rk45_shear_step_cap(target_distance_m: f64) -> f64 {
+    if target_distance_m > 800.0 {
+        0.01
+    } else {
+        0.02
+    }
 }
 
 /// The flight behind [`integrate_trajectory_from_muzzle_height`], with how it ended when a step
@@ -743,6 +983,32 @@ pub(crate) fn integrate_trajectory_flight(
 
     let mut trajectory = Vec::with_capacity(10000);
     trajectory.push((t, state));
+    // A method the kernel does not have, like shear that cannot be flown, is never flown as
+    // another: the flight ends at its launch state. try_integrate_trajectory refused both
+    // before getting here.
+    let Ok(method) = KernelMethod::parse(method) else {
+        return Flight {
+            trajectory,
+            failed_step: true,
+            refusal: None,
+        };
+    };
+    let Ok(shear) = resolve_params_shear(&params) else {
+        return Flight {
+            trajectory,
+            failed_step: true,
+            refusal: None,
+        };
+    };
+    let shear = shear.as_ref();
+    // Nor is a plastic tip that cannot be flown flown as no tip.
+    if plastic_tip_refusal(&params).is_some() {
+        return Flight {
+            trajectory,
+            failed_step: true,
+            refusal: None,
+        };
+    }
     if state[0] >= params.target_distance_m {
         return Flight {
             trajectory,
@@ -764,6 +1030,14 @@ pub(crate) fn integrate_trajectory_flight(
     // The refusal of a step from `state` over `dt` that failed: air below absolute zero within
     // its reach, at the altitude the derivative kernel measures (the station plus the state's
     // world-vertical height).
+    // The flight's speeds, which a flight out of the atmosphere is refused on: the launch speed
+    // and the fastest wind any segment or layer blows.
+    let wind_speed_mps = params
+        .wind_segments
+        .iter()
+        .map(|segment| segment.speed_kmh.abs() / 3.6 + segment.vertical_mps.abs())
+        .chain(params.wind_layers.iter().map(|layer| layer.speed_mps.abs()))
+        .fold(0.0_f64, f64::max);
     let aloft_refusal = |state: &Vector6<f64>, dt: f64| {
         let speed = Vector3::new(state[3], state[4], state[5]).norm();
         crate::atmosphere::air_aloft_refusal(
@@ -777,13 +1051,15 @@ pub(crate) fn integrate_trajectory_flight(
                 inputs.shooting_angle,
             ),
             2.0 * dt * (speed + 10.0),
+            muzzle_velocity_mps,
+            wind_speed_mps,
         )
     };
     let mut refusal = None;
     let mut failed_step = false;
 
     match method {
-        "RK4" => {
+        KernelMethod::Rk4 => {
             // Fixed step RK4 with target detection
             dt = dt.min(max_step).min(0.001); // Use smaller steps for accuracy
 
@@ -792,7 +1068,8 @@ pub(crate) fn integrate_trajectory_flight(
                     dt = t_end - t;
                 }
 
-                let new_state = rk4_step_with_gravity(&state, t, dt, &params, &inputs, gravity);
+                let new_state =
+                    rk4_step_with_gravity(&state, t, dt, &params, &inputs, shear, gravity);
 
                 // A step that failed to a non-finite state ends the trajectory before it, as
                 // RK45's does; never a NaN state.
@@ -830,9 +1107,10 @@ pub(crate) fn integrate_trajectory_flight(
                 }
             }
         }
-        _ => {
+        KernelMethod::Rk45 => {
             // Adaptive RK45 with better sampling
             let mut last_save_x = 0.0; // X is downrange (McCoy)
+            let mut crossed_target = false;
             let save_interval_m = params.target_distance_m / 50.0; // Save ~50 points minimum
             let tolerance = if tolerance.is_finite() && tolerance > 0.0 {
                 tolerance
@@ -843,20 +1121,7 @@ pub(crate) fn integrate_trajectory_flight(
                 RK45_DEFAULT_TOLERANCE
             };
 
-            // OPTIMIZATION: Adjust max step size when wind shear is enabled
-            // This improves numerical stability at long ranges
-            let effective_max_step =
-                if params.enable_wind_shear && params.wind_shear_model != "none" {
-                    // Use smaller steps for wind shear, but not TOO small
-                    if params.target_distance_m > 800.0 {
-                        0.01 // Smaller steps for long range with shear (10ms)
-                    } else {
-                        0.02 // Normal steps for medium range with shear (20ms)
-                    }
-                } else {
-                    max_step // Use provided max_step when no wind shear
-                };
-            if !effective_max_step.is_finite() || effective_max_step <= 0.0 {
+            if !max_step.is_finite() || max_step <= 0.0 {
                 eprintln!("WARNING: RK45 max_step must be finite and positive");
                 return Flight {
                     trajectory,
@@ -864,6 +1129,13 @@ pub(crate) fn integrate_trajectory_flight(
                     refusal: None,
                 };
             }
+            // With shear flown (the resolved shear, so a model name in any case that means
+            // none is none), cap the step: never above the caller's max_step, and at most
+            // 10 ms past 800 m or 20 ms within it.
+            let effective_max_step = match shear {
+                Some(_) => max_step.min(rk45_shear_step_cap(params.target_distance_m)),
+                None => max_step,
+            };
             let min_step = RK45_MIN_STEP.min(effective_max_step);
 
             // Set initial step size - ensure it's reasonable
@@ -886,7 +1158,7 @@ pub(crate) fn integrate_trajectory_flight(
                     max_trials: max_iterations - iteration_count,
                 };
                 let accepted = match adaptive_rk45_step_with_gravity(
-                    &state, t, dt, &params, &inputs, control, gravity,
+                    &state, t, dt, &params, &inputs, shear, control, gravity,
                 ) {
                     Ok(accepted) => accepted,
                     Err(trials) => {
@@ -917,6 +1189,7 @@ pub(crate) fn integrate_trajectory_flight(
                         &accepted.state,
                         params.target_distance_m,
                     ));
+                    crossed_target = true;
                     break;
                 }
 
@@ -947,6 +1220,15 @@ pub(crate) fn integrate_trajectory_flight(
                 }
             }
 
+            // The flight's last state is its last row, however it ended: at the end of the time
+            // span, below the ground threshold, before a failed step or at the iteration limit.
+            // Up to 0.52.0 only the range-spaced saves were rows, so such a flight's last row
+            // could be up to a fiftieth of the target distance short of where it ended. The
+            // target crossing is a row already.
+            if !crossed_target && trajectory.last().is_some_and(|(saved_t, _)| *saved_t != t) {
+                trajectory.push((t, state));
+            }
+
             // Warn if we hit the iteration limit
             if iteration_count >= max_iterations
                 && t < t_end
@@ -974,9 +1256,14 @@ pub(crate) fn integrate_trajectory_flight(
 }
 
 /// Checked sibling of [`solve_trajectory_rust`] (MBA-1338): rejects malformed wind
-/// segments with a typed [`WindSegmentError`] before any integration work or trajectory
-/// points are produced. Bindings should migrate to this entry point so malformed
-/// segments surface as a structured error instead of a silently poisoned trajectory.
+/// segments ([`KernelInputError::Wind`]) and, since 0.53.0, a `method` other than `"RK4"` or
+/// `"RK45"` in any ASCII case ([`KernelInputError::UnknownMethod`]; it silently flew RK45)
+/// before any integration work or trajectory points are produced. Bindings should migrate to
+/// this entry point so malformed input surfaces as a structured error instead of a silently
+/// poisoned trajectory.
+///
+/// Its error was [`WindSegmentError`] up to 0.52.0; that error is now
+/// [`KernelInputError::Wind`], whose message is the same.
 #[allow(clippy::too_many_arguments)] // Mirrors the binding-compatibility signature below.
 pub fn try_solve_trajectory_rust(
     initial_state: [f64; 6],
@@ -994,8 +1281,9 @@ pub fn try_solve_trajectory_rust(
     tolerance: f64,
     max_step: f64,
     target_distance_m: f64,
-) -> Result<Vec<HashMap<String, f64>>, WindSegmentError> {
+) -> Result<Vec<HashMap<String, f64>>, KernelInputError> {
     crate::wind::validate_wind_segments(&wind_segments)?;
+    KernelMethod::parse(&method)?;
     Ok(solve_trajectory_rust(
         initial_state,
         t_span,
@@ -1018,7 +1306,12 @@ pub fn try_solve_trajectory_rust(
 /// Python-exposed function for complete trajectory integration
 ///
 /// **Legacy/unchecked entry point** (MBA-1338): consumes wind segments without
-/// validation. Prefer [`try_solve_trajectory_rust`].
+/// validation, and flies a `method` other than `"RK4"` or `"RK45"` (any ASCII case) as the
+/// launch state alone (0.53.0; it flew RK45). Prefer [`try_solve_trajectory_rust`].
+///
+/// It takes no bullet geometry, so it flies a 0.308 in bullet 1.24 in long with no tip, on a
+/// 1:10 right-hand twist, at `mass_kg`. Since 0.54.0 `enable_spin_drift` adds that bullet's Litz
+/// spin drift (see [`TrajectoryParams::enable_spin_drift`]); up to 0.53.0 it added none.
 #[allow(clippy::too_many_arguments)] // Binding compatibility API; grouping would be breaking.
 pub fn solve_trajectory_rust(
     initial_state: [f64; 6],
@@ -1053,12 +1346,15 @@ pub fn solve_trajectory_rust(
         enable_wind_shear: false, // Default for test function
         wind_shear_model: "none".to_string(),
         shooter_altitude_m: 0.0,
+        latitude_deg: None,
+        wind_layers: Vec::new(),
         is_twist_right: true, // Default for test function
         shooting_angle: 0.0,  // This legacy entry takes no inclined-fire arg; flat fire only
         // This legacy entry takes no geometry args; keep the historical placeholders so its
         // behavior is unchanged (callers needing real geometry use fast_integrate_with_segments).
         bullet_diameter: 0.0078232,
         bullet_length: 0.031496,
+        plastic_tip_length: 0.0,
         twist_rate: 10.0,
         custom_drag_table: None, // No CDM for test function
         cd_scale: 1.0,
@@ -1130,12 +1426,123 @@ mod tests {
         }
     }
 
+    /// A flat 800 m/s launch from the kernel's origin.
+    const FLAT_800: [f64; 6] = [0.0, 0.0, 0.0, 800.0, 0.0, 0.0];
+
+    /// A method the kernel does not have is refused by the checked entries and flown as the
+    /// launch state alone by the unchecked one; up to 0.52.0 every such name, `"Euler"` and a
+    /// typo included, silently flew RK45.
+    #[test]
+    fn an_unknown_method_is_refused_not_flown_as_rk45() {
+        for method in ["Euler", "euler", "RK44", "RK45 ", ""] {
+            let checked = try_integrate_trajectory(
+                FLAT_800,
+                (0.0, 1.0),
+                create_test_params(500.0),
+                method,
+                1e-6,
+                0.01,
+            );
+            assert_eq!(
+                checked,
+                Err(KernelInputError::UnknownMethod(method.to_string()))
+            );
+            assert_eq!(
+                checked.unwrap_err().to_string(),
+                format!(
+                    "unknown integration method {method:?}: the kernel flies \"RK4\" or \"RK45\""
+                )
+            );
+            let unchecked = integrate_trajectory(
+                FLAT_800,
+                (0.0, 1.0),
+                create_test_params(500.0),
+                method,
+                1e-6,
+                0.01,
+            );
+            assert_eq!(unchecked.len(), 1, "{method:?}");
+            assert_eq!(unchecked[0], (0.0, Vector6::from_row_slice(&FLAT_800)));
+            let solved = try_solve_trajectory_rust(
+                FLAT_800,
+                (0.0, 1.0),
+                0.01134,
+                0.442,
+                DragModel::G7,
+                Vec::new(),
+                legacy((0.0, 15.0, 1013.25, 1.0)),
+                None,
+                false,
+                false,
+                false,
+                method.to_string(),
+                1e-6,
+                0.01,
+                500.0,
+            );
+            assert_eq!(
+                solved.unwrap_err(),
+                KernelInputError::UnknownMethod(method.to_string())
+            );
+        }
+    }
+
+    /// A method name is read in any ASCII case: `"rk4"` flies RK4 (up to 0.52.0 it flew RK45).
+    #[test]
+    fn method_names_are_read_in_any_case() {
+        let fly = |method: &str| {
+            try_integrate_trajectory(
+                FLAT_800,
+                (0.0, 1.0),
+                create_test_params(500.0),
+                method,
+                1e-6,
+                0.01,
+            )
+            .unwrap()
+        };
+        for (spelled, canonical) in [("rk4", "RK4"), ("Rk4", "RK4"), ("rk45", "RK45")] {
+            assert_eq!(fly(spelled), fly(canonical), "{spelled}");
+        }
+        assert_ne!(fly("RK4"), fly("RK45"));
+    }
+
+    /// RK45's trajectory ends with the state its flight ended at, as RK4's always did: at the end
+    /// of the time span short of the target, and at the first state below the ground threshold.
+    /// Up to 0.52.0 its last row was its last range-spaced save, a fiftieth of the target
+    /// distance apart, so here the launch state.
+    #[test]
+    fn rk45_ends_with_the_state_its_flight_ended_at() {
+        let fly = |method: &str, t_end: f64, ground_threshold: f64| {
+            let mut params = create_test_params(100_000.0);
+            params.ground_threshold = ground_threshold;
+            try_integrate_trajectory(FLAT_800, (0.0, t_end), params, method, 1e-6, 0.001).unwrap()
+        };
+        // The end of the time span, about 380 m downrange of a 100 km target.
+        let rk45 = fly("RK45", 0.5, -1000.0);
+        let rk4 = fly("RK4", 0.5, -1000.0);
+        let ((t45, end45), (t4, end4)) = (rk45.last().unwrap(), rk4.last().unwrap());
+        assert!(
+            (t45 - 0.5).abs() < 1e-12 && (t4 - 0.5).abs() < 1e-12,
+            "{t45} {t4}"
+        );
+        assert!(end45[0] > 300.0, "{end45:?}");
+        assert!((end45 - end4).norm() < 1e-3, "{end45:?} {end4:?}");
+        // The ground, 1 m below the launch.
+        let rk45 = fly("RK45", 5.0, -1.0);
+        let (t, end) = rk45.last().unwrap();
+        assert!(*t < 5.0 && end[1] < -1.0 && end[0] > 100.0, "{t} {end:?}");
+        let rk4 = fly("RK4", 5.0, -1.0);
+        assert!((rk4.last().unwrap().0 - t).abs() < 0.01, "{t}");
+    }
+
     fn create_test_params(target_distance_m: f64) -> TrajectoryParams {
         TrajectoryParams {
             mass_kg: 0.01134, // 175 grains in kg
             bc: 0.442,
             bullet_diameter: 0.0078232, // .308 in
             bullet_length: 0.031496,    // 1.24 in
+            plastic_tip_length: 0.0,
             twist_rate: 10.0,
             drag_model: DragModel::G7,
             wind_segments: vec![],
@@ -1148,6 +1555,8 @@ mod tests {
             enable_wind_shear: false,
             wind_shear_model: "none".to_string(),
             shooter_altitude_m: 0.0,
+            latitude_deg: None,
+            wind_layers: Vec::new(),
             is_twist_right: true,
             shooting_angle: 0.0,
             custom_drag_table: None,
@@ -1179,6 +1588,99 @@ mod tests {
             assert!(inputs.custom_drag_table.is_some());
             assert_eq!(inputs.cd_scale, cd_scale);
             assert_eq!(inputs.custom_drag_reference, reference);
+        }
+    }
+
+    /// Shear that cannot be flown is refused by the checked kernel, with why, and never flown
+    /// by the unchecked one as other shear or as none: its trajectory is the launch state
+    /// alone. Switched off, the model is not read, as for every model.
+    #[test]
+    fn try_integrate_trajectory_refuses_shear_it_cannot_fly() {
+        let crosswind = vec![WindSegment::new(16.0, 90.0, 1_000.0)];
+        for (model, latitude_deg, layers, segments, expected) in [
+            (
+                "ekman_spiral",
+                None,
+                vec![],
+                crosswind.clone(),
+                WindShearError::MissingLatitude,
+            ),
+            (
+                "ekman",
+                Some(3.0),
+                vec![],
+                crosswind.clone(),
+                WindShearError::LatitudeNearEquator(3.0),
+            ),
+            (
+                "custom_layers",
+                None,
+                vec![],
+                vec![],
+                WindShearError::MissingLayers,
+            ),
+            (
+                "custom",
+                None,
+                vec![WindLayer {
+                    altitude_m: 10.0,
+                    speed_mps: 4.0,
+                    direction_deg: 90.0,
+                }],
+                crosswind.clone(),
+                WindShearError::LayersWithEnteredWind,
+            ),
+            (
+                "power_law",
+                None,
+                vec![WindLayer {
+                    altitude_m: 10.0,
+                    speed_mps: 4.0,
+                    direction_deg: 90.0,
+                }],
+                vec![],
+                WindShearError::LayersWithoutModel,
+            ),
+            (
+                "exponentiall",
+                None,
+                vec![],
+                crosswind.clone(),
+                WindShearError::UnknownModel("exponentiall".to_string()),
+            ),
+        ] {
+            let params = |enable_wind_shear| TrajectoryParams {
+                enable_wind_shear,
+                wind_shear_model: model.to_string(),
+                latitude_deg,
+                wind_layers: if enable_wind_shear {
+                    layers.clone()
+                } else {
+                    vec![]
+                },
+                wind_segments: segments.clone(),
+                ..create_test_params(300.0)
+            };
+            let launch = [0.0, 0.0, 0.0, 800.0, 0.0, 0.0];
+            let checked =
+                try_integrate_trajectory(launch, (0.0, 2.0), params(true), "RK4", 1e-6, 0.001);
+            assert_eq!(
+                checked.unwrap_err(),
+                KernelInputError::WindShear(expected.clone()),
+                "{model}"
+            );
+            let unchecked =
+                integrate_trajectory(launch, (0.0, 2.0), params(true), "RK45", 1e-6, 0.01);
+            assert_eq!(
+                unchecked.len(),
+                1,
+                "{model}: the unchecked flight is the launch state"
+            );
+            assert!(
+                try_integrate_trajectory(launch, (0.0, 2.0), params(false), "RK4", 1e-6, 0.001)
+                    .is_ok(),
+                "{model} with shear off"
+            );
         }
     }
 
@@ -1329,12 +1831,17 @@ mod tests {
             300.0,
         )
         .unwrap_err();
-        assert_eq!(err.index, 0);
-        assert_eq!(err.field, crate::wind::WindSegmentField::SpeedKmh);
+        // A `KernelInputError` since 0.53.0 (it was the `WindSegmentError` itself), with the same
+        // message.
         assert_eq!(
             err.to_string(),
             "wind.segments[0].speed_kmh must be finite and non-negative"
         );
+        let KernelInputError::Wind(err) = err else {
+            panic!("not a wind error: {err:?}");
+        };
+        assert_eq!(err.index, 0);
+        assert_eq!(err.field, crate::wind::WindSegmentField::SpeedKmh);
     }
 
     #[test]
@@ -1421,6 +1928,7 @@ mod tests {
             initial_dt,
             &params,
             &inputs,
+            None,
             tolerance,
             Gravity::EARTH,
         );
@@ -1436,6 +1944,7 @@ mod tests {
             initial_dt,
             &params,
             &inputs,
+            None,
             Rk45Control {
                 tolerance,
                 min_step: RK45_MIN_STEP,
@@ -1461,6 +1970,7 @@ mod tests {
             accepted.used_dt,
             &params,
             &inputs,
+            None,
             tolerance,
             Gravity::EARTH,
         );
@@ -1533,6 +2043,7 @@ mod tests {
             full_step_dt,
             &reference_params,
             &inputs,
+            None,
             Gravity::EARTH,
         );
         assert!(previous_state[0] < target_distance_m);
@@ -1567,6 +2078,7 @@ mod tests {
             initial_dt,
             &reference_params,
             &inputs,
+            None,
             Rk45Control {
                 tolerance: 1e-6,
                 min_step: RK45_MIN_STEP,
@@ -1697,6 +2209,7 @@ mod tests {
             bc: 0.442,
             bullet_diameter: 0.0078232, // .308 in
             bullet_length: 0.031496,    // 1.24 in
+            plastic_tip_length: 0.0,
             twist_rate: 10.0,
             drag_model: DragModel::G7,
             wind_segments: vec![WindSegment::new(0.0, 90.0, 914.4)],
@@ -1709,6 +2222,8 @@ mod tests {
             enable_wind_shear: false,
             wind_shear_model: "none".to_string(),
             shooter_altitude_m: 0.0,
+            latitude_deg: None,
+            wind_layers: Vec::new(),
             is_twist_right: true,
             shooting_angle: 0.0,
             custom_drag_table: None,
@@ -1979,6 +2494,319 @@ mod tests {
 
         // Both should reach approximately the same downrange distance
         assert!((final_right[2] - final_left[2]).abs() < 10.0);
+    }
+
+    /// A 2650 fps launch 0.006 rad up, flown to 900 m by the spin-drift tests.
+    const LAUNCH_2650: [f64; 6] = [0.0, 0.0, 0.0, 807.72, 807.72 * 0.006, 0.0];
+
+    /// The launch Miller Sg of `params`' bullet, from its geometry and tip at the 15 C,
+    /// 1013.25 hPa station `create_test_params` flies, formed apart from the kernel.
+    fn launch_sg(params: &TrajectoryParams, launch: &[f64; 6]) -> f64 {
+        let inputs = BallisticInputs {
+            bullet_mass: params.mass_kg,
+            bullet_diameter: params.bullet_diameter,
+            bullet_length: params.bullet_length,
+            plastic_tip_length: params.plastic_tip_length,
+            twist_rate: params.twist_rate,
+            muzzle_velocity: Vector3::new(launch[3], launch[4], launch[5]).norm(),
+            ..BallisticInputs::default()
+        };
+        crate::stability::compute_stability_coefficient(&inputs, (0.0, 15.0, 1013.25, 1.0))
+    }
+
+    /// `enable_spin_drift` adds the Litz drift for the launch Sg to the lateral position of every
+    /// state of the raw entry points, right for a right-hand twist and left for a left-hand one,
+    /// on both methods, checked and unchecked, and on the legacy `solve_trajectory_rust`; nothing
+    /// else moves. Up to 0.53.0 it added none (it only turned Magnus off): this fixture's 900 m
+    /// shot of a 175 gr .308 at 2650 fps drifted 0 where Litz gives 0.206 m.
+    #[test]
+    fn enable_spin_drift_adds_the_litz_drift_on_the_raw_entry_points() {
+        for method in ["RK4", "RK45"] {
+            for is_twist_right in [true, false] {
+                let params = |enable_spin_drift| {
+                    let mut params = create_test_params(900.0);
+                    params.enable_spin_drift = enable_spin_drift;
+                    params.is_twist_right = is_twist_right;
+                    params
+                };
+                let sg = launch_sg(&params(true), &LAUNCH_2650);
+                assert!((sg - 2.415).abs() < 0.001, "{sg}");
+                let fly = |enable_spin_drift| {
+                    try_integrate_trajectory(
+                        LAUNCH_2650,
+                        (0.0, 5.0),
+                        params(enable_spin_drift),
+                        method,
+                        1e-6,
+                        0.01,
+                    )
+                    .unwrap()
+                };
+                let (plain, drifted) = (fly(false), fly(true));
+                let unchecked =
+                    integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params(true), method, 1e-6, 0.01);
+                assert_eq!(drifted, unchecked, "{method}");
+                assert_eq!(plain.len(), drifted.len(), "{method}");
+                for ((t, without), (t_drifted, with)) in plain.iter().zip(&drifted) {
+                    assert_eq!(t, t_drifted);
+                    let litz = crate::spin_drift::litz_drift_meters(sg, *t, is_twist_right);
+                    assert!(
+                        (with[2] - without[2] - litz).abs() < 1e-12,
+                        "{method} t={t}: {} vs {litz}",
+                        with[2] - without[2]
+                    );
+                    for axis in [0, 1, 3, 4, 5] {
+                        assert_eq!(with[axis], without[axis], "{method} t={t} axis {axis}");
+                    }
+                }
+                let (_, last) = drifted.last().unwrap();
+                assert_eq!(last[0], 900.0);
+                assert!(
+                    (last[2].abs() - 0.2063).abs() < 0.0005,
+                    "{method}: {}",
+                    last[2]
+                );
+                assert_eq!(last[2] > 0.0, is_twist_right, "{method}: {}", last[2]);
+                if method == "RK45" && is_twist_right {
+                    let legacy = solve_trajectory_rust(
+                        LAUNCH_2650,
+                        (0.0, 5.0),
+                        0.01134,
+                        0.442,
+                        DragModel::G7,
+                        vec![],
+                        legacy((0.0, 15.0, 1013.25, 1.0)),
+                        None,
+                        true,
+                        false,
+                        false,
+                        "RK45".to_string(),
+                        1e-6,
+                        0.01,
+                        900.0,
+                    );
+                    assert_eq!(legacy.last().unwrap()["z"], last[2]);
+                }
+            }
+        }
+    }
+
+    /// The raw entry points add the drift `fast_integrate_with_segments` adds around the same
+    /// kernel flight (it calls `integrate_trajectory_flight`, which adds none, and adds its own),
+    /// so a shot flown both ways lands on the same lateral offset, plastic tip and all; and the
+    /// launch Sg holds the 1120 ft/s Miller floor below that speed.
+    #[test]
+    fn the_raw_spin_drift_is_the_fast_paths_and_holds_the_subsonic_floor() {
+        let mut params = create_test_params(900.0);
+        params.enable_spin_drift = true;
+        params.plastic_tip_length = 0.1 * 0.0254;
+        let raw =
+            try_integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params, "RK45", 1e-6, 0.01).unwrap();
+        let inputs = BallisticInputs {
+            bc_value: 0.442,
+            bc_type: DragModel::G7,
+            bullet_mass: 0.01134,
+            bullet_diameter: 0.0078232,
+            bullet_length: 0.031496,
+            plastic_tip_length: 0.1 * 0.0254,
+            twist_rate: 10.0,
+            muzzle_velocity: Vector3::new(LAUNCH_2650[3], LAUNCH_2650[4], LAUNCH_2650[5]).norm(),
+            use_enhanced_spin_drift: true,
+            ..BallisticInputs::default()
+        };
+        let fast = crate::fast_trajectory::fast_integrate_with_segments(
+            &inputs,
+            vec![],
+            crate::fast_trajectory::FastIntegrationParams {
+                horiz: 900.0,
+                vert: 0.0,
+                initial_state: LAUNCH_2650,
+                t_span: (0.0, 5.0),
+                atmosphere: legacy((0.0, 15.0, 1013.25, 1.0)),
+                atmo_sock: None,
+            },
+        );
+        assert!(fast.success);
+        let (_, last) = raw.last().unwrap();
+        assert_eq!(fast.y[2].last().copied(), Some(last[2]));
+        assert_eq!(fast.y[0].last().copied(), Some(900.0));
+
+        let params = create_test_params(900.0);
+        let at = |fps: f64| {
+            let mut spin = create_test_params(900.0);
+            spin.enable_spin_drift = true;
+            litz_spin_drift_sg(&spin, &[0.0, 0.0, 0.0, fps * 0.3048, 0.0, 0.0]).unwrap()
+        };
+        assert_eq!(at(1000.0), at(1120.0));
+        assert!(at(1500.0) > at(1120.0));
+        assert_eq!(litz_spin_drift_sg(&params, &LAUNCH_2650), None);
+    }
+
+    /// `TrajectoryParams::plastic_tip_length` reaches the kernel (0.54.0): the Litz drift takes
+    /// the tipped bullet's higher Sg, the Magnus Sg takes it too, and a tip that cannot be flown
+    /// is refused by the checked entry and flies the launch state alone on the unchecked one.
+    #[test]
+    fn a_plastic_tip_reaches_the_raw_kernel() {
+        let tip_m = 0.2 * 0.0254;
+        let tipped = |mut params: TrajectoryParams| {
+            params.plastic_tip_length = tip_m;
+            params
+        };
+        assert_eq!(
+            build_inputs(&tipped(create_test_params(900.0)), 800.0).plastic_tip_length,
+            tip_m
+        );
+
+        let spin = || {
+            let mut params = create_test_params(900.0);
+            params.enable_spin_drift = true;
+            params
+        };
+        let sg = launch_sg(&spin(), &LAUNCH_2650);
+        let sg_tipped = launch_sg(&tipped(spin()), &LAUNCH_2650);
+        assert!(sg_tipped > sg * 1.05, "{sg} -> {sg_tipped}");
+        // The lateral offset spin drift adds at 900 m, for the params `make` builds.
+        let drift = |make: &dyn Fn() -> TrajectoryParams| {
+            let lateral = |enable_spin_drift| {
+                let mut params = make();
+                params.enable_spin_drift = enable_spin_drift;
+                try_integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params, "RK4", 1e-6, 0.01)
+                    .unwrap()
+                    .last()
+                    .unwrap()
+                    .1[2]
+            };
+            lateral(true) - lateral(false)
+        };
+        let ratio = drift(&|| tipped(spin())) / drift(&spin);
+        assert!(
+            (ratio - (sg_tipped + 1.2) / (sg + 1.2)).abs() < 1e-12,
+            "{ratio} vs {}",
+            (sg_tipped + 1.2) / (sg + 1.2)
+        );
+
+        let magnus = || {
+            let mut params = create_test_params(900.0);
+            params.enable_magnus = true;
+            params
+        };
+        let flown = |params| {
+            try_integrate_trajectory(LAUNCH_2650, (0.0, 5.0), params, "RK4", 1e-6, 0.01)
+                .unwrap()
+                .last()
+                .unwrap()
+                .1
+        };
+        assert_ne!(flown(magnus()), flown(tipped(magnus())));
+
+        for (tip, length, reason) in [
+            (
+                0.031496,
+                0.031496,
+                "the plastic tip must be shorter than the bullet (its length includes the tip)",
+            ),
+            (
+                -0.001,
+                0.031496,
+                "the plastic tip length must not be negative",
+            ),
+            (
+                f64::NAN,
+                0.031496,
+                "the plastic tip length must be a finite number",
+            ),
+            (
+                0.002,
+                0.0,
+                "a plastic tip length needs the bullet's whole length, tip included",
+            ),
+        ] {
+            let refused = || {
+                let mut params = spin();
+                params.plastic_tip_length = tip;
+                params.bullet_length = length;
+                params
+            };
+            for method in ["RK4", "RK45"] {
+                let err = try_integrate_trajectory(
+                    LAUNCH_2650,
+                    (0.0, 5.0),
+                    refused(),
+                    method,
+                    1e-6,
+                    0.01,
+                )
+                .unwrap_err();
+                match &err {
+                    KernelInputError::PlasticTip {
+                        reason: refused_for,
+                        ..
+                    } => assert_eq!(*refused_for, reason),
+                    other => panic!("{other:?}"),
+                }
+                assert!(err.to_string().ends_with(reason), "{err}");
+                let launch_only =
+                    integrate_trajectory(LAUNCH_2650, (0.0, 5.0), refused(), method, 1e-6, 0.01);
+                assert_eq!(launch_only.len(), 1, "{method} {tip} {length}");
+                assert_eq!(launch_only[0].0, 0.0);
+            }
+        }
+        assert_eq!(
+            KernelInputError::PlasticTip {
+                plastic_tip_length_m: 0.04,
+                bullet_length_m: 0.03,
+                reason:
+                    "the plastic tip must be shorter than the bullet (its length includes the tip)",
+            }
+            .to_string(),
+            "plastic_tip_length = 0.04 m with bullet_length = 0.03 m: the plastic tip must be \
+             shorter than the bullet (its length includes the tip)"
+        );
+    }
+
+    /// Shear caps the RK45 step, so it may only lower the caller's `max_step`. It raised a
+    /// 0.01 s `max_step` to 0.02 s within 800 m, so a flat shot flown with `logarithmic` shear
+    /// (whose ratio is 1 below the 10 m reference height) or with the model named "None" (no
+    /// shear, in capitals) left the unsheared shot by about 1.2e-4 of its drift.
+    #[test]
+    fn rk45_shear_never_raises_the_callers_max_step() {
+        let flat = [
+            0.0,
+            0.0,
+            0.0,
+            800.0 * 0.004_f64.cos(),
+            800.0 * 0.004_f64.sin(),
+            0.0,
+        ];
+        let fly = |shear: Option<&str>, max_step: f64| {
+            let mut params = create_test_params(600.0);
+            params.wind_segments = vec![WindSegment::new(36.0, 90.0, 2_000.0)];
+            if let Some(model) = shear {
+                params.enable_wind_shear = true;
+                params.wind_shear_model = model.to_string();
+            }
+            integrate_trajectory(flat, (0.0, 5.0), params, "RK45", 1e-6, max_step)
+        };
+
+        for max_step in [0.01, 0.005] {
+            let unsheared = fly(None, max_step);
+            let (_, end) = unsheared.last().unwrap();
+            assert!(end[2].abs() > 0.5, "the fixture must drift");
+            for model in ["None", "NONE", "logarithmic", "power_law"] {
+                let flown = fly(Some(model), max_step);
+                assert_eq!(flown.len(), unsheared.len(), "{model}, max_step {max_step}");
+                for ((t_a, a), (t_b, b)) in flown.iter().zip(&unsheared) {
+                    assert_eq!(t_a.to_bits(), t_b.to_bits(), "{model}, max_step {max_step}");
+                    for i in 0..6 {
+                        assert_eq!(
+                            a[i].to_bits(),
+                            b[i].to_bits(),
+                            "{model}, max_step {max_step}, t {t_a}, component {i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// Asserts that the boundary-layer multiplier this kernel applies at `(x, y)` is

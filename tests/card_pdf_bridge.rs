@@ -570,28 +570,40 @@ mod pdf_present {
         assert_is_a_pdf(&bytes, "no-pdf-block card");
     }
 
-    /// The output cap still applies when the PDF writer compresses content streams.
-    /// Repeated characters compress almost entirely, so use a deterministic varied
-    /// label repeated across six pages. The request remains below the input cap.
-    #[test]
-    fn an_oversize_card_is_refused_rather_than_returned() {
+    /// A deterministic label of `length` characters that does not compress: repeated
+    /// characters compress almost entirely, which would hide a label's size from the cap.
+    fn varied_label(length: usize) -> String {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
         let mut state = 0x1234_5678u32;
-        let label: String = (0..900_000)
+        (0..length)
             .map(|_| {
                 state ^= state << 13;
                 state ^= state >> 17;
                 state ^= state << 5;
                 ALPHABET[state as usize & 63] as char
             })
-            .collect();
-        let rows: Vec<Value> = (0..600)
+            .collect()
+    }
+
+    /// 600 one-yard rows from 100 yd: six pages at the `small` preset.
+    fn six_hundred_rows() -> Vec<Value> {
+        (0..600)
             .map(|i| json!({"range": 100.0 + i as f64, "drop_adj": 1.0, "wind_adj": 0.1, "time": 0.5}))
-            .collect();
+            .collect()
+    }
+
+    /// The output cap still applies when the PDF writer compresses content streams. Every
+    /// name a page draws is shortened to fit it, so what can still make a card this large
+    /// is its title, which the document's metadata carries whole: a varied 1,000,000-character
+    /// title on 600 rows over six pages. The request remains below the input cap.
+    #[test]
+    fn an_oversize_card_is_refused_rather_than_returned() {
+        let label = varied_label(1_000_000);
+        let rows = six_hundred_rows();
         let mut request = stored_request();
         request["end"] = json!(699.0);
         request["stored_card"]["card"]["rows"] = json!(rows);
-        request["pdf"] = json!({"powder": label, "font_preset": "small"});
+        request["pdf"] = json!({"title": label, "font_preset": "small"});
         let out = call("card.pdf", request);
         assert_eq!(
             out["ok"], false,
@@ -609,6 +621,41 @@ mod pdf_present {
         );
         for absent in ["coarsen", "shorten"] {
             assert!(!message.contains(absent), "{message}");
+        }
+    }
+
+    /// A label far wider than the page prints shortened on every page, ending `...`, and
+    /// the card comes back. It was drawn whole, off the page, on every page; a 900,000
+    /// character powder label made a six-page card bigger than the cap.
+    #[test]
+    fn a_label_wider_than_the_page_prints_shortened() {
+        let label = varied_label(900_000);
+        let mut request = stored_request();
+        request["end"] = json!(699.0);
+        request["stored_card"]["card"]["rows"] = json!(six_hundred_rows());
+        request["pdf"] = json!({"powder": label, "font_preset": "small"});
+        let (bytes, page_count) = generate(request);
+        assert_eq!(page_count, 6);
+        assert!(
+            bytes.len() <= ballistics_engine::bridge::MAX_PDF_BYTES,
+            "{} bytes",
+            bytes.len()
+        );
+        let text = native_text(&bytes, "long powder label");
+        let footers: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("Powder:"))
+            .collect();
+        assert_eq!(footers.len(), 6, "one Powder line per page: {footers:?}");
+        for footer in footers {
+            let (shown, rest) = footer["Powder:".len()..]
+                .split_once("... Bullet:")
+                .unwrap_or_else(|| panic!("the powder must end `...`: {footer}"));
+            assert!(
+                shown.len() > 20 && label.starts_with(shown),
+                "the powder must print as the label's first characters: {footer}"
+            );
+            assert!(rest.ends_with("fps"), "the readings print whole: {footer}");
         }
     }
 
@@ -1373,14 +1420,17 @@ mod pdf_present {
     /// (MBA-1593) Where the solve flies exactly the air it was handed — sea level, or station
     /// air stated in full — the header is what it always was, digit for digit. 30.245 inHg is
     /// a reading whose hPa round trip lands on the other side of the 2-place rounding
-    /// (30.244999…), so it fails if the header ever re-derives a figure it should keep.
+    /// (30.244999…), so it fails if the header ever re-derives a figure it should keep. The
+    /// imperial card's omitted pressure has been the standard 1013.25 hPa since 0.53.0, so its
+    /// density altitude is the metric card's 0 ft; the rounded 29.92 inHg (1013.2075 hPa) it
+    /// flew before read `DA:1 ft`.
     #[test]
     fn sea_level_and_fully_stated_station_air_print_as_before() {
         let (bytes, _pages) = generate(fixture_request());
         assert_header_says(
             &bytes,
             "imperial sea level",
-            "DA:1 ft Pressure:29.92/1013 Temp:59",
+            "DA:0 ft Pressure:29.92/1013 Temp:59",
         );
 
         let (bytes, _pages) = generate(altitude_request(
@@ -1492,6 +1542,10 @@ mod pdf_present {
     /// (a typed value flies as typed there); "was" is what ab4eb0c returned, the ICAO air.
     #[test]
     fn a_card_zeroes_in_the_typed_air_too() {
+        // Re-captured in 0.53.0 for its exact unit constants (m/s to fps is 1 / 0.3048 and the inch
+        // of mercury the conventional 33.863 886 403 41 hPa; every old pin held with the rounded
+        // factors): 2 pins moved, by -4.6e-08 to -3.8e-08 relative; the largest 3.5749559090068366
+        // -> 3.5749557459134538.
         let come_up_600 = |air: Value| {
             let mut request = site_150m_request(air);
             request["zero_distance"] = json!(300.0);
@@ -1511,14 +1565,14 @@ mod pdf_present {
         // 3.5749559090068366 (+4.2e-8).
         assert_eq!(
             come_up_600(json!({"pressure": 1013.0})).to_bits(),
-            3.5749559090068366_f64.to_bits()
+            3.5749557459134538_f64.to_bits()
         );
         // 15 °C typed at 1500 m, 850 hPa. Was 3.326861364843243. The aloft change:
         // 3.280418798318465 -> 3.2804189002938626 (+3.1e-8).
         assert_eq!(
             come_up_600(json!({"altitude": 1500.0, "pressure": 850.0, "temperature": 15.0}))
                 .to_bits(),
-            3.2804189002938626_f64.to_bits()
+            3.280418775268965_f64.to_bits()
         );
     }
 

@@ -276,9 +276,10 @@ fn solve_json_summary_field_only_when_defined() {
     ));
     assert_eq!(unzeroed.summary.equivalent_horizontal_range_m, None);
 
-    // NOTE: solve-json v1 zeroes in the WorldVertical frame (MBA-1412), so an inclined
-    // zero needs a target height consistent with the slope: the 100 yd LOS point sits at
-    // world height 91.44*sin(30) + 0.05*cos(30) for a 0.05 m sight height.
+    // A stated target height zeroes in the world-vertical frame (MBA-1412): this one is the
+    // inclined sight line's world height at 100 yd, 91.44*sin(30) + 0.05*cos(30) for a 0.05 m
+    // sight height, so the rifle is zeroed on the incline. Omitted, it would zero the rifle
+    // level instead, as the CLI does.
     let inclined = solve(&request_json(
         r#"{"max_range_m": 600.0, "zero_distance_m": 91.44,
             "target_height_m": 45.76330127018922,

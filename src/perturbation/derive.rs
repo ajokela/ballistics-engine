@@ -953,7 +953,8 @@ mod tests {
         assert_eq!(
             match &r.wind {
                 crate::solve_json::ResolvedWindV1::Constant(c) => c.speed_mps,
-                crate::solve_json::ResolvedWindV1::Segmented(_) => panic!("constant wind expected"),
+                crate::solve_json::ResolvedWindV1::Segmented(_)
+                | crate::solve_json::ResolvedWindV1::Layered(_) => panic!("constant wind expected"),
             },
             0.0,
             "fixture assumption: still air"

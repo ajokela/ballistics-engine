@@ -829,9 +829,10 @@ mod tests {
         let length_in = params.length_m / 0.0254;
         let mass_gr = params.mass_kg / crate::constants::GRAINS_TO_KG;
         let spin_rps = spin_rate_rad_s / (2.0 * std::f64::consts::PI);
-        let twist_in = velocity_mps * 3.28084 * 12.0 / spin_rps;
+        let twist_in = velocity_mps * crate::constants::MPS_TO_FPS * 12.0 / spin_rps;
         let bare_sg = crate::spin_drift::miller_stability(caliber_in, mass_gr, twist_in, length_in);
-        let velocity_correction = (velocity_mps * 3.28084 / 2800.0).powf(1.0 / 3.0);
+        let velocity_correction =
+            (velocity_mps * crate::constants::MPS_TO_FPS / 2800.0).powf(1.0 / 3.0);
         let density_correction = 1.225 / params.air_density_kg_m3;
         let corrected_sg = crate::spin_drift::calculate_dynamic_stability(
             mass_gr,

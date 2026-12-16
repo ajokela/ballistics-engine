@@ -48,9 +48,15 @@ fn imperial_bore_height_is_inches() {
         "10000 in = 254 m must not trip the >1000 m warning (units are inches, not feet)"
     );
     let big = out(&[IMPERIAL, &["--bore-height", "50000"]].concat());
+    let warning = String::from_utf8_lossy(&big.stderr);
     assert!(
-        String::from_utf8_lossy(&big.stderr).contains("above ground"),
+        warning.contains("above ground"),
         "50000 in = 1270 m should trip the >1000 m bore-height warning"
+    );
+    // The warning speaks the run's units: 1270 m is 4167 ft in an imperial run.
+    assert!(
+        warning.contains("puts the bore 4167 ft above ground"),
+        "{warning}"
     );
 }
 

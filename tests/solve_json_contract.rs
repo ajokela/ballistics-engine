@@ -57,6 +57,14 @@ const CONFORMANCE_PAIRS: [(&str, &str, &str); 4] = [
 /// crossing (`zeroed` sample 2, `-3.5069405515564256e-05 -> -3.506641133088628e-05` m, 3 nm).
 /// Nothing non-numeric changed.
 ///
+/// 0.53.0 (exact unit constants: m/s to fps is 1 / 0.3048, not the rounded 3.280 84, and the
+/// other conversions likewise) refreshed them again the same way, each from the engine's own
+/// output: 198 numbers moved, 162 beyond the tolerance below. The largest moves are 7.1e-8
+/// relative on the crosswind windage (`crosswind` sample 6, `-0.20567566928875816 ->
+/// -0.2056756545852079` m) and 3.2e-8 on the terminal energy (`calm-air`: `2390.6785345206267
+/// -> 2390.6786107494027` J), besides the drop next to its zero crossing (`zeroed` sample 2,
+/// `-3.506641133088628e-05 -> -3.506666785613177e-05` m, 0.26 nm). Nothing non-numeric changed.
+///
 /// Every numeric comparison uses:
 /// `abs(a-b) <= ABS_TOLERANCE + REL_TOLERANCE * max(abs(a), abs(b))`.
 const ABS_TOLERANCE: f64 = 1.0e-10;

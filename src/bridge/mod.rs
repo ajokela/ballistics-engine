@@ -112,6 +112,20 @@
 //! The refusal is made before anything is solved, so impossible air is never reported as a
 //! failed zero solve, a forward-model failure or a shortage of reachable ranges.
 //!
+//! ## `card.*` defaults that differ from the CLI
+//!
+//! `card.come_ups`, `card.range_table`, `card.wind` and `card.pdf` print the CLI's cards, but
+//! four request fields default to something else when omitted: `drag_model` is G7 (the CLI's
+//! card commands take `--drag-model g1`), `sight_height` is 1.5 in / 38 mm (the CLI's is
+//! 2 in / 50 mm), `card.range_table` flies still air without `wind_speed` and
+//! `wind_direction_deg` (the CLI's `range-table` flies 10 mph, or 10 m/s metric, from 90°), and
+//! `altitude` is metres unless `altitude_unit` says otherwise (the CLI's imperial `--altitude`
+//! is feet). None of them changes: a saved card replays its stored request, which has to keep
+//! printing the card it printed. A caller that wants the CLI's card sends all four; a G1 BC
+//! sent without `drag_model` is flown as a G7 BC. See [`crate::card_service`] for the numbers.
+//! `solve`'s own differences are on [`crate::solve_json::RifleV1::sight_height_m`] and
+//! [`crate::solve_json::RifleV1::muzzle_height_m`].
+//!
 //! ## The `atmosphere.*` family
 //!
 //! `atmosphere.density_altitude` describes the air a solve would fly through, without
@@ -764,9 +778,10 @@ fn air_refusal_details(refusal: &crate::atmosphere::AirRefusal, flat: Option<Val
 /// This is the BACKSTOP, not the first line: the row set is refused on its own row and page
 /// count before any document exists (`card_service::MAX_PDF_ROWS` / `MAX_PDF_PAGES`), because
 /// measuring bytes means having already built and paginated them. What survives that check
-/// and still lands here is a card made huge by its LABELS — the `pdf` block's strings are
-/// drawn verbatim on every page — and for those a typed refusal the caller can act on beats
-/// pushing a multi-megabyte base64 string through an embedded FFI hop.
+/// and still lands here is a card made huge by its TITLE, which the document's metadata
+/// carries whole (every name a page draws is shortened to fit it, to at most
+/// 1000 characters), and for that a typed refusal the caller can act on beats pushing a
+/// multi-megabyte base64 string through an embedded FFI hop.
 #[cfg(feature = "pdf")]
 pub const MAX_PDF_BYTES: usize = 4 * 1024 * 1024;
 

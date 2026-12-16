@@ -102,7 +102,7 @@ pub fn calculate_spin_rate(velocity_mps: f64, twist_rate_inches: f64) -> (f64, f
     }
 
     // Convert velocity to inches/second
-    let velocity_ips = velocity_mps * 39.3701;
+    let velocity_ips = velocity_mps * crate::constants::INCHES_PER_METER;
 
     // Calculate revolutions per second
     let spin_rate_rps = velocity_ips / twist_rate_inches;
@@ -136,7 +136,8 @@ pub(crate) fn calculate_magnus_spin_state(
 /// Calculate current gyroscopic stability from retained spin using the Miller formula.
 ///
 /// The effective twist is back-calculated from the supplied roll rate and current airspeed, then
-/// corrected for current velocity and density. Callers that do not integrate roll should pass the
+/// corrected for current velocity and density. The velocity factor `(v / 2800)^(1/3)` holds its
+/// 1120 ft/s value at slower airspeeds ([`crate::stability::MILLER_SUBSONIC_FLOOR_FPS`], 0.54.0). Callers that do not integrate roll should pass the
 /// muzzle-set spin rate while allowing `velocity_mps` and `air_density_kg_m3` to evolve.
 pub fn calculate_dynamic_stability(
     bullet_mass_grains: f64,
@@ -151,7 +152,7 @@ pub fn calculate_dynamic_stability(
     }
 
     // Convert velocity to fps for Miller formula
-    let velocity_fps = velocity_mps * 3.28084;
+    let velocity_fps = velocity_mps * crate::constants::MPS_TO_FPS;
 
     // Back-calculate the effective twist from the retained spin and current velocity.
     let spin_rps = spin_rate_rad_s / (2.0 * PI);
@@ -170,8 +171,9 @@ pub fn calculate_dynamic_stability(
         return 0.0;
     }
 
-    // Velocity correction (compared to standard 2800 fps)
-    let velocity_factor = (velocity_fps / 2800.0).powf(1.0 / 3.0);
+    // Velocity correction (compared to standard 2800 fps), held at its 1120 ft/s value below
+    // that speed (Miller 2005; Courtney & Miller 2012), as for the muzzle Sg.
+    let velocity_factor = crate::stability::miller_velocity_factor_fps(velocity_fps);
 
     // Atmospheric correction (MBA-942): canonical Miller is LINEAR in density ratio
     // (FTP = (T/T0)*(P0/P) = rho0/rho), matching stability.rs and py_ballisticcalc. The
@@ -766,7 +768,7 @@ mod tests {
     fn gyroscopic_drift_is_continuous_at_legacy_velocity_threshold() {
         let stability_factor = 2.0;
         let time_s = 2.0;
-        let threshold_mps = 1125.0 / 3.28084;
+        let threshold_mps = 1125.0 / crate::constants::MPS_TO_FPS;
 
         for is_right_twist in [true, false] {
             let expected = litz_drift_meters(stability_factor, time_s, is_right_twist);
@@ -786,7 +788,7 @@ mod tests {
     #[test]
     fn gyroscopic_drift_preserves_accumulation_below_velocity_threshold() {
         let stability_factor = 2.0;
-        let threshold_mps = 1125.0 / 3.28084;
+        let threshold_mps = 1125.0 / crate::constants::MPS_TO_FPS;
         let before =
             calculate_gyroscopic_drift(stability_factor, 0.0, threshold_mps + 1e-6, 1.5, true);
         let after =
@@ -835,7 +837,8 @@ mod tests {
         let m_gr = inputs.bullet_mass / crate::constants::GRAINS_TO_KG;
         let l_in = inputs.bullet_length / 0.0254;
         let bare = miller_stability(d_in, m_gr, inputs.twist_rate, l_in);
-        let vel_corr = (inputs.muzzle_velocity * 3.28084 / 2800.0).powf(1.0 / 3.0);
+        let vel_corr =
+            (inputs.muzzle_velocity * crate::constants::MPS_TO_FPS / 2800.0).powf(1.0 / 3.0);
         assert!(vel_corr < 1.0, "muzzle < 2800 fps should shrink Sg");
         assert!(
             (sg - bare * vel_corr).abs() < 1e-6,

@@ -2,7 +2,13 @@
 
 A high-performance ballistics trajectory calculation engine with comprehensive physics modeling, automatic zeroing, and statistical analysis capabilities.
 
-**Project Website:** [https://ballistics.rs/](https://ballistics.rs/)
+**Project Website:** [https://ballistics.rs/](https://ballistics.rs/) · **Mobile Apps (iOS & Android):** [Ballistics Insight](https://ballistics.rs/app/)
+
+### See It In Action — Ballistics Insight™ (4K Official Trailer)
+
+[![Watch the Ballistics Insight 40-Second 4K Trailer](https://ballistics.rs/app/media/trailer-thumb.jpg)](https://youtu.be/BVBpla9msL8)
+
+*Powered on-device by `ballistics-engine` via the C/FFI JSON bridge — [watch the 40s 4K film on YouTube](https://youtu.be/BVBpla9msL8) or [get the app on iOS & Android](https://ballistics.rs/get/?from=readme).*
 
 ## Features
 
@@ -12,13 +18,13 @@ A high-performance ballistics trajectory calculation engine with comprehensive p
 - **Canted-Rifle Modeling** - Model a rifle zeroed level but fired canted (`--cant <DEGREES>`, alias `--cant-angle`, on `trajectory`/`monte-carlo`); clockwise cant shifts point of impact right and low downrange for a rifle with an upward zero correction — see [CLI_USAGE.md](CLI_USAGE.md#canted-shooting)
 - **Deliberate Zero POI Offset** - Record that the rifle is deliberately zeroed off — e.g. 0.1 in high / 0.2 in left at the zero range (Kestrel ZH/ZO semantics) — and shift the whole solution by the equivalent angular bias (`--zero-poi-up`/`--zero-poi-right`, inches imperial / cm metric, on `trajectory` and every zero-solving subcommand; solve-json `shot.zero_poi_up_m`/`zero_poi_right_m`; saved-profile fields; `.a7p` zero click counts convertible via `profile import --zero-click`) — see [CLI_USAGE.md](CLI_USAGE.md#sight-geometry-and-zero-state)
 - **Lateral Sight Offset** - Model offset-mounted optics (`--sight-offset`, inches imperial / mm metric, positive = sight right of bore): the bullet starts that far left of the sight line and the windage zero converges it onto the sight line at the zero range — physical mount geometry, distinct from and additive with the zero POI offset (solve-json `rifle.sight_offset_lateral_m`; saved-profile field; also on `monte-carlo`/WEZ mirroring `--cant`) — see [CLI_USAGE.md](CLI_USAGE.md#sight-geometry-and-zero-state)
-- **Multiple Named Zeroes / Per-Load Offsets in Profiles** - Store alternate zero conditions on a saved profile (Lapua Sight-In POI / ATrag zero-zone class): each named set carries an optional zero distance plus constant per-load dial corrections in mils (`profile zero-set add|remove|list`; `--zero-set NAME` on `trajectory`/`come-ups`/`wind-card`/`range-table`/`dsf`/`plan-truing`; corrections are added to total-correction dial outputs before the tracking-CF division; profile-CSV `V_OFFSET_MIL`/`H_OFFSET_MIL` columns and `.a7p --zero-click` import feed sets automatically; unknown names fail loudly listing the available sets) — see [CLI_USAGE.md](CLI_USAGE.md#named-zero-sets-and-per-load-offsets-profile-zero-set---zero-set)
+- **Multiple Named Zeroes / Per-Load Offsets in Profiles** - Store alternate zero conditions on a saved profile (Lapua Sight-In POI / ATrag zero-zone class): each named set carries an optional zero distance plus constant per-load dial corrections in mils (`profile zero-set add|remove|list`; `--zero-set NAME` on `trajectory`/`come-ups`/`wind-card`/`range-table`/`dsf`/`plan-truing`; corrections (positive = dial up/right more) are applied to total-correction dial outputs before the tracking-CF division; profile-CSV `V_OFFSET_MIL`/`H_OFFSET_MIL` columns and `.a7p --zero-click` import feed sets automatically; unknown names fail loudly listing the available sets) — see [CLI_USAGE.md](CLI_USAGE.md#named-zero-sets-and-per-load-offsets-profile-zero-set---zero-set)
 - **Drops Reference: LOS vs Target Plane** - Reference sampled drops to the line of sight (default, unchanged) or to the vertical target plane on steep inclined shots (`trajectory --drops-reference target`: drop ÷ cos(shooting angle), JBM's "target plane" checkbox; sampled table/CSV column relabeled `Drop (target)`/`drop_target_in`; solve-json `shot.drops_reference`) — see [CLI_USAGE.md](CLI_USAGE.md#drops-reference-los-vs-target-plane---drops-reference--mba-1403)
 - **Scope Tracking Correction Factors** - Compensate turrets that don't track their nominal click value: derive `CF = actual/dialed` from a tall-target test (`tall-target` subcommand, pure arithmetic), then `--elevation-cf`/`--windage-cf` (or validated saved-profile fields) DIVIDE every dial-unit output once at the shared conversion boundary — come-ups, range/compare/wind cards, mover lead/Ring, PDF dope card, zero MOA/mrad — never raw inches (an under-tracking scope, CF < 1, needs more dial); `true-velocity` multiplies dialed observations by the CF (scope-dial to true angular) so scope error is not baked into trued MV/BC — see [CLI_USAGE.md](CLI_USAGE.md#scope-tracking-correction-factors---elevation-cf---windage-cf-tall-target--mba-1358)
 - **Equivalent Horizontal Range (BDC shoot-to)** - Inclined zeroed shots print the flat range whose angular correction against the same zero matches the inclined solution (SIG AMR / Leica EHR / Gunwerks style, angular-match inversion over one flat re-solve — not the rifleman's-rule cosine), so fixed BDC turrets/reticles can dial as if flat (`trajectory` summary line; solve-json `summary.equivalent_horizontal_range_m`; public `TrajectorySolver::equivalent_horizontal_range`) — see [CLI_USAGE.md](CLI_USAGE.md#equivalent-horizontal-range-bdc-shoot-to--mba-1395)
 - **Reticle Hold Points** - Place a firing solution where you actually read it: a point in your own reticle, FFP/SFP aware with second-focal-plane subtensions rescaled for the magnification in use (`reticle hold`, native + browser terminal + a new appended C ABI export; `reticle generate mil-grid|tree|bdc` builds descriptions in one shared serde schema that saved profiles, `--reticle-json` and solve-json's optional `reticle` block all speak; `reticle import` converts a third-party Ventum spec into that schema and names on stderr every element it could not represent as a hold — arcs included, with each horseshoe's apex and tips resolved for you rather than invented as marks). Horus/TREMOR grid layouts, wind-dot calibration and any vendor catalog are deliberately excluded — see [CLI_USAGE.md](CLI_USAGE.md#reticle-hold-points-reticle--mba-1361)
 - **Reticle/BDC Inverse Solvers** - Three read-only solvers over an existing load, sharing one drop-vs-range root find: `mark-to-range` maps each reticle subtension to the range where it lands (Nightforce / Nikon Spot On / Swarovski / TRACT), reporting marks the load cannot reach rather than dropping them; `bdc-match` fits the magnification that makes an SFP BDC reticle match the load (Zeiss Rapid-Z; closed-form least squares, with a residual warning when nothing fits); `optimal-zero` min-max searches the one zero that minimizes the largest hold a whole target list needs and reports whether a dead-center hold keeps each inside its vital zone (GeoBallistics HDZ). CLI-only this train — see [CLI_USAGE.md](CLI_USAGE.md#reticlebdc-inverse-solvers--mba-1362)
-- **Robust Hold Corridors** - Solve a bounded set of NAMED segmented-wind scenarios at once (`hold-corridor --scenarios set.json --ranges 200,400,600 [--target rect:WxH|circle:D]`) and get, at every range, each scenario's hold, the min/max corridor they span, the minimax (Chebyshev-center) hold, the worst-case miss from it, and whether one hold keeps every scenario inside the target — with a versioned `RobustHoldReportV1` JSON form. Caps (≤8 scenarios, ≤64 ranges) and malformed segments are structured errors raised *before* any solving, and reordering scenarios cannot change the answer. No probabilities are assigned anywhere: the corridor is the span of the hypotheses you supplied, not a confidence interval — see [CLI_USAGE.md](CLI_USAGE.md#robust-hold-corridors-hold-corridor--mba-1349)
+- **Robust Hold Corridors** - Solve a bounded set of NAMED segmented-wind scenarios at once (`hold-corridor --scenarios set.json --ranges 200,400,600 [--target WxH|rect:WxH|circle:D]`) and get, at every range, each scenario's hold, the min/max corridor they span, the minimax (Chebyshev-center) hold, the worst-case miss from it, and whether one hold keeps every scenario inside the target — with a versioned `RobustHoldReportV1` JSON form. Caps (≤8 scenarios, ≤64 ranges) and malformed segments are structured errors raised *before* any solving, and reordering scenarios cannot change the answer. No probabilities are assigned anywhere: the corridor is the span of the hypotheses you supplied, not a confidence interval — see [CLI_USAGE.md](CLI_USAGE.md#robust-hold-corridors-hold-corridor--mba-1349)
 - **Moving-Target Lead** - Wind-aware hold tables for targets moving at a constant speed/angle, with iterative intercept-range correction for non-perpendicular motion (`lead` subcommand; public `ballistics_engine::calculate_lead` API) — see [CLI_USAGE.md](CLI_USAGE.md#moving-target-lead)
 - **Mover Ring** - Field-tested alternative for engaging movers: a per-point ring radius (`target_speed × time-of-flight`) falls out of an already-solved trajectory with no second command or re-entered ballistic data (`trajectory --target-speed`, additive across table/JSON/CSV output); `lead` also gained `trajectory`'s powder-temperature flags for muzzle-velocity parity between the two — see [CLI_USAGE.md](CLI_USAGE.md#mover-ring---target-speed)
 - **Side-by-Side Load Comparison** - Compare 2-8 loads with per-load independent zeroing (`compare --load "NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER]"`, mixable with saved profiles, each of which flies its stored weather unless the station flags are typed); JSON/CSV output carries per-row deltas against the first load — see [CLI_USAGE.md](CLI_USAGE.md#load-comparison-compare)
@@ -31,7 +37,7 @@ A high-performance ballistics trajectory calculation engine with comprehensive p
 - **Earth-Fixed Compass Wind Bearings** - Store wind as absolute compass bearings and let the solver re-reference them against the shot azimuth (`--wind-ref compass` + `--shot-direction` on `trajectory`/`monte-carlo`; covers the single direction, location-CSV WIND_DIR, and every `--wind-segment` angle; Monte Carlo converts before dispersion sampling; solve-json `wind.wind_reference`; WASM builder `setWindReference`/`setShotDirection`; wind FROM north on a shot due north = pure headwind, pinned) — see [CLI_USAGE.md](CLI_USAGE.md#earth-fixed-compass-bearings---wind-ref-compass--mba-1368)
 - **Wind Effects** - 3D wind calculations with altitude-dependent wind shear modeling, **downrange-segmented wind** (`--wind-segment SPEED:ANGLE:DIST[:VERTICAL]`, repeatable — model wind that varies along the path, e.g. muzzle plus downrange sensor readings), and **vertical wind** (`--wind-vertical <SPEED>` on `trajectory`/`monte-carlo`, or the segment's optional 4th field; positive = updraft, raises point of impact) — see [CLI_USAGE.md](CLI_USAGE.md#vertical-wind)
 - **Oblique Wind-Drift Cards** - Wind dope cards at any wind-FROM angle, not just full-value 90° crosswind (`wind-card --wind-angle <DEG>` or `--wind-angles <CSV>` for one card per angle); each cell is a real trajectory solve, default (no flags) unchanged from the classic full-value 90° card — see [CLI_USAGE.md](CLI_USAGE.md#wind-card)
-- **Monte Carlo Simulations** - Statistical analysis with parameter uncertainties
+- **Monte Carlo Simulations** - Statistical analysis with parameter uncertainties, and the group's miss radii about its own center (0.53.0): measured mean radius and R50/R90/R95/R99 beside the Rayleigh (circular normal) figures from Ballistipedia's unbiased sigma estimator, with a measured radius that rests on fewer than 10 shots beyond it marked and, since 0.54.0, the 90% chi-square confidence interval for sigma (`monte_carlo::radial_dispersion`, `radial_percentile`, `RadialDispersion::sigma_interval`) — see [CLI_USAGE.md](CLI_USAGE.md#monte-carlo-simulation)
 - **BC Estimation** - Estimate ballistic coefficients from trajectory data
 - **Advanced Physics**:
   - **Spin Effects**: Magnus effect and empirical Litz spin drift
@@ -54,6 +60,19 @@ A high-performance ballistics trajectory calculation engine with comprehensive p
 
 ## Installation
 
+### Prebuilt binaries
+
+No Rust toolchain needed. On Linux, macOS or a BSD, the installer script picks the binary for
+your system, checks its SHA-256 and puts it in `~/.local/bin`:
+
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://ballistics.zip/install.sh | sh
+```
+
+Or download a binary for your system (Windows included) from the download page,
+[ballistics.zip](https://ballistics.zip), or from the
+[GitHub Releases](https://github.com/ajokela/ballistics-engine/releases).
+
 ### From crates.io
 
 ```bash
@@ -74,11 +93,18 @@ The binary will be at: `target/release/ballistics`
 
 | Feature | Default | Description |
 |---------|---------|-------------|
+| `cli` | ✅ Yes | The `ballistics` binary; a build without it builds the library only |
 | `online` | ✅ Yes | HTTP client for API integration (`--online` flag) |
+| `pdf` | ✅ Yes | PDF dope cards (`-o pdf`) |
+| `profile-import` | ✅ Yes | `.a7p` profile import (`profile import`) |
+| `profile-export` | ✅ Yes | `.a7p` profile export (the JSON bridge's `profile.export_a7p`) |
+| `ffi` | ✅ Yes | The C ABI (`ballistics_*` symbols) |
+| `bridge` | ✅ Yes | The versioned JSON command bridge |
 
-To build without network capabilities:
+To build the binary without network capabilities, turn the defaults off and the binary back on
+(`--no-default-features` alone builds no binary, since the binary needs `cli`):
 ```bash
-cargo build --release --no-default-features
+cargo build --release --no-default-features --features cli,pdf,profile-import
 ```
 
 ## Quick Start
@@ -163,7 +189,7 @@ Automatically calculate and apply the zero angle for a specific distance:
 ./ballistics trajectory \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --auto-zero 100 \
-  --sight-height 0.055  # 2.2 inches in yards
+  --sight-height 2.2  # inches (mm with --units metric); default 2 in / 50 mm
 ```
 
 #### Zero-Day Conditions (zero shift)
@@ -295,6 +321,14 @@ Enable advanced gyroscopic and aerodynamic effects:
   --wind-direction 90 \
   --max-range 1000
 
+# A plastic-tipped bullet: the whole length, tip included, and the tip
+./ballistics trajectory \
+  -v 2650 -b 0.5 -m 178 -d 0.308 \
+  --bullet-length 1.40 --plastic-tip-length 0.12 \
+  --twist-rate 10 --enable-spin-drift --enable-aerodynamic-jump \
+  --wind-speed 10 --wind-direction 90 \
+  --max-range 1000
+
 # Coriolis effect for extreme long range
 ./ballistics trajectory \
   -v 3000 -b 0.750 -m 250 -d 0.338 \
@@ -314,11 +348,11 @@ Calculate the sight adjustment needed to zero at a specific distance:
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --target-distance 200
 
-# With custom sight height (default is 0.05 yards / 1.8 inches)
+# With custom sight height (default is 2 in / 50 mm)
 ./ballistics zero \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --target-distance 300 \
-  --sight-height 0.055  # 2.2 inches
+  --sight-height 2.2  # inches (mm with --units metric)
 
 # Metric example
 ./ballistics zero --units metric \
@@ -407,7 +441,7 @@ Calculate the effective muzzle velocity that produces a measured drop at a known
   --mass 168 --diameter 0.308
 ```
 
-Use case: A shooter measures 5.1 MIL of drop at 600 yards. Their chronograph showed 2822 fps. The command calculates the effective velocity is actually ~2740 fps, suggesting a -82 fps adjustment for accurate ballistic predictions.
+Use case: A shooter measures 5.1 MIL of drop at 600 yards. Their chronograph showed 2822 fps. The command (`--offline`) finds that 2469.4 fps reproduces the measured drop, a -352.6 fps (-12.50%) adjustment for accurate ballistic predictions.
 
 **Downrange chronograph correction (MBA-1377).** Most chronographs (and radar units) read some distance downrange rather than at the muzzle — 10-15 ft is typical for optical screens, 25 m for Lapua/JBM's reference distance — so the raw reading is a few fps low. `--chrono-distance` back-solves the true muzzle velocity from that reading via secant iteration on the same forward drag model (BC/`--drag-model`/atmosphere) the rest of the command uses; zero or absent is an exact no-op. It's a pure display-side correction (`--chrono-velocity` never feeds the drop-based solve either way) and validates its input to a sane 1-98 ft / 0.3-30 m band (100 ft is out of range) rather than silently extrapolating a bad distance into a bad velocity.
 
@@ -534,7 +568,7 @@ The CLI can query a remote ballistics API server instead of calculating locally.
 ./ballistics trajectory \
   -v 2700 -b 0.475 -m 168 -d 0.308 \
   --online \
-  --api-url https://your-api.example.com/v1/calculate \
+  --api-url https://your-api.example.com \
   --max-range 1000
 ```
 
@@ -565,13 +599,28 @@ The engine supports two numerical integration methods:
 
 ### Wind Shear Modeling
 
-Model altitude-dependent wind variations:
+Model altitude-dependent wind variations. `--wind-shear-model` picks the profile: `power_law`
+(the default) or `logarithmic`, which scale the wind with the bullet's height above the ground;
+`ekman_spiral`, the neutral atmospheric boundary layer, which is `logarithmic` in the surface
+layer and turns the wind above it (veering north of the equator, backing south of it; needs
+`--latitude`); or `custom_layers`, a table of winds by height given with `--wind-layer
+SPEED:ANGLE:HEIGHT`. See [CLI_USAGE.md](CLI_USAGE.md#wind-shear-models).
 
 ```bash
 ./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 \
   --wind-speed 10 --wind-direction 90 \
   --enable-wind-shear \
   --max-range 1000
+
+# Ekman spiral at 45 degrees north
+./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --angle 10 --max-range 2500 \
+  --wind-speed 10 --wind-direction 0 \
+  --enable-wind-shear --wind-shear-model ekman_spiral --latitude 45
+
+# 10 mph from the right at the ground, 20 mph at 100 ft
+./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 --max-range 1200 \
+  --enable-wind-shear --wind-shear-model custom_layers \
+  --wind-layer 10:90:0 --wind-layer 20:90:100
 ```
 
 ### Transonic Stability Analysis
@@ -584,18 +633,26 @@ Analyze projectile stability through the transonic regime:
   --max-range 2000
 ```
 
-Provides warnings about transonic instability and minimum pitch damping coefficients.
+Reports the most and the least damped pitch-damping coefficients the flight met (negative =
+damped) and a transonic status read from the least damped one: `UNSTABLE` when the flight
+crosses a band where the coefficient is positive (0.52.0 read the most damped one, and called
+such a flight `STABLE`).
 
 ### Trajectory Sampling
 
 Collect trajectory data at regular intervals for detailed analysis:
 
 ```bash
+# Sample every 25 meters (the interval is meters whatever --units says)
 ./ballistics trajectory -v 2700 -b 0.475 -m 168 -d 0.308 \
   --sample-trajectory \
-  --sample-interval 25  # Sample every 25 meters
+  --sample-interval 25 \
   --max-range 1000 -o json
 ```
+
+The samples, with their flags (zero crossings, Mach transitions, the apex), print in every
+output form: the table's Sampled Trajectory block, JSON's `sampled_trajectory` block and CSV's
+rows.
 
 ### Angular Motion Physics
 
@@ -648,10 +705,22 @@ The ballistics engine implements comprehensive physics modeling for accurate tra
 ### Environmental Effects
 - **Coriolis Effect** - Earth's rotation influence on long-range trajectories
 - **Magnus Effect** - Force from spinning projectile in crossflow
-- **Wind Shear** - Altitude-dependent wind variations
+- **Wind Shear** - Altitude-dependent wind variations: power-law and logarithmic profiles, the
+  Ekman spiral, and custom wind layers by height
 - **Atmospheric Stratification** - Density and sound speed variations with altitude
 
 ### Stability Modeling
+- **Miller Stability Factor** - Miller's twist rule with its published dry atmospheric
+  correction; below 1120 ft/s the velocity factor holds its 1120 ft/s value (Miller 2005,
+  Courtney & Miller 2012), so subsonic loads read their published Sg
+- **Plastic Tips** - The Courtney & Miller (2012) correction for a plastic-tipped bullet
+  (`--plastic-tip-length` on `stability`, `trajectory` and `profile save`, a profile CSV's
+  `PLASTIC_TIP_LENGTH`, solve-json's `projectile.plastic_tip_length_m`, the raw integrator's
+  `TrajectoryParams::plastic_tip_length`): a tipped 178 gr .308 (1.40 in, 0.12 in tip, 2650 ft/s,
+  1:10) reads Sg 2.05 where the all-metal rule reads 1.73
+- **Aerodynamic Jump** - Litz's crosswind estimator on the engine's Miller Sg and bullet length,
+  one model for the solvers (`--enable-aerodynamic-jump`, `effects.aerodynamic_jump`) and the
+  public `aerodynamic_jump::calculate_aerodynamic_jump`
 - **Dynamic Stability** - Gyroscopic and aerodynamic stability calculations
 - **Yaw of Repose** - Gravity/gyroscopic equilibrium yaw; crosswind yaw is a transient handled by aerodynamic jump
 - **Limit Cycle Yaw** - Bounded oscillatory motion analysis
@@ -682,6 +751,22 @@ an explicit async `init()`, which is the same artifact ballistics.sh loads. It i
 which do not compile for `wasm32-unknown-unknown`) plus `--features wasm-terminal` — the browser
 terminal's command set, see [Trimming the WASM module](#trimming-the-wasm-module).
 
+### The browser terminal
+
+The terminal at ballistics.sh and ballistics.rs (`WasmBallistics.runCommand`) runs `trajectory`,
+`zero`, `come-ups`, `range-table`, `compare`, `stability`, `monte-carlo` (with `--wez` and
+`--adaptive`), `true-velocity`, `true-wind`, `bc-convert`, `estimate-bc`, `lead`, `powder`,
+`recoil`, `power-factor`, `drag-curve` and `reticle`, with the CLI's flags. `come-ups`,
+`range-table`, `compare`, `stability` and `monte-carlo` run the same library code as the CLI, so
+the same flags print the same table, CSV and JSON on both, byte for byte (`monte-carlo` from the
+same `--seed`). A browser has no disk, so `--profile` and `--zero-set` (saved profiles) and
+`monte-carlo --drag-table` are refused there with a line saying so.
+
+Every other command (`mpbr`, `wind-card`, `profile`, `hold-corridor`, `explain`, ...) is in the
+installed CLI only: typed in the browser, it says so and how to get the CLI (the download page,
+[ballistics.zip](https://ballistics.zip), or `cargo install ballistics-engine`; see
+[Installation](#installation)). See [CLI_USAGE.md](CLI_USAGE.md#the-browser-terminal).
+
 Publishing is automated: `.github/workflows/publish-npm.yml` runs on every `v*` tag and publishes
 with npm trusted publishing (OIDC), so there is no npm token anywhere in this repository and every
 release carries a provenance attestation. `scripts/release/npm-package.sh` builds and verifies the
@@ -705,8 +790,8 @@ they cannot be stitched into one package via `exports` conditions without hand-w
 The published module carries two independent surfaces: the **`Calculator`** builder API
 (`setBC`, `setDragModel`, `setWind`, `enableSpinDrift`, `enableCoriolis`, `calculateTrajectory`,
 `getFullTrajectory`, …) and the **browser terminal** (`WasmBallistics.runCommand`) that powers
-ballistics.sh. An app that only solves trajectories pays for the terminal's other twelve
-commands, which is most of the binary.
+ballistics.sh. An app that only solves trajectories pays for the terminal's other sixteen
+commands, about a quarter of the binary.
 
 Each non-trajectory command sits behind its own cargo feature, so you can select the subset you
 actually call. `trajectory`, `version`, and the whole `Calculator` API are **never** gated —
@@ -733,7 +818,7 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=z scripts/build-wasm.sh --target nodejs --out-di
 
 After every build the script **verifies the artifact against the preset it was asked for** —
 it reads the emitted `.wasm` and checks that exactly the promised commands are present, failing
-the build otherwise. `--preset full` expects all twelve regardless of how the feature list was
+the build otherwise. `--preset full` expects all sixteen regardless of how the feature list was
 computed, so a dropped flag is a hard error rather than a terminal that deploys cleanly and
 then answers `Unknown command` to everything but `trajectory`.
 
@@ -741,33 +826,46 @@ If you invoke `wasm-pack` directly instead, note the bare `--`: it forwards only
 arguments to cargo, so `--features` placed before it is consumed as an (invalid) `wasm-pack`
 flag.
 
-Measured on 0.33.2, `--target web`, default release profile (`opt-level = 3`, LTO), against the
-full build's 918 KB raw / 345 KB gzip (all sizes decimal KB):
+Measured during 0.53.0, on the code that gives the browser terminal the CLI's `monte-carlo`
+(crate version 0.52.0 before its release bump), with `scripts/build-wasm.sh --target web` and
+the default release profile (`opt-level = 3`, LTO), against the full build's 1,867 KB raw /
+687 KB gzip (all sizes decimal KB):
 
 | feature | command(s) removed | raw | gzip |
 |---|---|---:|---:|
-| `wasm-monte-carlo` | `monte-carlo`, including its `--wez` sweep | 115 KB | 46 KB |
-| `wasm-truing` | `true-velocity`, `true-wind` | 92 KB | 31 KB |
-| `wasm-bc-convert` | `bc-convert` | 65 KB | 22 KB |
-| `wasm-reticle` | `reticle` | 55 KB | 21 KB |
-| `wasm-lead` | `lead` | 21 KB | 7 KB |
-| `wasm-powder` | `powder` | 17 KB | 6 KB |
-| `wasm-estimate-bc` | `estimate-bc` | 17 KB | 7 KB |
-| `wasm-zero` | `zero` | 15 KB | 4 KB |
-| `wasm-recoil` | `recoil` | 12 KB | 3 KB |
-| `wasm-power-factor` | `power-factor` | 11 KB | 4 KB |
-| `wasm-drag-curve` | `drag-curve` | 7 KB | 3 KB |
-| **all of the above** | **`Calculator` + `trajectory` only** | **434 KB** | **153 KB** |
+| `wasm-monte-carlo` | `monte-carlo`, including `--adaptive` and the `--wez` sweep | 121 KB | 49 KB |
+| `wasm-truing` | `true-velocity`, `true-wind` | 72 KB | 25 KB |
+| `wasm-bc-convert` | `bc-convert` | 52 KB | 17 KB |
+| `wasm-compare` | `compare` | 40 KB | 15 KB |
+| `wasm-reticle` | `reticle` | 30 KB | 10 KB |
+| `wasm-come-ups` | `come-ups` | 23 KB | 7 KB |
+| `wasm-range-table` | `range-table` | 23 KB | 6 KB |
+| `wasm-lead` | `lead` | 22 KB | 7 KB |
+| `wasm-estimate-bc` | `estimate-bc` | 19 KB | 8 KB |
+| `wasm-powder` | `powder` | 16 KB | 6 KB |
+| `wasm-zero` | `zero` | 16 KB | 4 KB |
+| `wasm-recoil` | `recoil` | 12 KB | 4 KB |
+| `wasm-stability` | `stability` | 12 KB | 5 KB |
+| `wasm-power-factor` | `power-factor` | 11 KB | 5 KB |
+| `wasm-drag-curve` | `drag-curve` | 6 KB | 1 KB |
+| **all of the above** | **`Calculator` + `trajectory` only** | **500 KB** | **182 KB** |
 
 Each row is that feature's marginal cost, measured by dropping it from the full set. The
-commands share almost nothing, so the rows are close to additive: they sum to 427 KB raw /
-153 KB gzip against a measured all-removed saving of 434 KB / 153 KB — pick any subset and the
-rows add up. A trajectory-only module is **483,496 bytes raw, 191,421 gzip, 154,797 brotli**,
-against 917,924 / 344,592 / 273,503 for the full build — 44% off the wire.
+commands share little, so the rows are close to additive: they sum to 476 KB raw / 170 KB gzip
+against a measured all-removed saving of 500 KB / 182 KB. The gap is code two or more commands
+share, which leaves only with the last of them; the card code `come-ups`, `range-table` and
+`compare` share is 7 KB raw / 4 KB gzip of it (dropping the three together saves 94 KB / 32 KB,
+against their rows' 87 KB / 28 KB). A trajectory-only module is **1,367,239 bytes raw, 504,852
+gzip, 385,190 brotli**, against 1,867,344 / 686,764 / 523,232 for the full build — 26% off the
+wire. `wasm-monte-carlo` cost 79 KB raw / 32 KB gzip on the same code just before the browser's
+`monte-carlo` became the CLI's (every CLI flag, `--adaptive`, and the CLI's summary box, JSON
+and refusals), and 69 KB / 31 KB at 0.50.1. (At 0.33.2 the same measurement gave 918 KB raw /
+345 KB gzip for the full build and 483 KB / 191 KB for a trajectory-only one; the engine both
+builds on has grown since, the terminal much less.)
 
-Splitting the help text into per-command chunks costs the full build about 3 KB raw / 1 KB
-gzipped (35 `push_str` calls where there was one literal). That is the price of the table
-above; every configuration that drops a command is far ahead.
+Splitting the help text into per-command chunks cost the full build about 3 KB raw / 1 KB
+gzipped when it was done, at 0.33.2 (35 `push_str` calls where there was one literal). That is
+the price of the table above; every configuration that drops a command is far ahead.
 
 **The `.wasm` and the JS glue are a matched pair — replace both together.** `wasm-bindgen`
 generates the glue to match one specific module, and trimming genuinely changes the module's
@@ -787,15 +885,17 @@ a compatibility guarantee, and it will not hold for a different feature subset. 
 
 Removing a command does not change any number the remaining ones produce: the full-terminal
 build is byte-identical to an ungated build across every command, and `Calculator` output is
-byte-identical between the full and trajectory-only builds. A command compiled out reports
-`Unknown command`, and the `help` text lists only what is actually present.
+byte-identical between the full and trajectory-only builds. A command compiled out says the
+terminal was built without it, names its feature and points at the installed CLI; the `help`
+text lists only what is actually present.
 
 Two things are *not* separable, because they are not separate to begin with:
 
 - **`--wez`** is a flag on `monte-carlo`, not a command, so it leaves with `wasm-monte-carlo`.
 - **`explain`, `error-budget`, `tolerance`, `dial-plan`, `adaptive-card`** (0.33.x
-  decision-support) are native-CLI-only — they were never wired into the WASM dispatch, and
-  dead-code elimination already keeps them out of the module. There is nothing to remove.
+  decision-support) and the other CLI-only commands are not in the WASM dispatch, and
+  dead-code elimination already keeps them out of the module. There is nothing to remove; the
+  terminal answers them with a line pointing at the installed CLI.
 
 Both packaging scripts post-process the generated `package.json` through
 `scripts/build-npm-postprocess.mjs` (name, description, license, repository, keywords, and the
@@ -1166,11 +1266,20 @@ humidity)`. See [CHANGELOG.md](CHANGELOG.md) for the 0.50.0 migration.
 
 ## Performance
 
-Optimized Rust implementation provides:
-- Single trajectory (1000m): ~5ms
-- Monte Carlo (1000 runs): ~500ms  
-- BC estimation: ~50ms
-- Zero calculation: ~10ms
+One run of the release binary, measured as the process's CPU time (user + system), median of 50
+runs (20 for Monte Carlo), on an Apple M3 Max. Each figure includes about 7 ms of process start-up
+(`ballistics --version` alone):
+
+| Command | CPU time |
+|---------|----------|
+| `trajectory`, 1000 m, auto-zeroed at 100 m | 9 ms |
+| `monte-carlo -n 1000` at 600 yd | 97 ms |
+| `estimate-bc` from two drops | 207 ms |
+| `zero` at 300 yd | 10 ms |
+
+The machine was heavily loaded by other work while measuring, so wall-clock times varied from
+these to several times them; CPU time, which a busy machine does not inflate as much, is the figure
+given. Every command runs on one thread.
 
 A humid flight costs what a dry one does. The air's water-vapour mole fraction, and a downrange
 zone's density ratio, are computed once when the `StationAir` or `AtmoSock` is built, never per

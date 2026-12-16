@@ -40,10 +40,10 @@
 // Re-export the main types and functions
 pub use atmosphere::{
     air_at, resolve_station_conditions_with_presence, AirField, AirRefusal, AirSpelling,
-    AltitudeUnit, AtmoSegment, AtmoSock, AtmosphereError, AtmosphereErrorReason, KernelAtmosphere,
-    LocalAir, RelativeHumidity, StationAir, StationAtmospherePresence, StationOrigin,
-    StationPressureOrigin, StationReading, StationTemperatureOrigin, DEFAULT_HUMIDITY_PERCENT,
-    HUMIDITY_SENSOR_TOLERANCE_PERCENT,
+    AltitudeUnit, AtmoSegment, AtmoSock, AtmosphereError, AtmosphereErrorReason,
+    FlightAboveAtmosphere, KernelAtmosphere, LocalAir, RelativeHumidity, StationAir,
+    StationAtmospherePresence, StationOrigin, StationPressureOrigin, StationReading,
+    StationTemperatureOrigin, DEFAULT_HUMIDITY_PERCENT, HUMIDITY_SENSOR_TOLERANCE_PERCENT,
 };
 pub use cli_api::{
     calculate_zero_angle, calculate_zero_angle_with_conditions,
@@ -131,8 +131,9 @@ pub mod wind_scenarios;
 pub mod reticle;
 // MBA-1440: import Bero's "Ventum" reticle spec into `reticle::ReticleDescription` so a
 // reticle drawn in that tool can be hold-solved by `reticle::hold_point_in_reticle`. Pure
-// transform + serde, no I/O; must compile for wasm32. Deliberately NOT wired into the
-// CLI / solve-json / WASM / FFI surfaces yet (that exposure is held for review).
+// transform + serde, no I/O; must compile for wasm32. Reached through the CLI's
+// `reticle import` and the bridge's `reticle.import`; not through solve-json, the WASM
+// terminal or the C ABI.
 pub mod reticle_import;
 // MBA-1545: named reticles by id — the per-vendor catalog `reticle`'s header defers
 // to, kept in its own module so that module's "no vendor reticle catalog" statement
@@ -142,11 +143,14 @@ pub mod reticle_catalog;
 // `reticle::ReticleDescription`, the sibling of `reticle_import` for a format that is a
 // picture rather than a mark list: its `<bdc>` entries are the holds, its `<elements>`
 // drawing is dropped (and counted, so the rule is visible). Pure transform, no I/O; must
-// compile for wasm32. Deliberately NOT wired into the CLI / solve-json / WASM / FFI
-// surfaces (that exposure is a separate decision).
+// compile for wasm32. Reached only through the bridge's `reticle.import`; not through the
+// CLI, solve-json, the WASM terminal or the C ABI.
 pub mod reticle_document_import;
 // MBA-1343 Phase B: WEZ (`monte-carlo --wez`) sweep core, shared by the CLI and the WASM terminal.
 pub mod wez;
+// One grammar for every target-size input (WEZ --target-size and the --target of
+// hold-corridor/error-budget/tolerance): WxH, rect:WxH, circle:DIAMETER. No feature gate.
+pub mod target_shape;
 // MBA-1355: turret adjustment-unit conversions (SMOA/IPHY/clicks) and click-value parsing,
 // shared by the CLI and the WASM terminal. No feature gate: must compile for wasm32.
 pub mod adjustment;
@@ -161,6 +165,10 @@ pub mod recoil;
 // pass/fail thresholds, shared by the CLI and the WASM terminal. No feature gate: must
 // compile for wasm32; pure math + a data table, no I/O.
 pub mod power_factor;
+// `come-ups`, `range-table`, `compare` and `stability`, solved and printed once for both
+// terminals (the CLI and the browser terminal), plus the list of every CLI subcommand and
+// whether the browser terminal runs it. No feature gate: compiles for wasm32.
+pub mod terminal_commands;
 pub mod trajectory_observation;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -270,7 +278,7 @@ pub mod card;
 #[cfg(feature = "pdf")]
 pub mod pdf_dope_card;
 
-// Online mode: HTTP client for Flask API (feature-gated)
+// Online mode: HTTP client for online API (feature-gated)
 #[cfg(feature = "online")]
 pub mod api_client;
 
@@ -280,6 +288,12 @@ pub mod credentials;
 // BC5D table auto-download (feature-gated)
 #[cfg(feature = "online")]
 pub mod bc_table_download;
+
+// What keeps this package's tests off the network and out of the user's home directory: the
+// CLI and the library ask it for the home and cache directories and before every request.
+#[cfg(any(feature = "online", feature = "pdf", feature = "cli"))]
+#[doc(hidden)]
+pub mod harness_guard;
 
 // BC correction table for offline mode
 pub mod bc_table;

@@ -150,15 +150,18 @@ fn record_result(pins: &mut Pins, result: &TrajectoryResult) {
     match &result.sampled_points {
         Some(samples) => {
             pins.n("sampled_points.len", samples.len() as u64);
+            // The flag counts go through the shim: 0.53.0 moved the zero-crossing flag to the
+            // sample nearest each crossing, and the released engine's are migrated to that rule.
+            let flag_counts = shim::sample_flag_counts(samples);
             pins.digest(
                 "sampled_points (distance, drop, drift, time, flag count)",
-                samples.iter().flat_map(|sample| {
+                samples.iter().zip(flag_counts).flat_map(|(sample, flags)| {
                     [
                         sample.distance_m,
                         sample.drop_m,
                         sample.wind_drift_m,
                         sample.time_s,
-                        sample.flags.len() as f64,
+                        flags,
                     ]
                 }),
             );

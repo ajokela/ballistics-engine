@@ -209,11 +209,34 @@ fn the_absolute_zero_altitudes_are_where_the_flown_lapse_reaches_zero() {
     assert_eq!(standard_floor, f64::NEG_INFINITY);
 }
 
+/// [`air_aloft_refusal`] with a 900 m/s, 5 m/s flight, unwrapped to the air's refusal.
+fn air_refusal(
+    atmosphere: &KernelAtmosphere,
+    zones: Option<&AtmoSock>,
+    downrange_m: f64,
+    altitude_m: f64,
+    reach_m: f64,
+) -> Option<AtmosphereError> {
+    air_aloft_refusal(
+        atmosphere,
+        zones,
+        downrange_m,
+        altitude_m,
+        reach_m,
+        900.0,
+        5.0,
+    )
+    .map(|refusal| match refusal {
+        AloftRefusal::Air(error) => error,
+        AloftRefusal::Flight(flight) => panic!("refused as a flight: {flight}"),
+    })
+}
+
 #[test]
 fn a_failed_step_is_blamed_on_the_air_only_when_its_reach_crosses_absolute_zero() {
     let station = KernelAtmosphere::Station(dry_station(0.0, 10.0, 10.0));
     let (_, ceiling) = absolute_zero_altitudes_m(10.0, 0.0);
-    let refusal = air_aloft_refusal(&station, None, 500.0, ceiling - 1.0, 2.0)
+    let refusal = air_refusal(&station, None, 500.0, ceiling - 1.0, 2.0)
         .expect("the step's reach crosses the ceiling");
     assert_eq!(
         refusal.reason(),
@@ -232,19 +255,49 @@ fn a_failed_step_is_blamed_on_the_air_only_when_its_reach_crosses_absolute_zero(
         )
     );
     // A step that stays below the ceiling failed for another reason.
-    assert!(air_aloft_refusal(&station, None, 500.0, ceiling - 10.0, 2.0).is_none());
+    assert!(air_refusal(&station, None, 500.0, ceiling - 10.0, 2.0).is_none());
     // Uniform air does not lapse, and a non-finite start says nothing.
     let uniform = KernelAtmosphere::uniform(1.0, 330.0).unwrap();
-    assert!(air_aloft_refusal(&uniform, None, 0.0, 1e9, 1.0).is_none());
-    assert!(air_aloft_refusal(&station, None, f64::NAN, ceiling, 1.0).is_none());
+    assert!(air_refusal(&uniform, None, 0.0, 1e9, 1.0).is_none());
+    assert!(air_refusal(&station, None, f64::NAN, ceiling, 1.0).is_none());
     // A zone's own temperature governs the air it covers: a 300 K station whose first 1 km is a
     // 10 K zone is refused there, and the air beyond, the station's, is not.
     let warm = KernelAtmosphere::Station(dry_station(0.0, 300.0, 1013.25));
     let zones = AtmoSock::new(vec![(10.0 - KELVIN_OFFSET, 10.0, 0.0, 1_000.0)]);
     zones.validate().unwrap();
-    let in_zone = air_aloft_refusal(&warm, Some(&zones), 500.0, ceiling, 1.0).expect("the zone");
+    let in_zone = air_refusal(&warm, Some(&zones), 500.0, ceiling, 1.0).expect("the zone");
     assert_eq!(in_zone.value().to_bits(), (10.0 - KELVIN_OFFSET).to_bits());
     // Past the last zone the last zone still governs (a sock has no end), so test the station
     // alone beyond a sock that covers nothing.
-    assert!(air_aloft_refusal(&warm, None, 5_000.0, ceiling, 1.0).is_none());
+    assert!(air_refusal(&warm, None, 5_000.0, ceiling, 1.0).is_none());
+}
+
+/// A realistic station's air reaches 0 K only far above the modelled atmosphere's 84 km top, so
+/// a step that gets there left the atmosphere: a flight refusal naming the speeds, never the
+/// temperature (0.52.0 blamed the 15 °C station: "check the temperature and its unit").
+#[test]
+fn a_failed_step_past_the_modelled_atmosphere_is_the_flights_fault() {
+    let standard = KernelAtmosphere::Station(dry_station(0.0, 288.15, 1013.25));
+    let (_, ceiling) = absolute_zero_altitudes_m(288.15, 0.0);
+    assert!(ceiling > MODELLED_ATMOSPHERE_TOP_M, "{ceiling}");
+    let refusal = air_aloft_refusal(&standard, None, 500.0, 1_000.0, ceiling, 1e9, 0.0)
+        .expect("the step's reach crosses the ceiling");
+    let AloftRefusal::Flight(flight) = refusal else {
+        panic!("blamed on the air: {refusal}");
+    };
+    assert_eq!(flight.muzzle_velocity_mps(), 1e9);
+    assert_eq!(flight.wind_speed_mps(), 0.0);
+    assert_eq!(
+        flight.to_string(),
+        "trajectory failed: at a muzzle velocity of 1.000e9 m/s and a wind of 0.0 m/s the \
+         flight leaves the modelled atmosphere, which ends 84000 m above mean sea level (check \
+         the muzzle velocity, the wind and their units)"
+    );
+    assert_eq!(
+        FlightAboveAtmosphere::new(853.44, 4.4704).message_in(true),
+        "trajectory failed: at a muzzle velocity of 2800.0 fps and a wind of 10.0 mph the \
+         flight leaves the modelled atmosphere, which ends 275591 ft above mean sea level \
+         (check the muzzle velocity, the wind and their units)"
+    );
+    assert!(air_aloft_refusal(&standard, None, 500.0, 1_000.0, 1_000.0, 1e9, 0.0).is_none());
 }

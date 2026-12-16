@@ -191,7 +191,6 @@ const BOUND_NONE: (i32, i32) = (i32::MIN, i32::MAX);
 // file, not a licence to diverge.
 const MM_PER_INCH: f64 = 25.4;
 const METERS_PER_YARD: f64 = 0.9144;
-const HPA_PER_INHG: f64 = 33.8639;
 
 /// One `ProfileData` field the `.a7p` format has no place for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -218,7 +217,8 @@ pub struct NotCarried {
 /// every other value is read on the way out, and the file itself is written in
 /// the format's own fixed units. `auto_zero` is in here because it shares the
 /// file's single zero distance with `zero_distance`; when the two disagree there
-/// is only one slot, `zero_distance` wins, and the export warns.
+/// is only one slot, the zero every command flies ([`ProfileData::stored_zero`],
+/// `auto_zero` first) wins, and the export warns.
 pub const CARRIED_FIELDS: &[&str] = &[
     "name",
     "velocity",
@@ -366,10 +366,15 @@ impl Lossy {
             } else {
                 format!("1/{scale} {unit}")
             };
-            self.warnings.push(format!(
+            let warning = format!(
                 "{field}: {value} {unit} does not fit .a7p's {grid} grid; \
                  written as {recovered} {unit}"
-            ));
+            );
+            // One number written into two places (the muzzle velocity is also a scalar BC's
+            // coefficient row) rounds once, so it is reported once (0.52.0 said it twice).
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
         }
         Ok(stored)
     }
@@ -500,7 +505,8 @@ pub fn export_a7p(profile: &ProfileData) -> Result<A7pExport, A7pExportError> {
             })
         }
     };
-    let zero_distance_m = profile.zero_distance.map(|v| match units {
+    // The zero every command flies for this profile (`auto_zero`, then `zero_distance`).
+    let zero_distance_m = profile.stored_zero().map(|v| match units {
         UnitSystem::Metric => v,
         UnitSystem::Imperial => v * METERS_PER_YARD,
     });
@@ -510,7 +516,7 @@ pub fn export_a7p(profile: &ProfileData) -> Result<A7pExport, A7pExportError> {
     };
     let pressure_hpa = match units {
         UnitSystem::Metric => profile.pressure,
-        UnitSystem::Imperial => profile.pressure * HPA_PER_INHG,
+        UnitSystem::Imperial => profile.pressure * crate::constants::HPA_PER_INHG,
     };
 
     // --- drag: bc_type + coef rows ------------------------------------------
@@ -642,12 +648,13 @@ pub fn export_a7p(profile: &ProfileData) -> Result<A7pExport, A7pExportError> {
         BOUND_DISTANCE,
     )?];
     // `auto_zero` shares the file's single zero distance with `zero_distance`.
-    // When they disagree there is only one slot, and `zero_distance` wins.
+    // When they disagree there is only one slot, and the zero every command flies,
+    // `auto_zero`, wins (0.53.0; through 0.52.0 `zero_distance` was written).
     if let (Some(auto), Some(zero)) = (profile.auto_zero, profile.zero_distance) {
         if (auto - zero).abs() > 1e-9 {
             lossy.warnings.push(format!(
-                "auto_zero: {auto} differs from zero_distance {zero}; .a7p stores one zero \
-                 distance, and zero_distance is what was written"
+                "zero_distance: {zero} differs from auto_zero {auto}; .a7p stores one zero \
+                 distance, and auto_zero, the zero every command flies, is what was written"
             ));
         }
     }
@@ -894,7 +901,7 @@ fn not_carried_for(p: &ProfileData) -> Vec<NotCarried> {
     let (temperature_c, pressure_hpa) = match p.unit_system() {
         Ok(UnitSystem::Imperial) => (
             (p.temperature - 32.0) * 5.0 / 9.0,
-            p.pressure * HPA_PER_INHG,
+            p.pressure * crate::constants::HPA_PER_INHG,
         ),
         _ => (p.temperature, p.pressure),
     };
@@ -951,6 +958,13 @@ fn not_carried_for(p: &ProfileData) -> Vec<NotCarried> {
         carried_opt(&p.use_bc_segments),
         "no such switch in the format: a file's coef rows ARE its BC schedule, so there is \
          nothing to turn on or off",
+    );
+    push(
+        "plastic_tip_length",
+        carried_opt(&p.plastic_tip_length),
+        "the format has no plastic-tip field: its b_length is the whole bullet, so the \
+         recipient's stability model flies the uncorrected Miller rule, a lower stability factor \
+         and so less spin drift than this profile's Courtney & Miller tip correction",
     );
     push(
         "dsf_points",
@@ -1114,6 +1128,7 @@ mod tests {
         "twist_right": false,
         "use_bc_segments": true,
         "bullet_length": 45.72,
+        "plastic_tip_length": 3.05,
         "elevation_click": "0.1mil",
         "windage_click": "0.25moa",
         "bc_segments": [
@@ -1168,6 +1183,7 @@ mod tests {
         p.wind_direction = None;
         p.shooting_angle = None;
         p.use_bc_segments = None;
+        p.plastic_tip_length = None;
         p.elevation_click = None;
         p.windage_click = None;
         // G7 + a CUSTOM curve is a contradiction the file cannot hold both halves
@@ -1379,6 +1395,7 @@ mod tests {
             twist_rate: Some(10.0),
             sight_height: Some(3.5),
             bullet_length: Some(1.8),
+            plastic_tip_length: None,
             temperature: 59.0,
             pressure: 29.92,
             altitude: 5000.0,
@@ -1526,7 +1543,7 @@ mod tests {
         imperial.zero_distance = Some(100.0 / METERS_PER_YARD); // yards
         imperial.auto_zero = imperial.zero_distance;
         imperial.temperature = 15.0 * 9.0 / 5.0 + 32.0; // F
-        imperial.pressure = 1000.0 / HPA_PER_INHG; // inHg
+        imperial.pressure = 1000.0 / crate::constants::HPA_PER_INHG; // inHg
 
         let a = export_a7p(&metric).expect("metric export");
         let b = export_a7p(&imperial).expect("imperial export");
@@ -1727,6 +1744,32 @@ mod tests {
         }
     }
 
+    /// The file's one zero is the zero every command flies for the profile: `auto_zero`, then
+    /// `zero_distance` (0.53.0; through 0.52.0 `zero_distance` was written when the two
+    /// differed, and a profile storing only `auto_zero` was refused).
+    #[test]
+    fn the_file_carries_the_zero_every_command_flies() {
+        let mut differing = carryable_profile();
+        differing.auto_zero = Some(200.0);
+        differing.zero_distance = Some(100.0);
+        let export = export_a7p(&differing).expect("export");
+        close(reimport(&export).zero_distance.unwrap(), 200.0, "zero");
+        assert!(
+            export.warnings.iter().any(|w| w.starts_with(
+                "zero_distance: 100 differs from auto_zero 200; .a7p stores one zero distance, \
+                 and auto_zero, the zero every command flies, is what was written"
+            )),
+            "{:?}",
+            export.warnings
+        );
+
+        let mut auto_only = carryable_profile();
+        auto_only.auto_zero = Some(150.0);
+        auto_only.zero_distance = None;
+        let export = export_a7p(&auto_only).expect("an auto_zero alone is a zero");
+        close(reimport(&export).zero_distance.unwrap(), 150.0, "zero");
+    }
+
     /// The three fields `ProfileData` leaves optional that this export refuses to
     /// write without. Refused by name rather than filled in: each would otherwise
     /// reach the recipient as a number they cannot tell from a measurement — a
@@ -1742,7 +1785,10 @@ mod tests {
             ),
             (
                 "zero_distance",
-                Box::new(|p: &mut ProfileData| p.zero_distance = None),
+                Box::new(|p: &mut ProfileData| {
+                    p.zero_distance = None;
+                    p.auto_zero = None;
+                }),
             ),
             (
                 "sight_height",
@@ -1810,7 +1856,10 @@ mod tests {
             ),
             (
                 "zero_distance",
-                Box::new(|p: &mut ProfileData| p.zero_distance = Some(5000.0)),
+                Box::new(|p: &mut ProfileData| {
+                    p.zero_distance = Some(5000.0);
+                    p.auto_zero = Some(5000.0);
+                }),
             ),
             (
                 "sight_height",

@@ -230,7 +230,8 @@ fn scalar_outputs_are_the_shared_formatter_verbatim() {
 
 #[test]
 fn velocity_mode_uses_standard_sound_speed_and_metric_conversion_exactly_once() {
-    const METRIC_TO_FPS: f64 = 3.280_839_895;
+    // The CLI's exact m/s to fps (1 / 0.3048) since 0.53.0; it was the rounded 3.280 839 895.
+    const METRIC_TO_FPS: f64 = ballistics_engine::constants::MPS_TO_FPS;
     let standard_sos_fps =
         ballistics_engine::constants::SPEED_OF_SOUND_MPS / ballistics_engine::constants::FPS_TO_MPS;
 

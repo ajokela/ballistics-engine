@@ -162,12 +162,12 @@ fn solve_request(corrections: Option<Value>) -> Value {
             // defaults to 0 (return to bore height), so state the LOS height explicitly.
             "target_height_m": 1.5 * 0.0254
         },
-        // The CLI's imperial defaults, stated explicitly in SI: 59 F and 29.92 inHg
-        // (via the CLI's own 33.8639 hPa/inHg constant), 50 % RH, sea level.
+        // The CLI's imperial defaults, stated explicitly in SI: 59 F and the standard
+        // 1013.25 hPa (29.92 inHg, 1013.2075 hPa, before 0.53.0), 50 % RH, sea level.
         "atmosphere": {
             "altitude_m": 0.0,
             "temperature_k": 288.15,
-            "pressure_pa": 29.92 * 33.8639 * 100.0,
+            "pressure_pa": ballistics_engine::constants::STANDARD_PRESSURE_HPA * 100.0,
             "relative_humidity": 0.5
         },
         "wind": {},
@@ -750,7 +750,11 @@ fn golden_cli_trajectory_and_bridge_solve_agree_on_bc5d_drops() {
                 else {
                     continue;
                 };
-                pairs.push((distance_m, cli_drop_in, bridge_drop_m * 39.3701));
+                pairs.push((
+                    distance_m,
+                    cli_drop_in,
+                    bridge_drop_m * ballistics_engine::constants::INCHES_PER_METER,
+                ));
             }
             assert!(
                 pairs.len() >= 4,

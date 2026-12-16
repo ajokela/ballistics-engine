@@ -1,0 +1,2 @@
+note: --confidence has no effect with --wez (the sweep reports a bare hit probability, no confidence interval)
+note: --seed has no effect with --wez (the sweep seeds itself internally with a fixed per-range-step seed, not --seed)

@@ -677,11 +677,9 @@ mod tests {
     use crate::error_budget::TargetGeometryV1;
     use crate::perturbation::InputAxis;
 
-    // The brief's own fixture literal uses a lowercase "g7"; the decoder requires the
-    // exact-case built-in spellings ("G1"/"G2"/"G5"/"G6"/"G7"/"G8"/"GI"/"GS"/"RA4"),
-    // confirmed against the perturbation/error_budget fixtures and `docs/SOLVE_JSON_V1.md`.
-    // Keep this fixture uppercase rather than reproducing the brief's unintended
-    // `InvalidValue` decode failure.
+    // The fixture writes `drag_model` in the capitals a response uses ("G7"). The decoder
+    // reads it in any case since 0.53.0; through 0.52.0 a lowercase "g7" was refused with
+    // `InvalidValue`.
     fn resolved() -> crate::solve_json::ResolvedSolveRequestV1 {
         let json = serde_json::json!({
             "schema_version": 1,

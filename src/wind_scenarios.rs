@@ -17,10 +17,16 @@
 //!
 //! # What a "hold" is here
 //!
-//! The same convention the rest of the 0.31.0 reticle work uses (see [`crate::reticle`]):
-//! angular milliradians the shooter must apply, with **elevation positive = hold UP** (the
-//! bullet fell below the line of sight) and **windage positive = hold RIGHT** (the wind
-//! pushed the bullet right).
+//! Angular milliradians, in the signs [`crate::reticle`] reads a firing solution in: where
+//! the bullet goes, not which way to move the aim.
+//!
+//! * **Elevation positive = the bullet fell** below the line of sight: hold UP that much.
+//! * **Windage positive = the bullet drifts RIGHT** of the line of sight: hold LEFT that much.
+//!   A wind from the right (90°) gives a negative windage, a drift to the left held right.
+//!
+//! Every hold, corridor bound and minimax hold in a report is in these signs. Up to 0.51.0 the
+//! documentation and the table's legend said windage positive = hold RIGHT, the opposite of
+//! the numbers; the numbers never changed.
 //!
 //! # Determinism
 //!
@@ -318,13 +324,17 @@ impl Error for WindScenarioError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScenarioHold {
     pub name: String,
-    /// Milliradians the shooter holds UP.
+    /// Milliradians the bullet falls below the line of sight: positive = it fell, so hold UP
+    /// that much.
     pub elevation_mil: f64,
-    /// Milliradians the shooter holds RIGHT.
+    /// Milliradians the bullet drifts: positive = to the RIGHT of the line of sight, so hold
+    /// LEFT that much. A wind from the right gives a negative value.
     pub windage_mil: f64,
 }
 
-/// The corridor and chosen hold at one range.
+/// The corridor and chosen hold at one range, every value in [`ScenarioHold`]'s signs:
+/// elevation positive = the bullet fell (hold up), windage positive = the bullet drifts right
+/// (hold left).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CorridorRow {
     pub range_m: f64,
@@ -462,48 +472,26 @@ pub fn parse_wind_scenario_set(
     })
 }
 
-/// Parse a `rect:WxH` or `circle:D` target specification.
+/// Parse a target specification with the shared grammar
+/// ([`crate::target_shape::parse_target_shape`]): `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` for a
+/// rectangle, `circle:DIAMETER` for a circle. A bare number is refused.
 ///
 /// Dimensions are inches (imperial) or centimeters (metric), matching `mpbr --vital-zone`.
 pub fn parse_target_spec(spec: &str, units: UnitSystem) -> Result<TargetSpec, WindScenarioError> {
-    let invalid = |message: String| WindScenarioError::InvalidTarget { message };
     let to_m = |value: f64| match units {
         UnitSystem::Imperial => value * 0.0254,
         UnitSystem::Metric => value * 0.01,
     };
-    let (shape, rest) = spec.split_once(':').ok_or_else(|| {
-        invalid(format!(
-            "'{spec}': expected rect:WIDTHxHEIGHT or circle:DIAMETER"
-        ))
-    })?;
-    let positive = |token: &str, what: &str| -> Result<f64, WindScenarioError> {
-        let value: f64 = token
-            .trim()
-            .parse()
-            .map_err(|_| invalid(format!("'{spec}': {what} '{token}' is not a number")))?;
-        if !value.is_finite() || value <= 0.0 {
-            return Err(invalid(format!(
-                "'{spec}': {what} must be finite and greater than zero"
-            )));
-        }
-        Ok(value)
-    };
-    match shape.trim().to_lowercase().as_str() {
-        "rect" | "rectangle" => {
-            let (w, h) = rest
-                .split_once(['x', 'X'])
-                .ok_or_else(|| invalid(format!("'{spec}': expected rect:WIDTHxHEIGHT")))?;
-            Ok(TargetSpec::Rect {
-                width_m: to_m(positive(w, "width")?),
-                height_m: to_m(positive(h, "height")?),
-            })
-        }
-        "circle" | "circ" => Ok(TargetSpec::Circle {
-            diameter_m: to_m(positive(rest, "diameter")?),
+    match crate::target_shape::parse_target_shape(spec)
+        .map_err(|message| WindScenarioError::InvalidTarget { message })?
+    {
+        crate::target_shape::TargetShape::Rect { width, height } => Ok(TargetSpec::Rect {
+            width_m: to_m(width),
+            height_m: to_m(height),
         }),
-        other => Err(invalid(format!(
-            "'{spec}': unknown shape '{other}' (expected rect or circle)"
-        ))),
+        crate::target_shape::TargetShape::Circle { diameter } => Ok(TargetSpec::Circle {
+            diameter_m: to_m(diameter),
+        }),
     }
 }
 
@@ -654,6 +642,16 @@ impl RobustHoldRequest {
 pub fn solve_robust_hold(
     request: &RobustHoldRequest,
 ) -> Result<RobustHoldReportV1, WindScenarioError> {
+    solve_robust_hold_with_drag(request, &crate::hold_curve::LoadDrag::default())
+}
+
+/// [`solve_robust_hold`], flying `drag` (a saved profile's BC schedule, drag curve and BC
+/// reference) in the zero and in every scenario's flight, and scaling each flight's drop by
+/// its DSF table (0.53.0).
+pub fn solve_robust_hold_with_drag(
+    request: &RobustHoldRequest,
+    drag: &crate::hold_curve::LoadDrag,
+) -> Result<RobustHoldReportV1, WindScenarioError> {
     request.validate()?;
 
     // Determinism: sort by name once, up front. Everything downstream — row order, the
@@ -673,7 +671,7 @@ pub fn solve_robust_hold(
         humidity: load.humidity_pct,
         altitude: load.altitude_m,
     };
-    let base_inputs = BallisticInputs {
+    let mut base_inputs = BallisticInputs {
         bc_value: load.bc,
         bc_type: load.drag_model,
         bullet_mass: load.mass_kg,
@@ -684,6 +682,7 @@ pub fn solve_robust_hold(
         use_rk4: true,
         ..Default::default()
     };
+    drag.apply_to(&mut base_inputs);
     let zero_angle = crate::cli_api::calculate_zero_angle_with_station_presence(
         base_inputs.clone(),
         load.zero_distance_m,
@@ -722,13 +721,14 @@ pub fn solve_robust_hold(
         solver.set_max_range(max_range_m);
         solver.set_time_step(0.001);
         solver.set_wind_segments(scenario.segments.clone());
-        let result = solver.solve().map_err(|e| match e.atmosphere_error() {
+        let mut result = solver.solve().map_err(|e| match e.atmosphere_error() {
             Some(air) => WindScenarioError::Atmosphere(air.clone()),
             None => WindScenarioError::SolveFailed {
                 scenario: scenario.name.clone(),
                 message: e.to_string(),
             },
         })?;
+        drag.apply_dsf(&mut result);
         let samples = result.sampled_points.unwrap_or_default();
         if samples.len() < 2 {
             return Err(WindScenarioError::SolveFailed {
@@ -862,7 +862,8 @@ pub fn solve_robust_hold(
 /// Linearly interpolate `(elevation_mil, windage_mil)` at `range_m`.
 ///
 /// `TrajectorySample::drop_m` is positive BELOW the line of sight and `wind_drift_m`
-/// positive to the RIGHT, so both map straight onto the hold convention. Milliradians use
+/// positive to the RIGHT, and both are reported as they are: elevation positive = the bullet
+/// fell (hold up), windage positive = it drifted right (hold left). Milliradians use
 /// the small-angle definition (1 mil subtends 1/1000 of the range) — the same conversion
 /// every other 0.31.0 surface uses.
 fn interpolate_hold_mil(
@@ -1063,9 +1064,9 @@ pub fn format_robust_hold_report(
                     .push_str("Target:         none — the minimax hold uses the per-axis metric\n"),
             }
             out.push_str(
-                "\nHolds are milliradians: elevation positive = hold UP, windage positive = \
-                 hold RIGHT.\nThe corridor is the span of the scenarios you supplied. It is \
-                 NOT a probability interval.\n\n",
+                "\nHolds are milliradians: elevation positive = the bullet fell (hold UP),\n\
+                 windage positive = the bullet drifts RIGHT (hold LEFT).\nThe corridor is the \
+                 span of the scenarios you supplied. It is NOT a probability interval.\n\n",
             );
 
             for row in &report.rows {
@@ -1227,6 +1228,46 @@ mod tests {
             assert_eq!(row.worst_case_elevation_miss_mil, 0.0);
             assert_eq!(row.worst_case_windage_miss_mil, 0.0);
         }
+    }
+
+    // ---- The signs: where the bullet goes, not which way to aim ----
+    /// A wind from the right (90°) pushes the bullet LEFT, so its windage is negative (held
+    /// right); one from the left (270°) gives the mirror value. Elevation past the zero is
+    /// positive, the bullet below the line of sight (held up). This is what the legend and
+    /// the field docs describe: windage positive = the bullet drifts right, hold left.
+    #[test]
+    fn windage_is_the_drift_a_wind_from_the_right_is_negative() {
+        let report = solve_robust_hold(&request(
+            vec![
+                scenario("from-left", &["10:270:1000"]),
+                scenario("from-right", &["10:90:1000"]),
+            ],
+            None,
+        ))
+        .unwrap();
+        for row in &report.rows {
+            let (left, right) = (&row.scenarios[0], &row.scenarios[1]);
+            assert_eq!(
+                (left.name.as_str(), right.name.as_str()),
+                ("from-left", "from-right")
+            );
+            assert!(right.windage_mil < 0.0, "{row:?}");
+            assert!(left.windage_mil > 0.0, "{row:?}");
+            assert!(
+                (left.windage_mil + right.windage_mil).abs() < 0.01 * left.windage_mil,
+                "{row:?}"
+            );
+            assert!(right.elevation_mil > 0.0, "{row:?}");
+            assert_eq!(row.windage_min_mil, right.windage_mil);
+            assert_eq!(row.windage_max_mil, left.windage_mil);
+        }
+        let text =
+            format_robust_hold_report(&report, RobustHoldFormat::Table, UnitSystem::Imperial);
+        assert!(
+            text.contains("elevation positive = the bullet fell (hold UP),\nwindage positive = the bullet drifts RIGHT (hold LEFT)."),
+            "{text}"
+        );
+        assert!(!text.contains("hold RIGHT"), "{text}");
     }
 
     // ---- Acceptance criterion 4: minimax never loses to the nominal hold ----
@@ -1567,10 +1608,18 @@ mod tests {
             "blob:3",
             "rect:0x5",
             "circle:abc",
+            "12",
         ] {
             assert!(
                 parse_target_spec(bad, UnitSystem::Imperial).is_err(),
                 "'{bad}' should be rejected"
+            );
+        }
+        // 0.52.0: the bare WIDTHxHEIGHT `--target-size` takes is a rectangle here too.
+        for units in [UnitSystem::Imperial, UnitSystem::Metric] {
+            assert_eq!(
+                parse_target_spec("12x18", units).unwrap(),
+                parse_target_spec("rect:12x18", units).unwrap()
             );
         }
     }

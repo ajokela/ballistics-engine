@@ -77,8 +77,6 @@ fn base_lead_args<'a>(temp_f: &'a str, velocity: &'a str) -> Vec<&'a str> {
         "0.224",
         "--drag-model",
         "g7",
-        "--sight-height",
-        "2.48",
         "--temperature",
         temp_f,
         "--target-speed",

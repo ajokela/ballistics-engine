@@ -13,7 +13,8 @@ use crate::precession_nutation::{
 };
 use crate::trajectory_observation::{bracket_param, Bracket, TrajectoryTermination};
 use crate::trajectory_sampling::{
-    projected_sample_count, sample_trajectory, TrajectoryData, TrajectoryOutputs, TrajectorySample,
+    projected_sample_count, sample_trajectory_with_crossings, TrajectoryData, TrajectoryOutputs,
+    TrajectorySample,
 };
 use crate::wind_shear::WindShearModel;
 use crate::DragModel;
@@ -55,7 +56,7 @@ pub enum OutputFormat {
 /// calibrated against the ICAO Standard Atmosphere's sea-level density
 /// ([`crate::constants::ICAO_DENSITY_LB_FT3`]), which most modern published BCs already
 /// assume. Some vendors (notably Sierra, Hornady, and Barnes for many bullets) instead
-/// publish BCs referenced to the older, denser Army Standard Metro atmosphere
+/// publish BCs referenced to the older, less dense Army Standard Metro atmosphere
 /// ([`crate::constants::ASM_DENSITY_LB_FT3`]). Feeding an ASM-referenced BC into this
 /// engine as if it were ICAO-referenced under-predicts drag by about 1.8% — declaring
 /// `ArmyStandardMetro` here corrects for that exactly once, at input normalization (see
@@ -92,9 +93,18 @@ pub const BC_REFERENCE_STANDARD_INERT_WARNING: &str =
 pub struct BallisticsError {
     message: String,
     atmosphere: Option<crate::atmosphere::AtmosphereError>,
+    flight: Option<crate::atmosphere::FlightAboveAtmosphere>,
 }
 
 impl BallisticsError {
+    /// The flight refusal behind this error, when a solve's flight left the atmosphere this
+    /// engine models ([`crate::atmosphere::FlightAboveAtmosphere`]): its speeds are wrong, not its
+    /// air. Up to 0.52.0 such a flight was refused as air that cannot exist aloft, on the
+    /// temperature ([`Self::atmosphere_error`]).
+    pub fn flight_above_atmosphere(&self) -> Option<&crate::atmosphere::FlightAboveAtmosphere> {
+        self.flight.as_ref()
+    }
+
     /// The atmosphere refusal behind this error, when a solve refused its air: today, air that
     /// cannot exist aloft ([`crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero`]), which a
     /// trajectory kernel finds only in flight. A surface that names its readings states it in its
@@ -118,6 +128,12 @@ impl BallisticsError {
     /// Any other error, and one already stated in a terminal's words, is returned unchanged;
     /// [`Self::atmosphere_error`] still carries the refusal.
     pub fn in_terminal_words(mut self, units: UnitSystem, temperature_label: &str) -> Self {
+        // A flight that left the atmosphere, in the run's units (fps, mph and feet imperial).
+        if let Some(flight) = &self.flight {
+            if self.message == flight.to_string() {
+                self.message = flight.message_in(matches!(units, UnitSystem::Imperial));
+            }
+        }
         if let Some(error) = &self.atmosphere {
             if error.reason() == crate::AtmosphereErrorReason::AirAloftBelowAbsoluteZero
                 && self.message == error.to_string()
@@ -141,9 +157,11 @@ impl fmt::Display for BallisticsError {
 
 impl Error for BallisticsError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.atmosphere
-            .as_ref()
-            .map(|error| error as &(dyn Error + 'static))
+        match (&self.atmosphere, &self.flight) {
+            (Some(error), _) => Some(error as &(dyn Error + 'static)),
+            (None, Some(flight)) => Some(flight as &(dyn Error + 'static)),
+            (None, None) => None,
+        }
     }
 }
 
@@ -152,6 +170,7 @@ impl From<String> for BallisticsError {
         BallisticsError {
             message: msg,
             atmosphere: None,
+            flight: None,
         }
     }
 }
@@ -161,6 +180,7 @@ impl From<&str> for BallisticsError {
         BallisticsError {
             message: msg.to_string(),
             atmosphere: None,
+            flight: None,
         }
     }
 }
@@ -170,6 +190,17 @@ impl From<crate::atmosphere::AtmosphereError> for BallisticsError {
         BallisticsError {
             message: error.to_string(),
             atmosphere: Some(error),
+            flight: None,
+        }
+    }
+}
+
+impl From<crate::atmosphere::FlightAboveAtmosphere> for BallisticsError {
+    fn from(flight: crate::atmosphere::FlightAboveAtmosphere) -> Self {
+        BallisticsError {
+            message: flight.to_string(),
+            atmosphere: None,
+            flight: Some(flight),
         }
     }
 }
@@ -208,6 +239,13 @@ pub struct BallisticInputs {
     pub muzzle_velocity: f64, // m/s
     pub bullet_diameter: f64, // meters
     pub bullet_length: f64,   // meters
+    /// Length of a plastic tip, meters, included in `bullet_length` (0.54.0). `0.0` (the
+    /// default) is a bullet without one. A tip applies the Courtney & Miller (2012) correction
+    /// to the Miller Sg (see [`crate::stability::compute_stability_coefficient`]), and through
+    /// it to the reported stability, Litz spin drift, the aerodynamic jump and the Magnus yaw of
+    /// repose. A solve refuses a negative or non-finite tip, and one not shorter than
+    /// `bullet_length` ([`crate::stability::plastic_tip_length_refusal`]).
+    pub plastic_tip_length: f64,
 
     // Targeting and positioning
     pub muzzle_angle: f64,    // radians (launch angle)
@@ -327,11 +365,12 @@ pub struct BallisticInputs {
     /// legacy behavior and remain active when this flag is false.
     ///
     /// An empty `bc_segments_data` is the same as `None`. With the flag on and no velocity
-    /// ladder, every solver flies a non-empty Mach `bc_segments` table. Without one,
-    /// `TrajectorySolver` and `fast_trajectory::fast_integrate` fly the scalar BC, while the RK45
-    /// kernel behind `fast_integrate_with_segments` /
-    /// `trajectory_integration::integrate_trajectory` / `derivatives::compute_derivatives`
-    /// auto-estimates a ladder when `bc_segments` is `None` (MBA-955, legacy opt-in).
+    /// ladder, every solver flies a non-empty Mach `bc_segments` table. Without one, every
+    /// solver path flies the ladder estimated from the bullet's BC, drag model, caliber and
+    /// weight ([`Self::velocity_bc_schedule`]; MBA-955, opt-in) when `bc_segments` is `None`.
+    /// Through 0.52.0 `TrajectorySolver` and `fast_trajectory::fast_integrate` flew the scalar
+    /// BC there while the RK45 kernel estimated the ladder; [`Self::normalize_for_solve`]
+    /// estimates it once for every path from 0.53.0.
     pub use_bc_segments: bool,
     pub bc_segments: Option<Vec<(f64, f64)>>, // Mach-BC pairs
     pub bc_segments_data: Option<Vec<crate::BCSegmentData>>, // Velocity-BC segments
@@ -340,7 +379,18 @@ pub struct BallisticInputs {
     /// into reference Cd when `bc_value` is already the retardation denominator (MBA-1184).
     pub use_form_factor: bool,
     pub enable_wind_shear: bool,
+    /// The wind shear model, read only with `enable_wind_shear` set: `none`, `logarithmic`,
+    /// `power_law`, `ekman_spiral` or `custom_layers`, or an alias
+    /// ([`crate::wind_shear::WindShearModel::from_name`]). `ekman_spiral` needs `latitude`;
+    /// `custom_layers` needs `wind_layers`. A solver refuses a name it does not know.
     pub wind_shear_model: String,
+    /// The wind layers the `custom_layers` shear model flies (0.52.0): each a height above the
+    /// ground, a speed and the direction the wind comes from (shot-relative, 0 = headwind, 90 =
+    /// from the right), in any order. They are the wind, so `wind_speed` must be 0 and no range
+    /// wind segments may be given; between layers the wind is interpolated linearly in vector
+    /// components, and beyond them the end layers hold. Empty unless the model is
+    /// `custom_layers`.
+    pub wind_layers: Vec<crate::wind_shear::WindLayer>,
     pub enable_trajectory_sampling: bool,
     pub sample_interval: f64, // meters
     /// Which plane sampled drop values are referenced to (MBA-1403). The default
@@ -354,10 +404,15 @@ pub struct BallisticInputs {
     pub drops_reference: DropsReference,
     pub enable_pitch_damping: bool,
     pub enable_precession_nutation: bool,
-    // MBA-959: apply aerodynamic jump as a muzzle launch-angle perturbation.
-    // EXPERIMENTAL — the underlying model is heuristic and not yet validated; default OFF.
+    // MBA-959: apply aerodynamic jump as a muzzle launch-angle perturbation: Litz's crosswind
+    // estimator on the Miller Sg (crate::aerodynamic_jump). EXPERIMENTAL — a regression best
+    // near Sg 1.75; default OFF.
     pub enable_aerodynamic_jump: bool,
-    pub use_cluster_bc: bool, // Use cluster-based BC degradation
+    /// Correct the scalar BC for velocity with the bullet-cluster ladder
+    /// ([`crate::cluster_bc`]). The ladder is fitted against G7, so it applies only to a G7
+    /// `bc_value` with no BC segments and no custom drag table; otherwise the solver ignores
+    /// it (the CLI's `--use-cluster-bc` refuses those loads instead).
+    pub use_cluster_bc: bool,
 
     // Custom drag model support
     /// A caller-supplied Cd-vs-Mach curve that replaces the `bc_type` G-model curve at every
@@ -428,6 +483,36 @@ impl BallisticInputs {
     )]
     pub fn humidity_percent(&self) -> f64 {
         self.humidity_percent
+    }
+
+    /// These inputs as a rifle's zero is solved from them: without the shot's Coriolis
+    /// (`enable_coriolis` off, no `latitude`, `shot_azimuth` 0), everything else unchanged.
+    ///
+    /// A rifle is zeroed once and carried to every shot, so the Earth's rotation on a given
+    /// shot belongs to that shot, not to the zero. The CLI's `trajectory --auto-zero` has
+    /// always solved its zero this way (its zero inputs never carry Coriolis), and every engine
+    /// zero search now does: the zero trials apply [`Self::clear_shot_coriolis`], so
+    /// `solve-json`, the C ABI, the truing solves and the `calculate_zero_angle*` functions zero
+    /// a Coriolis shot where the CLI does, and only the flight after the zero carries Coriolis.
+    pub fn rifle_zero_inputs(&self) -> BallisticInputs {
+        let mut inputs = self.clone();
+        inputs.clear_shot_coriolis();
+        inputs
+    }
+
+    /// Leaves out the shot's Coriolis in place: [`Self::rifle_zero_inputs`] without the copy.
+    ///
+    /// The latitude stays when `ekman_spiral` wind shear reads it (0.52.0): there it is the
+    /// wind's, and Coriolis is off with `enable_coriolis` alone.
+    pub fn clear_shot_coriolis(&mut self) {
+        self.enable_coriolis = false;
+        let ekman_reads_latitude = self.enable_wind_shear
+            && crate::wind_shear::WindShearModel::from_name(&self.wind_shear_model)
+                == Some(WindShearModel::EkmanSpiral);
+        if !ekman_reads_latitude {
+            self.latitude = None;
+        }
+        self.shot_azimuth = 0.0;
     }
 
     /// Azimuth bias (radians) a zero solved at `zero_distance_m` applies to the launch
@@ -537,6 +622,27 @@ impl BallisticInputs {
         }
     }
 
+    /// The velocity-keyed BC schedule these inputs fly, in fps bands: the explicit
+    /// `bc_segments_data` when `use_bc_segments` is on and it is non-empty, else (with no Mach
+    /// table) the schedule estimated from the bullet's BC, drag model, caliber and weight,
+    /// else `None` (the scalar BC, or the Mach table, flies). Every solver path flies exactly
+    /// this schedule (0.53.0); a caller can read it to label what flew.
+    pub fn velocity_bc_schedule(&self) -> Option<Vec<crate::BCSegmentData>> {
+        if !self.use_bc_segments {
+            return None;
+        }
+        if let Some(segments) = self.bc_segments_data.as_ref().filter(|s| !s.is_empty()) {
+            return Some(segments.clone());
+        }
+        if self.bc_segments.is_some() {
+            return None;
+        }
+        let mut derived = self.clone();
+        derived.caliber_inches = derived.bullet_diameter / 0.0254;
+        derived.weight_grains = derived.bullet_mass / crate::constants::GRAINS_TO_KG;
+        crate::derivatives::estimate_bc_segments_for(&derived, derived.bc_value)
+    }
+
     /// Apply every input-conditioning step integration requires, exactly once (MBA-1415).
     ///
     /// **Every public entry point into integration must call this**, not just
@@ -556,6 +662,32 @@ impl BallisticInputs {
     /// just converted into, so a second call finds nothing to do). A step that scales a value
     /// in place without disarming itself would double-apply silently — do not add one.
     pub fn normalize_for_solve(&mut self) {
+        // Derived imperial fields, recomputed from the canonical SI values. These are an
+        // absolute override, NOT a fallback: a caller that sets only `caliber_inches` /
+        // `weight_grains` and leaves the SI fields at their defaults has those imperial values
+        // overwritten here. SI is authoritative on these inputs. First, because the schedule
+        // estimate below reads them.
+        self.caliber_inches = self.bullet_diameter / 0.0254;
+        self.weight_grains = self.bullet_mass / crate::constants::GRAINS_TO_KG;
+
+        // `use_bc_segments` with no velocity schedule and no Mach table flies the schedule
+        // estimated from the bullet, on every solver path (0.53.0): the per-step derivative
+        // path always estimated it, while this solver flew the scalar BC, so a caller's flight
+        // depended on the path it took. Estimated from the declared BC before the reference
+        // conversion below, which then converts the schedule with every other BC. Disarms
+        // itself: the schedule it stores is a schedule.
+        if self.use_bc_segments
+            && self
+                .bc_segments_data
+                .as_ref()
+                .is_none_or(|segments| segments.is_empty())
+            && self.bc_segments.is_none()
+        {
+            if let Some(segments) = self.velocity_bc_schedule() {
+                self.bc_segments_data = Some(segments);
+            }
+        }
+
         // MBA-1365: normalize a declared Army-Standard-Metro BC reference to the ICAO
         // reference this engine's retardation constant (CD_TO_RETARD) is calibrated against,
         // before any retardation math runs. Every BC representation on these inputs (the
@@ -587,13 +719,6 @@ impl BallisticInputs {
             // makes a second call a no-op instead of a silent second scaling.
             self.bc_reference_standard = BcReferenceStandard::Icao;
         }
-
-        // Derived imperial fields, recomputed from the canonical SI values. These are an
-        // absolute override, NOT a fallback: a caller that sets only `caliber_inches` /
-        // `weight_grains` and leaves the SI fields at their defaults has those imperial values
-        // overwritten here. SI is authoritative on these inputs.
-        self.caliber_inches = self.bullet_diameter / 0.0254;
-        self.weight_grains = self.bullet_mass / crate::constants::GRAINS_TO_KG;
 
         // Resolve the muzzle velocity for the ambient temperature before integration. A
         // measured powder-temperature -> velocity curve (data-driven, non-linear) takes
@@ -637,6 +762,7 @@ impl Default for BallisticInputs {
             // default mass/diameter (was a mass-blind 4.5-caliber literal). The twist default below
             // stays a fixed 1:12" per the ticket (a constant is a sensible velocity-agnostic default).
             bullet_length: crate::stability::estimate_bullet_length_m(diameter_m, mass_kg),
+            plastic_tip_length: 0.0,
 
             // Targeting and positioning
             muzzle_angle: muzzle_angle_rad,
@@ -697,6 +823,7 @@ impl Default for BallisticInputs {
             use_form_factor: false,
             enable_wind_shear: false,
             wind_shear_model: "none".to_string(),
+            wind_layers: Vec::new(),
             enable_trajectory_sampling: false,
             sample_interval: 10.0,                // Default 10 meter intervals
             drops_reference: DropsReference::Los, // historical LOS-perpendicular drops
@@ -1191,10 +1318,24 @@ pub struct TrajectoryResult {
     pub termination: TrajectoryTermination,
     pub points: Vec<TrajectoryPoint>,
     pub sampled_points: Option<Vec<TrajectorySample>>, // Trajectory samples at regular intervals
-    pub min_pitch_damping: Option<f64>, // Minimum pitch damping coefficient (for stability warning)
-    pub transonic_mach: Option<f64>,    // Mach number when entering transonic regime
+    /// With `enable_trajectory_sampling`: the exact downrange distances (m, ascending) where the
+    /// path crosses the line of sight, found on the solver's dense trajectory (0.54.0). The
+    /// sampled rows flag the sample nearest each; a coarse `sample_interval` can put two
+    /// crossings between the same two samples, so these are the distances to quote. Empty
+    /// without sampling and when the path never crosses the line.
+    pub line_of_sight_crossings_m: Vec<f64>,
+    /// The most negative (most damped) pitch-damping coefficient met in flight, with
+    /// `enable_pitch_damping`. It says how strongly the flight was damped at best, not whether
+    /// it stayed damped: see `max_pitch_damping` for that.
+    pub min_pitch_damping: Option<f64>,
+    /// The least negative (least damped) pitch-damping coefficient met in flight, with
+    /// `enable_pitch_damping` (0.53.0). Positive means the flight crossed a band where pitch
+    /// damping destabilizes the bullet, so this, not `min_pitch_damping`, is the one a
+    /// stability verdict reads.
+    pub max_pitch_damping: Option<f64>,
+    pub transonic_mach: Option<f64>, // Mach number when entering transonic regime
     pub angular_state: Option<AngularState>, // Final angular state if precession/nutation enabled
-    pub max_yaw_angle: Option<f64>,     // Maximum yaw angle during flight (radians)
+    pub max_yaw_angle: Option<f64>,  // Maximum yaw angle during flight (radians)
     pub max_precession_angle: Option<f64>, // Maximum precession angle (radians)
     // MBA-959: aerodynamic-jump components applied at the muzzle (None unless
     // enable_aerodynamic_jump). EXPERIMENTAL.
@@ -1218,11 +1359,17 @@ pub struct TrajectoryResult {
     pub mach_0_9_distance_m: Option<f64>,
 }
 
+/// How far from the line of sight (metres) the zero search accepts a trial: its stop rule is
+/// `|error| < ZERO_HEIGHT_TOLERANCE_M` (MBA-193, 0.1 mm). A flight that ends at the zero distance
+/// ends within this of the line, on either side, so the crossing finders treat such an end point
+/// as a crossing at its own distance.
+pub(crate) const ZERO_HEIGHT_TOLERANCE_M: f64 = 0.0001;
+
 const RK45_TOLERANCE: f64 = 1e-6;
 const RK45_SAFETY_FACTOR: f64 = 0.9;
 const RK45_MAX_DT: f64 = 0.01;
 const RK45_MIN_DT: f64 = 1e-6;
-const TRAJECTORY_TIME_LIMIT_S: f64 = 100.0;
+pub(crate) const TRAJECTORY_TIME_LIMIT_S: f64 = 100.0;
 
 /// Hard ceiling for points retained by a single [`TrajectorySolver`] result.
 ///
@@ -1391,6 +1538,9 @@ pub struct TrajectorySolver {
     /// compose without double-counting. When `None` (default), the resolved single-station
     /// conditions are used.
     atmo_sock: Option<crate::atmosphere::AtmoSock>,
+    /// The inputs' wind shear, resolved once at construction (0.52.0): what every step
+    /// applies, or why [`Self::solve`] refuses it.
+    wind_shear: Result<Option<crate::wind_shear::KernelShear>, crate::wind_shear::WindShearError>,
 }
 
 /// Which frame a zero solve's `target_height_m` lives in (MBA-1412).
@@ -1399,11 +1549,13 @@ pub struct TrajectorySolver {
 /// height) and the rifle zeroes LEVEL, per the MBA-1286 doctrine that a zero is a property of a
 /// level rifle; `shooting_angle` applies to the subsequent shot only. Used by
 /// `calculate_zero_angle_with_conditions` and every legacy surface behind it (bindings, WASM,
-/// FFI, CLI).
+/// FFI, CLI), and by solve-json v1 under `shot.zero_frame: "level"`, which is what an inclined
+/// zero that omits `target_height_m` resolves to.
 ///
-/// `WorldVertical`: solve-json v1's documented contract (docs/SOLVE_JSON_V1.md) — the height is
-/// an absolute world-vertical height above the ground datum; inclined zeroing projects the
-/// shot-frame trajectory into the world frame (MBA-1302 behavior, unchanged).
+/// `WorldVertical`: solve-json v1's contract for a stated `target_height_m`
+/// (docs/SOLVE_JSON_V1.md) — the height is an absolute world-vertical height above the ground
+/// datum; inclined zeroing projects the shot-frame trajectory into the world frame (MBA-1302
+/// behavior, unchanged). The two frames are one search on a level shot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ZeroTargetFrame {
     SightLine,
@@ -1523,6 +1675,12 @@ impl TrajectorySolver {
             inputs.bullet_diameter,
             inputs.bullet_length,
         );
+        let wind_shear = crate::wind_shear::KernelShear::resolve(
+            inputs.enable_wind_shear,
+            &inputs.wind_shear_model,
+            inputs.latitude,
+            &inputs.wind_layers,
+        );
 
         Self {
             gravity,
@@ -1537,6 +1695,7 @@ impl TrajectorySolver {
             precession_nutation_inertias,
             wind_sock: None,
             atmo_sock: None,
+            wind_shear,
         }
     }
 
@@ -1550,7 +1709,9 @@ impl TrajectorySolver {
 
     /// Calculate a level-rifle zero with this solver's configured atmosphere, wind (including
     /// downrange segments), effects, integration method, and time step, then install the resulting
-    /// muzzle angle on this solver. The solver is mutated only after a zero has converged.
+    /// muzzle angle on this solver. The solver is mutated only after a zero has converged. The
+    /// zero leaves out the shot's Coriolis ([`BallisticInputs::rifle_zero_inputs`]), aerodynamic
+    /// jump and cant; the shot this solver then flies carries them.
     pub(crate) fn calculate_and_set_zero_angle(
         &mut self,
         target_distance_m: f64,
@@ -1695,7 +1856,7 @@ impl TrajectorySolver {
                     let error = height - target_height_m;
                     // MBA-193: height accuracy is the primary convergence criterion. At 0.1 mm,
                     // short-range zero-day atmosphere differences remain observable.
-                    if error.abs() < 0.0001 {
+                    if error.abs() < ZERO_HEIGHT_TOLERANCE_M {
                         return Ok(mid_angle);
                     }
 
@@ -1739,6 +1900,10 @@ impl TrajectorySolver {
         // MBA-959: zero on the bare bore so aerodynamic jump remains an additive fire-time POI
         // shift rather than being silently absorbed by the zero search.
         trial.inputs.enable_aerodynamic_jump = false;
+        // A zero belongs to the rifle, the Earth's rotation to the shot: the trials fly without
+        // the shot's Coriolis, as the CLI's `trajectory --auto-zero` always has, and the flight
+        // after the zero carries it.
+        trial.inputs.clear_shot_coriolis();
         // MBA-1286: a zero is a property of a level rifle's sight geometry. Cant is applied only
         // to the subsequent shot.
         trial.inputs.cant_angle = 0.0;
@@ -1746,8 +1911,9 @@ impl TrajectorySolver {
         // not sight geometry. MBA-1302 left it in the trial while shot_frame_altitude lifted
         // heights into the gravity frame, adding d*sin(shooting_angle) (~9 m at 5.71 deg /
         // 100 yd) against a sight-frame target height, so no inclined legacy caller could
-        // bracket. Zero level; shoot inclined. solve-json v1's WorldVertical contract keeps
-        // the MBA-1302 projection (its callers supply world-frame heights).
+        // bracket. Zero level; shoot inclined. solve-json v1's WorldVertical contract (a stated
+        // `target_height_m`) keeps the MBA-1302 projection (its callers supply world-frame
+        // heights).
         if frame == ZeroTargetFrame::SightLine {
             trial.inputs.shooting_angle = 0.0;
         }
@@ -1828,6 +1994,8 @@ impl TrajectorySolver {
         let mut near_crossing: Option<f64> = None;
         let mut far_crossing: Option<f64> = None;
         let mut previous: Option<(f64, f64)> = None; // (downrange_m, height_error_m)
+        let mut prior_x: Option<f64> = None; // the point before `previous`
+        let mut prior_error: Option<f64> = None;
         for point in &result.points {
             let height = crate::atmosphere::shot_frame_altitude(
                 0.0,
@@ -1860,13 +2028,26 @@ impl TrajectorySolver {
                     }
                 }
             }
+            prior_x = previous.map(|(x, _)| x);
+            prior_error = previous.map(|(_, e)| e);
             previous = Some((point.position.x, error));
         }
         // The loop above only resolves a point once a later point makes it `previous`; catch
-        // the trajectory's very last sampled point landing exactly on the line too.
+        // the trajectory's very last point landing on the line too: exactly on it, or within the
+        // zero search's own tolerance (a flight that ends at the zero distance ends within
+        // `ZERO_HEIGHT_TOLERANCE_M` of the line on whichever side the search stopped, so a sign
+        // change in the last interval is a coin flip). Not when that interval already crossed.
         if let Some((last_x, last_error)) = previous {
-            if last_error == 0.0 {
-                if near_crossing.is_none() {
+            let crossed_in_last_interval = prior_x.is_some_and(|x0| {
+                [near_crossing, far_crossing]
+                    .iter()
+                    .flatten()
+                    .any(|&c| c > x0 && c <= last_x)
+            });
+            if last_error == 0.0
+                || (last_error.abs() <= ZERO_HEIGHT_TOLERANCE_M && !crossed_in_last_interval)
+            {
+                if near_crossing.is_none() && prior_error.is_none_or(|e| e < 0.0) {
                     near_crossing = Some(last_x);
                 } else {
                     far_crossing = Some(last_x);
@@ -2010,6 +2191,21 @@ impl TrajectorySolver {
     /// fields, so validation belongs here: it sees the effective muzzle velocity, covers values
     /// changed through solver setters, and applies uniformly to Euler, RK4, and RK45.
     fn validate_for_solve(&self) -> Result<(), BallisticsError> {
+        // Shear that cannot be flown is refused, never flown as other shear or as none: an
+        // unknown model, ekman_spiral without a usable latitude, custom_layers without valid
+        // layers, or layers with another model. Custom layers are the wind, so an entered wind
+        // (a speed or range segments) beside them is refused too.
+        match &self.wind_shear {
+            Err(error) => return Err(BallisticsError::from(error.to_string())),
+            Ok(Some(crate::wind_shear::KernelShear::Layers(_)))
+                if self.wind.speed != 0.0 || self.wind_sock.is_some() =>
+            {
+                return Err(BallisticsError::from(
+                    crate::wind_shear::WindShearError::LayersWithEnteredWind.to_string(),
+                ));
+            }
+            Ok(_) => {}
+        }
         let require_finite = |name: &str, value: f64| {
             if value.is_finite() {
                 Ok(())
@@ -2041,6 +2237,16 @@ impl TrajectorySolver {
         require_positive("bullet_mass", self.inputs.bullet_mass)?;
         require_positive("bullet_diameter", self.inputs.bullet_diameter)?;
         require_positive("muzzle_velocity", self.inputs.muzzle_velocity)?;
+        // 0.54.0: a plastic tip is part of the bullet's length, so it must be shorter than it.
+        if let Some(reason) = crate::stability::plastic_tip_length_refusal(
+            self.inputs.plastic_tip_length,
+            self.inputs.bullet_length,
+        ) {
+            return Err(BallisticsError::from(format!(
+                "plastic_tip_length = {} m with bullet_length = {} m: {reason}",
+                self.inputs.plastic_tip_length, self.inputs.bullet_length
+            )));
+        }
         // MBA-1356: cd_scale multiplies the custom-deck Cd; a non-finite or non-positive value
         // would zero/invert drag or poison integration with NaN. Required unconditionally (not
         // gated on custom_drag_table) since the default (1.0) is always valid and a caller could
@@ -2269,6 +2475,7 @@ impl TrajectorySolver {
 
         for (name, value) in [
             ("min_pitch_damping", result.min_pitch_damping),
+            ("max_pitch_damping", result.max_pitch_damping),
             ("transonic_mach", result.transonic_mach),
             ("max_yaw_angle", result.max_yaw_angle),
             ("max_precession_angle", result.max_precession_angle),
@@ -2390,14 +2597,29 @@ impl TrajectorySolver {
             step_start.y,
             self.inputs.shooting_angle,
         );
-        crate::atmosphere::air_aloft_refusal(
+        match crate::atmosphere::air_aloft_refusal(
             &KernelAtmosphere::Station(*station),
             self.atmo_sock.as_ref(),
             step_start.x,
             altitude_m,
             step_s * self.speed_budget(end_time),
-        )
-        .map_or(error, BallisticsError::from)
+            self.inputs.muzzle_velocity,
+            self.wind_speed_bound(),
+        ) {
+            Some(crate::atmosphere::AloftRefusal::Air(refusal)) => BallisticsError::from(refusal),
+            Some(crate::atmosphere::AloftRefusal::Flight(flight)) => BallisticsError::from(flight),
+            None => error,
+        }
+    }
+
+    /// The largest wind speed this flight can meet, m/s: the scalar wind's horizontal and
+    /// vertical speeds together, or a segmented wind's fastest segment.
+    fn wind_speed_bound(&self) -> f64 {
+        let scalar_wind = self.wind.speed.abs() + self.wind.vertical_speed.abs();
+        match &self.wind_sock {
+            Some(sock) => scalar_wind.max(sock.max_speed_mps()),
+            None => scalar_wind,
+        }
     }
 
     /// Ceiling on ground-frame speed a physical trajectory can reach by time `t` (see
@@ -2405,12 +2627,8 @@ impl TrajectorySolver {
     /// wind-shear amplification and integrator transients; genuine divergence clears the
     /// budget by orders of magnitude.
     fn speed_budget(&self, time: f64) -> f64 {
-        let scalar_wind = self.wind.speed.abs() + self.wind.vertical_speed.abs();
-        let wind_bound = match &self.wind_sock {
-            Some(sock) => scalar_wind.max(sock.max_speed_mps()),
-            None => scalar_wind,
-        };
-        2.0 * (self.inputs.muzzle_velocity + wind_bound + 10.0) + self.gravity.magnitude() * time
+        2.0 * (self.inputs.muzzle_velocity + self.wind_speed_bound() + 10.0)
+            + self.gravity.magnitude() * time
     }
 
     /// Store one public trajectory point, collapsing a downrange stall, without exceeding the
@@ -2565,34 +2783,20 @@ impl TrajectorySolver {
         // fast-integrate path (fast_trajectory::aerodynamic_jump_launch_offset_rad) and
         // the lateral windage sign, so a from-the-right wind on a right-twist barrel
         // jumps the impact UP and drifts it left.
-        const MS_TO_MPH: f64 = 2.236_936_292_054_4;
         let crosswind_from_right_mps = if let Some(sock) = &self.wind_sock {
             -sock.vector_for_range_stateless(0.0)[2]
         } else {
             self.wind.speed * self.wind.direction.sin()
         };
-        let crosswind_from_right_mph = crosswind_from_right_mps * MS_TO_MPH;
+        let crosswind_from_right_mph = crosswind_from_right_mps * crate::constants::MPH_PER_MPS;
 
-        let vertical_jump_moa = crate::aerodynamic_jump::litz_crosswind_jump_moa(
+        // The components the public `aerodynamic_jump` helpers return for the same bullet.
+        crate::aerodynamic_jump::litz_jump_components(
             sg,
             length_calibers,
             crosswind_from_right_mph,
             self.inputs.is_twist_right,
-        );
-        if !vertical_jump_moa.is_finite() {
-            return None;
-        }
-
-        const MOA_PER_RAD: f64 = 3437.7467707849;
-        Some(crate::aerodynamic_jump::AerodynamicJumpComponents {
-            vertical_jump_moa,
-            // Aerodynamic jump is a vertical effect; the Litz estimator has no horizontal term.
-            horizontal_jump_moa: 0.0,
-            jump_angle_rad: vertical_jump_moa.abs() / MOA_PER_RAD,
-            magnus_component_moa: 0.0,
-            yaw_component_moa: 0.0,
-            stabilization_factor: (sg / 1.5).clamp(0.0, 1.0),
-        })
+        )
     }
 
     /// Station temperature (°C) and absolute pressure (hPa) after presence resolution.
@@ -2656,7 +2860,7 @@ impl TrajectorySolver {
     ) -> PrecessionNutationParams {
         let (spin_inertia, transverse_inertia) = self.precession_nutation_inertias;
         let spin_rate_rad_s = if self.inputs.twist_rate > 0.0 {
-            let velocity_fps = velocity_mps * 3.28084;
+            let velocity_fps = velocity_mps * crate::constants::MPS_TO_FPS;
             let twist_rate_ft = self.inputs.twist_rate / 12.0;
             (velocity_fps / twist_rate_ft) * 2.0 * std::f64::consts::PI
         } else {
@@ -2803,27 +3007,14 @@ impl TrajectorySolver {
         self.gravity.in_frame(self.inputs.shooting_angle)
     }
 
-    /// The boundary-layer model this solver applies, or `None` when shear is off: the flag is
-    /// clear, or the model name is `"none"`, which every kernel and front-end reads as no shear.
+    /// The wind shear this solver applies, or `None` when shear is off: the flag is clear, or
+    /// the model is `none`. Shear that cannot be flown is `None` here and refused by
+    /// [`Self::validate_for_solve`] before any step.
     ///
-    /// Names match wind_shear::get_wind_at_position (MBA-965). An unrecognized name falls back
-    /// to the power law, the historical "exponential" behaviour that the Python and Ruby
-    /// bindings document for their dict and hash inputs; the CLI, WASM and solve-json front-ends
-    /// parse an enum, so none of them can send one. `"none"` used to fall into that fallback
-    /// too, so asking for no model applied the power law, while `fast_integrate` and the RK45
-    /// kernel applied nothing.
-    fn boundary_layer_shear_model(&self) -> Option<WindShearModel> {
-        if !self.inputs.enable_wind_shear {
-            return None;
-        }
-        match self.inputs.wind_shear_model.as_str() {
-            "none" => None,
-            "logarithmic" => Some(WindShearModel::Logarithmic),
-            "power_law" | "powerlaw" | "exponential" => Some(WindShearModel::PowerLaw),
-            "ekman_spiral" | "ekman" => Some(WindShearModel::EkmanSpiral),
-            "custom_layers" | "custom" => Some(WindShearModel::CustomLayers),
-            _ => Some(WindShearModel::PowerLaw),
-        }
+    /// Names are read by [`crate::wind_shear::WindShearModel::from_name`]. Through 0.51 an
+    /// unrecognized name fell back to the power law; from 0.52.0 it is refused.
+    fn kernel_wind_shear(&self) -> Option<&crate::wind_shear::KernelShear> {
+        self.wind_shear.as_ref().ok().and_then(Option::as_ref)
     }
 
     fn get_wind_at_altitude(&self, height_agl_m: f64, model: WindShearModel) -> Vector3<f64> {
@@ -2959,7 +3150,7 @@ impl TrajectorySolver {
     /// Shared post-integration sampling used by all three integrators (MBA-1403).
     ///
     /// Builds the `TrajectoryData`/`TrajectoryOutputs` pair and runs
-    /// [`sample_trajectory`] when `enable_trajectory_sampling` is set. This is the
+    /// [`sample_trajectory_with_crossings`] when `enable_trajectory_sampling` is set. This is the
     /// single place the sampler's LOS datum (`target_vertical_height_m`) is chosen,
     /// replacing three per-integrator copies that had to be edited in parallel.
     fn build_sampled_points(
@@ -2968,9 +3159,9 @@ impl TrajectorySolver {
         max_height: f64,
         transonic_distances: Vec<f64>,
         mach_transitions: &MachTransitionTracker,
-    ) -> Result<Option<Vec<TrajectorySample>>, BallisticsError> {
+    ) -> Result<(Option<Vec<TrajectorySample>>, Vec<f64>), BallisticsError> {
         if !self.inputs.enable_trajectory_sampling {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         }
 
         let last_point = points.last().ok_or("No trajectory points generated")?;
@@ -3016,7 +3207,7 @@ impl TrajectorySolver {
         };
 
         // Sample at specified intervals
-        let mut samples = sample_trajectory(
+        let (mut samples, crossings) = sample_trajectory_with_crossings(
             &trajectory_data,
             &outputs,
             self.inputs.sample_interval,
@@ -3035,7 +3226,7 @@ impl TrajectorySolver {
                 sample.drop_m /= cos_theta;
             }
         }
-        Ok(Some(samples))
+        Ok((Some(samples), crossings))
     }
 
     fn solve_euler(&self) -> Result<TrajectoryResult, BallisticsError> {
@@ -3065,6 +3256,7 @@ impl TrajectorySolver {
         let mut collapsed_steps = 0;
         let mut max_height = position.y;
         let mut min_pitch_damping = f64::INFINITY; // Track minimum pitch damping coefficient
+        let mut max_pitch_damping = f64::NEG_INFINITY; // ...and the least damped point
         let mut transonic_mach = None; // Track when we enter transonic
                                        // Downrange distances where the projectile crosses Mach 1.2 (transonic) then Mach 1.0
                                        // (subsonic), so the sampled trajectory output can flag those transitions
@@ -3168,10 +3360,10 @@ impl TrajectorySolver {
                 // Calculate pitch damping coefficient
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
 
-                // Track minimum (most critical for stability)
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                // Track the most and the least damped points: the least damped one (the
+                // maximum) is what a stability verdict reads.
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Calculate precession/nutation if enabled
@@ -3249,7 +3441,7 @@ impl TrajectorySolver {
         let last_point = points.last().ok_or("No trajectory points generated")?;
 
         // Create trajectory sampling data if enabled (shared helper, MBA-1403)
-        let sampled_points =
+        let (sampled_points, line_of_sight_crossings_m) =
             self.build_sampled_points(&points, max_height, transonic_distances, &mach_transitions)?;
 
         Ok(TrajectoryResult {
@@ -3264,8 +3456,14 @@ impl TrajectorySolver {
             termination,
             points,
             sampled_points,
+            line_of_sight_crossings_m,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
+            } else {
+                None
+            },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
             } else {
                 None
             },
@@ -3317,6 +3515,7 @@ impl TrajectorySolver {
         let mut collapsed_steps = 0;
         let mut max_height = position.y;
         let mut min_pitch_damping = f64::INFINITY; // Track minimum pitch damping coefficient
+        let mut max_pitch_damping = f64::NEG_INFINITY; // ...and the least damped point
         let mut transonic_mach = None; // Track when we enter transonic
                                        // Downrange distances where the projectile crosses Mach 1.2 (transonic) then Mach 1.0
                                        // (subsonic), so the sampled trajectory output can flag those transitions
@@ -3419,10 +3618,10 @@ impl TrajectorySolver {
                 // Calculate pitch damping coefficient
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
 
-                // Track minimum (most critical for stability)
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                // Track the most and the least damped points: the least damped one (the
+                // maximum) is what a stability verdict reads.
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Calculate precession/nutation if enabled (RK4 solver)
@@ -3512,7 +3711,7 @@ impl TrajectorySolver {
         let last_point = points.last().ok_or("No trajectory points generated")?;
 
         // Create trajectory sampling data if enabled (shared helper, MBA-1403)
-        let sampled_points =
+        let (sampled_points, line_of_sight_crossings_m) =
             self.build_sampled_points(&points, max_height, transonic_distances, &mach_transitions)?;
 
         Ok(TrajectoryResult {
@@ -3527,8 +3726,14 @@ impl TrajectorySolver {
             termination,
             points,
             sampled_points,
+            line_of_sight_crossings_m,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
+            } else {
+                None
+            },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
             } else {
                 None
             },
@@ -3608,6 +3813,7 @@ impl TrajectorySolver {
         // RK45 path always reported null even with --enable-pitch-damping /
         // --enable-precession set. Mirror the RK4 tracking here.
         let mut min_pitch_damping = f64::INFINITY;
+        let mut max_pitch_damping = f64::NEG_INFINITY;
         let mut transonic_mach: Option<f64> = None;
         let pitch_coeffs = PitchDampingCoefficients::from_bullet_type(
             self.inputs.bullet_model.as_deref().unwrap_or("default"),
@@ -3674,9 +3880,8 @@ impl TrajectorySolver {
                     transonic_mach = Some(mach);
                 }
                 let pitch_damping = calculate_pitch_damping_coefficient(mach, &pitch_coeffs);
-                if pitch_damping < min_pitch_damping {
-                    min_pitch_damping = pitch_damping;
-                }
+                min_pitch_damping = min_pitch_damping.min(pitch_damping);
+                max_pitch_damping = max_pitch_damping.max(pitch_damping);
             }
 
             // Retry the same state until the embedded error estimate accepts the
@@ -3757,7 +3962,7 @@ impl TrajectorySolver {
         let last_point = points.last().unwrap();
 
         // Generate sampled trajectory points if enabled (shared helper, MBA-1403)
-        let sampled_points =
+        let (sampled_points, line_of_sight_crossings_m) =
             self.build_sampled_points(&points, max_height, transonic_distances, &mach_transitions)?;
 
         Ok(TrajectoryResult {
@@ -3772,8 +3977,14 @@ impl TrajectorySolver {
             termination,
             points,
             sampled_points,
+            line_of_sight_crossings_m,
             min_pitch_damping: if self.inputs.enable_pitch_damping {
                 Some(min_pitch_damping)
+            } else {
+                None
+            },
+            max_pitch_damping: if self.inputs.enable_pitch_damping {
+                Some(max_pitch_damping)
             } else {
                 None
             },
@@ -3978,20 +4189,32 @@ impl TrajectorySolver {
         wind_vector: &Vector3<f64>,
         station: &StationAir,
     ) -> Vector3<f64> {
-        // Resolve the wind at this point. Downrange-segmented wind (when supplied)
-        // takes precedence and is sampled by downrange distance (position.x) per
-        // step; otherwise altitude-dependent shear (if enabled); otherwise the
-        // constant `wind_vector`. Segmented wind is not combined with shear (the
-        // CLI/WASM front-ends reject that combination), so the order is safe.
-        let actual_wind = if let Some(ref sock) = self.wind_sock {
-            sock.vector_for_range_stateless(position.x)
-        } else if let Some(model) = self.boundary_layer_shear_model() {
-            self.get_wind_at_altitude(
-                crate::wind_shear::shear_height_agl_m(position.y, self.inputs.muzzle_height),
-                model,
-            )
-        } else {
-            *wind_vector
+        // Resolve the wind at this point: the downrange-segmented wind (when supplied), sampled
+        // by downrange distance (position.x) per step, or the constant wind; then the shear (if
+        // enabled) at the height above the ground, applied to that local wind as the RK45 and
+        // fast kernels apply it to theirs. The CLI, WASM and solve-json front ends refuse
+        // segments with shear; through 0.51 this solver dropped the shear when given both.
+        // Custom layers are the wind (validate_for_solve refuses an entered wind beside them).
+        let shear_height_agl =
+            || crate::wind_shear::shear_height_agl_m(position.y, self.inputs.muzzle_height);
+        let actual_wind = match (self.kernel_wind_shear(), &self.wind_sock) {
+            (None, Some(sock)) => sock.vector_for_range_stateless(position.x),
+            (None, None) => *wind_vector,
+            (Some(shear), Some(sock)) => shear.apply(
+                sock.vector_for_range_stateless(position.x),
+                shear_height_agl(),
+            ),
+            (Some(crate::wind_shear::KernelShear::Scale(model)), None) => {
+                self.get_wind_at_altitude(shear_height_agl(), *model)
+            }
+            (Some(shear), None) => shear.apply(
+                crate::wind::wind_vector(
+                    self.wind.speed,
+                    self.wind.direction,
+                    self.wind.vertical_speed,
+                ),
+                shear_height_agl(),
+            ),
         };
         let actual_wind =
             crate::derivatives::level_vector_to_shot_frame(actual_wind, self.inputs.shooting_angle);
@@ -4047,7 +4270,7 @@ impl TrajectorySolver {
         let (cd, retard_denom) = self.drag_terms(velocity_magnitude, speed_of_sound);
 
         // Convert velocity to fps (still used below outside the BC lookup).
-        let velocity_fps = velocity_magnitude * 3.28084;
+        let velocity_fps = velocity_magnitude * crate::constants::MPS_TO_FPS;
 
         // Use proper ballistics retardation formula
         // This matches the proven formula from fast_trajectory.rs
@@ -4146,6 +4369,9 @@ impl TrajectorySolver {
                 d_in,
                 l_in,
                 air_density,
+            ) * crate::stability::plastic_tip_stability_factor(
+                &self.inputs,
+                self.inputs.bullet_length,
             );
 
             // Yaw of repose (radians); zero for unstable bullets (Sg <= 1).
@@ -4209,7 +4435,7 @@ impl TrajectorySolver {
     fn drag_terms(&self, velocity_magnitude: f64, speed_of_sound: f64) -> (f64, f64) {
         let cd = self.calculate_drag_coefficient(velocity_magnitude, speed_of_sound);
 
-        let velocity_fps = velocity_magnitude * 3.28084;
+        let velocity_fps = velocity_magnitude * crate::constants::MPS_TO_FPS;
 
         // Match the other solver families' BC precedence: enabled velocity-keyed segments first,
         // then legacy Mach-keyed segments, then the scalar BC. `use_bc_segments` gates velocity
@@ -4448,6 +4674,26 @@ impl MonteCarloResults {
         } else {
             Some(radial_misses[radial_misses.len() / 2])
         }
+    }
+
+    /// Miss-radius statistics of the samples that reached the target plane, about their own
+    /// mean point of impact: [`crate::monte_carlo::radial_dispersion`] with x the lateral
+    /// deviation (`impact_positions[i].z`, positive right) and y the vertical one
+    /// (`impact_positions[i].y`, positive up), both meters from the unperturbed shot at the
+    /// target plane.
+    ///
+    /// Unlike [`target_plane_cep`](Self::target_plane_cep), which measures each miss from the
+    /// unperturbed shot, these radii are measured from the group's center, as a group on paper
+    /// is. Its `n` counts the arrivals only: a sample that fell short adds nothing. `None` when
+    /// fewer than 2 samples reached the plane.
+    pub fn target_plane_dispersion(&self) -> Option<crate::monte_carlo::RadialDispersion> {
+        let (lateral, vertical): (Vec<f64>, Vec<f64>) = self
+            .impact_positions
+            .iter()
+            .filter(|position| Self::position_reached_target(position))
+            .map(|position| (position.z, position.y))
+            .unzip();
+        crate::monte_carlo::radial_dispersion(&lateral, &vertical)
     }
 
     /// Fraction of simulations whose impact at the target plane lands within `hit_radius_m`
@@ -4692,6 +4938,18 @@ impl MonteCarloTrialSampler {
             humidity: base_inputs.humidity_percent,
             altitude: base_inputs.altitude,
         };
+        // Custom layers are the wind, so there is no entered wind for the trials to vary.
+        let custom_layers = base_inputs.enable_wind_shear
+            && crate::wind_shear::WindShearModel::from_name(&base_inputs.wind_shear_model)
+                == Some(WindShearModel::CustomLayers);
+        if custom_layers && (params.wind_speed_std_dev != 0.0 || wind_direction_std_dev != 0.0) {
+            return Err(BallisticsError::from(
+                "custom wind layers are the wind: Monte Carlo varies the entered wind's speed \
+                 and direction, which the layers replace; set the wind speed and direction \
+                 spreads to 0"
+                    .to_string(),
+            ));
+        }
         let target_hint = params
             .target_distance
             .unwrap_or(base_inputs.target_distance);
@@ -5400,7 +5658,9 @@ pub fn run_monte_carlo_adaptive_seeded_with_station_presence(
     })
 }
 
-// Calculate zero angle for a target
+/// Calculate the zero angle for a target. Like every zero in this crate it leaves out the shot's
+/// Coriolis ([`BallisticInputs::rifle_zero_inputs`]): the inputs' `enable_coriolis`, `latitude`
+/// and `shot_azimuth` do not change it.
 pub fn calculate_zero_angle(
     inputs: BallisticInputs,
     target_distance: f64,
@@ -6543,7 +6803,9 @@ mod result_sanity_tests {
             termination: TrajectoryTermination::MaxRange,
             points: vec![],
             sampled_points: None,
+            line_of_sight_crossings_m: Vec::new(),
             min_pitch_damping: None,
+            max_pitch_damping: None,
             transonic_mach: None,
             angular_state: None,
             max_yaw_angle: None,
@@ -6976,6 +7238,36 @@ mod monte_carlo_result_tests {
         assert_eq!(one_hit_one_shortfall.hit_probability(0.3), 0.5);
     }
 
+    /// The dispersion counts arrivals only, reads z as x (lateral) and y as y (vertical), and
+    /// measures from the arrivals' own center.
+    #[test]
+    fn target_plane_dispersion_is_about_the_arrivals_center() {
+        let lateral = [0.10, 0.30, 0.20, 0.25, 0.15];
+        let vertical = [-0.40, -0.20, -0.35, -0.30, -0.25];
+        let mut positions: Vec<Vector3<f64>> = lateral
+            .iter()
+            .zip(vertical)
+            .map(|(z, y)| Vector3::new(0.0, y, *z))
+            .collect();
+        positions.insert(2, Vector3::new(0.0, TARGET_NOT_REACHED_SENTINEL_M, 0.0));
+        let results = make_results(positions);
+
+        let d = results.target_plane_dispersion().unwrap();
+        assert_eq!(
+            Some(d),
+            crate::monte_carlo::radial_dispersion(&lateral, &vertical)
+        );
+        assert_eq!(d.n, 5);
+        assert!((d.center_x - 0.2).abs() < 1e-15);
+        assert!((d.center_y + 0.3).abs() < 1e-15);
+
+        let one_arrival = make_results(vec![
+            Vector3::new(0.0, 0.1, 0.2),
+            Vector3::new(0.0, TARGET_NOT_REACHED_SENTINEL_M, 0.0),
+        ]);
+        assert_eq!(one_arrival.target_plane_dispersion(), None);
+    }
+
     // MBA-1317: WEZ rectangular hit probability.
     #[test]
     fn rect_hit_probability_checks_independent_axis_halves() {
@@ -7052,22 +7344,27 @@ mod station_presence_twin_tests {
         // 20.667807586483896 -> 20.66780758664646 m (+7.9e-12) and far 224.33240698998765 ->
         // 224.33240545071135 m (-6.9e-9) at 150 m, and near 20.665489730827762 -> 20.66548973089652
         // m (+3.3e-12) and far 227.33514089305447 -> 227.33514021685897 m (-3.0e-9) at 1500 m.
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: the zero angles did not move; near
+        // 20.66780758664646 -> 20.667807585268996 m and far 224.33240545071135 ->
+        // 224.3324071964236 m at 150 m, near 20.66548973089652 -> 20.665489729668966 m and far
+        // 227.33514021685897 -> 227.33514182203456 m at 1500 m (-1.4e-9 to +1.8e-6 m).
         let cases = [
             (
                 20.0,
                 1013.0,
                 150.0,
                 f64::from_bits(0x3f65f73333333333),
-                f64::from_bits(0x4034aaf57020aad0),
-                f64::from_bits(0x406c0aa310c17a28),
+                f64::from_bits(0x4034aaf5701ac046),
+                f64::from_bits(0x406c0aa3146ab305),
             ),
             (
                 15.0,
                 850.0,
                 1500.0,
                 f64::from_bits(0x3f6594ccccccccce),
-                f64::from_bits(0x4034aa5d88f6063f),
-                f64::from_bits(0x406c6ab977f9df7a),
+                f64::from_bits(0x4034aa5d88f0c089),
+                f64::from_bits(0x406c6ab97b57a521),
             ),
         ];
         for (t, p, alt, zero, near, far) in cases {
@@ -7238,14 +7535,14 @@ mod station_presence_twin_tests {
             0.14_f64.to_bits()
         );
         // The legacy seeded pins of `monte_carlo_seeded_tests`, re-captured with them for the
-        // aloft change.
-        let expected_ranges: [f64; 3] = [1907.9716332174821, 1936.4071333440454, 1912.81384414182];
+        // aloft change and again for 0.53.0's exact m/s-to-fps factor.
+        let expected_ranges: [f64; 3] = [1907.971675254514, 1936.4071761355535, 1912.8138856641388];
         let expected_velocities: [f64; 3] =
-            [238.6179931921287, 239.9185187950357, 243.14025219104838];
+            [238.61799882917347, 239.91852440302557, 243.14025785167132];
         let expected_positions: [(f64, f64); 3] = [
-            (-0.06435559190712015, 0.7344970251956466),
-            (0.5769422272471794, 0.2722720177468328),
-            (-0.7440424901848259, 0.15418044529361857),
+            (-0.0643555891027261, 0.7344970251940016),
+            (0.5769422288757002, 0.272272017857722),
+            (-0.7440424902936682, 0.1541804454119371),
         ];
         for i in 0..3 {
             assert_eq!(results.ranges[i].to_bits(), expected_ranges[i].to_bits());
@@ -7288,18 +7585,24 @@ mod station_presence_twin_tests {
         // and 1938.055244658578 -> 1938.0537040308395 m (-8.0e-7 to -8.7e-7); velocities
         // 243.03343313165846 -> 243.0324000563029, 244.31973944033203 -> 244.3187166797008 and
         // 247.59724147726604 -> 247.596028157198 m/s (-4.2e-6 to -4.9e-6).
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: ranges 1933.7006673718802 -> 1933.7007095995816,
+        // 1962.5957266568341 -> 1962.5957696498547 and 1938.0537040308395 -> 1938.0537457187465 m
+        // (+4.2e-5 to +4.3e-5); velocities 243.0324000563029 -> 243.03240572734092,
+        // 244.3187166797008 -> 244.31872232338907 and 247.596028157198 -> 247.59603386549796 m/s
+        // (+5.6e-6 to +5.7e-6).
         let pinned = [
             (
-                f64::from_bits(0x409e36cd7bbf5e66),
-                f64::from_bits(0x406e61096bd7c6b4),
+                f64::from_bits(0x409e36cd86d138c9),
+                f64::from_bits(0x406e610977bc643c),
             ),
             (
-                f64::from_bits(0x409eaa62062b31d5),
-                f64::from_bits(0x406e8a32ed528026),
+                f64::from_bits(0x409eaa621170684d),
+                f64::from_bits(0x406e8a32f9286ec2),
             ),
             (
-                f64::from_bits(0x409e4836fe30807a),
-                f64::from_bits(0x406ef312a9a45523),
+                f64::from_bits(0x409e4837091e2144),
+                f64::from_bits(0x406ef312b59cf3e9),
             ),
         ];
         let seeded = run_monte_carlo_with_wind_and_direction_std_dev_seeded(
@@ -7391,15 +7694,20 @@ mod station_presence_twin_tests {
             // the hit probability did not move; the mean impact velocity 244.8044668331616 ->
             // 244.80335002519013 m/s (-4.6e-6) and the mean drop at the target 0.00242533056417438
             // -> 0.002425330711117544 m (+6.1e-8).
+            // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact
+            // 1 / 0.3048, not the rounded 3.280 84), old -> new: the hit probability did not
+            // move; the mean impact velocity 244.80335002519013 -> 244.80335570200975 m/s
+            // (+5.7e-6) and the mean drop 0.002425330711117544 -> 0.0024253308971163247 m
+            // (+1.9e-10).
             assert_eq!(
                 report.hit_probability.to_bits(),
                 f64::from_bits(0x3fef99999999999a).to_bits()
             );
             assert_eq!(
                 report.mean_impact_velocity_mps.to_bits(),
-                0x406e99b50b1cadd6
+                0x406e99b5170465fc
             );
-            assert_eq!(report.mean_drop_at_target_m.to_bits(), 0x3f63de4982c26e62);
+            assert_eq!(report.mean_drop_at_target_m.to_bits(), 0x3f63de499c52ae76);
         }
         let both = run_monte_carlo_adaptive_seeded_with_station_presence(
             &in_band_mc_inputs(),
@@ -7411,7 +7719,7 @@ mod station_presence_twin_tests {
             StationAtmospherePresence::BOTH,
         )
         .unwrap();
-        assert_ne!(both.mean_impact_velocity_mps.to_bits(), 0x406e99b50b1cadd6);
+        assert_ne!(both.mean_impact_velocity_mps.to_bits(), 0x406e99b5170465fc);
     }
 
     /// Every trial's impact position is its deviation from the baseline solve, so the baseline
@@ -7597,8 +7905,11 @@ mod station_presence_twin_tests {
             // water-vapour mole fraction, with a virtual-temperature lapse): drop 2.453183461133607
             // -> 2.4531833213074137 m (-0.14 um), velocity 543.6188052770763 -> 543.6189355048916
             // m/s (+0.13 mm/s).
-            assert_eq!(output.drop.to_bits(), 0x4003a01e93c0dd30);
-            assert_eq!(output.velocity.to_bits(), 0x4080fcf394753ebe);
+            // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact
+            // 1 / 0.3048, not the rounded 3.280 84): drop 2.4531833213074137 -> 2.453183272328355
+            // m (-0.05 um), velocity 543.6189355048916 -> 543.6189511573488 m/s (+0.016 mm/s).
+            assert_eq!(output.drop.to_bits(), 0x4003a01e8d2df4d5);
+            assert_eq!(output.velocity.to_bits(), 0x4080fcf39caa1513);
         }
         let low = solve(1012.0, StationAtmospherePresence::NEITHER).velocity;
         let high = solve(1014.0, StationAtmospherePresence::NEITHER).velocity;
@@ -7734,14 +8045,24 @@ mod monte_carlo_seeded_tests {
         // 0.7344970251956466, 0.5769422971539162 -> 0.5769422272471794, 0.27227201756386726 ->
         // 0.2722720177468328, -0.7440425792472842 -> -0.7440424901848259, 0.1541804446282822 ->
         // 0.15418044529361857). The hit count did not move.
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84), old -> new: ranges 1907.9716332174821 -> 1907.971675254514,
+        // 1936.4071333440454 -> 1936.4071761355535 and 1912.81384414182 -> 1912.8138856641388 m
+        // (+4.1e-5 to +4.3e-5); velocities 238.6179931921287 -> 238.61799882917347,
+        // 239.9185187950357 -> 239.91852440302557 and 243.14025219104838 -> 243.14025785167132
+        // m/s (+5.6e-6 to +5.7e-6); the impact positions by at most 0.003 um
+        // (-0.06435559190712015 -> -0.0643555891027261, 0.7344970251956466 ->
+        // 0.7344970251940016, 0.5769422272471794 -> 0.5769422288757002, 0.2722720177468328 ->
+        // 0.272272017857722, -0.7440424901848259 -> -0.7440424902936682, 0.15418044529361857 ->
+        // 0.1541804454119371). The hit count did not move.
 
-        let expected_ranges: [f64; 3] = [1907.9716332174821, 1936.4071333440454, 1912.81384414182];
+        let expected_ranges: [f64; 3] = [1907.971675254514, 1936.4071761355535, 1912.8138856641388];
         let expected_velocities: [f64; 3] =
-            [238.6179931921287, 239.9185187950357, 243.14025219104838];
+            [238.61799882917347, 239.91852440302557, 243.14025785167132];
         let expected_positions: [(f64, f64, f64); 3] = [
-            (0.0, -0.06435559190712015, 0.7344970251956466),
-            (0.0, 0.5769422272471794, 0.2722720177468328),
-            (0.0, -0.7440424901848259, 0.15418044529361857),
+            (0.0, -0.0643555891027261, 0.7344970251940016),
+            (0.0, 0.5769422288757002, 0.272272017857722),
+            (0.0, -0.7440424902936682, 0.1541804454119371),
         ];
 
         for (i, expected) in expected_ranges.iter().enumerate() {
@@ -8524,7 +8845,7 @@ mod cluster_bc_reference_space_tests {
             AtmosphericConditions::default(),
         );
         let position = Vector3::zeros();
-        let velocity = Vector3::new(1100.0 / 3.28084, 0.0, 0.0);
+        let velocity = Vector3::new(1100.0 / crate::constants::MPS_TO_FPS, 0.0, 0.0);
         let station = solver.station_air().unwrap();
         solver.calculate_acceleration(&position, &velocity, &Vector3::zeros(), &station)
     }
@@ -8551,6 +8872,55 @@ mod cluster_bc_reference_space_tests {
             (corrected / 0.190 - 1.004).abs() < 1e-12,
             "solver selected the wrong G7 cluster multiplier: {}",
             corrected / 0.190
+        );
+    }
+
+    /// `use_bc_segments` with no schedule flies the schedule estimated from the bullet on
+    /// `TrajectorySolver`, as the per-step derivative path always did (0.53.0; through 0.52.0
+    /// the solver flew the scalar BC there, so a library caller's flight depended on the path).
+    #[test]
+    fn use_bc_segments_without_a_schedule_flies_the_estimated_schedule() {
+        let base = BallisticInputs {
+            muzzle_velocity: 2710.0 * 0.3048,
+            bc_value: 0.326,
+            bc_type: DragModel::G7,
+            bullet_mass: 140.0 * crate::constants::GRAINS_TO_KG,
+            bullet_diameter: 0.264 * 0.0254,
+            target_distance: 500.0 * 0.9144,
+            use_rk4: true,
+            ..BallisticInputs::default()
+        };
+        let impact_fps = |inputs: BallisticInputs| {
+            let mut solver = TrajectorySolver::new(
+                inputs,
+                WindConditions::default(),
+                AtmosphericConditions::default(),
+            );
+            solver.set_max_range(500.0 * 0.9144);
+            solver.solve().expect("solves").impact_velocity / 0.3048
+        };
+        let scalar = impact_fps(base.clone());
+        let flagged = BallisticInputs {
+            use_bc_segments: true,
+            ..base.clone()
+        };
+        let estimate = crate::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
+            0.326,
+            0.264,
+            140.0,
+            "140gr bullet",
+            "G7",
+        );
+        let explicit = BallisticInputs {
+            bc_segments_data: Some(estimate.clone()),
+            ..flagged.clone()
+        };
+        let (flag_only, with_schedule) = (impact_fps(flagged.clone()), impact_fps(explicit));
+        eprintln!("scalar {scalar} fps, flag only {flag_only} fps, explicit {with_schedule} fps");
+        assert_eq!(flag_only.to_bits(), with_schedule.to_bits());
+        assert!(
+            (flag_only - scalar).abs() > 1.0,
+            "{flag_only} vs scalar {scalar}"
         );
     }
 
@@ -9315,7 +9685,7 @@ mod custom_drag_reference_tests {
         );
         let sos = 340.0;
         for (fps, band_bc) in [(2600.0, 0.260), (2200.0, 0.220)] {
-            let velocity = fps / 3.28084;
+            let velocity = fps / crate::constants::MPS_TO_FPS;
             let expected = g7_table().interpolate(velocity / sos) * sd / band_bc;
             let reported = solver
                 .effective_drag_coefficient(velocity, sos)
@@ -9780,7 +10150,7 @@ mod precession_inertia_wiring_tests {
 
         let (air_density, speed_of_sound, _, _) = solver.resolved_atmosphere();
         let velocity_mps = solver.inputs.muzzle_velocity;
-        let velocity_fps = velocity_mps * 3.28084;
+        let velocity_fps = velocity_mps * crate::constants::MPS_TO_FPS;
         let twist_rate_ft = solver.inputs.twist_rate / 12.0;
         let spin_rate_rad_s = (velocity_fps / twist_rate_ft) * 2.0 * std::f64::consts::PI;
         let initial_state = AngularState {
@@ -10132,7 +10502,7 @@ mod magnus_stability_tests {
 
     #[test]
     fn magnus_uses_velocity_corrected_muzzle_stability_gate() {
-        let muzzle_velocity = 1_400.0 / 3.28084;
+        let muzzle_velocity = 1_400.0 / crate::constants::MPS_TO_FPS;
         let inputs = BallisticInputs {
             muzzle_velocity,
             bullet_mass: 168.0 * crate::constants::GRAINS_TO_KG,
@@ -10220,7 +10590,11 @@ mod magnus_stability_tests {
         let fast = magnus_acceleration(200.0);
         let slow = magnus_acceleration(100.0);
         let ratio = slow / fast;
-        let expected_ratio = 2.0_f64.powf(5.0 / 3.0);
+        // Both speeds are below 1120 ft/s, where the Miller velocity factor holds its 1120 ft/s
+        // value (0.54.0): Sg goes as (spin / V)^2, so the fixed-spin Magnus acceleration
+        // quadruples when the speed halves. Through 0.53.0 the factor kept falling below the
+        // speed of sound and the ratio was 2^(5/3).
+        let expected_ratio = 4.0;
 
         assert!(fast > 0.0 && slow > 0.0, "fast={fast}, slow={slow}");
         assert!(
@@ -10513,27 +10887,33 @@ mod coriolis_direction_tests {
         // 805.5261199258687, 805.933409072171 -> 805.9321158082175 and 806.5709746782849 ->
         // 806.5696791258861 m (Euler, RK4, RK45; -0.77 to -1.30 mm): this shot climbs above the
         // station, where the held vapour gives a faster sound speed, so Mach falls sooner.
+        // Re-captured in 0.53.0 (the drag kernels convert m/s to fps with the exact 1 / 0.3048,
+        // not the rounded 3.280 84, so the drag is 3.2e-8 lower), old -> new: Mach 1.2 at
+        // 670.9870968186207 -> 670.9871099941238, 671.7249603175201 -> 671.7249734922065 and
+        // 672.4897951903022 -> 672.4898083952156 m; Mach 1.0 at 805.5261199258687 ->
+        // 805.5261388277769, 805.9321158082175 -> 805.932134692157 and 806.5696791258861 ->
+        // 806.5696980368841 m (Euler, RK4, RK45; +0.013 to +0.019 mm).
         let cases = [
             (
                 "Euler",
                 false,
                 false,
-                670.9870968186207_f64,
-                805.5261199258687_f64,
+                670.9871099941238_f64,
+                805.5261388277769_f64,
             ),
             (
                 "RK4",
                 true,
                 false,
-                671.7249603175201_f64,
-                805.9321158082175_f64,
+                671.7249734922065_f64,
+                805.932134692157_f64,
             ),
             (
                 "RK45",
                 true,
                 true,
-                672.4897951903022_f64,
-                806.5696791258861_f64,
+                672.4898083952156_f64,
+                806.5696980368841_f64,
             ),
         ];
 
@@ -11399,10 +11779,10 @@ mod effective_drag_coefficient_tests {
         let sos = 340.0;
         // Straddle the 2400 fps boundary (fps -> m/s).
         let above = solver
-            .effective_drag_coefficient(2500.0 / 3.28084, sos)
+            .effective_drag_coefficient(2500.0 / crate::constants::MPS_TO_FPS, sos)
             .expect("cd");
         let below = solver
-            .effective_drag_coefficient(2300.0 / 3.28084, sos)
+            .effective_drag_coefficient(2300.0 / crate::constants::MPS_TO_FPS, sos)
             .expect("cd");
 
         // Lower BC below the boundary means MORE drag for the same reference curve.
@@ -11650,7 +12030,7 @@ mod boundary_layer_shear_height_tests {
     /// `wind_shear_model` `"none"` is no shear, as it is for `fast_integrate`, the RK45 kernel
     /// and `get_wind_at_position`, even with `enable_wind_shear` set (the CLI's
     /// `--enable-wind-shear --wind-shear-model none`). It used to fall into the unknown-name
-    /// fallback and apply the power law.
+    /// fallback and apply the power law; an unknown name is now refused.
     #[test]
     fn model_none_applies_no_shear_with_the_flag_set() {
         let inputs = BallisticInputs {
@@ -11688,8 +12068,22 @@ mod boundary_layer_shear_height_tests {
             power_law.z,
             off.z
         );
-        // An unrecognized name keeps the historical power-law fallback.
-        assert_eq!(with_model("typo").z.to_bits(), power_law.z.to_bits());
+        // An unrecognized name is refused, naming the models (0.52.0; it flew as the power law).
+        let mut solver = TrajectorySolver::new(
+            BallisticInputs {
+                enable_wind_shear: true,
+                wind_shear_model: "typo".to_string(),
+                ..inputs.clone()
+            },
+            WindConditions::default(),
+            AtmosphericConditions::default(),
+        );
+        solver.set_max_range(1_000.0);
+        assert_eq!(
+            solver.solve().unwrap_err().to_string(),
+            "unknown wind shear model 'typo': the models are none, logarithmic, power_law, \
+             ekman_spiral and custom_layers"
+        );
     }
 }
 

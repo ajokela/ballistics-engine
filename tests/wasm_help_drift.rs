@@ -35,13 +35,13 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "monte_carlo",
-        "--wind-std",
-        "an alias the --wind-speed-std entry names",
+        "--wind-dir-std",
+        "an alias the --wind-direction-std entry names",
     ),
     (
         "monte_carlo",
-        "--wind-dir-std",
-        "an alias the --wind-direction-std entry names",
+        "--cant-angle",
+        "an alias the --cant entry names",
     ),
     (
         "reticle",
@@ -49,8 +49,43 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "native-only; the help says so and the arm refuses it",
     ),
     (
+        "lead",
+        "--sight-height",
+        "refused, as native refuses it: lead solves no zero, so a sight height cannot change its answer",
+    ),
+    (
         "reticle",
         "--range",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "come_ups",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "come_ups",
+        "--zero-set",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "range_table",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "range_table",
+        "--zero-set",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "compare",
+        "--profile",
+        "native-only; the help says so and the arm refuses it",
+    ),
+    (
+        "stability",
+        "--profile",
         "native-only; the help says so and the arm refuses it",
     ),
 ];
@@ -70,6 +105,10 @@ const TITLES: &[(&str, &str)] = &[
     ("powder", "Powder"),
     ("recoil", "Recoil"),
     ("power_factor", "Power Factor"),
+    ("come_ups", "Come-Ups"),
+    ("range_table", "Range Table"),
+    ("compare", "Compare"),
+    ("stability", "Stability"),
 ];
 
 /// The flags of every `"--flag" =>` (or `"--a" | "--b" =>`) match arm in `body`.

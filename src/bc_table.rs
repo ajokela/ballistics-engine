@@ -9,7 +9,7 @@
 //   - Velocity (fps)
 //
 // Binary file format (BCCR):
-//   Header (64 bytes):
+//   Header (60 bytes):
 //     - Magic: 4 bytes ('BCCR')
 //     - Version: 4 bytes (uint32)
 //     - Flags: 4 bytes (uint32)
@@ -89,7 +89,7 @@ impl BcCorrectionTable {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
 
-        // Read header (64 bytes)
+        // Read header (60 bytes)
         let mut magic = [0u8; 4];
         reader.read_exact(&mut magic)?;
         if &magic != b"BCCR" {
@@ -470,5 +470,44 @@ mod tests {
         let table = create_single_cell_table();
 
         assert_eq!(table.lookup(f64::NAN, "G1", 168.0, 1.2, 2500.0), 0.875);
+    }
+
+    /// The header is the 60 bytes the module docs list (magic, eight counts/flags,
+    /// the timestamp, the checksum and 16 reserved bytes); the bins start at byte 60.
+    #[test]
+    fn bccr_header_is_60_bytes() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BCCR");
+        for v in [1u32, 0, 1, 1, 1, 1, 1] {
+            bytes.extend_from_slice(&v.to_le_bytes()); // version, flags, 5 counts
+        }
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // timestamp
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // checksum (0 = unchecked)
+        bytes.extend_from_slice(&[0u8; 16]); // reserved
+        assert_eq!(bytes.len(), 60);
+        for v in [0.4f32, 168.0, 1.2, 2500.0, 0.875] {
+            bytes.extend_from_slice(&v.to_le_bytes()); // 4 bins, then the one cell
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bccr-header-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("table.bccr");
+        std::fs::write(&path, &bytes).unwrap();
+        let table = BcCorrectionTable::load(&path).expect("a 60-byte header loads");
+        assert_eq!(table.bc_bins, vec![0.4]);
+        assert_eq!(table.velocity_bins, vec![2500.0]);
+        assert_eq!(table.data, vec![0.875]);
+
+        // A file one byte short of header + bins + data is truncated.
+        std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(matches!(
+            BcCorrectionTable::load(&path),
+            Err(BcTableError::IoError(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -15,11 +15,39 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod mcp_command;
 mod solve_json_command;
+
+/// `println!` and `print!` for everything the CLI's commands print from here on: the line goes through
+/// [`ballistics_engine::terminal_commands::boxes::unsign_zero`], so no table, CSV or JSON line
+/// reads `-0.00` whichever writer formatted it. (The two modules above write protocol
+/// envelopes byte for byte and keep the standard macro.)
+macro_rules! println {
+    () => {
+        ::std::println!()
+    };
+    ($($arg:tt)*) => {
+        ::std::println!(
+            "{}",
+            ballistics_engine::terminal_commands::boxes::unsign_zero(&::std::format!($($arg)*))
+        )
+    };
+}
+
+macro_rules! print {
+    ($($arg:tt)*) => {
+        ::std::print!(
+            "{}",
+            ballistics_engine::terminal_commands::boxes::unsign_zero(&::std::format!($($arg)*))
+        )
+    };
+}
 // MBA-1355: parse_click_value/clicks_for/ClickValue power the CLI's click-graduation
 // flags (--elevation-click-value/--windage-click-value) and profile fields.
+// The PDF dope card alone (and its tests) formats a dial value with `adjustment_display`.
+#[cfg(any(feature = "pdf", test))]
+use ballistics_engine::adjustment::adjustment_display;
 use ballistics_engine::adjustment::{
-    adjustment_display, adjustment_factor, adjustment_unit_label, click_size_mil, clicks_for,
-    parse_click_value, windage_adjustment_display, AdjustmentUnit, ClickBase, ClickValue,
+    adjustment_factor, adjustment_unit_label, click_size_mil, clicks_for, parse_click_value,
+    windage_adjustment_display, AdjustmentUnit, ClickBase, ClickValue,
 };
 // Task 6 (truing JSON bridge): drop_to_adjustment's non-test caller (the tall-target arm)
 // moved into truing_service; the unit tests below still exercise it directly.
@@ -34,7 +62,7 @@ use ballistics_engine::optic::{OpticProfile, TravelLimits, TurretState};
 // via the ProfileDataUnitExt trait below) stay here.
 use ballistics_engine::profile::{
     require_angular_pair, require_hold_bounds, validate_tracking_cf, ProfileBcSegment, ProfileData,
-    ProfileDragPoint, ProfileZeroSet,
+    ProfileDragPoint, ProfileZeroSet, TURRET_WITHOUT_ELEVATION_CLICK,
 };
 // The A7pDocument -> ProfileData mapping shared with the bridge's profile.import_a7p.
 #[cfg(feature = "profile-import")]
@@ -46,7 +74,7 @@ use ballistics_engine::optic::{
 };
 #[cfg(feature = "pdf")]
 use ballistics_engine::pdf_dope_card::{
-    DopeCardConfig, FontSizePreset, HeaderAtmosphere, RangeUnit,
+    DopeCardConfig, FontSizePreset, HeaderAtmosphere, RangeUnit, LOCAL_SOLVER_LABEL,
 };
 use ballistics_engine::terminal_plot;
 
@@ -63,7 +91,8 @@ use ballistics_engine::constants::{
 };
 // MBA-1352: confidence levels for monte-carlo's Wilson/adaptive CLI surface. ConfidenceLevel
 // itself derives no clap trait -- mc_stats.rs is deliberately clap-free so it keeps compiling
-// unconditionally for wasm32 -- so the CLI-only 90/95/99 mapping lives here (parse_confidence_level).
+// unconditionally for wasm32 -- so the 90/95/99 mapping is a plain parser the browser terminal
+// shares (terminal_commands::monte_carlo::parse_confidence_level).
 use ballistics_engine::mc_stats::ConfidenceLevel;
 use ballistics_engine::truing::{
     calculate_true_velocity_local_with_station_presence,
@@ -95,9 +124,6 @@ use ballistics_engine::truing_service::{
     derive_dsf_point_from_solve_v1, tall_target_v1, DsfServiceErrorV1, TallTargetErrorV1,
     TallTargetRequestV1,
 };
-use ballistics_engine::wez::{
-    compute_wez_with_humidity, parse_target_size, TargetSizeMetric, WezResult, WezRow,
-};
 // MBA-1372: SAAMI free-recoil and power-factor calculators.
 use ballistics_engine::atmosphere::{
     resolve_station_conditions_with_presence, PressureReferenceMode, StationAtmospherePresence,
@@ -108,10 +134,9 @@ use ballistics_engine::recoil::{
     free_recoil, FirearmType, FreeRecoilInputs, GasVelocityModel, POUNDS_TO_KG,
 };
 use ballistics_engine::{
-    run_monte_carlo_adaptive_seeded, trajectory_sampling, AdaptiveMcReportV1,
-    AtmosphericConditions, BCSegmentData, BallisticInputs, BcReferenceStandard, DragModel,
-    McConvergence, McStopReason, MonteCarloParams, RelativeHumidity, TrajectorySolver,
-    WindConditions, DEFAULT_HUMIDITY_PERCENT,
+    trajectory_sampling, AtmosphericConditions, BCSegmentData, BallisticInputs,
+    BcReferenceStandard, DragModel, RelativeHumidity, TrajectorySolver, WindConditions,
+    DEFAULT_HUMIDITY_PERCENT,
 };
 // 0.33.0 decision-support Task 8: HoldCurve (mark-to-range/bdc-match/optimal-zero/reticle
 // hold --range) and the sampled-trajectory helpers it solves through, promoted into the
@@ -120,9 +145,8 @@ use ballistics_engine::{
 // `HoldCurve::at_range` -- this file has no direct reference to either symbol. CLI argument
 // resolution (InverseSolverLoadArgs::resolve) stays here and constructs HoldCurveLoad.
 use ballistics_engine::hold_curve::{
-    build_trajectory_components, card_sample_max_range_m, range_not_sampled_message,
-    run_sampled_flight_with_station_presence, sample_at_range, CardTruncation, HoldCurve,
-    HoldCurveLoad, MarkToRangeOutcome, CARD_SAMPLE_INTERVAL_M,
+    build_trajectory_components, card_sample_max_range_m, run_sampled_flight_with_drag,
+    CardTruncation, HoldCurve, HoldCurveLoad, LoadDrag, MarkToRangeOutcome, CARD_SAMPLE_INTERVAL_M,
 };
 // 0.33.0 decision-support Task 9: CardRow, the shared display-ready row type behind the
 // come-ups/range-table/wind-card/compare surfaces (replacing four function-local row
@@ -136,10 +160,42 @@ use ballistics_engine::card::{
     CardError,
 };
 use ballistics_engine::wind::{parse_wind_direction_standalone, ParsedWindDirection};
+// `come-ups`, `range-table`, `compare` and `stability` are solved and printed by the library,
+// which the browser terminal runs too, so the two print the same bytes. The display-unit
+// converter, the flown station and the card helpers live there with them.
+use ballistics_engine::terminal_commands::{
+    apply_pressure_mode, card_distance_unit, card_no_rows_error, card_row_sample, card_truncation,
+    card_truncation_json, check_bullet_length, check_click_value_flags, check_compare_loads,
+    check_twist_rate, come_ups, come_ups_wind_column, compare, default_sight_height,
+    dsf_table_summary, parse_compare_load_spec, range_table, resolve_click_values,
+    resolve_plastic_tip_length_m, resolve_tracking_cf, resolve_windage_unit, short_flight,
+    sight_offset_display_to_metric, stability, trajectory_default_velocity,
+    windage_click_value_noop_warning, zero_poi_display_to_metric, ComeUpsRequest, CommandFormat,
+    CommandOutput, CompareLoad, CompareRequest, FlownStation, RangeTableRequest, ShortFlightCause,
+    StabilityRequest, UnitConverter, LEAD_SIGHT_HEIGHT_REFUSAL, TRAJECTORY_DEFAULT_BC,
+};
+// `monte-carlo`: the run and every byte it prints, shared with the browser terminal.
+use ballistics_engine::terminal_commands::monte_carlo::{
+    monte_carlo, monte_carlo_sight_height_note, parse_confidence_level, parse_positive_half_width,
+    MonteCarloAdaptive, MonteCarloFormat, MonteCarloMode, MonteCarloRequest, MonteCarloWez,
+};
+// Box-drawn tables and summary boxes whose every line lines up.
+use ballistics_engine::terminal_commands::boxes::{
+    column_width, fixed, grid_row, grid_rule, SummaryBox,
+};
+// Only the online comparison box pads its lines by hand.
+use ballistics_engine::terminal_commands::boxes::crossings_line;
+#[cfg(feature = "online")]
+use ballistics_engine::terminal_commands::boxes::pad_right;
+use ballistics_engine::terminal_commands::boxes::{signed_fixed, signed_fixed_w};
+// An online flight ends at the ground in the client, and says so as a local one does.
+use ballistics_engine::terminal_commands::range_table_unit_line;
+#[cfg(feature = "online")]
+use ballistics_engine::terminal_commands::ShortFlight;
 // MBA-1349: robust hold corridors over named segmented-wind scenarios.
 use ballistics_engine::wind_scenarios::{
-    format_robust_hold_report, parse_target_spec, parse_wind_scenario_set, solve_robust_hold,
-    CorridorLoad, RobustHoldFormat, RobustHoldRequest, TargetSpec,
+    format_robust_hold_report, parse_target_spec, parse_wind_scenario_set,
+    solve_robust_hold_with_drag, CorridorLoad, RobustHoldFormat, RobustHoldRequest, TargetSpec,
 };
 // 0.33.0 decision-support Tasks 14-15: `explain`/`tolerance`/`error-budget` CLI surfaces for
 // MBA-1345/MBA-1347/MBA-1350.
@@ -162,6 +218,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+// The online terms prompt reads stdin and flushes stderr.
+#[cfg(feature = "online")]
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use strsim::levenshtein;
@@ -192,6 +250,73 @@ const TOS_URL: &str = "https://ballistics.rs/terms.txt";
 #[cfg(feature = "online")]
 const TOS_VERSION: &str = "2026-01-26";
 
+/// Where the terms in force are fetched from: [`TOS_URL`]; under this package's test harness
+/// only, the loopback stand-in `BALLISTICS_TEST_TERMS_URL` names, so a test can serve terms of
+/// its own (the harness refuses every other host anyway).
+#[cfg(feature = "online")]
+fn tos_url() -> String {
+    if ballistics_engine::harness_guard::under_test_harness() {
+        if let Ok(url) = std::env::var("BALLISTICS_TEST_TERMS_URL") {
+            return url;
+        }
+    }
+    TOS_URL.to_string()
+}
+
+/// The run that wants the online service, in the words the user typed: the flag that sent it
+/// online (`--online`, `--compare`) or the command that is online by default
+/// (`true-velocity`), and how to get the result without the service. Every terms message
+/// names these, never a flag the user did not type.
+#[cfg(feature = "online")]
+struct OnlineUse {
+    what: String,
+    /// How to calculate the same thing locally, for the hint under a refusal; `None` for a
+    /// command that runs online only.
+    local: Option<String>,
+}
+
+#[cfg(feature = "online")]
+impl OnlineUse {
+    /// `trajectory` with `--online`, `--compare` or both.
+    fn trajectory(online: bool, compare: bool) -> Self {
+        let what = match (online, compare) {
+            (true, true) => "--online and --compare",
+            (false, true) => "--compare",
+            _ => "--online",
+        };
+        OnlineUse {
+            what: what.to_string(),
+            local: Some(format!("omit {what} to calculate locally")),
+        }
+    }
+
+    /// `true-velocity`, whose single observation is calculated online unless `--offline`.
+    fn true_velocity() -> Self {
+        OnlineUse {
+            what: "true-velocity".to_string(),
+            local: Some("add --offline to calculate locally".to_string()),
+        }
+    }
+
+    /// A signed-in command (`recommend-powder`, `recommend-twist`, `recommend-col`,
+    /// `calibrate-bc`): it runs on the online service only, so a refusal has no local way to
+    /// point to.
+    fn signed_in(command: &str) -> Self {
+        OnlineUse {
+            what: command.to_string(),
+            local: None,
+        }
+    }
+
+    /// The hint line under a refusal, with its newline, or nothing.
+    fn hint(&self) -> String {
+        self.local
+            .as_ref()
+            .map(|local| format!("\nHint: {local}"))
+            .unwrap_or_default()
+    }
+}
+
 /// Structure to store TOS acceptance status
 #[cfg(feature = "online")]
 #[derive(Debug, Serialize, Deserialize)]
@@ -205,48 +330,88 @@ struct TosAcceptance {
 /// Get the path to the TOS acceptance file
 #[cfg(feature = "online")]
 fn get_tos_file_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".ballistics").join("tos.json"))
+    ballistics_engine::harness_guard::home_dir()
+        .map(|home| home.join(".ballistics").join("tos.json"))
 }
 
-/// Check if the user has already accepted the current TOS
+/// The acceptance record on file, if there is one that reads.
 #[cfg(feature = "online")]
-fn check_tos_accepted() -> bool {
-    let Some(tos_path) = get_tos_file_path() else {
-        return false;
-    };
-
-    if !tos_path.exists() {
-        return false;
-    }
-
-    match fs::read_to_string(&tos_path) {
-        Ok(content) => {
-            match serde_json::from_str::<TosAcceptance>(&content) {
-                Ok(acceptance) => {
-                    // Check if accepted and version matches
-                    acceptance.accepted && acceptance.accepted_version == TOS_VERSION
-                }
-                Err(_) => false,
-            }
-        }
-        Err(_) => false,
-    }
+fn read_tos_acceptance() -> Option<TosAcceptance> {
+    let content = fs::read_to_string(get_tos_file_path()?).ok()?;
+    serde_json::from_str(&content).ok()
 }
 
-/// Fetch the TOS text from the server
+/// Fetch the terms in force. A status other than success (ureq's default
+/// `http_status_as_error`) and an empty body are failures, never terms.
 #[cfg(feature = "online")]
-fn fetch_tos_text() -> Result<String, String> {
-    let mut response = ureq::get(TOS_URL)
+fn fetch_tos_text(url: &str) -> Result<String, String> {
+    ballistics_engine::harness_guard::check_url(url)?;
+    let mut response = ureq::get(url)
         .config()
         .timeout_global(Some(std::time::Duration::from_secs(10)))
         .build()
         .call()
         .map_err(|e| format!("Failed to fetch Terms of Service: {}", e))?;
 
-    response
+    let text = response
         .body_mut()
         .read_to_string()
-        .map_err(|e| format!("Failed to read Terms of Service: {}", e))
+        .map_err(|e| format!("Failed to read Terms of Service: {}", e))?;
+    if text.trim().is_empty() {
+        return Err("Failed to fetch Terms of Service: the response was empty".to_string());
+    }
+    Ok(text)
+}
+
+/// Whether the online service may be used, from the acceptance on file and the terms in force
+/// (fetched, or why they could not be).
+#[cfg(feature = "online")]
+#[derive(Debug, PartialEq)]
+enum TermsVerdict {
+    /// The acceptance on file is of exactly the terms in force (their hash).
+    Accepted,
+    /// The terms in force must be shown and accepted. `changed`: an acceptance of other terms
+    /// is on file.
+    Ask {
+        text: String,
+        hash: String,
+        changed: bool,
+    },
+    /// The terms in force could not be fetched, and an acceptance of this release's terms
+    /// ([`TOS_VERSION`]) is on file: the run goes on under it, saying so.
+    Unchecked { reason: String },
+    /// The terms in force could not be fetched, and no acceptance of this release's terms is
+    /// on file: the run cannot go on.
+    Unavailable { reason: String },
+}
+
+/// [`TermsVerdict`] for the record on file and the fetched terms. Acceptance is of the terms'
+/// text, by its hash: terms changed on the server since they were accepted are asked again,
+/// whatever version the record names.
+#[cfg(feature = "online")]
+fn terms_verdict(stored: Option<&TosAcceptance>, fetched: Result<String, String>) -> TermsVerdict {
+    let accepted = stored.filter(|record| record.accepted);
+    match fetched {
+        Ok(text) => {
+            let hash = hash_tos(&text);
+            if accepted.is_some_and(|record| record.terms_hash == hash) {
+                TermsVerdict::Accepted
+            } else {
+                TermsVerdict::Ask {
+                    text,
+                    hash,
+                    changed: accepted.is_some(),
+                }
+            }
+        }
+        Err(reason) => {
+            if accepted.is_some_and(|record| record.accepted_version == TOS_VERSION) {
+                TermsVerdict::Unchecked { reason }
+            } else {
+                TermsVerdict::Unavailable { reason }
+            }
+        }
+    }
 }
 
 /// Stable FNV-1a hash (not affected by Rust version changes unlike DefaultHasher)
@@ -307,68 +472,185 @@ fn chrono_lite_timestamp() -> String {
     format!("{}", duration.as_secs())
 }
 
-/// Display TOS and prompt for acceptance
+/// What came back from asking for the terms to be accepted.
 #[cfg(feature = "online")]
-fn prompt_tos_acceptance() -> Result<bool, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TermsAnswer {
+    /// The person at the terminal accepted them.
+    Accepted,
+    /// The person at the terminal answered, and not "y": a refusal.
+    Refused,
+    /// Standard input is not a terminal (a script, cron, CI): there is nobody to ask.
+    NoTerminal,
+    /// The terminal gave no answer (end of input).
+    NoAnswer,
+}
+
+#[cfg(feature = "online")]
+impl TermsAnswer {
+    /// The answer, from whether standard input is a terminal and the line read from it (`None`
+    /// at end of input). Only a line a person typed at a terminal is an answer; an empty line
+    /// is the prompt's default, no.
+    fn from_input(stdin_is_terminal: bool, line: Option<&str>) -> Self {
+        if !stdin_is_terminal {
+            return TermsAnswer::NoTerminal;
+        }
+        match line {
+            None => TermsAnswer::NoAnswer,
+            Some(line) if matches!(line.trim().to_lowercase().as_str(), "y" | "yes") => {
+                TermsAnswer::Accepted
+            }
+            Some(_) => TermsAnswer::Refused,
+        }
+    }
+
+    /// What is recorded in the acceptance file: the answer a person gave, and nothing when
+    /// nobody answered, so a scripted run never withdraws an acceptance on file.
+    fn recorded(self) -> Option<bool> {
+        match self {
+            TermsAnswer::Accepted => Some(true),
+            TermsAnswer::Refused => Some(false),
+            TermsAnswer::NoTerminal | TermsAnswer::NoAnswer => None,
+        }
+    }
+}
+
+/// Show the terms in force and ask, at the terminal, for them to be accepted, recording the
+/// answer a person gives ([`TermsAnswer::recorded`]). With no terminal nothing is shown, asked
+/// or recorded.
+#[cfg(feature = "online")]
+fn prompt_tos_acceptance(
+    online_use: &OnlineUse,
+    text: &str,
+    hash: &str,
+    changed: bool,
+) -> Result<TermsAnswer, String> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() {
+        return Ok(TermsAnswer::NoTerminal);
+    }
     eprintln!("\n");
     eprintln!("================================================================================");
-    eprintln!("                    TERMS OF SERVICE ACCEPTANCE REQUIRED");
+    if changed {
+        eprintln!("              THE TERMS OF SERVICE HAVE CHANGED: ACCEPTANCE REQUIRED");
+    } else {
+        eprintln!("                    TERMS OF SERVICE ACCEPTANCE REQUIRED");
+    }
     eprintln!("================================================================================");
     eprintln!();
-    eprintln!("The --online feature sends data to a proprietary cloud service.");
-    eprintln!("Before using this feature, you must accept the Terms of Service.");
+    eprintln!(
+        "{} sends data to the online service, a proprietary cloud service.",
+        online_use.what
+    );
+    if changed {
+        eprintln!("The terms have changed since you accepted them; accept these to go on.");
+    } else {
+        eprintln!("Before it does, you must accept the Terms of Service.");
+    }
     eprintln!();
-    eprintln!("Fetching Terms of Service from {}...", TOS_URL);
-    eprintln!();
-
-    // Fetch TOS
-    let tos_text = fetch_tos_text()?;
-    let terms_hash = hash_tos(&tos_text);
-
-    // Display TOS
-    eprintln!("{}", tos_text);
+    eprintln!("{}", text);
     eprintln!();
     eprintln!("================================================================================");
     eprintln!();
 
-    // Prompt for acceptance
     eprint!("Do you accept the Terms of Service? [y/N]: ");
     io::stderr().flush().ok();
 
     let mut input = String::new();
-    io::stdin()
+    let read = io::stdin()
         .read_line(&mut input)
         .map_err(|e| format!("Failed to read input: {}", e))?;
+    let answer = TermsAnswer::from_input(true, (read > 0).then_some(input.as_str()));
+    if let Some(accepted) = answer.recorded() {
+        save_tos_acceptance(accepted, hash)?;
+    }
 
-    let accepted = matches!(input.trim().to_lowercase().as_str(), "y" | "yes");
-
-    // Save acceptance status
-    save_tos_acceptance(accepted, &terms_hash)?;
-
-    if accepted {
-        eprintln!();
+    eprintln!();
+    if answer == TermsAnswer::Accepted {
         eprintln!(
             "Terms of Service accepted. This will not be shown again unless the terms change."
         );
         eprintln!();
-    } else {
-        eprintln!();
-        eprintln!("Terms of Service not accepted. The --online feature cannot be used.");
-        eprintln!("You can still use local calculations by omitting the --online flag.");
-        eprintln!();
     }
 
-    Ok(accepted)
+    Ok(answer)
 }
 
-/// Check TOS acceptance and prompt if needed. Returns true if online mode can proceed.
+/// Why `trajectory --online -o pdf` is refused: an API result renders as a table, JSON or CSV,
+/// never a PDF. Refused before the terms prompt and any request.
 #[cfg(feature = "online")]
-fn ensure_tos_accepted() -> Result<bool, String> {
-    if check_tos_accepted() {
-        return Ok(true);
-    }
+const API_TRAJECTORY_PDF_REFUSAL: &str =
+    "PDF output is not supported for API trajectory results.\n\
+     Hint: Use local calculation (without --online) for PDF dope card generation.";
 
-    prompt_tos_acceptance()
+/// Why `-o pdf` is refused by a command whose report has no PDF form (`what` names the report,
+/// e.g. "zero calculation"): an error (exit 1), as every refusal is, never a message and exit 0.
+fn pdf_not_supported(what: &str) -> Box<dyn Error> {
+    format!(
+        "PDF output is not supported for {what}.\n\
+         Hint: Use --output json, --output csv, or --output table instead."
+    )
+    .into()
+}
+
+/// The online service may be used only under an acceptance of the terms in force: the terms
+/// are fetched on every run that uses it and compared, by hash, with the ones accepted; new or
+/// changed terms are shown and asked for. When they cannot be fetched, a run with an acceptance
+/// of this release's terms on file goes on with a warning that says so, and any other run is
+/// refused. `Err` is the refusal, in the words `online_use` gives.
+#[cfg(feature = "online")]
+fn ensure_tos_accepted(online_use: &OnlineUse) -> Result<(), String> {
+    let url = tos_url();
+    let verdict = terms_verdict(read_tos_acceptance().as_ref(), fetch_tos_text(&url));
+    match verdict {
+        TermsVerdict::Accepted => Ok(()),
+        TermsVerdict::Unchecked { reason } => {
+            eprintln!(
+                "Warning: the Terms of Service could not be checked for changes ({reason}); \
+                 {} goes on under the terms you accepted.",
+                online_use.what
+            );
+            Ok(())
+        }
+        TermsVerdict::Unavailable { reason } => Err(format!(
+            "{} uses the online service, whose Terms of Service must be accepted first, and \
+             they could not be fetched from {url}: {reason}{}",
+            online_use.what,
+            online_use.hint()
+        )),
+        TermsVerdict::Ask {
+            text,
+            hash,
+            changed,
+        } => {
+            let state = if changed {
+                "have changed since you accepted them"
+            } else {
+                "have not been accepted"
+            };
+            match prompt_tos_acceptance(online_use, &text, &hash, changed)? {
+                TermsAnswer::Accepted => Ok(()),
+                TermsAnswer::Refused => Err(format!(
+                    "Terms of Service not accepted: {} cannot use the online service.{}",
+                    online_use.what,
+                    online_use.hint()
+                )),
+                TermsAnswer::NoAnswer => Err(format!(
+                    "No answer was given, so nothing was recorded: {} cannot use the online \
+                     service until its Terms of Service are accepted.{}",
+                    online_use.what,
+                    online_use.hint()
+                )),
+                TermsAnswer::NoTerminal => Err(format!(
+                    "{} uses the online service, whose Terms of Service {state}, and they can only \
+                     be accepted at a terminal: run the command once in a terminal to read and \
+                     accept them ({url}). Nothing was sent or recorded.{}",
+                    online_use.what,
+                    online_use.hint()
+                )),
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -451,6 +733,18 @@ fn parse_humidity_percent(raw: &str) -> Result<f64, String> {
     // 0 to 100 (a sensor reading from -5 to 105 is read as 0 or 100)"), and a NaN or an
     // infinity says what it had to be, not a bare "must be finite".
     ballistics_engine::atmosphere::parse_humidity_percent_text(raw).map(RelativeHumidity::percent)
+}
+
+/// The value parser of every `--twist-rate` flag: a number, held to the one twist rule every
+/// command applies ([`check_twist_rate`]: positive and finite), so `stability -t 0` and a negative
+/// twist are refused in the library's words rather than flown (or, on `trajectory`, silently
+/// read as no spin) as they were. clap names the flag and the value in front of the reason.
+fn parse_twist_rate_arg(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a valid number"))?;
+    check_twist_rate(value)
 }
 
 /// Keep clap's flag, reason and exit status while echoing numeric readings compactly.
@@ -640,7 +934,7 @@ fn refuse_truing_cli_air<'a>(
         &AtmosphericConditions {
             // `truing::solve_trajectory_sample`'s own conversions.
             temperature: (temp_f - 32.0) * 5.0 / 9.0,
-            pressure: press_inhg * 33.8639,
+            pressure: press_inhg * ballistics_engine::constants::HPA_PER_INHG,
             humidity,
             altitude: alt_ft * 0.3048,
         },
@@ -670,41 +964,6 @@ fn shot_flag_labels(
             _ => None,
         },
     }
-}
-
-/// `--confidence`'s three permitted levels, parsed directly into
-/// [`ConfidenceLevel`] (MBA-1352). That type
-/// derives no clap trait of its own -- `mc_stats.rs` is deliberately clap-free so it keeps
-/// compiling for `wasm32-unknown-unknown` unconditionally -- so this CLI-only mapping stands
-/// in for a `ValueEnum` derive. A plain `fn(&str) -> Result<T, String>` used as a
-/// `value_parser` gets its owning `--flag` name attached to the error automatically by clap
-/// (see `parse_angular_mil` below for the same convention), so the message only needs to
-/// state the value and the allowed choices, matching the dial-plan budget-flags precedent from
-/// the Plan B final review (a bad value must name the flag, not just the value).
-fn parse_confidence_level(s: &str) -> Result<ConfidenceLevel, String> {
-    match s {
-        "90" => Ok(ConfidenceLevel::P90),
-        "95" => Ok(ConfidenceLevel::P95),
-        "99" => Ok(ConfidenceLevel::P99),
-        _ => Err(format!("confidence level '{s}' must be one of: 90, 95, 99")),
-    }
-}
-
-/// `--target-ci-half-width` must be finite and greater than zero -- the same rule
-/// [`McConvergence::validate`] enforces on the field it feeds, checked here at parse time so a
-/// bad value is a clap usage error naming `--target-ci-half-width` (MBA-1352) rather than the
-/// library's struct-qualified `"McConvergence.target_half_width"` message reaching the user
-/// unrewritten.
-fn parse_positive_half_width(s: &str) -> Result<f64, String> {
-    let v: f64 = s
-        .parse()
-        .map_err(|_| format!("half-width '{s}' is not a valid number"))?;
-    if !v.is_finite() || v <= 0.0 {
-        return Err(format!(
-            "half-width '{s}' must be a finite value greater than zero (probability units, e.g. 0.02 = +-2 percentage points)"
-        ));
-    }
-    Ok(v)
 }
 
 #[derive(Parser)]
@@ -864,19 +1123,21 @@ enum Commands {
         #[arg(long, value_name = "NAME")]
         site: Option<String>,
 
-        /// Initial velocity (fps or m/s based on --units)
+        /// Initial velocity (fps or m/s based on --units). Omitted: the CSV profile's or saved
+        /// profile's, else 2800 fps (853.44 m/s)
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
         velocity: Option<f64>,
 
         /// Velocity adjustment (added to base velocity for truing from chronograph data)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         velocity_adjustment: f64,
 
         /// Launch angle (degrees)
         #[arg(short = 'a', long, default_value = "0.0")]
         angle: f64,
 
-        /// Ballistic coefficient
+        /// Ballistic coefficient, referenced to --drag-model. Omitted: the CSV profile's or
+        /// saved profile's, else 0.5
         #[arg(short = 'b', long, value_parser = f64_range(0.001, 2.0))]
         bc: Option<f64>,
 
@@ -887,7 +1148,7 @@ enum Commands {
         /// Which standard atmosphere --bc / a saved profile's BC is referenced to
         /// (MBA-1365). Most published BCs (and this engine's own retardation math)
         /// assume ICAO; some vendors (notably Sierra, Hornady, and Barnes for many
-        /// bullets) instead publish BCs referenced to the older, denser Army Standard
+        /// bullets) instead publish BCs referenced to the older, less dense Army Standard
         /// Metro atmosphere, which under-predicts drag by about 1.8% if fed in
         /// unconverted. Has no effect together with --drag-table: that path divides by
         /// sectional density, not a BC, so no reference conversion is meaningful there.
@@ -904,7 +1165,9 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, the model travels with the BC: a --profile CSV row's DRAG_MODEL or BC_TYPE with
+        /// its BC, a --saved-profile's model with its BC, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
@@ -940,7 +1203,7 @@ enum Commands {
             long,
             value_parser = f64_range(-100.0, 100.0),
             default_value_t = 0.0,
-            allow_hyphen_values = true
+            allow_negative_numbers = true
         )]
         wind_vertical: f64,
 
@@ -955,6 +1218,17 @@ enum Commands {
         /// compatible with --enable-wind-shear.
         #[arg(long = "wind-segment", value_name = "SPEED:ANGLE:DIST[:VERTICAL]", action = clap::ArgAction::Append)]
         wind_segment: Vec<String>,
+
+        /// Wind layer "SPEED:ANGLE:HEIGHT" for --wind-shear-model custom_layers (repeatable):
+        /// the wind at HEIGHT above the ground, SPEED from ANGLE. SPEED and HEIGHT follow
+        /// --units (mph & ft imperial, m/s & m metric); ANGLE is degrees or a clock position
+        /// like 3oc, in --wind-ref's frame as --wind-direction is. The layers are the wind:
+        /// between two layers it is interpolated linearly in vector components, and below the
+        /// lowest and above the highest those layers hold. Layers may come in any order, at
+        /// different heights. Needs --enable-wind-shear --wind-shear-model custom_layers; not
+        /// with --wind-speed, --wind-direction, --wind-vertical or --wind-segment.
+        #[arg(long = "wind-layer", value_name = "SPEED:ANGLE:HEIGHT", action = clap::ArgAction::Append)]
+        wind_layer: Vec<String>,
 
         /// Manual velocity-dependent BC segment(s): "VMIN:VMAX:BC" (repeatable). VMIN/VMAX are
         /// velocities in --units (fps imperial, m/s metric); the given BC applies while the
@@ -1021,14 +1295,19 @@ enum Commands {
         /// when this flag is omitted.
         // The one density-altitude rule (0.50.0): a finite number whose station can exist,
         // refused naming --density-altitude otherwise, at any value; no band of its own.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
-        /// Output format
+        /// Output format: table, json, csv or pdf. With --sample-trajectory every form carries
+        /// the sampled rows and their flags: the table's Sampled Trajectory block, json's
+        /// `sampled_trajectory`, csv's rows in place of its summary. pdf writes a dope card to
+        /// --output-file from those rows, so it requires --sample-trajectory
         #[arg(short = 'o', long, default_value = "table")]
         output: OutputFormat,
 
-        /// Show all trajectory points
+        /// Show the trajectory points: about 20 of them in the table's Trajectory Points block,
+        /// every integration step in json's `trajectory` array and in csv (in place of its
+        /// summary, unless --sample-trajectory gives the csv its sampled rows)
         #[arg(long)]
         full: bool,
 
@@ -1051,9 +1330,9 @@ enum Commands {
         /// V_OFFSET_MIL/H_OFFSET_MIL columns define (named after the row). The set's
         /// zero_distance (if any) feeds the auto-zero exactly as the profile's own
         /// zero would (an explicit --auto-zero still wins); its poi_up_mil/poi_right_mil
-        /// are added to dial outputs (here: the PDF dope card's Drop/Wind columns) as a
-        /// constant angular correction. Unknown names are a hard error listing the
-        /// available sets.
+        /// dial corrections (positive = dial UP/RIGHT more) are applied to dial outputs
+        /// (here: the PDF dope card's Drop/Wind columns) as a constant angular correction.
+        /// Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -1062,14 +1341,14 @@ enum Commands {
         /// this much at the zero distance (Kestrel "zero height" semantics, MBA-1359).
         /// Applied as an angular bias on the solved zero; requires a zero solve
         /// (--auto-zero or a profile zero) to have any effect.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches for imperial, cm for
         /// metric; signed). Positive = impacts RIGHT by this much at the zero distance
         /// (Kestrel "zero offset" semantics, MBA-1359). Applied as an azimuth bias when a
         /// zero is solved; requires a zero solve to have any effect.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
@@ -1083,7 +1362,7 @@ enum Commands {
         /// solve adds the windage convergence so it crosses the sight line at the zero
         /// range. Without a zero solve (explicit --angle), only the constant physical
         /// displacement applies — drift starts offset and stays uncorrected.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Bore height above ground (inches for imperial, mm for metric; MBA-1339 unified
@@ -1133,7 +1412,8 @@ enum Commands {
         #[arg(long)]
         enable_magnus: bool,
 
-        /// Enable Coriolis effect (requires latitude)
+        /// Enable the Coriolis effect. Requires --latitude (refused without one: the latitude
+        /// has no default); --shot-direction defaults to 0, a shot due north
         #[arg(long)]
         enable_coriolis: bool,
 
@@ -1149,20 +1429,24 @@ enum Commands {
         #[arg(long)]
         enable_spin_drift: bool,
 
-        /// Apply aerodynamic jump as a muzzle launch-angle perturbation (EXPERIMENTAL — heuristic model, MBA-959)
+        /// Apply aerodynamic jump as a muzzle launch-angle perturbation: Litz's crosswind
+        /// estimator on the Miller stability factor and the bullet length (EXPERIMENTAL; a
+        /// regression best near Sg 1.75, MBA-959)
         #[arg(long)]
         enable_aerodynamic_jump: bool,
 
-        /// Enable wind shear (altitude-dependent wind)
+        /// Enable wind shear (altitude-dependent wind), with --wind-shear-model's profile
         #[arg(long)]
         enable_wind_shear: bool,
 
-        /// Enable trajectory sampling at regular intervals
+        /// Sample the trajectory every --sample-interval meters, flagging the zero crossings,
+        /// the Mach transitions and the apex: a Sampled Trajectory table (-o table), a
+        /// `sampled_trajectory` block (-o json) or the sampled rows (-o csv). Required by -o pdf
         #[arg(long)]
         sample_trajectory: bool,
 
-        /// Sampling interval in meters (default: 10)
-        /// Trajectory sampling interval in meters (used with --sample-trajectory; always metric, not unit-system dependent)
+        /// Trajectory sampling interval for --sample-trajectory, in meters whatever --units
+        /// says
         #[arg(long, default_value = "10.0")]
         sample_interval: f64,
 
@@ -1181,7 +1465,9 @@ enum Commands {
         #[arg(long)]
         enable_precession: bool,
 
-        /// Use cluster-based BC degradation for improved accuracy
+        /// Correct a single G7 BC for velocity with the built-in bullet-cluster ladder. Its
+        /// multipliers are referenced to the G7 curve, so it is refused with another drag
+        /// model, and with BC segments or a drag table, which already shape drag by velocity
         #[arg(long)]
         use_cluster_bc: bool,
 
@@ -1220,12 +1506,24 @@ enum Commands {
         #[arg(long, help = "Force re-download even if cached")]
         bc_table_refresh: bool,
 
-        /// Bullet length in inches (for BC table lookup; estimated from diameter if not provided)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric), greater than
+        /// 0: the length the Miller stability factor, spin drift, aerodynamic jump and BC table
+        /// lookups use. Omitted: a --profile CSV's BULLET_LENGTH, else a saved profile's (a 0 in
+        /// either is none), else estimated from mass and diameter
         #[arg(long)]
         bullet_length: Option<f64>,
 
-        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial 10 = 1:10")
+        /// Plastic tip length (inches for imperial, mm for metric), part of the bullet length:
+        /// applies the Courtney & Miller plastic-tip correction to the stability factor, and so to
+        /// spin drift and aerodynamic jump. Needs a bullet length (--bullet-length, a --profile
+        /// CSV's BULLET_LENGTH or a saved profile's), and must be shorter than it. Omitted: a
+        /// --profile CSV's PLASTIC_TIP_LENGTH, else a saved profile's, else no tip
         #[arg(long)]
+        plastic_tip_length: Option<f64>,
+
+        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial 10 = 1:10");
+        /// positive
+        #[arg(long, value_parser = parse_twist_rate_arg)]
         twist_rate: Option<f64>,
 
         /// Twist hand: `--twist-right` or `--twist-right true` = right-hand (default);
@@ -1239,12 +1537,13 @@ enum Commands {
         )]
         twist_right: bool,
 
-        /// Latitude for Coriolis effect and weather zones (degrees, -90 to 90)
-        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_hyphen_values = true)]
+        /// Latitude for the Coriolis effect, the ekman_spiral wind shear model and weather zones
+        /// (degrees, -90 to 90)
+        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_negative_numbers = true)]
         latitude: Option<f64>,
 
         /// Longitude for weather zones (degrees, -180 to 180)
-        #[arg(long, value_parser = f64_range(-180.0, 180.0), allow_hyphen_values = true)]
+        #[arg(long, value_parser = f64_range(-180.0, 180.0), allow_negative_numbers = true)]
         longitude: Option<f64>,
 
         /// Shot direction/azimuth for Coriolis and weather zones (degrees, 0=North, 90=East)
@@ -1252,7 +1551,7 @@ enum Commands {
         shot_direction: Option<f64>,
 
         /// Shooting angle (degrees, positive = uphill, negative = downhill)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         shooting_angle: f64,
 
         /// Enable powder temperature sensitivity
@@ -1278,7 +1577,11 @@ enum Commands {
         /// from this table at the powder temperature (--powder-temp, or --temperature if
         /// unset; clamped at the endpoints, no extrapolation). Data-driven, non-linear
         /// alternative that OVERRIDES --powder-temp-sensitivity when supplied.
-        #[arg(long = "powder-temp-curve", value_name = "TEMP:VEL,...")]
+        #[arg(
+            long = "powder-temp-curve",
+            value_name = "TEMP:VEL,...",
+            allow_hyphen_values = true
+        )]
         powder_temp_curve: Option<String>,
 
         // Zero-day condition overrides for --auto-zero. When supplied, the zero ANGLE is
@@ -1293,7 +1596,7 @@ enum Commands {
 
         /// Zero-day air temperature for --auto-zero (°F imperial / °C metric). Also resolves
         /// zero-day velocity for the linear powder-sensitivity model unless --zero-velocity is set.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_temperature: Option<f64>,
 
         /// Zero-day barometric pressure for --auto-zero (inHg imperial / hPa metric)
@@ -1317,7 +1620,7 @@ enum Commands {
         zero_humidity: Option<f64>,
 
         /// Zero-day altitude for --auto-zero (feet imperial / meters metric)
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_altitude: Option<f64>,
 
         /// Zero-day density altitude for --auto-zero (feet imperial / meters metric; MBA-1422).
@@ -1327,7 +1630,7 @@ enum Commands {
         /// atmosphere is untouched. An explicit --zero-temperature still wins over the ISA
         /// temperature at that density altitude. Held to the one density-altitude rule, as
         /// --density-altitude is.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_density_altitude: Option<f64>,
 
         /// Zero-day powder temperature for --auto-zero (°F/°C). With --powder-temp-curve,
@@ -1335,15 +1638,15 @@ enum Commands {
         /// velocity. When omitted, the curve follows an explicit --zero-temperature; otherwise
         /// it inherits an explicit shot-day --powder-temp. An explicit --zero-velocity still
         /// takes precedence.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         zero_powder_temp: Option<f64>,
 
         // Online Mode Parameters (feature-gated)
-        /// Use Flask API for ML-enhanced trajectory calculation
+        /// Use the online API for ML-enhanced trajectory calculation
         #[cfg(feature = "online")]
         #[arg(
             long,
-            help = "Route calculations through Flask API for ML enhancements"
+            help = "Route calculations through the online API for ML enhancements"
         )]
         online: bool,
 
@@ -1386,7 +1689,8 @@ enum Commands {
             long,
             value_enum,
             default_value = "power_law",
-            help = "Wind shear model: none, logarithmic, power_law, ekman_spiral, custom_layers"
+            help = "Wind shear model used with --enable-wind-shear: power_law, logarithmic, \
+                    ekman_spiral (needs --latitude), custom_layers (needs --wind-layer) or none"
         )]
         wind_shear_model: WindShearModelArg,
 
@@ -1440,7 +1744,7 @@ enum Commands {
         #[arg(long)]
         location_name: Option<String>,
 
-        /// Output file path (required for PDF format)
+        /// Output file path, required for -o pdf (which also requires --sample-trajectory)
         #[arg(long, value_name = "FILE")]
         output_file: Option<PathBuf>,
 
@@ -1510,18 +1814,31 @@ enum Commands {
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
         velocity: f64,
 
-        /// Launch angle (degrees)
+        /// Launch angle (degrees): the bore held level by default, 1.5 m (4.9 ft) above the ground, so
+        /// a far --target-distance falls short. --auto-zero overrides it
         #[arg(short = 'a', long, default_value = "0.0")]
         angle: f64,
+
+        /// Zero the rifle at this range first (yards for imperial, meters for metric), as
+        /// trajectory --auto-zero does: every shot (and the --wez sweep) disperses about the
+        /// bore angle that puts the unperturbed shot on the line of sight there, through the
+        /// command's wind. Overrides --angle
+        #[arg(long, value_parser = f64_range(0.001, 100000.0))]
+        auto_zero: Option<f64>,
 
         /// Ballistic coefficient
         #[arg(short = 'b', long, value_parser = f64_range(0.001, 2.0))]
         bc: f64,
 
+        /// Drag model --bc is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4). Every
+        /// simulated shot and the --wez sweep fly it; ignored for drag when --drag-table is set
+        #[arg(long, default_value = "g1")]
+        drag_model: DragModel,
+
         /// Which standard atmosphere --bc is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
-        /// referenced to the older, denser Army Standard Metro atmosphere, which
+        /// referenced to the older, less dense Army Standard Metro atmosphere, which
         /// under-predicts drag by about 1.8% if fed in unconverted. Has no effect
         /// together with --drag-table.
         #[arg(long, value_enum, default_value = "icao")]
@@ -1584,7 +1901,7 @@ enum Commands {
             long,
             value_parser = f64_range(-100.0, 100.0),
             default_value_t = 0.0,
-            allow_hyphen_values = true
+            allow_negative_numbers = true
         )]
         wind_vertical: f64,
 
@@ -1630,23 +1947,33 @@ enum Commands {
         cant: f64,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
-        /// positive = sight RIGHT of bore, MBA-1396). monte-carlo solves no zero, so only
-        /// the constant physical displacement applies (shifts every sample's lateral
-        /// start, and therefore the dispersion center), mirroring --cant's fire-time-only
-        /// role here.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        /// positive = sight RIGHT of bore, MBA-1396). Without --auto-zero monte-carlo solves no
+        /// zero, so only the constant physical displacement applies (shifts every sample's
+        /// lateral start, and therefore the dispersion center), mirroring --cant's
+        /// fire-time-only role here.
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
+
+        /// Sight height above bore (inches for imperial, mm for metric) [default: 2 in / 50 mm,
+        /// as every command's]. Without --auto-zero monte-carlo solves no zero, so a level shot's
+        /// dispersion does not move with it: it acts through --cant (the rifle turns about the
+        /// line of sight, carrying the bore around it) and, under --wez, through the line of
+        /// sight the target box is centered on. With --auto-zero it is the sight height the
+        /// zero is solved with
+        #[arg(long)]
+        sight_height: Option<f64>,
 
         /// WEZ (Weapon Employment Zone) sweep mode: report hit probability vs range for a
         /// target size instead of a single summary. See CLI_USAGE.md's WEZ section.
         #[arg(long)]
         wez: bool,
 
-        /// WEZ target size: `WIDTHxHEIGHT` (inches for imperial, cm for metric; e.g. `18x30`)
-        /// for a rectangle centered on the point of aim, or a single number for a circular
-        /// radius (same units; same semantics as `--target-radius`, just in target-size units).
-        /// Required with `--wez`.
-        #[arg(long, value_name = "WxH|R", requires = "wez")]
+        /// WEZ target size, centered on the point of aim (inches for imperial, cm for metric):
+        /// `WIDTHxHEIGHT` or `rect:WIDTHxHEIGHT` for a rectangle (e.g. `18x30`), or
+        /// `circle:DIAMETER` for a circle (e.g. `circle:24`) -- the grammar every target-size
+        /// flag shares. A bare number is refused: up to 0.51.0 it meant a circle's RADIUS here,
+        /// so `12` is now `circle:24`. Required with `--wez`.
+        #[arg(long, value_name = "WxH|circle:D", requires = "wez")]
         target_size: Option<String>,
 
         /// Shooter's wind CALL error (mph for imperial, m/s for metric): the uncertainty in the
@@ -1693,7 +2020,7 @@ enum Commands {
             long,
             default_value = "0.02",
             requires = "adaptive",
-            allow_hyphen_values = true,
+            allow_negative_numbers = true,
             value_parser = parse_positive_half_width
         )]
         target_ci_half_width: f64,
@@ -1731,13 +2058,17 @@ enum Commands {
         #[arg(long)]
         seed: Option<u64>,
 
-        /// Output format: summary (default), full/json, or statistics (not available with
-        /// --adaptive).
+        /// Output format: summary (default, in --units), full/json, or statistics (not
+        /// available with --adaptive). full/json and statistics are SI whatever --units: metres,
+        /// m/s
         #[arg(short = 'o', long, default_value = "summary")]
         output: MonteCarloOutput,
     },
 
     /// Calculate zero angle for a target
+    ///
+    /// Max Ordinate is the path's highest point above the line of sight, as mpbr reports it
+    /// (before 0.53.0, above the bore: a sight height more).
     Zero {
         /// Initial velocity (fps for imperial, m/s for metric)
         #[arg(short = 'v', long, value_parser = f64_range(0.0, 6000.0))]
@@ -1750,7 +2081,7 @@ enum Commands {
         /// Which standard atmosphere --bc is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
-        /// referenced to the older, denser Army Standard Metro atmosphere, which
+        /// referenced to the older, less dense Army Standard Metro atmosphere, which
         /// under-predicts drag by about 1.8% if fed in unconverted. Has no effect
         /// together with --drag-table.
         #[arg(long, value_enum, default_value = "icao")]
@@ -1796,12 +2127,12 @@ enum Commands {
             value_name = "DEGREES",
             required_unless_present = "target_distance",
             conflicts_with = "target_distance",
-            allow_hyphen_values = true
+            allow_negative_numbers = true
         )]
         from_angle: Option<f64>,
 
         /// Target height (yards for imperial, meters for metric)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         target_height: f64,
 
         /// Sight height above bore (inches for imperial, mm for metric)
@@ -1843,7 +2174,7 @@ enum Commands {
         /// `--temperature` still wins over the ISA temperature at that density altitude, and
         /// the pressure is re-solved so the density altitude is reproduced exactly. Held to the
         /// one density-altitude rule, as `trajectory --density-altitude` is.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
         /// Path to a custom drag deck: CSV `mach,cd` per line, or a vendor `.drg` file (by
@@ -1947,7 +2278,7 @@ enum Commands {
         distance1: Option<f64>,
 
         /// Drop at distance 1 (inches for imperial, meters for metric) — legacy
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         drop1: Option<f64>,
 
         /// Distance 2 (yd/m) — legacy 2-point drop input
@@ -1955,7 +2286,7 @@ enum Commands {
         distance2: Option<f64>,
 
         /// Drop at distance 2 (inches for imperial, meters for metric) — legacy
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         drop2: Option<f64>,
 
         /// Output format
@@ -2053,7 +2384,14 @@ enum Commands {
         output: OutputFormat,
     },
 
-    /// Calculate effective muzzle velocity from observed drop
+    /// Calculate effective muzzle velocity from observed drop (one observation: via the online service unless --offline)
+    ///
+    /// A single observation (--measured-drop and --range alone) is calculated by the online
+    /// service: it sends the load and the observation over the network, and the first run asks
+    /// for the service's Terms of Service to be accepted. --offline calculates it locally, and
+    /// --offline-fallback falls back to the local calculation when the service fails. With
+    /// --observed or the uncertainty options (--observation-sigma, --mv-prior, --bc-prior,
+    /// --predict-range, --prediction-sigma) the calculation is always local.
     TrueVelocity {
         /// Measured drop at the target range. Unit is MIL by default; in
         /// multi-observation mode (see --observed) it follows --drop-unit and
@@ -2218,7 +2556,10 @@ enum Commands {
         bc_table_url: String,
 
         /// Force offline mode (use local calculation, skip API)
-        #[arg(long, help = "Force offline mode using local calculation")]
+        #[arg(
+            long,
+            help = "Calculate locally; without it a single observation is calculated by the online service"
+        )]
         offline: bool,
 
         /// Fall back to local calculation if API fails
@@ -2236,7 +2577,10 @@ enum Commands {
         #[arg(long, default_value = "10")]
         api_timeout: u64,
 
-        /// Bullet length in inches (for BC table lookup; estimated from diameter if not provided)
+        /// Bullet length in inches, plastic tip included, greater than 0. Only reported, as the
+        /// user's length, beside a BC5D table correction (--bc-table-dir): the tables do not look
+        /// length up, and this drop-only fit flies no effect that reads it (no spin drift,
+        /// aerodynamic jump or Magnus). Omitted, the report shows the mass-based estimate
         #[arg(long)]
         bullet_length: Option<f64>,
 
@@ -2310,7 +2654,7 @@ enum Commands {
         /// Barrel twist rate (inches/turn for imperial, mm/turn for metric; e.g. imperial
         /// 11 = 1:11"). REQUIRED: spin drift is a lateral effect of the same order as a
         /// light wind at long range, so without it the fit would report spin drift as wind.
-        #[arg(long, value_parser = f64_range(0.1, 1000.0))]
+        #[arg(long, value_parser = parse_twist_rate_arg)]
         twist_rate: f64,
 
         /// Twist hand: `--twist-right` or `--twist-right true` = right-hand (default);
@@ -2326,18 +2670,18 @@ enum Commands {
 
         /// Firing latitude (degrees, -90 to 90). With --shot-direction this models
         /// Coriolis so it is subtracted from the miss instead of read as wind.
-        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_hyphen_values = true)]
+        #[arg(long, value_parser = f64_range(-90.0, 90.0), allow_negative_numbers = true)]
         latitude: Option<f64>,
 
         /// Shot direction/azimuth (degrees, 0=North, 90=East). Pairs with --latitude.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         shot_direction: Option<f64>,
 
         /// The wind you CALLED (mph for imperial, m/s for metric), same signed convention
         /// as the solved value. Adds a wind-call correction factor (solved / called) to
         /// the report: >1 means you under-call the wind, <1 that you over-call it, and a
         /// negative factor means you called the wrong side.
-        #[arg(long, value_name = "SPEED", allow_hyphen_values = true)]
+        #[arg(long, value_name = "SPEED", allow_negative_numbers = true)]
         called_wind: Option<f64>,
 
         /// Zero distance (yards for imperial, meters for metric)
@@ -2349,7 +2693,7 @@ enum Commands {
         sight_height: Option<f64>,
 
         /// Temperature (Fahrenheit for imperial, Celsius for metric). Omitted: ICAO standard at --altitude (59 F / 15 C at sea level); a typed value always flies as typed
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         temperature: Option<f64>,
 
         /// Pressure (inHg for imperial, hPa for metric). Omitted: ICAO standard at --altitude (29.92 inHg / 1013.25 hPa at sea level); a typed value always flies as typed
@@ -2373,7 +2717,7 @@ enum Commands {
         humidity: f64,
 
         /// Altitude (feet for imperial, meters for metric)
-        #[arg(long, default_value = "0.0", allow_hyphen_values = true)]
+        #[arg(long, default_value = "0.0", allow_negative_numbers = true)]
         altitude: f64,
 
         /// Unit system
@@ -2449,7 +2793,8 @@ enum Commands {
         #[arg(long, default_value = "mil")]
         drop_unit: DropUnit,
 
-        /// Zero distance in global --units
+        /// Zero distance in global --units. Untyped, it is the --zero-set's, else the --profile's
+        /// stored zero (auto_zero, then zero_distance), else 100
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -2551,13 +2896,14 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Vital zone diameter (inches for imperial, cm for metric)
-        #[arg(long, default_value = "8.0")]
-        vital_zone: f64,
+        /// Vital zone diameter (inches for imperial, cm for metric) [default: 8 in / 20 cm]
+        #[arg(long)]
+        vital_zone: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
         #[arg(long)]
@@ -2566,19 +2912,19 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); biases every candidate zero the search solves.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359).
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396).
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -2646,18 +2992,22 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric)
-        #[arg(long)]
-        zero_distance: f64,
+        /// Zero distance (yards for imperial, meters for metric); required without --profile.
+        /// Untyped, it is the --zero-set's, else the --profile's stored zero (auto_zero, then
+        /// zero_distance)
+        #[arg(long, required_unless_present = "profile")]
+        zero_distance: Option<f64>,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
         /// Its poi_up_mil is added to the come-up dial values as a constant angular
-        /// correction; --zero-distance (required here) always wins over the set's own
-        /// zero_distance. Unknown names are a hard error listing the available sets.
+        /// correction, and its poi_right_mil joins the Wind column; a typed --zero-distance
+        /// wins over the set's own zero_distance. Unknown names are a hard error listing the
+        /// available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -2673,9 +3023,9 @@ enum Commands {
         #[arg(long, default_value = "50.0", value_parser = f64_range(0.001, 100000.0))]
         step: f64,
 
-        /// Adjustment unit (mil, moa, smoa, iphy, or clicks). `clicks` requires
-        /// --elevation-click-value (or a saved profile's elevation_click) and formats
-        /// whole turret clicks instead of an angle.
+        /// Adjustment unit (mil, moa, smoa, iphy, or clicks) of the Drop, Come-Up and Wind
+        /// columns. `clicks` requires --elevation-click-value (or a saved profile's
+        /// elevation_click) and formats whole turret clicks instead of an angle.
         #[arg(long, default_value = "mil")]
         adjustment_unit: AdjustmentUnit,
 
@@ -2684,8 +3034,11 @@ enum Commands {
         #[arg(long)]
         elevation_click_value: Option<String>,
 
-        /// Turret windage click graduation for `--adjustment-unit clicks` (accepted for parity
-        /// with `trajectory`; come-ups has no windage column to apply it to).
+        /// Turret windage click graduation for the Wind column under `--adjustment-unit
+        /// clicks`, e.g. 0.1mil (falls back to the saved profile's windage_click, then to the
+        /// elevation graduation). The Wind column is printed only when something moves the
+        /// bullet sideways: --wind-speed, --zero-poi-right, --sight-offset or a zero set's
+        /// poi_right_mil
         #[arg(long)]
         windage_click_value: Option<String>,
 
@@ -2698,6 +3051,12 @@ enum Commands {
         #[arg(long, value_name = "FACTOR")]
         elevation_cf: Option<f64>,
 
+        /// Windage-axis scope tracking correction factor (MBA-1358): the Wind column's
+        /// dial-unit values are divided by it. Same bounds; overrides the saved profile's
+        /// windage_cf
+        #[arg(long, value_name = "FACTOR")]
+        windage_cf: Option<f64>,
+
         /// Sight height above bore (inches for imperial, mm for metric)
         #[arg(long)]
         sight_height: Option<f64>,
@@ -2705,21 +3064,20 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); the come-up table is computed from the biased zero.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
-        /// --zero-poi-right` (MBA-1359). Accepted for a consistent flag set; come-ups has
-        /// no windage column, so it does not change this table.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        /// --zero-poi-right` (MBA-1359). It moves the Wind column (and prints one)
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
-        /// (MBA-1396). Accepted for a consistent flag set; the offset is lateral-only, so
-        /// it does not change this elevation table.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        /// (MBA-1396). The offset is lateral-only: it moves the Wind column (and prints one),
+        /// never the elevation columns
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -2757,7 +3115,8 @@ enum Commands {
         #[arg(long, default_value = "0.0")]
         altitude: f64,
 
-        /// Wind speed (mph or m/s based on --units)
+        /// Wind speed (mph or m/s based on --units). The come-ups fly in it (a head or tail
+        /// wind moves them), and its drift prints in a Wind column
         #[arg(long, default_value = "0.0")]
         wind_speed: f64,
 
@@ -2830,12 +3189,13 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Sight height above bore (inches for imperial, mm for metric)
-        #[arg(long)]
+        /// Refused: lead solves no zero, so a sight height cannot change its answer
+        #[arg(long, hide = true)]
         sight_height: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -2904,7 +3264,11 @@ enum Commands {
         /// from this table at the powder temperature (--powder-temp, or --temperature if
         /// unset; clamped at the endpoints, no extrapolation). Data-driven, non-linear
         /// alternative that OVERRIDES --powder-temp-sensitivity when supplied.
-        #[arg(long = "powder-temp-curve", value_name = "TEMP:VEL,...")]
+        #[arg(
+            long = "powder-temp-curve",
+            value_name = "TEMP:VEL,...",
+            allow_hyphen_values = true
+        )]
         powder_temp_curve: Option<String>,
 
         /// Target speed (mph for imperial, m/s for metric)
@@ -2995,13 +3359,17 @@ enum Commands {
         /// from this table at the powder temperature (--powder-temp, or --temperature if
         /// unset; clamped at the endpoints, no extrapolation). Data-driven, non-linear
         /// alternative that OVERRIDES --powder-temp-sensitivity when supplied.
-        #[arg(long = "powder-temp-curve", value_name = "TEMP:VEL,...")]
+        #[arg(
+            long = "powder-temp-curve",
+            value_name = "TEMP:VEL,...",
+            allow_hyphen_values = true
+        )]
         powder_temp_curve: Option<String>,
 
         /// Print a velocity table across a temperature range instead of a single
         /// resolution: START:END:STEP in °F (imperial) or °C (metric), e.g.
         /// "20:110:10". With a curve, the sweep temperatures are powder temperatures.
-        #[arg(long, value_name = "START:END:STEP")]
+        #[arg(long, value_name = "START:END:STEP", allow_hyphen_values = true)]
         sweep: Option<String>,
 
         /// Bullet mass (grains imperial / grams metric). When given, muzzle energy
@@ -3106,18 +3474,22 @@ enum Commands {
         #[arg(short = 'd', long, value_parser = f64_range(0.01, 60.0))]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric)
-        #[arg(long)]
-        zero_distance: f64,
+        /// Zero distance (yards for imperial, meters for metric); required without --profile.
+        /// Untyped, it is the --zero-set's, else the --profile's stored zero (auto_zero, then
+        /// zero_distance)
+        #[arg(long, required_unless_present = "profile")]
+        zero_distance: Option<f64>,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
-        /// Its poi_right_mil is added to the drift dial values as a constant angular
-        /// correction; --zero-distance (required here) always wins over the set's own
-        /// zero_distance. Unknown names are a hard error listing the available sets.
+        /// Its poi_right_mil (positive = dial RIGHT more) moves the drift values, which are
+        /// positive for a bullet going right, by minus that much as a constant angular
+        /// correction; a typed --zero-distance wins over the set's own zero_distance.
+        /// Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -3127,7 +3499,8 @@ enum Commands {
 
         /// Wind angle in DEGREES, wind-FROM convention (matches --wind-direction):
         /// 0 = headwind, 90 = from the right (full value), 180 = tailwind,
-        /// 270 = from the left. Positive drift = dial right. Default 90.
+        /// 270 = from the left. Positive drift = the bullet drifts RIGHT (dial LEFT), so the
+        /// default wind from the right prints negative values. Default 90.
         #[arg(long, value_parser = f64_range(0.0, 360.0), conflicts_with = "wind_angles")]
         wind_angle: Option<f64>,
 
@@ -3176,21 +3549,21 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); biases the zero the drift columns are computed against.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359); shifts every drift column by the equivalent
         /// angular bias.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396): drift starts offset left of the sight line and converges to it at
         /// the zero distance.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -3251,12 +3624,19 @@ enum Commands {
         #[arg(short = 'd', long)]
         diameter: Option<f64>,
 
-        /// Bullet length (inches for imperial, mm for metric)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric), greater
+        /// than 0
         #[arg(short = 'l', long)]
         length: f64,
 
-        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric)
-        #[arg(short = 't', long)]
+        /// Plastic tip length (inches for imperial, mm for metric), part of --length: applies the
+        /// Courtney & Miller plastic-tip correction, which takes the metal length for the
+        /// bullet's moment of inertia. At least 0 and shorter than --length; omitted, no tip
+        #[arg(long)]
+        plastic_tip_length: Option<f64>,
+
+        /// Barrel twist rate (inches/turn for imperial, mm/turn for metric); positive
+        #[arg(short = 't', long, value_parser = parse_twist_rate_arg)]
         twist_rate: f64,
 
         /// Muzzle velocity (fps for imperial, m/s for metric; default: 2700 fps / 823 m/s)
@@ -3264,12 +3644,15 @@ enum Commands {
         velocity: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
-        /// stored temperature, else 59 F / 15 C
+        /// stored temperature, else ICAO standard at --altitude (59 F / 15 C at sea level), as
+        /// trajectory flies it; a typed value always flies as typed
         #[arg(long)]
         temperature: Option<f64>,
 
         /// Pressure (inHg or hPa based on --units). Omitted: the --profile's stored pressure
-        /// (with its stored --pressure-type), else 29.92 inHg / 1013.25 hPa
+        /// (with its stored --pressure-type), else ICAO standard at --altitude (29.92 inHg /
+        /// 1013.25 hPa at sea level), as trajectory flies it; a typed value always flies as
+        /// typed
         #[arg(long)]
         pressure: Option<f64>,
         /// How to interpret `--pressure` (MBA-1416): `absolute` is station pressure at your
@@ -3316,19 +3699,22 @@ enum Commands {
         #[arg(short = 'd', long)]
         diameter: Option<f64>,
 
-        /// Drag model (G1, G2, G5, G6, G7, G8, GI, GS, RA4)
+        /// Drag model the BC is referenced to (G1, G2, G5, G6, G7, G8, GI, GS, RA4), in any case.
+        /// Untyped, it is the --profile's model when the profile's BC flies, else G1
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric)
-        #[arg(long)]
-        zero_distance: f64,
+        /// Zero distance (yards for imperial, meters for metric); required without --profile.
+        /// Untyped, it is the --zero-set's, else the --profile's stored zero (auto_zero, then
+        /// zero_distance)
+        #[arg(long, required_unless_present = "profile")]
+        zero_distance: Option<f64>,
 
         /// Select a named zero set from the saved profile (MBA-1360, requires --profile).
-        /// Its poi_up_mil/poi_right_mil are added to the Drop/Wind dial columns as a
-        /// constant angular correction; --zero-distance (required here) always wins over
-        /// the set's own zero_distance. Unknown names are a hard error listing the
-        /// available sets.
+        /// Its poi_up_mil/poi_right_mil (positive = dial UP/RIGHT more) are applied to the
+        /// Drop/Wind dial columns (a Wind value is positive for a bullet going right) as a
+        /// constant angular correction; a typed --zero-distance wins over the set's own
+        /// zero_distance. Unknown names are a hard error listing the available sets.
         #[arg(long, value_name = "NAME")]
         zero_set: Option<String>,
 
@@ -3395,21 +3781,21 @@ enum Commands {
         /// Deliberate vertical POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts HIGH). Same semantics as `trajectory --zero-poi-up`
         /// (MBA-1359); the Drop column is computed from the biased zero.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the zero range (inches imperial / cm metric;
         /// signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359); shifts the Wind column by the equivalent angular
         /// bias.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396): the Wind column starts offset left of the sight line and converges
         /// to it at the zero distance.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (Fahrenheit or Celsius based on --units). Omitted: the --profile's
@@ -3462,9 +3848,9 @@ enum Commands {
         #[arg(long = "load", value_name = "SPEC")]
         loads: Vec<String>,
 
-        /// A saved profile as a load (repeatable; mixable with --load). Like range-table, a
-        /// profile's bc_segments/drag_curve are not yet consumed here — the scalar BC is used.
-        /// A profile load flies its stored weather (temperature, pressure and its type,
+        /// A saved profile as a load (repeatable; mixable with --load). A profile's velocity-BC
+        /// segments and Mach-Cd drag curve, when it has them, fly in its zero and its flight,
+        /// as on trajectory (the table tags such a load). A profile load flies its stored weather (temperature, pressure and its type,
         /// humidity, altitude, density altitude) for each station flag not typed, so two
         /// profiles can fly different air (compare says so, and reports each load's in JSON);
         /// type the flags to fly one air for every load
@@ -3472,9 +3858,11 @@ enum Commands {
         profiles: Vec<String>,
 
         /// Shared zero distance (yards for imperial, meters for metric); every
-        /// load is zeroed independently at this distance
-        #[arg(long)]
-        zero_distance: f64,
+        /// load is zeroed independently at this distance. Required without --profile;
+        /// untyped, it is the stored zero (auto_zero, then zero_distance) of the --profile
+        /// loads, which must agree
+        #[arg(long, required_unless_present = "profiles")]
+        zero_distance: Option<f64>,
 
         /// Start range (yards or meters)
         #[arg(long, default_value = "100.0")]
@@ -3531,26 +3919,27 @@ enum Commands {
         #[arg(long, value_name = "FACTOR")]
         windage_cf: Option<f64>,
 
-        /// Sight height above bore (inches for imperial, mm for metric)
-        #[arg(long, default_value = "1.5")]
-        sight_height: f64,
+        /// Sight height above bore (inches for imperial, mm for metric) [default: 2 in /
+        /// 50 mm, as every command]
+        #[arg(long)]
+        sight_height: Option<f64>,
 
         /// Deliberate vertical POI offset AT the shared zero range (inches imperial /
         /// cm metric; signed; positive = impacts HIGH). Same semantics as `trajectory
         /// --zero-poi-up` (MBA-1359); applied identically to every compared load.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_up: Option<f64>,
 
         /// Deliberate horizontal POI offset AT the shared zero range (inches imperial /
         /// cm metric; signed; positive = impacts RIGHT). Same semantics as `trajectory
         /// --zero-poi-right` (MBA-1359); applied identically to every compared load.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         zero_poi_right: Option<f64>,
 
         /// Lateral sight-to-bore mount offset (inches imperial / mm metric; signed;
         /// positive = sight RIGHT of bore). Same semantics as `trajectory --sight-offset`
         /// (MBA-1396); applied identically to every compared load.
-        #[arg(long, value_name = "OFFSET", allow_hyphen_values = true)]
+        #[arg(long, value_name = "OFFSET", allow_negative_numbers = true)]
         sight_offset: Option<f64>,
 
         /// Temperature (F or C based on --units), for every load. Omitted: a --profile load
@@ -3644,8 +4033,9 @@ enum Commands {
         #[arg(long, value_name = "R1,R2,...")]
         ranges: String,
 
-        /// Target to judge the corridor against: "rect:WIDTHxHEIGHT" or "circle:DIAMETER"
-        /// (inches imperial / cm metric). Omit it and no fit is reported; the minimax hold
+        /// Target to judge the corridor against: "WIDTHxHEIGHT" or "rect:WIDTHxHEIGHT" for a
+        /// rectangle, "circle:DIAMETER" for a circle (inches imperial / cm metric; the grammar
+        /// every target-size flag shares). Omit it and no fit is reported; the minimax hold
         /// then uses the per-axis metric.
         #[arg(long, value_name = "SPEC")]
         target: Option<String>,
@@ -3679,7 +4069,8 @@ enum Commands {
 
         /// Zero distance (yards for imperial, meters for metric). The zero is solved ONCE,
         /// in calm air, and reused by every scenario — a rifle has one zero, and
-        /// re-zeroing per scenario would collapse the very corridor this reports.
+        /// re-zeroing per scenario would collapse the very corridor this reports. Untyped, it is
+        /// the --profile's stored zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -3742,7 +4133,7 @@ enum Commands {
         /// with --reticle-json. A non-positive value is accepted and reported as "not a
         /// holdover" rather than rejected, so a whole reticle's marks can be passed
         /// through without pre-filtering.
-        #[arg(long = "mark", value_name = "MIL", action = clap::ArgAction::Append, allow_hyphen_values = true)]
+        #[arg(long = "mark", value_name = "MIL", action = clap::ArgAction::Append, allow_negative_numbers = true)]
         marks: Vec<f64>,
 
         /// Take the subtensions (and the focal plane and reference magnification) from a
@@ -3766,7 +4157,8 @@ enum Commands {
         #[arg(long, default_value = "1.0", value_parser = f64_range(0.0001, 1000.0))]
         reference_mag: f64,
 
-        /// Zero distance (yards for imperial, meters for metric)
+        /// Zero distance (yards for imperial, meters for metric); untyped, the --profile's stored
+        /// zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -3810,7 +4202,8 @@ enum Commands {
         #[arg(long, value_name = "MIL", default_value = "0.2", value_parser = f64_range(0.0, 100.0))]
         residual_warn: f64,
 
-        /// Zero distance (yards for imperial, meters for metric)
+        /// Zero distance (yards for imperial, meters for metric); untyped, the --profile's stored
+        /// zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -3891,9 +4284,10 @@ enum Commands {
         #[arg(long)]
         range: f64,
 
-        /// Target geometry: rect:WIDTHxHEIGHT or circle:DIAMETER (inches imperial / cm
-        /// metric, per --units -- same convention as hold-corridor --target and
-        /// mpbr --vital-zone; converted to meters internally)
+        /// Target geometry: WIDTHxHEIGHT or rect:WIDTHxHEIGHT for a rectangle, circle:DIAMETER
+        /// for a circle (inches imperial / cm metric, per --units -- the grammar every
+        /// target-size flag shares, as hold-corridor --target and monte-carlo --target-size;
+        /// a circle is its diameter, as mpbr --vital-zone; converted to meters internally)
         #[arg(long)]
         target: String,
 
@@ -3966,8 +4360,8 @@ enum Commands {
         sigmas: Vec<String>,
 
         /// Optional target geometry for the hit-probability / value-of-information columns:
-        /// rect:WIDTHxHEIGHT or circle:DIAMETER (inches imperial / cm metric, per --units --
-        /// same convention as tolerance --target; converted to meters internally). Omitted:
+        /// WIDTHxHEIGHT, rect:WIDTHxHEIGHT or circle:DIAMETER (inches imperial / cm metric, per
+        /// --units -- same grammar as tolerance --target; converted to meters internally). Omitted:
         /// sources are still ranked, just without a hit probability.
         #[arg(long)]
         target: Option<String>,
@@ -4130,7 +4524,8 @@ enum Commands {
         #[command(flatten)]
         load: InverseSolverLoadArgs,
 
-        /// Zero distance (yards for imperial, meters for metric)
+        /// Zero distance (yards for imperial, meters for metric); untyped, the --profile's stored
+        /// zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4210,12 +4605,12 @@ enum ReticleAction {
 
         /// Angular drop to hold, milliradians, positive = below the line of sight.
         /// Mutually exclusive with --range.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         drop_mil: Option<f64>,
 
         /// Angular wind deflection, milliradians, positive = the bullet goes RIGHT (so the
         /// hold is right of center). Defaults to 0 with --drop-mil.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         wind_mil: Option<f64>,
 
         /// Solve the trajectory and take the hold at this range (yards imperial / meters
@@ -4248,7 +4643,8 @@ enum ReticleAction {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Zero distance (yards for imperial, meters for metric); required with --range
+        /// Zero distance (yards for imperial, meters for metric); required with --range. Untyped,
+        /// it is the --profile's stored zero (auto_zero, then zero_distance)
         #[arg(long)]
         zero_distance: Option<f64>,
 
@@ -4436,6 +4832,11 @@ struct InverseSolverLoadArgs {
     #[arg(long, default_value = "g1")]
     drag_model: DragModel,
 
+    /// Whether `--drag-model` was typed (set by the dispatch from the matches), so a profile's
+    /// model flies with the profile's BC unless one was.
+    #[arg(skip)]
+    drag_model_typed: bool,
+
     /// Sight height above bore (inches for imperial, mm for metric)
     #[arg(long)]
     sight_height: Option<f64>,
@@ -4495,12 +4896,19 @@ impl InverseSolverLoadArgs {
     /// air flown is each reading typed, else the profile's stored value, else the default
     /// ([`flown_profile_station`]). The profile is converted to `units` like every other
     /// consumer's, so a profile saved in the other unit system flies its own bullet and air.
+    ///
+    /// The load's drag model and drag are `trajectory`'s (`resolve_profile_flight_drag`): a
+    /// profile's model, BC segments, drag curve and BC reference fly with the profile's BC.
+    #[allow(
+        clippy::type_complexity,
+        reason = "the four pieces every inverse solver reads, returned together"
+    )]
     fn resolve(
         &self,
         typed: &TypedStation,
         zero_distance: Option<f64>,
         units: UnitSystem,
-    ) -> Result<(HoldCurveLoad, Option<ProfileData>, FlownStation), Box<dyn Error>> {
+    ) -> Result<(HoldCurveLoad, LoadDrag, Option<ProfileData>, FlownStation), Box<dyn Error>> {
         let profile = match self.profile.as_deref() {
             Some(name) => Some(load_profile_for_units(name, units)?),
             None => None,
@@ -4519,7 +4927,7 @@ impl InverseSolverLoadArgs {
             "--diameter",
         )?;
         let zero_distance = require(
-            zero_distance.or_else(|| profile.as_ref().and_then(|p| p.zero_distance)),
+            zero_distance.or_else(|| profile.as_ref().and_then(ProfileData::stored_zero)),
             "--zero-distance",
         )?;
         if zero_distance <= 0.0 {
@@ -4529,21 +4937,23 @@ impl InverseSolverLoadArgs {
         let sight_height = self
             .sight_height
             .or_else(|| profile.as_ref().and_then(|p| p.sight_height))
-            .unwrap_or(match units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            });
+            .unwrap_or(default_sight_height(units));
         // The air flown: each reading typed, else stored in the profile, else the default; a
         // declared QNH reduces at the altitude flown (MBA-1416).
         let station =
             flown_profile_station(typed, self.profile.as_deref(), profile.as_ref(), units)?;
+        let (drag_model, load_drag) = resolve_profile_flight_drag(
+            self.drag_model_typed.then_some(self.drag_model),
+            self.bc.is_some(),
+            profile.as_ref(),
+        )?;
 
         let load = HoldCurveLoad {
             velocity_mps: UnitConverter::velocity_to_metric(velocity, units),
             bc,
             mass_kg: UnitConverter::mass_to_metric(mass, units),
             diameter_m: UnitConverter::diameter_to_metric(diameter, units),
-            drag_model: self.drag_model,
+            drag_model,
             sight_height_m: UnitConverter::sight_height_to_metric(sight_height, units),
             zero_distance_m: UnitConverter::distance_to_metric(zero_distance, units),
             temperature_c: UnitConverter::temperature_to_metric(station.temperature, units),
@@ -4568,7 +4978,7 @@ impl InverseSolverLoadArgs {
             units,
             station.labels(),
         )?;
-        Ok((load, profile, station))
+        Ok((load, load_drag, profile, station))
     }
 }
 
@@ -4614,7 +5024,7 @@ enum ProfileAction {
         /// Which standard atmosphere `--bc` is referenced to (MBA-1365). Most published
         /// BCs (and this engine's own retardation math) assume ICAO; some vendors
         /// (notably Sierra, Hornady, and Barnes for many bullets) instead publish BCs
-        /// referenced to the older, denser Army Standard Metro atmosphere, which reads
+        /// referenced to the older, less dense Army Standard Metro atmosphere, which reads
         /// about 1.8% too little drag if fed in unconverted. Has no effect together with
         /// a custom drag table (imported via `.a7p`) — that path divides by sectional
         /// density, not a BC, so no reference conversion is meaningful there.
@@ -4633,8 +5043,8 @@ enum ProfileAction {
         #[arg(long, default_value = "g1")]
         drag_model: DragModel,
 
-        /// Barrel twist rate (inches per turn for imperial, mm per turn for metric)
-        #[arg(long)]
+        /// Barrel twist rate (inches per turn for imperial, mm per turn for metric); positive
+        #[arg(long, value_parser = parse_twist_rate_arg)]
         twist_rate: Option<f64>,
 
         /// Sight height above bore (inches for imperial, mm for metric)
@@ -4688,7 +5098,7 @@ enum ProfileAction {
         /// temperature at that density altitude.
         // The one density-altitude rule (0.50.0): a finite number whose station can exist,
         // refused naming --density-altitude otherwise, at any value; no band of its own.
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         density_altitude: Option<f64>,
 
         /// Bullet name/description
@@ -4705,7 +5115,7 @@ enum ProfileAction {
         wind_direction: Option<ParsedWindDirection>,
 
         /// Shooting angle (degrees, positive = uphill, negative = downhill)
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_negative_numbers = true)]
         shooting_angle: Option<f64>,
 
         /// Auto-zero / zero distance for trajectory
@@ -4720,9 +5130,19 @@ enum ProfileAction {
         #[arg(long)]
         use_bc_segments: Option<bool>,
 
-        /// Bullet length (inches for imperial, mm for metric; used for BC table lookup)
+        /// Bullet length, plastic tip included (inches for imperial, mm for metric), greater
+        /// than 0: `trajectory --saved-profile` flies it for the stability factor, spin drift and
+        /// aerodynamic jump, and an .a7p export requires it. Omitted, a run estimates it from the
+        /// mass and diameter
         #[arg(long)]
         bullet_length: Option<f64>,
+
+        /// Plastic tip length (inches for imperial, mm for metric), part of --bullet-length,
+        /// which it needs: `trajectory --saved-profile` flies the Courtney & Miller plastic-tip
+        /// correction with it. At least 0 and shorter than --bullet-length; omitted, no tip. An
+        /// .a7p export cannot carry it
+        #[arg(long)]
+        plastic_tip_length: Option<f64>,
 
         /// Turret elevation click graduation for `--adjustment-unit clicks` (MBA-1355), e.g. 0.1mil
         /// or 0.25moa. Validated at save time so a profile can't store garbage. Without
@@ -4930,13 +5350,14 @@ enum ZeroSetAction {
         /// Elevation dial correction in MILs added to elevation adjustments when this
         /// set is selected; positive = dial UP more. A load that impacts 0.25 mil HIGH
         /// relative to the master zero needs -0.25 here.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         poi_up: Option<f64>,
 
-        /// Windage dial correction in MILs added to windage adjustments when this set
-        /// is selected; positive = dial RIGHT more. A load that impacts 0.1 mil RIGHT
+        /// Windage dial correction in MILs applied to windage adjustments when this set
+        /// is selected; positive = dial RIGHT more, which moves a windage column (positive
+        /// for a bullet going right) toward negative. A load that impacts 0.1 mil RIGHT
         /// relative to the master zero needs -0.1 here.
-        #[arg(long, value_name = "MIL", allow_hyphen_values = true)]
+        #[arg(long, value_name = "MIL", allow_negative_numbers = true)]
         poi_right: Option<f64>,
 
         /// Free-form note stored with the set (e.g. "suppressed", "subsonic load")
@@ -5090,47 +5511,52 @@ enum WindReferenceArg {
     Compass,
 }
 
-/// Resolves the wind reference frame ONCE at the CLI boundary (MBA-1368): shooter mode
-/// returns the entered value untouched (bit-identical); compass mode requires a shot
-/// azimuth (hard error naming --shot-direction — never a silent
-/// treat-as-shooter-relative, MBA-1425) and rejects clock-position entries (a clock
-/// position is shooter-relative by definition, MBA-1367), then re-references the
-/// bearing as `bearing - shot azimuth`, normalized to [0, 360). Every wind direction a
-/// run consumes — the single --wind-direction (or its CSV fallback) and each
-/// --wind-segment angle — flows through here BEFORE any engine wind structure is
-/// built, so downstream physics never sees a bearing.
+/// Resolves the wind reference frame ONCE at the CLI boundary (MBA-1368), through the one
+/// resolver the browser terminal also calls
+/// ([`ballistics_engine::terminal_commands::resolve_wind_reference`]): shooter mode returns the
+/// entered value untouched (bit-identical); compass mode requires a shot azimuth (hard error
+/// naming --shot-direction — never a silent treat-as-shooter-relative, MBA-1425) and rejects
+/// clock-position entries (a clock position is shooter-relative by definition, MBA-1367), then
+/// re-references the bearing as `bearing - shot azimuth`, normalized to [0, 360). Every wind
+/// direction a run consumes — the single --wind-direction (or its CSV fallback) and each
+/// --wind-segment angle — flows through here BEFORE any engine wind structure is built, so
+/// downstream physics never sees a bearing.
 fn resolve_wind_reference(
     wind_ref: WindReferenceArg,
     direction_deg: f64,
     entered_as_clock: bool,
     shot_direction: Option<f64>,
 ) -> Result<f64, String> {
-    match wind_ref {
-        WindReferenceArg::Shooter => Ok(direction_deg),
-        WindReferenceArg::Compass => {
-            if entered_as_clock {
-                return Err(
-                    "clock positions are shooter-relative by definition; use degrees \
-                     with --wind-ref compass"
-                        .to_string(),
-                );
-            }
-            let Some(azimuth) = shot_direction else {
-                return Err(
-                    "--wind-ref compass requires --shot-direction (earth-fixed wind \
-                     bearings are re-referenced against the shot azimuth; omitting it \
-                     would silently treat bearings as shooter-relative)"
-                        .to_string(),
-                );
-            };
-            Ok(
-                ballistics_engine::wind::compass_bearing_to_shooter_relative_deg(
-                    direction_deg,
-                    azimuth,
-                ),
-            )
-        }
-    }
+    let reference = match wind_ref {
+        WindReferenceArg::Shooter => ballistics_engine::wind::WindReference::Shooter,
+        WindReferenceArg::Compass => ballistics_engine::wind::WindReference::Compass,
+    };
+    ballistics_engine::terminal_commands::resolve_wind_reference(
+        reference,
+        direction_deg,
+        entered_as_clock,
+        shot_direction,
+    )
+}
+
+/// `--wind-layer`s as engine layers (shared with the browser terminal), in `units`, each angle
+/// resolved as [`resolve_wind_reference`] resolves `--wind-direction`.
+fn parse_wind_layer_flags(
+    values: &[String],
+    units: UnitSystem,
+    wind_ref: WindReferenceArg,
+    shot_direction: Option<f64>,
+) -> Result<Vec<ballistics_engine::wind_shear::WindLayer>, String> {
+    let reference = match wind_ref {
+        WindReferenceArg::Shooter => ballistics_engine::wind::WindReference::Shooter,
+        WindReferenceArg::Compass => ballistics_engine::wind::WindReference::Compass,
+    };
+    ballistics_engine::terminal_commands::parse_wind_layer_flags(
+        values,
+        matches!(units, UnitSystem::Imperial),
+        reference,
+        shot_direction,
+    )
 }
 
 /// CLI-facing mirror of `ballistics_engine::DropsReference` (MBA-1403), following the
@@ -5222,16 +5648,23 @@ struct TrajectoryResult {
     /// `zero_distance`) ran a zero solve; absent on a bare `--angle` run.
     #[serde(skip_serializing_if = "Option::is_none")]
     zero_angle_degrees: Option<f64>,
-    /// Minimum pitch-damping coefficient (only when --enable-pitch-damping).
+    /// Minimum (most damped) pitch-damping coefficient (only when --enable-pitch-damping).
     #[serde(skip_serializing_if = "Option::is_none")]
     min_pitch_damping: Option<f64>,
+    /// Maximum (least damped) pitch-damping coefficient (only when --enable-pitch-damping,
+    /// 0.53.0): positive means the flight crossed a destabilizing band. The table's
+    /// "Transonic Status" is judged from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_pitch_damping: Option<f64>,
     /// Mach number when entering the transonic regime (pitch-damping diagnostic).
     #[serde(skip_serializing_if = "Option::is_none")]
     transonic_mach: Option<f64>,
     /// Maximum yaw angle during flight, radians (only when --enable-precession).
     #[serde(skip_serializing_if = "Option::is_none")]
     max_yaw_angle: Option<f64>,
-    /// Maximum precession angle during flight, radians (only when --enable-precession).
+    /// The precession (slow-arm) phase accumulated over the flight, radians (only when
+    /// --enable-precession): how far the coning has turned, not an angle the nose reaches. The
+    /// key keeps its historical name.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_precession_angle: Option<f64>,
     /// Final pitch angle, radians (only when --enable-precession).
@@ -5247,6 +5680,101 @@ struct TrajectoryResult {
     /// how the unit/axis text was derived (empirically, from controlled crosswind/no-wind
     /// runs) and CLI_USAGE.md's JSON Format section for the same text with worked examples.
     legend: TrajectoryLegend,
+    /// Present only when the flight ended short of `--max-range`: the requested and reached
+    /// range, the cause (`"ground"` or `"time_cap"`) and the sentence stderr also prints,
+    /// from `terminal_commands::ShortFlight::json`. Appended after `legend` so every document
+    /// of a flight that reached its range is byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    truncated: Option<serde_json::Value>,
+    /// `--sample-trajectory`'s rows (0.53.0): the rows the table's "Sampled Trajectory" block
+    /// and the CSV print, with their flags. Present only when the run sampled, and appended
+    /// last, so a document without the flag is byte-identical to 0.52.0's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampled_trajectory: Option<SampledTrajectoryJson>,
+}
+
+/// `-o json`'s `sampled_trajectory` block: one unit per quantity, stated once, then the rows.
+#[derive(Debug, Serialize, Deserialize)]
+struct SampledTrajectoryJson {
+    /// `"los"` (drop perpendicular to the line of sight, the default) or `"target"` (drop in
+    /// the target plane, `--drops-reference target`).
+    drop_reference: String,
+    units: SampledTrajectoryUnits,
+    /// The exact distances, in the run's distance unit, where the path crosses the line of sight,
+    /// found on the solver's dense trajectory. A `zero_crossing` flag sits on the row nearest
+    /// each; with a coarse sample interval two crossings can fall between the same two rows,
+    /// so these are the distances to quote.
+    #[serde(default)]
+    line_of_sight_crossings: Vec<f64>,
+    rows: Vec<SampledTrajectoryRow>,
+}
+
+/// Units of a [`SampledTrajectoryRow`]: those of the CSV's sampled header.
+#[derive(Debug, Serialize, Deserialize)]
+struct SampledTrajectoryUnits {
+    distance: String,
+    drop: String,
+    drift: String,
+    velocity: String,
+    energy: String,
+    time: String,
+}
+
+/// One sampled row, in the run's units: drop positive below the line of sight, drift positive
+/// to the right, as the table prints them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SampledTrajectoryRow {
+    distance: f64,
+    drop: f64,
+    drift: f64,
+    velocity: f64,
+    energy: f64,
+    time: f64,
+    /// The mover ring in mil (divided by the windage CF), only with `--target-speed`; absent at
+    /// the muzzle, where it is undefined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ring_mil: Option<f64>,
+    /// The events at this row: `zero_crossing`, `mach_transition`, `apex`.
+    flags: Vec<String>,
+}
+
+/// The `--sample-trajectory` rows in `units`: distance in yd/m, drop and drift in in/m,
+/// velocity, energy and time as the CSV prints them. `ring` is `(target speed m/s, windage
+/// CF)` when `--target-speed` asks for the mover ring.
+fn sampled_trajectory_rows(
+    samples: &[trajectory_sampling::TrajectorySample],
+    units: UnitSystem,
+    ring: Option<(f64, f64)>,
+) -> Vec<SampledTrajectoryRow> {
+    samples
+        .iter()
+        .map(|s| {
+            // Imperial drop/drift in inches (meters * INCHES_PER_METER); Metric in meters (MBA-950).
+            let (drop, drift) = match units {
+                UnitSystem::Imperial => (
+                    s.drop_m * ballistics_engine::constants::INCHES_PER_METER,
+                    s.wind_drift_m * ballistics_engine::constants::INCHES_PER_METER,
+                ),
+                UnitSystem::Metric => (s.drop_m, s.wind_drift_m),
+            };
+            let ring_mil = ring.and_then(|(target_speed_mps, windage_cf)| {
+                ballistics_engine::mover_ring(target_speed_mps, s.time_s, s.distance_m)
+                    .1
+                    // MBA-1358: dialed quantity — divided by the windage CF (/1.0 is exact).
+                    .map(|mil| mil / windage_cf)
+            });
+            SampledTrajectoryRow {
+                distance: UnitConverter::distance_from_metric(s.distance_m, units),
+                drop,
+                drift,
+                velocity: UnitConverter::velocity_from_metric(s.velocity_mps, units),
+                energy: UnitConverter::energy_from_metric(s.energy_j, units),
+                time: s.time_s,
+                ring_mil,
+                flags: s.flags.iter().map(|f| f.to_string()).collect(),
+            }
+        })
+        .collect()
 }
 
 /// Concrete unit labels and `trajectory[]` axis semantics for one [`TrajectoryResult`]
@@ -5330,6 +5858,8 @@ struct TrajectoryConfig {
     mass: f64,
     diameter: f64,
     bullet_length: f64,
+    // Plastic tip length, metres, part of `bullet_length`; 0 for none (0.54.0).
+    plastic_tip_length: f64,
     drag_model: DragModel,
     max_range: f64,
     time_step: f64,
@@ -5362,6 +5892,9 @@ struct TrajectoryConfig {
     // Downrange-segmented wind (engine units: speed km/h, angle deg, distance m).
     // When non-empty, overrides the scalar wind above.
     wind_segments: Vec<ballistics_engine::wind::WindSegment>,
+    /// `--wind-layer`s, for `custom_layers` shear: heights above the ground, m/s, and
+    /// shooter-relative degrees.
+    wind_layers: Vec<ballistics_engine::wind_shear::WindLayer>,
 
     // Output
     output: OutputFormat,
@@ -5491,227 +6024,6 @@ struct TrajectoryConfig {
     // a zero solve for this trajectory; `None` on the bare `--angle` path. Additive: every
     // output format prints/serializes nothing new when this is `None`.
     solved_zero_angle_deg: Option<f64>,
-}
-
-/// [`HitProbabilityCi::method`]'s only value on the fixed-count path: the classic fixed-`n`
-/// Wilson score interval (MBA-1352), as opposed to `--adaptive`'s anytime-valid confidence
-/// sequence (`AdaptiveMcReportV1::method`, a different string entirely -- the two must never
-/// be confused, since only one of them is still valid after optional stopping).
-const MC_FIXED_COUNT_CI_METHOD: &str = "wilson_fixed_n";
-
-/// Additive companion to [`MonteCarloResult::hit_probability`]: the same point estimate's
-/// fixed-`n` Wilson interval (MBA-1352), plus the method name, confidence level, and `n`
-/// needed to interpret it without cross-referencing anything else in the payload.
-#[derive(Debug, Serialize, Deserialize)]
-struct HitProbabilityCi {
-    method: String,
-    confidence_percent: u32,
-    low: f64,
-    high: f64,
-    samples: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct MonteCarloResult {
-    mean_range: f64,
-    std_range: f64,
-    mean_impact_velocity: f64,
-    std_impact_velocity: f64,
-    /// Median radial miss among simulations that reached the target plane; `None` when no
-    /// simulation reached it.
-    cep: Option<f64>,
-    target_shortfall_fraction: f64,
-    hit_probability: Option<f64>,
-    /// `Some` exactly when `hit_probability` is (i.e. only when `--target-distance` was given);
-    /// additive -- absent from no `MonteCarloResult` that existed before MBA-1352, and always
-    /// present (possibly JSON `null`, matching `hit_probability`'s own null-not-absent
-    /// convention) after it.
-    hit_probability_ci: Option<HitProbabilityCi>,
-}
-
-// Unit conversion functions
-struct UnitConverter;
-
-impl UnitConverter {
-    // Input conversions (to metric)
-    fn velocity_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 0.3048, // fps to m/s
-        }
-    }
-
-    fn mass_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val * 0.001,          // grams to kg
-            UnitSystem::Imperial => val * GRAINS_TO_KG, // grains to kg
-        }
-    }
-
-    fn distance_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 0.9144, // yards to meters
-        }
-    }
-
-    fn diameter_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val * 0.001,    // mm to meters
-            UnitSystem::Imperial => val * 0.0254, // inches to meters
-        }
-    }
-
-    fn sight_height_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val * 0.001,    // mm to meters
-            UnitSystem::Imperial => val * 0.0254, // inches to meters
-        }
-    }
-
-    fn wind_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 0.44704, // mph to m/s
-        }
-    }
-
-    fn temperature_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => (val - 32.0) * 5.0 / 9.0, // Fahrenheit to Celsius
-        }
-    }
-
-    /// Convert a temperature *difference* (delta), not an absolute point.
-    /// A 1 F delta equals a 5/9 C delta (no -32 offset). Used to convert
-    /// per-degree quantities such as powder temperature sensitivity (MBA-963).
-    fn temperature_delta_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 5.0 / 9.0, // Fahrenheit delta to Celsius delta
-        }
-    }
-
-    fn pressure_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 33.8639, // inHg to hPa
-        }
-    }
-
-    /// Resolve the pressure CLI argument AFTER --units is known.
-    ///
-    /// `None` -> the per-unit standard atmosphere (29.92 inHg / 1013.25 hPa).
-    /// `Some(v)` -> checked by the one station-pressure rule every surface applies (finite and
-    /// above 0, `check_pressure_flag`; a near vacuum and twice sea level fly) and returned IN
-    /// USER UNITS (the caller still applies `pressure_to_metric`).
-    fn resolve_pressure(val: Option<f64>, units: UnitSystem) -> Result<f64, String> {
-        match (val, units) {
-            (None, UnitSystem::Imperial) => Ok(29.92),
-            (None, UnitSystem::Metric) => Ok(1013.25),
-            (Some(v), units) => {
-                check_station_flag(StationQuantity::Pressure, "--pressure", v, units)
-            }
-        }
-    }
-
-    /// Resolve the temperature CLI argument AFTER --units is known.
-    ///
-    /// `None` -> the per-unit standard temperature (59 F / 15 C).
-    /// `Some(v)` -> checked by the one station-temperature rule every surface applies (finite
-    /// and above absolute zero, `check_temperature_flag`; outside -100..100 C the humidity terms
-    /// are extrapolated, never refused) and returned IN USER UNITS (the caller still applies
-    /// `temperature_to_metric`).
-    fn resolve_temperature(val: Option<f64>, units: UnitSystem) -> Result<f64, String> {
-        match (val, units) {
-            (None, UnitSystem::Imperial) => Ok(59.0),
-            (None, UnitSystem::Metric) => Ok(15.0),
-            (Some(v), units) => ballistics_engine::atmosphere::check_temperature_flag(
-                "--temperature",
-                v,
-                matches!(units, UnitSystem::Imperial),
-            )
-            .map(|()| v),
-        }
-    }
-
-    fn altitude_to_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 0.3048, // feet to meters
-        }
-    }
-
-    // target_size_to_metric moved to ballistics_engine::wez (MBA-1343 Phase B).
-
-    // Output conversions (from metric)
-    fn velocity_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val / 0.3048, // m/s to fps
-        }
-    }
-
-    fn mass_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val * 1000.0,         // kg to grams
-            UnitSystem::Imperial => val / GRAINS_TO_KG, // kg to grains
-        }
-    }
-
-    fn diameter_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val * 1000.0,   // meters to mm
-            UnitSystem::Imperial => val / 0.0254, // meters to inches
-        }
-    }
-
-    fn sight_height_from_metric(val: f64, units: UnitSystem) -> f64 {
-        Self::diameter_from_metric(val, units)
-    }
-
-    fn distance_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val / 0.9144, // meters to yards
-        }
-    }
-
-    fn wind_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val / 0.44704, // m/s to mph
-        }
-    }
-
-    fn temperature_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 9.0 / 5.0 + 32.0, // Celsius to Fahrenheit
-        }
-    }
-
-    fn pressure_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val / 33.8639, // hPa to inHg
-        }
-    }
-
-    fn altitude_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val / 0.3048, // meters to feet
-        }
-    }
-
-    fn energy_from_metric(val: f64, units: UnitSystem) -> f64 {
-        match units {
-            UnitSystem::Metric => val,
-            UnitSystem::Imperial => val * 0.737562, // Joules to ft-lbs
-        }
-    }
 }
 
 /// Parses a suffixed angular value into milliradians (MBA-1348): `28mil`, `96moa`,
@@ -5863,6 +6175,13 @@ impl ProfileDataUnitExt for ProfileData {
                 target,
             )
         });
+        // The tip is part of the bullet length, in its unit (0.54.0).
+        self.plastic_tip_length = self.plastic_tip_length.map(|value| {
+            UnitConverter::diameter_from_metric(
+                UnitConverter::diameter_to_metric(value, source),
+                target,
+            )
+        });
         // MBA-1360: a zero set's zero_distance shares the profile zero_distance convention
         // above, so it rescales identically. The poi_*_mil dial corrections are angular
         // (unit-invariant) and stay untouched, like elevation_click/windage_click below.
@@ -5938,18 +6257,10 @@ const KNOWN_COLUMNS: &[&str] = &[
     "TWIST",
     "VELOCITY_ADJ",
     "VEL_ADJ",
-    "RANGE_MIN",
     "RANGE_MAX",
-    "RANGE_INCR",
-    "GUN_MPH",
-    "COA",
     "POWDER_NAME",
-    "POWDER_CHARGE",
     "PLASTIC_TIP_LENGTH",
-    "JBM_BULLET_ID",
     "SPIN_DRIFT",
-    "CHART_TYPE",
-    "REGENERATE",
     "V_OFFSET_MIL",
     "H_OFFSET_MIL",
     "LATITUDE",
@@ -5969,6 +6280,21 @@ const KNOWN_COLUMNS: &[&str] = &[
     "DENSITY_ALTITUDE",
     "WIND_DIR",
     "WIND_DIRECTION",
+];
+
+/// Columns of the old gun-profile format that no flag of this CLI corresponds to. They stopped
+/// being "recognized" in 0.54.0: through 0.53.0 they were accepted and never read, so a row
+/// carrying one looked supported. A row that gives one a value now says on stderr that it is
+/// ignored. They are never fuzzy-matched either (`RANGE_MIN` is two letters from `RANGE_MAX`).
+const IGNORED_COLUMNS: &[&str] = &[
+    "RANGE_MIN",
+    "RANGE_INCR",
+    "GUN_MPH",
+    "COA",
+    "POWDER_CHARGE",
+    "JBM_BULLET_ID",
+    "CHART_TYPE",
+    "REGENERATE",
 ];
 
 /// Find the closest matching known column name using Levenshtein distance
@@ -6002,6 +6328,10 @@ fn find_closest_column(unknown: &str, max_distance: usize) -> Option<(&'static s
 fn normalize_column_header(header: &str) -> (String, bool, String) {
     let upper = header.trim().to_uppercase();
 
+    if IGNORED_COLUMNS.contains(&upper.as_str()) {
+        return (upper, false, header.to_string());
+    }
+
     // Check if it's a known column or close match
     if let Some((known, dist)) = find_closest_column(&upper, 2) {
         if dist == 0 {
@@ -6028,6 +6358,24 @@ fn load_csv_row(path: &PathBuf, row_name: &str) -> Result<HashMap<String, String
         .comment(Some(b'#'))
         .flexible(true)
         .from_path(path)?;
+
+    // A header names columns. A first row holding a number is a data row read as the header,
+    // which happens when the header line is commented out (`#RIFLE_NAME,...`, as CLI_USAGE.md
+    // showed through 0.52.0): every column was then misnamed after that row's values and the
+    // run flew defaults, with only "did you mean" warnings to say so.
+    if let Some(cell) = reader
+        .headers()?
+        .iter()
+        .map(str::trim)
+        .find(|cell| cell.parse::<f64>().is_ok())
+    {
+        return Err(format!(
+            "the first row is not a header: its cell '{cell}' is a number. The first line not \
+             starting with '#' must be the header naming the columns (a line starting with '#' \
+             is a comment, so a header must not start with one)"
+        )
+        .into());
+    }
 
     // Normalize headers and track fuzzy corrections
     let mut corrections: Vec<(String, String)> = Vec::new();
@@ -6070,6 +6418,12 @@ fn load_csv_row(path: &PathBuf, row_name: &str) -> Result<HashMap<String, String
                     if let Some(val) = record.get(i) {
                         let val = val.trim();
                         if !val.is_empty() {
+                            if IGNORED_COLUMNS.contains(&header.as_str()) {
+                                eprintln!(
+                                    "Warning: CSV column {header} is not read by any command \
+                                     and is ignored (row '{row_name}')"
+                                );
+                            }
                             map.insert(header.clone(), val.to_string());
                         }
                     }
@@ -6185,10 +6539,160 @@ struct ProfileCsvNumbers {
     zero_range: Option<f64>,
     poi_up_mil: Option<f64>,
     poi_right_mil: Option<f64>,
+    /// The row's BULLET_LENGTH (or LENGTH), in the run's length unit. Since 0.54.0 it is the
+    /// flight's bullet length too, not only the BC tables': the length its PLASTIC_TIP_LENGTH
+    /// is part of.
     bullet_length: Option<f64>,
+    /// The row's PLASTIC_TIP_LENGTH, in the run's length unit (0.54.0). Through 0.53.0 the
+    /// column was recognized and never read.
+    plastic_tip_length: Option<f64>,
+    /// The drag model the row's BC is referenced to: its `DRAG_MODEL` cell, else its `BC_TYPE`
+    /// cell, in any case (`G7`, `g7`). Through 0.52.0 both columns were recognized and never
+    /// read, so a G7 row flew its BC on G1.
+    drag_model: Option<DragModel>,
+    /// The row's TWIST (BARREL_TWIST, TWIST_RATE or TWIST), in the run's twist unit (inches per
+    /// turn imperial, mm per turn metric), as `--twist-rate` reads it. Through 0.53.0 the three
+    /// names were recognized and never read, so the flight used the synthesized 1:12 twist.
+    twist_rate: Option<f64>,
+    /// The row's BULLET_WEIGHT, in the run's mass unit (grains imperial, grams metric).
+    mass: Option<f64>,
+    /// The row's CALIBER, the bullet diameter in the run's diameter unit (inches imperial, mm
+    /// metric).
+    diameter: Option<f64>,
+    /// The row's SIGHT_HEIGHT, in the run's sight-height unit (inches imperial, mm metric).
+    sight_height: Option<f64>,
+    /// The row's WIND_SPEED, in the run's wind unit (mph imperial, m/s metric).
+    wind_speed: Option<f64>,
+    /// The row's WIND_ANGLE, degrees, read as `--wind-direction` reads a number of degrees.
+    wind_angle: Option<f64>,
+    /// The row's TARGET_SPEED, in the run's target-speed unit (mph imperial, m/s metric).
+    target_speed: Option<f64>,
+    /// The row's LATITUDE, degrees, -90 to 90.
+    latitude: Option<f64>,
+    /// The row's LONGITUDE, degrees, -180 to 180.
+    longitude: Option<f64>,
+    /// The row's RANGE_MAX, the maximum range in the run's distance unit.
+    max_range: Option<f64>,
+    /// The row's SPIN_DRIFT: 1/true/yes/on enables the Litz spin drift, 0/false/no/off leaves it
+    /// to `--enable-spin-drift`.
+    spin_drift: Option<bool>,
     /// The columns `zero_temperature` and `zero_altitude` were read from, to name them.
     zero_temperature_column: Option<CsvColumn>,
     zero_altitude_column: Option<CsvColumn>,
+}
+
+/// A `--profile` CSV row's drag model: its `DRAG_MODEL` cell, else its `BC_TYPE` cell, read in
+/// any case; `None` for neither. A cell naming no drag model, or the two cells naming different
+/// ones, stops the run naming the column, as an unreadable number does.
+fn csv_drag_model(
+    row: &HashMap<String, String>,
+    source: &str,
+) -> Result<Option<DragModel>, String> {
+    let mut found: Option<(&str, DragModel)> = None;
+    for column in ["DRAG_MODEL", "BC_TYPE"] {
+        let Some(cell) = row.get(column) else {
+            continue;
+        };
+        let model = DragModel::from_str(cell).ok_or_else(|| {
+            format!(
+                "{source} CSV column {column} = '{cell}': not a drag model (G1, G2, G5, G6, G7, \
+                 G8, GI, GS or RA4)"
+            )
+        })?;
+        match found {
+            Some((first, earlier)) if earlier != model => {
+                return Err(format!(
+                    "{source} CSV columns {first} = {earlier} and {column} = {model} disagree; \
+                     give one drag model for the row's BC"
+                ));
+            }
+            Some(_) => {}
+            None => found = Some((column, model)),
+        }
+    }
+    Ok(found.map(|(_, model)| model))
+}
+
+/// A `--profile` CSV row's BULLET_LENGTH (or LENGTH) cell: [`csv_number`], with a 0 kept as
+/// no length (the reader has always skipped it) and a negative length refused by the engine's
+/// one rule, naming the column (0.54.0; up to 0.53.0 it was skipped as silently as a 0).
+fn csv_bullet_length(row: &HashMap<String, String>, source: &str) -> Result<Option<f64>, String> {
+    const COLUMNS: [&str; 2] = ["BULLET_LENGTH", "LENGTH"];
+    let length = csv_number(row, &COLUMNS, source)?;
+    if let Some(length) = length.filter(|length| *length != 0.0) {
+        if let Some(reason) = ballistics_engine::stability::bullet_length_refusal(length) {
+            let column = COLUMNS
+                .into_iter()
+                .find(|column| row.contains_key(*column))
+                .unwrap_or(COLUMNS[0]);
+            let cell = row.get(column).map(String::as_str).unwrap_or_default();
+            return Err(format!("{source} CSV column {column} = '{cell}': {reason}"));
+        }
+    }
+    Ok(length)
+}
+
+/// The twist column's accepted names, in precedence order.
+const TWIST_COLUMNS: [&str; 3] = ["BARREL_TWIST", "TWIST_RATE", "TWIST"];
+
+/// [`csv_number`], then `check` on the number: a number `check` refuses stops the run naming the
+/// column and quoting the cell, with `check`'s reason (0.54.0).
+fn csv_number_checked(
+    row: &HashMap<String, String>,
+    keys: &[&str],
+    source: &str,
+    check: impl Fn(f64) -> Result<(), String>,
+) -> Result<Option<f64>, String> {
+    let value = csv_number(row, keys, source)?;
+    if let Some(value) = value {
+        if let Err(reason) = check(value) {
+            let column = keys
+                .iter()
+                .find(|key| row.contains_key(**key))
+                .copied()
+                .unwrap_or(keys[0]);
+            let cell = row.get(column).map(String::as_str).unwrap_or_default();
+            return Err(format!("{source} CSV column {column} = '{cell}': {reason}"));
+        }
+    }
+    Ok(value)
+}
+
+/// [`csv_number_checked`] with the range `min..=max` the flag of the same quantity accepts.
+fn csv_number_in(
+    row: &HashMap<String, String>,
+    keys: &[&str],
+    source: &str,
+    min: f64,
+    max: f64,
+) -> Result<Option<f64>, String> {
+    csv_number_checked(row, keys, source, |value| {
+        if (min..=max).contains(&value) {
+            Ok(())
+        } else {
+            Err(format!("must be from {min} to {max}"))
+        }
+    })
+}
+
+/// A yes/no cell: `1`, `true`, `yes` or `on` is yes; `0`, `false`, `no` or `off` is no, in any
+/// case. `None` for no cell; any other cell stops the run naming the column.
+fn csv_bool(
+    row: &HashMap<String, String>,
+    column: &str,
+    source: &str,
+) -> Result<Option<bool>, String> {
+    let Some(cell) = row.get(column) else {
+        return Ok(None);
+    };
+    match cell.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(Some(true)),
+        "0" | "false" | "no" | "off" => Ok(Some(false)),
+        _ => Err(format!(
+            "{source} CSV column {column} = '{cell}': not a yes/no value (1, 0, true, false, \
+             yes, no, on or off)"
+        )),
+    }
 }
 
 impl ProfileCsvNumbers {
@@ -6205,7 +6709,28 @@ impl ProfileCsvNumbers {
             zero_range: number(&["ZERO_RANGE", "ZERO_DISTANCE", "ZERO"])?,
             poi_up_mil: number(&["V_OFFSET_MIL"])?,
             poi_right_mil: number(&["H_OFFSET_MIL"])?,
-            bullet_length: number(&["BULLET_LENGTH", "LENGTH"])?,
+            bullet_length: csv_bullet_length(row, SOURCE)?,
+            plastic_tip_length: number(&["PLASTIC_TIP_LENGTH"])?,
+            twist_rate: csv_number_checked(row, &TWIST_COLUMNS, SOURCE, |value| {
+                ballistics_engine::terminal_commands::check_twist_rate(value).map(drop)
+            })?,
+            mass: csv_number_in(row, &["BULLET_WEIGHT"], SOURCE, 0.1, 2000.0)?,
+            diameter: csv_number_in(row, &["CALIBER"], SOURCE, 0.01, 60.0)?,
+            sight_height: number(&["SIGHT_HEIGHT"])?,
+            wind_speed: number(&["WIND_SPEED"])?,
+            wind_angle: number(&["WIND_ANGLE"])?,
+            target_speed: csv_number_in(row, &["TARGET_SPEED"], SOURCE, 0.0, 300.0)?,
+            latitude: csv_number_in(row, &["LATITUDE"], SOURCE, -90.0, 90.0)?,
+            longitude: csv_number_in(row, &["LONGITUDE"], SOURCE, -180.0, 180.0)?,
+            max_range: csv_number_checked(row, &["RANGE_MAX"], SOURCE, |value| {
+                if value > 0.0 {
+                    Ok(())
+                } else {
+                    Err("the maximum range must be above 0".to_string())
+                }
+            })?,
+            spin_drift: csv_bool(row, "SPIN_DRIFT", SOURCE)?,
+            drag_model: csv_drag_model(row, SOURCE)?,
             zero_temperature_column: csv_column(row, &["ZERO_TEMP"], SOURCE),
             zero_altitude_column: csv_column(row, &["ZERO_ALT"], SOURCE),
         })
@@ -6258,7 +6783,7 @@ impl LocationCsvNumbers {
 
 /// Get the profiles directory (~/.ballistics/profiles/)
 fn get_profiles_dir() -> Result<PathBuf, Box<dyn Error>> {
-    let home = dirs::home_dir().ok_or("Could not determine home directory")?;
+    let home = ballistics_engine::harness_guard::home_dir_or_reason()?;
     let dir = home.join(".ballistics").join("profiles");
     fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -6396,20 +6921,6 @@ fn stored_profile_to_carry_forward(name: &str) -> Result<Option<ProfileData>, Bo
         }
     }
     Ok(existing)
-}
-
-/// MBA-1358: resolve one axis's tracking CF — explicit CLI flag beats the saved
-/// profile's field, default 1.0 (no correction). The flag value is validated here
-/// (profile values were already validated on load, but re-validating is harmless and
-/// keeps this the single resolution point).
-fn resolve_tracking_cf(
-    flag: Option<f64>,
-    profile_value: Option<f64>,
-    flag_name: &str,
-) -> Result<f64, String> {
-    let value = flag.or(profile_value).unwrap_or(1.0);
-    validate_tracking_cf(value, flag_name)?;
-    Ok(value)
 }
 
 /// Load a profile for calculation, converting its stored display units to the active CLI units.
@@ -6708,59 +7219,19 @@ fn resolve_profile_station(
     })
 }
 
-/// The station a calculator command flies (display units), with the presence of each reading
-/// and the name of each one the way the user can see it, from [`ProfileStation::flown`].
-#[derive(Debug, Clone, PartialEq)]
-struct FlownStation {
-    /// Temperature, °F / °C.
-    temperature: f64,
-    /// Station pressure, inHg / hPa: a QNH already reduced at `altitude`.
-    pressure: f64,
-    /// Relative humidity, percent.
-    humidity: f64,
-    /// Altitude, feet / meters.
-    altitude: f64,
-    /// Which readings fly as given.
-    presence: StationAtmospherePresence,
-    /// Where each reading came from, in [`SHOT_AIR_FLAGS`] order: the flag, the profile field,
-    /// or the density altitude that gave it.
-    labels: [String; 4],
-    /// Where the readings came from: a density altitude's station
-    /// ([`StationOrigin::density_altitude`]), or the pressure as entered, a QNH before its
-    /// reduction ([`StationOrigin::resolving`]), so a refusal quotes the QNH as typed.
-    origin: Option<StationOrigin>,
+/// The CLI's own view of [`FlownStation`] (the library's station type, shared with the browser
+/// terminal): its labels as the CLI's refusals take them.
+trait FlownStationLabels {
+    /// The labels, for [`refuse_cli_air`].
+    fn labels(&self) -> AirLabels<'_>;
 }
 
-impl FlownStation {
-    /// The labels, for [`refuse_cli_air`].
+impl FlownStationLabels for FlownStation {
     fn labels(&self) -> AirLabels<'_> {
         AirLabels {
-            names: self.labels.each_ref().map(String::as_str),
+            names: self.label_refs(),
             origin: self.origin,
         }
-    }
-
-    /// The same air in metric (°C, hPa, percent, m), as the solvers take it.
-    fn metric(&self, units: UnitSystem) -> AtmosphericConditions {
-        AtmosphericConditions {
-            temperature: UnitConverter::temperature_to_metric(self.temperature, units),
-            pressure: UnitConverter::pressure_to_metric(self.pressure, units),
-            humidity: self.humidity,
-            altitude: UnitConverter::altitude_to_metric(self.altitude, units),
-        }
-    }
-
-    /// Whether a solve of this air and one of `other` fly the same air.
-    fn same_air(&self, other: &Self) -> bool {
-        [
-            (self.temperature, other.temperature),
-            (self.pressure, other.pressure),
-            (self.humidity, other.humidity),
-            (self.altitude, other.altitude),
-        ]
-        .iter()
-        .all(|(a, b)| a.to_bits() == b.to_bits())
-            && self.presence == other.presence
     }
 }
 
@@ -6892,6 +7363,327 @@ fn flown_profile_station(
     resolve_profile_station(typed, name.zip(profile), units)?.flown(units)
 }
 
+/// The browser terminal resolves `come-ups`, `range-table`, `compare` and `stability`'s station
+/// with [`FlownStation::from_flags`], since it has no saved profiles; the CLI resolves it here,
+/// through clap and the saved-profile rule. With no profile the two must be the same station,
+/// reading for reading and refusal for refusal, or the same flags would fly different air on
+/// the two surfaces.
+#[cfg(test)]
+mod browser_station_parity_tests {
+    use super::*;
+
+    /// Run `body` on a thread with room for the whole command tree: building `Cli::command()`
+    /// overflows a test thread's default 2 MiB stack in a debug build.
+    fn on_a_big_stack(body: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(body)
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// The station the CLI flies for `args` (station flags only) on `command`, through clap
+    /// exactly as a run parses them. `cli` is `Cli::command()`, built once by the caller.
+    fn cli_station(
+        cli: &clap::Command,
+        command: &[&str],
+        args: &[String],
+        dry: bool,
+    ) -> Result<FlownStation, String> {
+        let mut argv: Vec<String> = vec!["ballistics".into()];
+        argv.extend(command.iter().map(|s| s.to_string()));
+        argv.extend(args.iter().cloned());
+        let matches = cli
+            .clone()
+            .try_get_matches_from(&argv)
+            .unwrap_or_else(|e| panic!("{argv:?} must parse: {e}"));
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let typed = TypedStation::typed_in(&matches, cli.units)?;
+        let typed = if dry { typed.dry() } else { typed };
+        flown_profile_station(&typed, None, None, cli.units)
+    }
+
+    #[test]
+    fn a_flags_only_station_is_the_clis_station_with_no_profile() {
+        on_a_big_stack(flags_only_station_is_the_clis_station);
+    }
+
+    fn flags_only_station_is_the_clis_station() {
+        let command = Cli::command();
+        let mut checked = 0;
+        for (units, unit_word, temps, pressures, altitudes) in [
+            (
+                UnitSystem::Imperial,
+                "imperial",
+                vec![None, Some(59.0), Some(20.0), Some(-40.0)],
+                vec![None, Some(29.92), Some(25.5), Some(30.31)],
+                vec![None, Some(0.0), Some(5000.0), Some(-200.0)],
+            ),
+            (
+                UnitSystem::Metric,
+                "metric",
+                vec![None, Some(15.0), Some(-10.0), Some(35.5)],
+                vec![None, Some(1013.25), Some(900.0), Some(1030.0)],
+                vec![None, Some(0.0), Some(1500.0)],
+            ),
+        ] {
+            for &temperature in &temps {
+                for &pressure in &pressures {
+                    for pressure_type in [
+                        None,
+                        Some(PressureReferenceMode::Absolute),
+                        Some(PressureReferenceMode::Qnh),
+                    ] {
+                        for humidity in [None, Some(50.0), Some(101.7), Some(0.0)] {
+                            for &altitude in &altitudes {
+                                let mut args = vec!["--units".to_string(), unit_word.into()];
+                                let mut flag = |name: &str, value: Option<f64>| {
+                                    if let Some(v) = value {
+                                        args.push(format!("--{name}={v}"));
+                                    }
+                                };
+                                flag("temperature", temperature);
+                                flag("pressure", pressure);
+                                flag("humidity", humidity);
+                                flag("altitude", altitude);
+                                if let Some(mode) = pressure_type {
+                                    args.push(format!(
+                                        "--pressure-type={}",
+                                        match mode {
+                                            PressureReferenceMode::Absolute => "absolute",
+                                            PressureReferenceMode::Qnh => "qnh",
+                                        }
+                                    ));
+                                }
+                                // The humidity the browser terminal hands in: the band reading
+                                // its parser reads the flag as (`RelativeHumidity::try_percent`).
+                                let humidity_flown = humidity.map(|h: f64| {
+                                    RelativeHumidity::try_percent(h).unwrap().percent()
+                                });
+                                let browser = FlownStation::from_flags(
+                                    temperature,
+                                    pressure,
+                                    pressure_type,
+                                    humidity_flown,
+                                    altitude,
+                                    units,
+                                );
+                                let cli = cli_station(
+                                    &command,
+                                    &["come-ups", "--zero-distance", "100"],
+                                    &args,
+                                    false,
+                                );
+                                assert_eq!(browser, cli, "come-ups {args:?}");
+                                // stability flies no humidity: its station takes no flag for it.
+                                let args_dry: Vec<String> = args
+                                    .iter()
+                                    .filter(|a| !a.starts_with("--humidity"))
+                                    .cloned()
+                                    .collect();
+                                let browser_dry = FlownStation::from_flags(
+                                    temperature,
+                                    pressure,
+                                    pressure_type,
+                                    None,
+                                    altitude,
+                                    units,
+                                );
+                                let cli_dry = cli_station(
+                                    &command,
+                                    &["stability", "-l", "1.2", "-t", "10"],
+                                    &args_dry,
+                                    true,
+                                );
+                                assert_eq!(browser_dry, cli_dry, "stability {args_dry:?}");
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 1000, "only {checked} combinations checked");
+    }
+
+    #[test]
+    fn a_refused_station_flag_is_refused_in_the_same_words() {
+        on_a_big_stack(refused_station_flag_is_refused_in_the_same_words);
+    }
+
+    fn refused_station_flag_is_refused_in_the_same_words() {
+        let command = Cli::command();
+        for (units, args, temperature, pressure, altitude) in [
+            ("imperial", "--pressure=-1", None, Some(-1.0), None),
+            ("imperial", "--pressure=0", None, Some(0.0), None),
+            ("metric", "--temperature=-300", Some(-300.0), None, None),
+            ("imperial", "--temperature=-460", Some(-460.0), None, None),
+            ("imperial", "--altitude=NaN", None, None, Some(f64::NAN)),
+            ("metric", "--pressure=inf", None, Some(f64::INFINITY), None),
+        ] {
+            let unit_system = if units == "metric" {
+                UnitSystem::Metric
+            } else {
+                UnitSystem::Imperial
+            };
+            let browser =
+                FlownStation::from_flags(temperature, pressure, None, None, altitude, unit_system)
+                    .unwrap_err();
+            let cli = cli_station(
+                &command,
+                &["come-ups", "--zero-distance", "100"],
+                &["--units".to_string(), units.to_string(), args.to_string()],
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(browser, cli, "{units} {args}");
+        }
+    }
+}
+
+/// The browser terminal's list of CLI commands ([`ballistics_engine::terminal_commands::
+/// CLI_COMMANDS`]) is held to this binary's own command enum, so a subcommand added to the CLI
+/// later is either ported to the browser terminal or answered there as a CLI command, never as
+/// an unknown word.
+#[cfg(test)]
+mod value_case_tests {
+    use super::cli_command;
+
+    /// Every option of every command whose values are a fixed set takes them in any case.
+    #[test]
+    fn every_option_with_a_fixed_set_of_values_ignores_case() {
+        fn check(command: &clap::Command, path: &str, checked: &mut usize) {
+            for arg in command.get_arguments() {
+                if arg.get_action().takes_values() && !arg.get_possible_values().is_empty() {
+                    assert!(arg.is_ignore_case_set(), "{path} --{}", arg.get_id());
+                    *checked += 1;
+                }
+            }
+            for sub in command.get_subcommands() {
+                check(sub, &format!("{path} {}", sub.get_name()), checked);
+            }
+        }
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let mut command = cli_command();
+                command.build();
+                let mut checked = 0;
+                check(&command, "ballistics", &mut checked);
+                // `--units`, `-o` and `--drag-model` alone appear on dozens of commands.
+                assert!(checked > 100, "only {checked} options checked");
+            })
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+}
+
+#[cfg(test)]
+mod terminal_command_list_tests {
+    use super::Cli;
+    use ballistics_engine::terminal_commands::{CommandAvailability, CLI_COMMANDS};
+    use clap::CommandFactory;
+    use std::collections::BTreeSet;
+
+    /// The subcommands that exist only with the `online` feature, which this test build may not
+    /// have.
+    const ONLINE_ONLY: &[&str] = &[
+        "login",
+        "logout",
+        "recommend-powder",
+        "recommend-twist",
+        "recommend-col",
+        "calibrate-bc",
+    ];
+
+    /// Run `body` on a thread with room for the whole command tree (see
+    /// `browser_station_parity_tests`).
+    fn on_a_big_stack(body: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(body)
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// The CLI's subcommand names, in its help order, without clap's own `help`.
+    fn cli_subcommands() -> Vec<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        on_a_big_stack(move || {
+            let names = Cli::command()
+                .get_subcommands()
+                .map(|command| command.get_name().to_string())
+                .filter(|name| name != "help")
+                .collect::<Vec<_>>();
+            sender.send(names).expect("send the names");
+        });
+        receiver.recv().expect("the probe thread sent the names")
+    }
+
+    #[test]
+    fn every_cli_subcommand_is_listed_for_the_browser_terminal() {
+        let cli: BTreeSet<String> = cli_subcommands().into_iter().collect();
+        let listed: BTreeSet<String> = CLI_COMMANDS
+            .iter()
+            .map(|command| command.name.to_string())
+            .collect();
+        let missing: Vec<&String> = cli.difference(&listed).collect();
+        assert!(
+            missing.is_empty(),
+            "CLI subcommands missing from terminal_commands::CLI_COMMANDS: {missing:?} \
+             (list each one, as a browser command or as CliOnly)"
+        );
+        let stale: Vec<&String> = listed
+            .difference(&cli)
+            .filter(|name| cfg!(feature = "online") || !ONLINE_ONLY.contains(&name.as_str()))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "terminal_commands::CLI_COMMANDS lists commands the CLI does not have: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn the_list_is_in_the_clis_help_order() {
+        let cli = cli_subcommands();
+        let listed: Vec<String> = CLI_COMMANDS
+            .iter()
+            .map(|command| command.name.to_string())
+            .filter(|name| cli.contains(name))
+            .collect();
+        assert_eq!(listed, cli);
+    }
+
+    #[test]
+    fn every_browser_feature_is_part_of_the_full_terminal() {
+        let manifest = include_str!("../Cargo.toml");
+        let terminal = manifest
+            .split("wasm-terminal = [")
+            .nth(1)
+            .and_then(|rest| rest.split(']').next())
+            .expect("Cargo.toml has a wasm-terminal feature list");
+        for command in CLI_COMMANDS {
+            if let CommandAvailability::Browser {
+                feature: Some(feature),
+            } = command.availability
+            {
+                assert!(
+                    terminal.contains(&format!("\"{feature}\"")),
+                    "{} needs {feature}, which wasm-terminal does not turn on",
+                    command.name
+                );
+                assert!(
+                    manifest.contains(&format!("\n{feature} = [")),
+                    "{feature} is not a feature in Cargo.toml"
+                );
+            }
+        }
+    }
+}
+
 /// The result of [`resolve_zero_selection`] (MBA-1360): which zero distance this run
 /// uses (display units of the active run) and the selected zero set's per-load dial
 /// corrections (MILs, 0.0 when no set is selected — an exact no-op at every dial site).
@@ -6899,6 +7691,59 @@ struct ZeroSelection {
     zero_distance: Option<f64>,
     elevation_bias_mil: f64,
     windage_bias_mil: f64,
+}
+
+/// compare's shared zero when `--zero-distance` is untyped (0.53.0; through 0.52.0 it was
+/// required): the stored zero ([`ProfileData::stored_zero`]) of its `--profile` loads, which must
+/// agree, as `(name, zero)` pairs of the loads that store one. A `--load` spec stores none.
+fn compare_stored_zero(stored: &[(String, f64)], units: UnitSystem) -> Result<f64, String> {
+    let Some((_, first)) = stored.first() else {
+        return Err(
+            "--zero-distance is required: no --profile load stores a zero distance".to_string(),
+        );
+    };
+    if stored.iter().all(|(_, zero)| (zero - first).abs() < 1e-6) {
+        return Ok(*first);
+    }
+    let unit = match units {
+        UnitSystem::Imperial => "yd",
+        UnitSystem::Metric => "m",
+    };
+    let listed: Vec<String> = stored
+        .iter()
+        .map(|(name, zero)| format!("'{name}' {zero:.0} {unit}"))
+        .collect();
+    Err(format!(
+        "--zero-distance is required: the --profile loads store different zeros ({}), and \
+         compare zeroes every load at one",
+        listed.join(", ")
+    ))
+}
+
+/// The zero range-table, come-ups and wind-card fly (0.53.0; through 0.52.0 each demanded
+/// `--zero-distance`): a typed `--zero-distance`, else the selected zero set's, else the
+/// profile's stored zero ([`ProfileData::stored_zero`]), through [`resolve_zero_selection`]. With
+/// none of them, an error naming the flag.
+fn card_zero_selection(
+    zero_set_name: Option<&str>,
+    profile: Option<&ProfileData>,
+    typed_zero: Option<f64>,
+) -> Result<(f64, ZeroSelection), String> {
+    let selection = resolve_zero_selection(
+        zero_set_name,
+        profile,
+        None,
+        typed_zero,
+        profile.and_then(ProfileData::stored_zero),
+    )?;
+    let zero_distance = selection.zero_distance.ok_or_else(|| match profile {
+        Some(profile) => format!(
+            "--zero-distance is required: saved profile '{}' stores no zero distance",
+            profile.name
+        ),
+        None => "--zero-distance is required (or a --profile that stores one)".to_string(),
+    })?;
+    Ok((zero_distance, selection))
 }
 
 /// The ONE zero-selection resolution shared by every profile-consuming solve path
@@ -7056,48 +7901,6 @@ fn smoa_per_mil() -> f64 {
     adjustment_factor(ClickBase::Smoa) / adjustment_factor(ClickBase::Mil)
 }
 
-/// Resolves the per-axis turret click graduations for `--adjustment-unit clicks` (MBA-1355).
-///
-/// Precedence per axis: an explicit CLI flag beats the saved profile's field. Windage
-/// falls back to the resolved elevation graduation when neither `flag_wind` nor
-/// `profile.windage_click` is set (most turrets share one graduation between the two
-/// knobs). Elevation MUST resolve from at least one source — clicks output has nowhere
-/// else to get a graduation from — so a missing elevation source is the only failure
-/// mode, and the error names `--elevation-click-value` so the fix is obvious from the
-/// message alone.
-///
-/// Only `trajectory` and `come-ups` call this; every other command that still accepts
-/// `--adjustment-unit clicks` rejects it before reaching here (see
-/// `reject_clicks_out_of_scope`).
-fn resolve_click_values(
-    flag_elev: Option<&str>,
-    flag_wind: Option<&str>,
-    profile: Option<&ProfileData>,
-) -> Result<Option<(ClickValue, ClickValue)>, String> {
-    let elev_str = flag_elev
-        .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.elevation_click.clone()));
-    let Some(elev_str) = elev_str else {
-        return Err(
-            "--adjustment-unit clicks requires a turret elevation graduation: pass \
-             --elevation-click-value <SIZE><UNIT> (e.g. 0.25moa or 0.1mil), or save one on \
-             the profile with `profile save --elevation-click`"
-                .to_string(),
-        );
-    };
-    let elevation = parse_click_value(&elev_str)?;
-
-    let wind_str = flag_wind
-        .map(str::to_string)
-        .or_else(|| profile.and_then(|p| p.windage_click.clone()));
-    let windage = match wind_str {
-        Some(s) => parse_click_value(&s)?,
-        None => elevation,
-    };
-
-    Ok(Some((elevation, windage)))
-}
-
 /// CLI-facing selector for `adaptive-card`'s printed adjustment unit (MBA-1351): mirrors
 /// `ballistics_engine::card::CardAdjustmentUnit`, restricted to mil/moa. Deliberately its
 /// own thin `ValueEnum` rather than reusing the wider `AdjustmentUnit` above (which also
@@ -7127,31 +7930,6 @@ impl AdaptiveCardAdjustmentArg {
             Self::Moa => "MOA",
         }
     }
-}
-
-/// Resolves an independent windage-axis unit (MBA-1410) against the elevation axis
-/// (`--adjustment-unit`): an explicit `--windage-unit` wins, otherwise windage falls back
-/// to the elevation unit -- the same shape `resolve_click_values` already uses for the
-/// click GRADUATIONS. `clicks` is only reachable on the windage axis when the elevation
-/// axis is ALSO `clicks`: turret click output needs a resolved elevation graduation
-/// (`resolve_click_values`'s own precondition), so an explicit `--windage-unit clicks`
-/// paired with a non-clicks `--adjustment-unit` has no graduation to resolve against and
-/// is rejected here rather than silently displaying a raw angle.
-fn resolve_windage_unit(
-    elevation_unit: AdjustmentUnit,
-    windage_unit: Option<AdjustmentUnit>,
-) -> Result<AdjustmentUnit, String> {
-    let resolved = windage_unit.unwrap_or(elevation_unit);
-    if matches!(resolved, AdjustmentUnit::Clicks)
-        && !matches!(elevation_unit, AdjustmentUnit::Clicks)
-    {
-        return Err(
-            "--windage-unit clicks requires --adjustment-unit clicks (turret click output \
-             needs the resolved elevation graduation)"
-                .to_string(),
-        );
-    }
-    Ok(resolved)
 }
 
 /// Resolves a single-axis (windage-only) turret click graduation for commands with no
@@ -7279,20 +8057,6 @@ fn pressure_reference_profile_field(value: PressureReferenceMode) -> Option<Stri
     }
 }
 
-/// Pre-apply the MBA-1365 ASM->ICAO BC conversion for call sites that take a raw `bc: f64`
-/// and have no `BcReferenceStandard` field to carry through to `TrajectorySolver::new` (the
-/// single normalization boundary every other surface uses). Currently only the WEZ sweep
-/// (`compute_wez_with_humidity`), which owns its own independent solve plumbing. Exactly the same
-/// constant `TrajectorySolver::new` applies, so this is one multiply, not a second one —
-/// `compute_wez_with_humidity` always builds inputs at the `Icao` default, so nothing downstream
-/// repeats it.
-fn resolve_bc_for_reference_standard(bc: f64, standard: BcReferenceStandard) -> f64 {
-    match standard {
-        BcReferenceStandard::Icao => bc,
-        BcReferenceStandard::ArmyStandardMetro => bc * ballistics_engine::constants::ASM_TO_ICAO_BC,
-    }
-}
-
 /// Warning for drag-model strings `true-velocity`/`plan-truing` cannot use. Truing's
 /// forward model is deliberately G1/G7-only (see `truing::DragModelArg`), so any other
 /// family — including ones the engine now tables for real, e.g. G5 — still coerces to
@@ -7336,9 +8100,10 @@ fn aux_g1_coercion_warning(feature: &str, model: DragModel) -> Option<String> {
 /// printing `aux_g1_coercion_warning`'s text (stderr) when the coercion actually changes
 /// anything. Mirrors `parse_drag_model_arg_for_truing`, but for the four auxiliary call
 /// sites that were exhaustive 2-arm `G7 | _` matches before MBA-1386 widened `DragModel` to
-/// the full G1/G2/G5/G6/G7/G8/GI/GS/RA4 family: the BC-segment estimator
-/// (`resolve_velocity_bc_segments`), the `--bc-table` and BC5D correction-table lookups,
-/// and the `--online` Flask-bridge request. Each of those still only understands the
+/// the full G1/G2/G5/G6/G7/G8/GI/GS/RA4 family: the BC-segment estimator (the solver's,
+/// which `--use-bc-segments` with no schedule flies), the `--bc-table` and BC5D
+/// correction-table lookups,
+/// and the `--online` online-API request. Each of those still only understands the
 /// scalar G1/G7 family and silently coerced anything else to G1 with no warning — unlike
 /// truing, which already had one. Called once per site per run (outside any per-row loop).
 fn warn_aux_g1_coercion(feature: &str, model: DragModel) -> &'static str {
@@ -7375,6 +8140,82 @@ fn trajectory_flag_typed(matches: &clap::ArgMatches, id: &str) -> bool {
         .subcommand_matches("trajectory")
         .and_then(|m| m.value_source(id))
         == Some(ValueSource::CommandLine)
+}
+
+/// Whether the flag `id` of the command `matches` ran (its deepest subcommand) was typed on the
+/// command line, rather than left at its clap default.
+fn command_flag_typed(matches: &clap::ArgMatches, id: &str) -> bool {
+    let mut leaf = matches;
+    while let Some((_, sub)) = leaf.subcommand() {
+        leaf = sub;
+    }
+    leaf.try_contains_id(id).unwrap_or(false)
+        && leaf.value_source(id) == Some(ValueSource::CommandLine)
+}
+
+/// Why `--use-cluster-bc` cannot fly with this load, or `None` when it can. The cluster ladder
+/// multiplies a single G7 BC by a velocity-dependent factor fitted against the G7 curve
+/// (`cluster_bc`), so with another drag model it has no honest result (the engine applied it
+/// to G7 only and silently skipped it otherwise, through 0.52.0); BC segments already make the
+/// BC velocity-dependent (the engine skipped the ladder for them, MBA-1175), and a drag table
+/// replaces the BC-based drag altogether.
+fn cluster_bc_refusal(
+    drag_model: DragModel,
+    bc_segments: bool,
+    drag_table: bool,
+) -> Option<String> {
+    if drag_table {
+        Some(
+            "--use-cluster-bc corrects a BC, and a drag table replaces BC-based drag, so there \
+             is nothing for it to correct; drop --use-cluster-bc or the drag table"
+                .to_string(),
+        )
+    } else if bc_segments {
+        Some(
+            "--use-cluster-bc corrects a single BC for velocity, and this load's BC segments \
+             already vary its BC with velocity; drop --use-cluster-bc or the BC segments"
+                .to_string(),
+        )
+    } else if drag_model != DragModel::G7 {
+        Some(format!(
+            "--use-cluster-bc corrects a G7 BC (its ladder is fitted against the G7 curve), and \
+             this load flies on {drag_model}; give the bullet's G7 BC with --drag-model g7, or \
+             drop --use-cluster-bc"
+        ))
+    } else {
+        None
+    }
+}
+
+/// The drag model a load flies. A drag model qualifies a BC, so it travels with the BC it
+/// qualifies: a typed `--drag-model` wins; otherwise the model of the source the flown BC came
+/// from (`bc_source_model`: a saved profile's `drag_model`, a `--profile` CSV row's
+/// `DRAG_MODEL`/`BC_TYPE`); otherwise G1, the CLI's model for a BC typed without
+/// `--drag-model`.
+///
+/// Through 0.52.0 a saved profile's model applied only while `--velocity` (and on `trajectory`
+/// `--bc`) was left untyped, so typing the day's velocity flew a G7 profile's BC on G1, and a
+/// typed `--drag-model` lost to the profile's.
+fn load_drag_model(typed: Option<DragModel>, bc_source_model: Option<DragModel>) -> DragModel {
+    typed.or(bc_source_model).unwrap_or(DragModel::G1)
+}
+
+/// The note for a typed `--bc` that replaces a profile's BC without a typed `--drag-model`,
+/// when the profile's BC was on another model: the typed BC flies on G1, which may not be what
+/// a shooter who typed only the number meant.
+fn typed_bc_drag_model_note(
+    typed_bc: bool,
+    typed_model: bool,
+    profile_model: Option<DragModel>,
+) -> Option<String> {
+    let profile_model = profile_model.filter(|m| *m != DragModel::G1)?;
+    (typed_bc && !typed_model).then(|| {
+        format!(
+            "note: the typed --bc flies on G1, the model of a BC typed without --drag-model; the \
+             profile's own BC is {profile_model}. Add --drag-model {} to fly it on {profile_model}.",
+            profile_model.to_string().to_ascii_lowercase()
+        )
+    })
 }
 
 /// Which day's atmosphere [`station_pressure_warning`] describes, and so which flags its text
@@ -7535,20 +8376,6 @@ fn adjustment_unit_noop_warning(
     ))
 }
 
-/// MBA-1410 fold-in of an MBA-1355 backlog minor: `come-ups` has no windage column (it is
-/// a pure elevation table), so `--windage-click-value` can never do anything there --
-/// unlike `trajectory`, which resolves it into the Wind/Lead PDF columns. Previously this
-/// was silently accepted and discarded; now it gets the same MBA-1414 "inert flag" stderr
-/// treatment as `adjustment_unit_noop_warning`, so a shooter who typos `--elevation-click-value`
-/// as `--windage-click-value` finds out instead of silently getting no clicks output.
-fn windage_click_value_noop_warning(windage_click_value: Option<&str>) -> Option<String> {
-    windage_click_value.map(|_| {
-        "warning: --windage-click-value has no effect on come-ups (it has no windage \
-         column); did you mean --elevation-click-value?"
-            .to_string()
-    })
-}
-
 /// Resolve `--cd-scale` against whether a custom drag table (`--drag-table`) is present on
 /// this run. `--cd-scale` multiplies a *custom deck's* interpolated Cd (see
 /// `BallisticInputs::cd_scale`) — without a table there is nothing to multiply, and the flag
@@ -7678,7 +8505,7 @@ fn parse_bc_segment(s: &str, units: UnitSystem) -> Result<BCSegmentData, String>
     let to_fps = if matches!(units, UnitSystem::Imperial) {
         1.0
     } else {
-        3.280_839_895
+        ballistics_engine::constants::MPS_TO_FPS
     };
     Ok(BCSegmentData {
         velocity_min: vmin * to_fps,
@@ -7758,12 +8585,16 @@ fn drag_table_from_profile(
 /// velocity), floored to strictly exceed the row's own velocity so an unrealistically fast
 /// import still gets a valid (non-empty) top band.
 fn bc_segments_from_profile(rows: &[ProfileBcSegment]) -> Vec<BCSegmentData> {
-    const MPS_TO_FPS: f64 = 3.280_839_895;
     const TOP_SENTINEL_FPS: f64 = 5000.0;
 
     let mut sorted: Vec<(f64, f64)> = rows
         .iter()
-        .map(|r| (r.bc, r.velocity_mps * MPS_TO_FPS))
+        .map(|r| {
+            (
+                r.bc,
+                r.velocity_mps * ballistics_engine::constants::MPS_TO_FPS,
+            )
+        })
         .collect();
     sorted.sort_by(|a, b| b.1.total_cmp(&a.1)); // descending by velocity
     let n = sorted.len();
@@ -7786,49 +8617,127 @@ fn bc_segments_from_profile(rows: &[ProfileBcSegment]) -> Vec<BCSegmentData> {
         .collect()
 }
 
-/// Resolve the velocity-keyed BC schedule once so auto-zero, native flight, and compare flight
-/// cannot synthesize different drag inputs. Explicit manual/table segments take precedence over
-/// the characteristic-based estimator.
-fn resolve_velocity_bc_segments(
-    provided: Option<&[BCSegmentData]>,
-    use_estimator: bool,
-    bc: f64,
-    diameter_m: f64,
-    mass_kg: f64,
-    drag_model: DragModel,
-) -> Option<Vec<BCSegmentData>> {
-    if let Some(segments) = provided {
-        return Some(segments.to_vec());
-    }
-    if !use_estimator {
-        return None;
-    }
-
-    Some(
-        ballistics_engine::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
-            bc,
-            diameter_m / 0.0254,
-            mass_kg / GRAINS_TO_KG,
-            "",
-            warn_aux_g1_coercion("--use-bc-segments' estimator", drag_model),
-        ),
+/// The note for a BC that replaces a saved profile's when the profile stores a DSF table:
+/// the table travels with the profile's BC, so it does not fly.
+fn typed_bc_drops_dsf_note(profile: &ProfileData) -> String {
+    format!(
+        "note: saved profile '{}' DSF table does not scale the drop: it was trued against the \
+         profile's own BC, which the typed BC replaces",
+        profile.name
     )
+}
+
+/// A saved profile's DSF table (MBA-1357), validated; `None` when it stores no points.
+fn profile_dsf_table(profile: &ProfileData) -> Result<Option<DsfTable>, String> {
+    let Some(points) = profile.dsf_points.clone().filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    DsfTable::from_points(points).map(Some).map_err(|e| {
+        format!(
+            "saved profile '{}': DSF table is invalid: {e}",
+            profile.name
+        )
+    })
+}
+
+/// Says on stderr that `drag`'s DSF table, read from `profile`, scales this run's drop.
+fn note_profile_dsf(profile: &ProfileData, drag: &LoadDrag) {
+    if let Some(table) = &drag.dsf {
+        eprintln!(
+            "note: saved profile '{}' DSF table ({}) scales the drop",
+            profile.name,
+            dsf_table_summary(table.points())
+        );
+    }
+}
+
+/// A saved profile's drag description as every command that reads `--profile` /
+/// `--saved-profile` flies it, `trajectory`'s rule (0.53.0; through 0.52.0 range-table,
+/// mpbr, wind-card, hold-corridor, reticle hold and the inverse solvers flew a profile's
+/// scalar BC alone): its BC segments (or, with `use_bc_segments`, the schedule the solver
+/// estimates from its BC), its drag curve, its BC reference and its DSF table (through 0.52.0
+/// only `trajectory` and `come-ups` scaled the drop by it).
+///
+/// They qualify the profile's BC and travel with it: when a typed `--bc` flies instead
+/// (`profile_bc_flies` false) the load is that scalar BC alone, on the model
+/// [`load_drag_model`] gives it. The DSF table goes with them: it is the ratio of observed
+/// drop to the drop this profile's own BC predicted, so it corrects no other BC.
+fn profile_load_drag(
+    profile: Option<&ProfileData>,
+    profile_bc_flies: bool,
+    drag_model: DragModel,
+) -> Result<LoadDrag, String> {
+    let Some(profile) = profile.filter(|_| profile_bc_flies) else {
+        if let Some(profile) =
+            profile.filter(|p| p.dsf_points.as_ref().is_some_and(|d| !d.is_empty()))
+        {
+            eprintln!("{}", typed_bc_drops_dsf_note(profile));
+        }
+        return Ok(LoadDrag::default());
+    };
+    let bc_segments = profile
+        .bc_segments
+        .as_deref()
+        .filter(|rows| !rows.is_empty())
+        .map(bc_segments_from_profile);
+    let use_bc_segments = profile.use_bc_segments.unwrap_or(false);
+    if use_bc_segments && bc_segments.is_none() {
+        warn_aux_g1_coercion("--use-bc-segments' estimator", drag_model);
+    }
+    let drag_table = profile
+        .drag_curve
+        .as_deref()
+        .filter(|points| !points.is_empty())
+        .map(drag_table_from_profile)
+        .transpose()
+        .map_err(|e| {
+            format!(
+                "saved profile '{}': drag curve is invalid: {e}",
+                profile.name
+            )
+        })?;
+    if drag_table.is_some() && (bc_segments.is_some() || use_bc_segments) {
+        eprintln!(
+            "Warning: saved profile '{}' has both a drag curve and BC segments; the drag curve \
+             flies and the BC segments are ignored.",
+            profile.name
+        );
+    }
+    let bc_reference_standard = parse_bc_reference_profile_field(profile.bc_reference.as_deref())
+        .map_err(|e| format!("saved profile '{}': {e}", profile.name))?;
+    let dsf = profile_dsf_table(profile)?;
+    Ok(LoadDrag {
+        bc_segments,
+        use_bc_segments,
+        drag_table,
+        bc_reference_standard,
+        dsf,
+    })
+}
+
+/// The drag model and drag a command flies for a load that may come from a saved profile:
+/// the typed `--drag-model`, else the profile's model when the profile's BC flies, else G1
+/// ([`load_drag_model`], with its note for a typed `--bc`), and [`profile_load_drag`].
+fn resolve_profile_flight_drag(
+    typed_model: Option<DragModel>,
+    bc_typed: bool,
+    profile: Option<&ProfileData>,
+) -> Result<(DragModel, LoadDrag), String> {
+    let profile_model = profile.map(|p| parse_drag_model_arg(&p.drag_model));
+    if let Some(note) = typed_bc_drag_model_note(bc_typed, typed_model.is_some(), profile_model) {
+        eprintln!("{note}");
+    }
+    let drag_model = load_drag_model(typed_model, profile_model.filter(|_| !bc_typed));
+    let drag = profile_load_drag(profile, !bc_typed, drag_model)?;
+    if let Some(profile) = profile {
+        note_profile_dsf(profile, &drag);
+    }
+    Ok((drag_model, drag))
 }
 
 // ============================================================================
 // DSF (drop-scale-factor) table support (MBA-1357)
 // ============================================================================
-
-/// `"{n} points, Mach {lo:.2}-{hi:.2}"` summary of a DSF table's points, shared by the
-/// `dsf` verb's own confirmation output, `profile show`, and the `trajectory`/`come-ups`
-/// auto-apply note. `points` must be non-empty (both call sites only reach this behind a
-/// `Some(dsf_points)`/non-empty check) — an empty slice reports Mach 0.00-0.00 rather than
-/// panicking.
-fn dsf_table_summary(points: &[DsfPoint]) -> String {
-    let lo = points.first().map(|p| p.mach).unwrap_or(0.0);
-    let hi = points.last().map(|p| p.mach).unwrap_or(0.0);
-    format!("{} points, Mach {:.2}-{:.2}", points.len(), lo, hi)
-}
 
 /// Parse a `--observed-drop` token: a numeric value immediately followed by its unit
 /// suffix, no separator — `mil`, `moa`, or `in` (e.g. "5.1mil", "17.4moa", "42.0in").
@@ -7862,25 +8771,18 @@ fn parse_observed_drop(s: &str) -> Result<(f64, DropUnit), String> {
 /// already converted to them).
 ///
 /// A profile saved by 0.49.0 or later says so with `pressure_supplied`. An unmarked profile
-/// was saved without `--pressure`, or before 0.49.0. `profile save` stores exactly the CLI's
-/// omitted default for a missing `--pressure`, 29.92 inHg or 1013.25 hPa, so an unmarked value
-/// equal to either one may be that default and stays omitted. The comparison is in hPa, to well
-/// within a unit conversion's rounding, because a profile loaded (or rewritten by `dsf`) in the
-/// other unit system carries the converted default. Any other stored value was a reading.
+/// was saved without `--pressure`, or before 0.49.0. `profile save` stores 1013.25 hPa or
+/// 29.92 inHg, unmarked, for a missing `--pressure`, so an unmarked value that is one of them
+/// ([`ballistics_engine::profile::is_omitted_pressure_default_hpa`]) may be that default; it
+/// stays omitted and flies the run's own default, the standard 1013.25 hPa. The comparison is
+/// in hPa, to well within a unit conversion's rounding, because a profile loaded (or rewritten
+/// by `dsf`) in the other unit system carries the converted default. Any other stored value was
+/// a reading.
 fn saved_pressure_is_reading(profile: &ProfileData, units: UnitSystem) -> bool {
-    const SAME_VALUE_HPA: f64 = 1e-6;
-    if profile.pressure_supplied {
-        return true;
-    }
-    let stored_hpa = UnitConverter::pressure_to_metric(profile.pressure, units);
-    [UnitSystem::Metric, UnitSystem::Imperial]
-        .into_iter()
-        .all(|system| {
-            let omitted = UnitConverter::resolve_pressure(None, system)
-                .expect("the omitted pressure default is always in range");
-            (stored_hpa - UnitConverter::pressure_to_metric(omitted, system)).abs()
-                >= SAME_VALUE_HPA
-        })
+    profile.pressure_supplied
+        || !ballistics_engine::profile::is_omitted_pressure_default_hpa(
+            UnitConverter::pressure_to_metric(profile.pressure, units),
+        )
 }
 
 /// Solve a saved profile's OWN trajectory for the `dsf` command's derivation step, using
@@ -7908,8 +8810,8 @@ fn saved_pressure_is_reading(profile: &ProfileData, units: UnitSystem) -> bool {
 ///
 /// `profile` must already be converted to `units` (i.e. loaded via
 /// `load_profile_for_units`). `max_range_m` should exceed the target observation range so
-/// the solved points bracket it (a short solve, e.g. ground impact before the requested
-/// range, is reported by the caller via
+/// the solved points bracket it (the flight has no ground stop, but a solve that still ends
+/// short of the requested range, e.g. at the time limit, is reported by the caller via
 /// [`ballistics_engine::truing_dsf::interpolate_position_and_velocity`] returning `None`,
 /// not by this function).
 ///
@@ -7937,10 +8839,7 @@ fn solve_profile_for_dsf(
 
     // Same default `trajectory --saved-profile`/`come-ups --profile` fall back to when a
     // profile doesn't carry the field.
-    let sight_height_default = match units {
-        UnitSystem::Imperial => 2.0,
-        UnitSystem::Metric => 50.0,
-    };
+    let sight_height_default = default_sight_height(units);
     let sight_height_m = UnitConverter::sight_height_to_metric(
         profile.sight_height.unwrap_or(sight_height_default),
         units,
@@ -8027,19 +8926,17 @@ fn solve_profile_for_dsf(
     let wind_direction_rad = profile.wind_direction.map(|d| d.to_radians());
     let shooting_angle_rad = profile.shooting_angle.map(|a| a.to_radians());
 
-    let bc_segments = profile
-        .bc_segments
-        .as_ref()
-        .map(|rows| bc_segments_from_profile(rows));
-    let custom_drag_table = profile
-        .drag_curve
-        .as_ref()
-        .map(|pts| drag_table_from_profile(pts))
-        .transpose()
-        .map_err(|e| format!("saved profile's drag curve is invalid: {e}"))?;
-    let bc_reference_standard = Some(parse_bc_reference_profile_field(
-        profile.bc_reference.as_deref(),
-    )?);
+    // The profile's drag description as every command flies it (`profile_load_drag`): with
+    // `use_bc_segments` and no stored segments, the schedule the solver estimates from its BC
+    // (through 0.52.0 the solver this runs on flew such a profile on its scalar BC while
+    // trajectory flew the estimate).
+    let LoadDrag {
+        bc_segments,
+        drag_table: custom_drag_table,
+        bc_reference_standard,
+        ..
+    } = profile_load_drag(Some(profile), true, drag_model)?;
+    let bc_reference_standard = Some(bc_reference_standard);
 
     let inputs = ballistics_engine::truing_dsf::DsfSolveInputs {
         muzzle_velocity_fps: velocity_m / 0.3048,
@@ -8053,7 +8950,7 @@ fn solve_profile_for_dsf(
             supplied: temperature_supplied,
         },
         pressure_inhg: StationReading {
-            value: pressure_hpa / 33.8639,
+            value: pressure_hpa / ballistics_engine::constants::HPA_PER_INHG,
             supplied: pressure_supplied,
         },
         // The humidity the station flies, a percent whatever `units` says (humidity has no
@@ -8095,14 +8992,44 @@ fn solve_profile_for_dsf(
 /// command's units: yards for imperial, meters for metric) — the envelope
 /// `trajectory --saved-profile NAME`/`come-ups --profile NAME` solve by default, absent
 /// an explicit `--max-range`. `dsf` has no `--max-range` flag of its own; its solve
-/// envelope reuses this same default so the 90%-of-solved-range gate (MBA-1357 Task 2
-/// review, Critical #1) reflects the profile's real reach rather than an envelope sized
-/// to the requested observation.
+/// envelope reuses this same default (MBA-1357 Task 2 review, Critical #1). The
+/// 90%-of-solved-range warning fires only when the flight ends short of the envelope
+/// ([`ballistics_engine::truing_dsf::dsf_flight_warrants_90pct_warning`]).
 const DSF_DEFAULT_SOLVE_ENVELOPE: f64 = 1000.0;
 
 /// Exact text for the `dsf` verb's supersonic-observation rejection gate: the target
 /// range's predicted Mach is at or above [`ballistics_engine::truing_dsf::DSF_MACH_CEILING`] (1.2) — that's MV-truing
 /// territory (`true-velocity`), not the DSF table's domain.
+/// `ProfileData::optic_profile` and `require_hold_bounds` name the profile's fields
+/// (`elevation_travel_up_mil`), as every library caller sets them; the CLI's user typed flags,
+/// so where the CLI hands its flags in it names those instead (`--travel-up`).
+fn optic_error_in_flags(error: String) -> String {
+    if error == TURRET_WITHOUT_ELEVATION_CLICK {
+        return "turret/hold fields are set but --elevation-click is not -- a turret model needs \
+                a click graduation to be usable at all; supply --elevation-click, or also pass \
+                --clear-turret to clear the other fields (e.g. after --clear-click removed the \
+                click alone)"
+            .to_string();
+    }
+    const FLAGS: [(&str, &str); 12] = [
+        ("elevation_travel_up_mil", "--travel-up"),
+        ("elevation_travel_down_mil", "--travel-down"),
+        ("windage_travel_left_mil", "--windage-travel-left"),
+        ("windage_travel_right_mil", "--windage-travel-right"),
+        ("turret_elevation_dialed_mil", "--turret-elev"),
+        ("turret_windage_dialed_mil", "--turret-wind"),
+        ("hold_bound_up_mil", "--hold-up"),
+        ("hold_bound_down_mil", "--hold-down"),
+        ("hold_bound_left_mil", "--hold-left"),
+        ("hold_bound_right_mil", "--hold-right"),
+        ("elevation_click", "--elevation-click"),
+        ("windage_click", "--windage-click"),
+    ];
+    FLAGS
+        .iter()
+        .fold(error, |text, (field, flag)| text.replace(field, flag))
+}
+
 fn dsf_supersonic_error(mach: f64) -> String {
     format!(
         "error: observation is supersonic (Mach {mach:.2}); calibrate muzzle velocity first \
@@ -8143,12 +9070,10 @@ fn online_render(result: Result<serde_json::Value, ballistics_engine::api_client
     match result {
         Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
         Err(e) => {
-            eprintln!(
-                "{}",
-                e.cli_hint()
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("Online request failed: {}", e))
-            );
+            eprintln!("Online request failed: {}", e);
+            if let Some(hint) = e.cli_hint() {
+                eprintln!("Hint: {hint}");
+            }
             std::process::exit(1);
         }
     }
@@ -8168,10 +9093,68 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// The CLI's command tree as a run parses it: [`Cli`]'s, with every flag that takes a number
+/// taking a negative one as its own token (`--temperature -10`), exactly as clap takes it after
+/// `=` (`--temperature=-10`). Without this clap reads `-10` as a short flag, so every negative
+/// temperature, angle, latitude, offset or altitude needed the `=` spelling. Only a token that
+/// is a number is taken as the value, so a flag that follows a flag missing its value is still
+/// a flag. Flags whose text value can start with a negative number (`--powder-temp-curve`,
+/// `powder --sweep`) say so themselves, with `allow_hyphen_values`.
+///
+/// Every option with a fixed set of values (`--drag-model`, `-o`, `--units`,
+/// `--adjustment-unit`, ...) also takes them in any case: `G7` and `JSON` as `g7` and `json`.
+/// The help prints some of them in capitals (`G1, G7, ...`), and the browser terminal reads them
+/// in any case, so a value is never refused for its case alone.
+fn cli_command() -> clap::Command {
+    values_in_any_case(negative_numbers_as_values(Cli::command()))
+}
+
+/// [`cli_command`]'s case rule, applied to `command` and every subcommand beneath it: an option
+/// whose values are a fixed set ignores their case. An option parsed by its own function (a
+/// number, `--wind-direction 3oc`) has no such set and is left as declared.
+fn values_in_any_case(command: clap::Command) -> clap::Command {
+    command
+        .mut_args(|arg| {
+            if arg.get_action().takes_values() && !arg.get_possible_values().is_empty() {
+                arg.ignore_case(true)
+            } else {
+                arg
+            }
+        })
+        .mut_subcommands(values_in_any_case)
+}
+
+/// [`cli_command`]'s rule, applied to `command` and every subcommand beneath it.
+fn negative_numbers_as_values(command: clap::Command) -> clap::Command {
+    let number_types = [
+        clap::builder::ValueParser::new(F64RangeParser { min: 0.0, max: 0.0 }).type_id(),
+        clap::builder::ValueParser::new(|s: &str| s.parse::<f32>()).type_id(),
+        clap::builder::ValueParser::new(|s: &str| s.parse::<i64>()).type_id(),
+        clap::builder::ValueParser::new(|s: &str| s.parse::<i32>()).type_id(),
+        clap::builder::ValueParser::new(parse_wind_direction_arg).type_id(),
+    ];
+    command
+        .mut_args(|arg| {
+            // `allow_negative_numbers`, never `allow_hyphen_values`: a number flag whose value is
+            // missing must not take the next flag as its value. A flag that already declares
+            // `allow_hyphen_values` is left as declared: its value is text that can start with a
+            // `-` and is not a number (`--elevation -2mil`, `--sweep -20:40:10`).
+            if arg.get_action().takes_values()
+                && !arg.is_allow_hyphen_values_set()
+                && number_types.contains(&arg.get_value_parser().type_id())
+            {
+                arg.allow_negative_numbers(true)
+            } else {
+                arg
+            }
+        })
+        .mut_subcommands(negative_numbers_as_values)
+}
+
 fn run() -> Result<(), Box<dyn Error>> {
     // The ArgMatches are kept (0.49.0) so `trajectory` can tell a typed `--altitude 0` /
     // `--humidity 50` from the clap defaults; see `trajectory_flag_typed`.
-    let matches = Cli::command().get_matches();
+    let matches = cli_command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let units = cli.units;
     run_command(cli, matches).map_err(|error| in_the_clis_words(error, units, "--temperature"))
@@ -8186,25 +9169,7 @@ fn in_the_clis_words(
     units: UnitSystem,
     temperature_label: &str,
 ) -> Box<dyn Error> {
-    // An inner solve may already have applied its own station (notably the zero day).
-    if let Some(named) = error.downcast_ref::<ballistics_engine::BallisticsError>() {
-        if named
-            .atmosphere_error()
-            .is_some_and(|air| named.to_string() != air.to_string())
-        {
-            return error;
-        }
-    }
-    match ballistics_engine::atmosphere::AtmosphereError::in_error(&*error) {
-        Some(air) => Box::new(air.temperature_refusal(
-            ballistics_engine::atmosphere::AirField::named(temperature_label),
-            match units {
-                UnitSystem::Imperial => ballistics_engine::atmosphere::AirUnits::IMPERIAL,
-                UnitSystem::Metric => ballistics_engine::atmosphere::AirUnits::METRIC,
-            },
-        )),
-        None => error,
-    }
+    ballistics_engine::terminal_commands::in_terminal_words(error, units, temperature_label)
 }
 
 /// The command `cli` names, run; `matches` are the arguments it was parsed from.
@@ -8261,6 +9226,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             velocity_tolerance,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("recommend-powder"))?;
             let mut body = serde_json::json!({
                 "cartridge": cartridge,
                 "bullet_weight": bullet_weight,
@@ -8284,6 +9250,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             muzzle_velocity,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("recommend-twist"))?;
             let mut body = serde_json::json!({
                 "caliber": caliber,
                 "weight": weight,
@@ -8303,6 +9270,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             bullet_type,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("recommend-col"))?;
             let mut params: Vec<(String, String)> = vec![("cartridge".into(), cartridge)];
             if let Some(bw) = bullet_weight {
                 params.push(("bullet_weight".into(), bw.to_string()));
@@ -8321,6 +9289,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             bullet_type,
             api_url,
         } => {
+            ensure_tos_accepted(&OnlineUse::signed_in("calibrate-bc"))?;
             let mut body = serde_json::json!({
                 "diameter": diameter,
                 "length": length,
@@ -8354,6 +9323,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             wind_ref,
             wind_vertical,
             wind_segment,
+            wind_layer,
             bc_segment,
             temperature,
             pressure,
@@ -8397,6 +9367,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             #[cfg(feature = "online")]
             bc_table_refresh,
             bullet_length,
+            plastic_tip_length,
             twist_rate,
             twist_right,
             latitude,
@@ -8451,6 +9422,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             elevation_cf,
             windage_cf,
         } => {
+            // `--longitude` rides only the online request, `--font-preset` only the PDF card.
+            #[cfg(not(feature = "online"))]
+            let _ = longitude;
+            #[cfg(not(feature = "pdf"))]
+            let _ = &font_preset;
             // Load profile from CSV if specified
             let profile_data: HashMap<String, String> =
                 if let (Some(path), Some(row)) = (&profile, &profile_row) {
@@ -8474,6 +9450,91 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     HashMap::new()
                 };
 
+            // Load location from CSV if specified
+            let location_data: HashMap<String, String> =
+                if let (Some(path), Some(site_name)) = (&location, &site) {
+                    match load_csv_row(path, site_name) {
+                        Ok(data) => {
+                            eprintln!("Loaded location '{}' from {}", site_name, path.display());
+                            data
+                        }
+                        // MBA-1425: same rule as the profile CSV above — a supplied location
+                        // that cannot be loaded must stop the run, not silently fall back to
+                        // the default atmosphere. A typo'd site name or path produced a
+                        // plausible trajectory computed against air the user never asked for.
+                        Err(e) => {
+                            return Err(format!(
+                                "failed to load location '{site_name}' from {}: {e}",
+                                path.display()
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    HashMap::new()
+                };
+            // Every numeric cell either CSV row supplies, read once, before any is used;
+            // one that cannot be read stops the run here, naming its column.
+            let profile_csv = ProfileCsvNumbers::read(&profile_data)?;
+            let location_csv = LocationCsvNumbers::read(&location_data)?;
+            // The profile row's columns that stand for a flag fly as that flag when the flag is
+            // not typed (0.54.0; through 0.53.0 they were recognized and never read): a typed
+            // flag, else the --profile CSV row, else (where the flag has one) the saved
+            // profile's value. The row's units are the run's, as for the flag.
+            let mass = mass.or(profile_csv.mass);
+            let diameter = diameter.or(profile_csv.diameter);
+            let sight_height = sight_height.or(profile_csv.sight_height);
+            let twist_rate = twist_rate.or(profile_csv.twist_rate);
+            let latitude = latitude.or(profile_csv.latitude);
+            let longitude = longitude.or(profile_csv.longitude);
+            #[cfg(not(feature = "online"))]
+            let _ = longitude;
+            let max_range = if trajectory_flag_typed(&matches, "max_range") {
+                max_range
+            } else {
+                profile_csv.max_range.unwrap_or(max_range)
+            };
+            let wind_speed = if trajectory_flag_typed(&matches, "wind_speed") {
+                wind_speed
+            } else {
+                profile_csv.wind_speed.unwrap_or(wind_speed)
+            };
+            let target_speed = if trajectory_flag_typed(&matches, "target_speed") {
+                target_speed
+            } else {
+                profile_csv.target_speed.unwrap_or(target_speed)
+            };
+            let enable_spin_drift = enable_spin_drift || profile_csv.spin_drift.unwrap_or(false);
+            // Wind shear the solver cannot fly is refused before anything is read or sent, in
+            // the words the browser terminal uses.
+            ballistics_engine::terminal_commands::check_trajectory_wind_shear(
+                ballistics_engine::terminal_commands::TrajectoryWindShearFlags {
+                    enable_wind_shear,
+                    model: wind_shear_model.as_engine_str(),
+                    latitude_deg: latitude,
+                    layer_count: wind_layer.len(),
+                    entered_wind: wind_speed != 0.0
+                        || wind_direction.is_some()
+                        || wind_vertical != 0.0,
+                    wind_segments: !wind_segment.is_empty(),
+                },
+            )?;
+            // Coriolis needs a latitude, which has no default: refused before anything is
+            // read or sent, in the browser terminal's words.
+            ballistics_engine::terminal_commands::check_trajectory_coriolis(
+                enable_coriolis,
+                latitude,
+            )?;
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // Load saved JSON profile if specified
             let saved_profile_data: Option<ProfileData> = saved_profile.as_ref().map(|name| {
                 load_profile_for_units(name, cli.units).unwrap_or_else(|e| {
@@ -8542,39 +9603,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     (None, None)
                 };
 
-            // Load location from CSV if specified
-            let location_data: HashMap<String, String> =
-                if let (Some(path), Some(site_name)) = (&location, &site) {
-                    match load_csv_row(path, site_name) {
-                        Ok(data) => {
-                            eprintln!("Loaded location '{}' from {}", site_name, path.display());
-                            data
-                        }
-                        // MBA-1425: same rule as the profile CSV above — a supplied location
-                        // that cannot be loaded must stop the run, not silently fall back to
-                        // the default atmosphere. A typo'd site name or path produced a
-                        // plausible trajectory computed against air the user never asked for.
-                        Err(e) => {
-                            return Err(format!(
-                                "failed to load location '{site_name}' from {}: {e}",
-                                path.display()
-                            )
-                            .into());
-                        }
-                    }
-                } else {
-                    HashMap::new()
-                };
-            // Every numeric cell either CSV row supplies, read once, before any is used;
-            // one that cannot be read stops the run here, naming its column.
-            let profile_csv = ProfileCsvNumbers::read(&profile_data)?;
-            let location_csv = LocationCsvNumbers::read(&location_data)?;
-
             // Merge values: CLI args override profile/location, profile/location override defaults
             let final_velocity = velocity
                 .or_else(|| profile_csv.velocity.filter(|v| *v > 0.0))
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.velocity))
-                .unwrap_or(2800.0);
+                // 2800 fps in either unit system (it used to fly as 2800 m/s in metric), the
+                // browser terminal's fallback too.
+                .unwrap_or_else(|| trajectory_default_velocity(cli.units));
             let final_velocity_adj = if velocity_adjustment != 0.0 {
                 velocity_adjustment
             } else {
@@ -8585,10 +9620,17 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let bc_came_from_saved_profile = bc.is_none()
                 && profile_csv.bc.unwrap_or(0.0) <= 0.0
                 && saved_profile_data.is_some();
+            if let Some(note) = saved_profile_data
+                .as_ref()
+                .filter(|_| dsf_table.is_some() && !bc_came_from_saved_profile)
+                .map(typed_bc_drops_dsf_note)
+            {
+                eprintln!("{note}");
+            }
             let final_bc = bc
                 .or_else(|| profile_csv.bc.filter(|v| *v > 0.0))
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.bc))
-                .unwrap_or(0.5);
+                .unwrap_or(TRAJECTORY_DEFAULT_BC);
             // MBA-1365 + whole-branch review (I1): an explicit --bc-reference always wins.
             // Otherwise inherit the profile's stored reference ONLY when this run is also using
             // the profile's BC. A reference standard qualifies one specific BC number; applying
@@ -8614,17 +9656,23 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let final_mass = mass
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.mass))
                 .unwrap_or_else(|| {
-                    eprintln!("Error: --mass is required (or use --saved-profile)");
+                    eprintln!(
+                        "Error: --mass is required (or use --saved-profile, or a --profile CSV BULLET_WEIGHT)"
+                    );
                     std::process::exit(1);
                 });
             let final_diameter = diameter
                 .or_else(|| saved_profile_data.as_ref().map(|p| p.diameter))
                 .unwrap_or_else(|| {
-                    eprintln!("Error: --diameter is required (or use --saved-profile)");
+                    eprintln!(
+                        "Error: --diameter is required (or use --saved-profile, or a --profile CSV CALIBER)"
+                    );
                     std::process::exit(1);
                 });
             let final_max_range = max_range;
-            let final_wind_speed = if wind_speed != 0.0 {
+            // --wind-layer is the wind, so a saved profile's wind speed does not blow beside it
+            // (an explicit one was refused above).
+            let final_wind_speed = if wind_speed != 0.0 || !wind_layer.is_empty() {
                 wind_speed
             } else {
                 saved_profile_data
@@ -8640,7 +9688,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // let the CSV win; omitted flag + CSV is unchanged.
             let final_wind_direction = match wind_direction {
                 Some(d) => d.degrees,
-                None => location_csv.wind_direction.unwrap_or(0.0),
+                // The location's WIND_DIR, else the profile row's WIND_ANGLE (0.54.0).
+                None => location_csv
+                    .wind_direction
+                    .or(profile_csv.wind_angle)
+                    .unwrap_or(0.0),
             };
             // MBA-1368: compass bearings (from the flag OR the CSV) become
             // shooter-relative HERE — before the zero solve, the per-atmo-segment
@@ -8653,6 +9705,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 wind_direction.map(|d| d.was_clock).unwrap_or(false),
                 shot_direction,
             )?;
+            // --wind-layer (display units -> engine units), each angle through the same
+            // reference resolver as --wind-direction and --wind-segment.
+            let wind_layers =
+                parse_wind_layer_flags(&wind_layer, cli.units, wind_ref, shot_direction)?;
 
             // MBA-1417 and 0.50.0: the station the run flies, field by field, through the one
             // resolver every command that takes a saved profile uses. Precedence per value: an
@@ -8944,7 +10000,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 Some(zero_from_csv) => Some(zero_from_csv),
                 None => saved_profile_data
                     .as_ref()
-                    .and_then(|p| p.auto_zero.or(p.zero_distance)),
+                    .and_then(ProfileData::stored_zero),
             };
             let zero_selection = resolve_zero_selection(
                 zero_set.as_deref(),
@@ -8956,18 +10012,37 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             .map_err(|e| -> Box<dyn Error> { e.into() })?;
             let final_auto_zero: Option<f64> = zero_selection.zero_distance;
 
-            // Resolve additional params from saved profile (if not explicitly set via CLI)
-            let drag_model = if saved_profile_data.is_some() && velocity.is_none() && bc.is_none() {
-                saved_profile_data
-                    .as_ref()
-                    .map(|p| parse_drag_model_arg(&p.drag_model))
-                    .unwrap_or(drag_model)
+            // The drag model travels with the BC it qualifies (`load_drag_model`): a typed
+            // --drag-model, else the model of the BC's source (the CSV row's DRAG_MODEL/BC_TYPE
+            // with its BC, the saved profile's model with its BC), else G1.
+            let drag_model_typed = trajectory_flag_typed(&matches, "drag_model");
+            let saved_profile_model = saved_profile_data
+                .as_ref()
+                .map(|p| parse_drag_model_arg(&p.drag_model));
+            // The model of the BC the profiles supply: the CSV row's with the CSV's BC, else the
+            // saved profile's.
+            let profile_bc_model = if profile_csv.bc.is_some_and(|v| v > 0.0) {
+                profile_csv.drag_model
             } else {
-                drag_model
+                saved_profile_model
             };
+            if let Some(note) =
+                typed_bc_drag_model_note(bc.is_some(), drag_model_typed, profile_bc_model)
+            {
+                eprintln!("{note}");
+            }
+            let drag_model = load_drag_model(
+                drag_model_typed.then_some(drag_model),
+                profile_bc_model.filter(|_| bc.is_none()),
+            );
+            // The profile's drag description (its use_bc_segments, BC segments and drag curve,
+            // like its model and BC reference) travels with the profile's BC: a typed --bc or a
+            // CSV BC flies without it (0.53.0; through 0.52.0 the profile's segments or curve
+            // flew under a typed --bc, which then barely mattered).
             let use_bc_segments = use_bc_segments
                 || saved_profile_data
                     .as_ref()
+                    .filter(|_| bc_came_from_saved_profile)
                     .and_then(|p| p.use_bc_segments)
                     .unwrap_or(false);
             let twist_right = saved_profile_data
@@ -8982,8 +10057,45 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     .and_then(|p| p.shooting_angle)
                     .unwrap_or(0.0)
             };
-            let bullet_length =
-                bullet_length.or_else(|| saved_profile_data.as_ref().and_then(|p| p.bullet_length));
+            // The flag, else the --profile CSV row's BULLET_LENGTH (through 0.53.0 that cell
+            // reached only the BC tables, never the flight), else the saved profile's. A typed
+            // length must be a finite length above 0 (omitting the flag asks for the estimate);
+            // a stored 0, in the CSV row or the saved profile, is no length. Up to 0.53.0 a typed
+            // or saved 0 or negative length flew a Miller Sg of 0 or below (0.54.0).
+            let bullet_length = match bullet_length {
+                Some(length) => Some(check_bullet_length(length, cli.units, "--bullet-length")?),
+                // The CSV reader refused a negative cell.
+                None => match profile_csv.bullet_length.filter(|length| *length > 0.0) {
+                    Some(length) => Some(length),
+                    None => saved_profile_data
+                        .as_ref()
+                        .map(ProfileData::stored_bullet_length)
+                        .transpose()?
+                        .flatten(),
+                },
+            };
+            // A plastic tip, in metres: the flag, else the CSV row's PLASTIC_TIP_LENGTH, else
+            // the saved profile's. It is part of the stated bullet length, so it needs one and
+            // must be shorter than it.
+            let plastic_tip_length_metric = resolve_plastic_tip_length_m(
+                plastic_tip_length
+                    .map(|tip| (tip, "--plastic-tip-length"))
+                    .or_else(|| {
+                        profile_csv
+                            .plastic_tip_length
+                            .map(|tip| (tip, "--profile CSV column PLASTIC_TIP_LENGTH"))
+                    })
+                    .or_else(|| {
+                        saved_profile_data
+                            .as_ref()
+                            .and_then(|p| p.plastic_tip_length)
+                            .map(|tip| (tip, "--saved-profile field plastic_tip_length"))
+                    }),
+                bullet_length,
+                cli.units,
+                "--bullet-length (or a --profile CSV's BULLET_LENGTH, or a saved profile's \
+                 bullet_length)",
+            )?;
             let sight_height =
                 sight_height.or_else(|| saved_profile_data.as_ref().and_then(|p| p.sight_height));
             // MBA-1359: deliberate POI offset at the zero range. The CLI flags (inches
@@ -9098,7 +10210,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 // correction table. Fall back to caliber*3.5 only if mass<=0.
                                 let mass_gr = match cli.units {
                                     UnitSystem::Imperial => final_mass,
-                                    UnitSystem::Metric => final_mass * 15.4324,
+                                    UnitSystem::Metric => {
+                                        final_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                                    }
                                 };
                                 let est_m = ballistics_engine::stability::estimate_bullet_length_m(
                                     caliber_in * 0.0254,
@@ -9113,8 +10227,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
                         // Get bullet mass in grains
                         let mass_grains = match cli.units {
-                            UnitSystem::Imperial => final_mass,         // already in grains
-                            UnitSystem::Metric => final_mass * 15.4324, // grams to grains
+                            UnitSystem::Imperial => final_mass, // already in grains
+                            UnitSystem::Metric => {
+                                final_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                            } // grams to grains
                         };
 
                         // BC type string
@@ -9283,7 +10399,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
                     let mass_grains = match cli.units {
                         UnitSystem::Imperial => final_mass,
-                        UnitSystem::Metric => final_mass * 15.4324,
+                        UnitSystem::Metric => {
+                            final_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                        }
                     };
 
                     let bc_type_str = warn_aux_g1_coercion("BC5D correction tables", drag_model);
@@ -9426,10 +10544,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let pressure_metric = UnitConverter::pressure_to_metric(final_pressure, cli.units);
             let altitude_metric = UnitConverter::altitude_to_metric(final_altitude, cli.units);
             // Default sight height: 2 inches for imperial, 50mm for metric
-            let sight_height_default = match cli.units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(cli.units);
             let sight_height_value = sight_height.unwrap_or(sight_height_default);
             let sight_height_metric =
                 UnitConverter::sight_height_to_metric(sight_height_value, cli.units);
@@ -9450,8 +10565,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // silently thins the air over the whole flight (a 25 km "muzzle" flies in
             // ~2% density) or blows up the integrator. Warn — never clamp.
             if bore_height_metric > 1000.0 {
+                let bore_height_shown = match cli.units {
+                    UnitSystem::Imperial => format!(
+                        "{:.0} ft",
+                        bore_height_metric * ballistics_engine::constants::FEET_PER_METER
+                    ),
+                    UnitSystem::Metric => format!("{bore_height_metric:.0} m"),
+                };
                 eprintln!(
-                    "warning: --bore-height puts the bore {bore_height_metric:.0} m above ground; \
+                    "warning: --bore-height puts the bore {bore_height_shown} above ground; \
                      air density is computed at trajectory altitude, so this thins the air for \
                      the entire flight. If you meant site elevation use --altitude; to disable \
                      ground-impact truncation use --ignore-ground-impact."
@@ -9532,7 +10654,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     },
                     pressure_inhg: match cli.units {
                         UnitSystem::Imperial => final_pressure,
-                        UnitSystem::Metric => final_pressure / 33.8639,
+                        UnitSystem::Metric => {
+                            final_pressure / ballistics_engine::constants::HPA_PER_INHG
+                        }
                     },
                     altitude_ft: match cli.units {
                         UnitSystem::Imperial => final_altitude,
@@ -9544,7 +10668,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     },
                     weight_gr: match cli.units {
                         UnitSystem::Imperial => bullet_mass,
-                        UnitSystem::Metric => bullet_mass * 15.4324,
+                        UnitSystem::Metric => {
+                            bullet_mass * ballistics_engine::constants::GRAINS_PER_GRAM
+                        }
                     },
                     font_scale: effective_font_scale,
                     bold_data,
@@ -9580,6 +10706,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             if bc_table_segments.is_none() {
                 if let Some(rows) = saved_profile_data
                     .as_ref()
+                    .filter(|_| bc_came_from_saved_profile)
                     .and_then(|p| p.bc_segments.as_ref())
                 {
                     bc_table_segments = Some(bc_segments_from_profile(rows));
@@ -9588,14 +10715,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
             // Resolve the final velocity-keyed BC schedule before auto-zero. This is the single
             // schedule cloned into the zero solve, native flight, and compare-local flight.
-            let bc_segments_data = resolve_velocity_bc_segments(
-                bc_table_segments.as_deref(),
-                use_bc_segments,
-                trued_bc,
-                diameter_metric,
-                mass_metric,
-                drag_model,
-            );
+            // `--use-bc-segments` with no schedule flies the one the solver estimates from the
+            // bullet (0.53.0: the library's own estimate, on every solver path), so only an
+            // explicit schedule is resolved here.
+            let bc_segments_data = bc_table_segments.clone();
+            if use_bc_segments && bc_segments_data.is_none() {
+                warn_aux_g1_coercion("--use-bc-segments' estimator", drag_model);
+            }
             let effective_use_bc_segments = use_bc_segments || bc_segments_data.is_some();
 
             // Resolve --drag-table once, shared by the zero solve, native flight, and
@@ -9610,6 +10736,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     .or_else(|| {
                         saved_profile_data
                             .as_ref()
+                            .filter(|_| bc_came_from_saved_profile)
                             .and_then(|p| p.drag_curve.as_ref())
                             .map(|pts| {
                                 drag_table_from_profile(pts).unwrap_or_else(|e| {
@@ -9631,6 +10758,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     eprintln!("error: {e}");
                     std::process::exit(1);
                 });
+
+            if use_cluster_bc {
+                if let Some(refusal) = cluster_bc_refusal(
+                    drag_model,
+                    effective_use_bc_segments,
+                    custom_drag_table.is_some(),
+                ) {
+                    return Err(refusal.into());
+                }
+            }
 
             // MBA-1365: --bc-reference army-standard-metro has no effect once a custom
             // drag table replaces the BC-based retardation model entirely.
@@ -9897,6 +11034,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             UnitSystem::Metric => l * 0.001,
                         })
                         .unwrap_or_else(|| fallback_bullet_length_m(diameter_metric, mass_metric)),
+                    plastic_tip_length: plastic_tip_length_metric,
                     sight_height: sight_height_metric,
                     muzzle_height: bore_height_metric,
                     // Same ground as the flight (run_trajectory): with a bore at ground level
@@ -9957,6 +11095,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     // unaffected). The windage convergence is likewise re-derived for the
                     // flight inputs in run_trajectory.
                     sight_offset_lateral_m: sight_offset_lateral_metric,
+                    // --wind-layer is the wind, the zero's as much as the shot's: the zero
+                    // flies the layers as it flies an entered wind (zero_wind below).
+                    enable_wind_shear: !wind_layers.is_empty(),
+                    wind_shear_model: if wind_layers.is_empty() {
+                        "none"
+                    } else {
+                        "custom_layers"
+                    }
+                    .to_string(),
+                    wind_layers: wind_layers.clone(),
                     ..Default::default()
                 };
 
@@ -10041,6 +11189,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         UnitSystem::Metric => l * 0.001,
                     })
                     .unwrap_or_else(|| fallback_bullet_length_m(diameter_metric, mass_metric)),
+                plastic_tip_length: plastic_tip_length_metric,
                 drag_model,
                 max_range: max_range_metric,
                 time_step,
@@ -10055,6 +11204,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 wind_direction: final_wind_direction,
                 wind_vertical: wind_vertical_metric,
                 wind_segments,
+                wind_layers: wind_layers.clone(),
                 output,
                 full,
                 plot,
@@ -10108,7 +11258,8 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 elevation_click,
                 windage_click,
                 pdf_metadata: pdf_metadata.clone(),
-                dsf_table: dsf_table.clone(),
+                // The DSF table travels with the profile's BC (`profile_load_drag`).
+                dsf_table: dsf_table.clone().filter(|_| bc_came_from_saved_profile),
                 // MBA-1402: `muzzle_angle` above is already the solved zero angle (degrees)
                 // when auto-zero ran; echo it only in that case, so a bare `--angle` run keeps
                 // this `None` and every output format is unchanged. `--auto-zero` is a
@@ -10125,22 +11276,36 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             #[cfg(feature = "online")]
             {
                 if online || compare {
-                    // Check TOS acceptance before proceeding with online mode
-                    match ensure_tos_accepted() {
-                        Ok(true) => {
-                            // TOS accepted, continue with online mode
-                        }
-                        Ok(false) => {
-                            // TOS not accepted, exit
-                            return Err(
-                                "Cannot use --online without accepting Terms of Service.".into()
-                            );
-                        }
-                        Err(e) => {
-                            eprintln!("Warning: Could not verify TOS acceptance: {}", e);
-                            eprintln!("Proceeding with online mode...");
-                        }
+                    let online_use = OnlineUse::trajectory(online, compare);
+                    // The online service takes no wind layers, and a layered wind sent as calm
+                    // air would be a different shot.
+                    if !wind_layers.is_empty() {
+                        return Err(format!(
+                            "--wind-layer is not sent to the online API: solve it without {}",
+                            online_use.what
+                        )
+                        .into());
                     }
+                    // Nor a plastic tip: the API's stability, spin drift and jump would be
+                    // the untipped bullet's.
+                    if plastic_tip_length_metric != 0.0 {
+                        return Err(format!(
+                            "a plastic tip length (--plastic-tip-length or a --profile CSV's \
+                             PLASTIC_TIP_LENGTH) is not sent to the online API: solve it \
+                             without {}",
+                            online_use.what
+                        )
+                        .into());
+                    }
+                    // An API result has no PDF form, so the line is refused here, before the
+                    // terms prompt and any request (it printed the refusal after a successful
+                    // request and exited 0).
+                    if online && !compare && matches!(output, OutputFormat::Pdf) {
+                        return Err(API_TRAJECTORY_PDF_REFUSAL.into());
+                    }
+                    // Only under an acceptance of the terms in force; a run that cannot
+                    // check them without one on file is refused, never sent.
+                    ensure_tos_accepted(&online_use)?;
 
                     // Build API request
                     // With no --auto-zero, use 100 in the active CLI distance units.
@@ -10152,10 +11317,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
                     let api_request = TrajectoryRequestBuilder::new()
                         .bc_value(trued_bc)
-                        // The online Flask bridge is a separate HTTP service that only
+                        // The online API is a separate HTTP service that only
                         // understands G1/G7; MBA-1386 widens the native/local family only,
                         // so any other model still degrades to G1 for this remote request.
-                        .bc_type(warn_aux_g1_coercion("--online mode", drag_model))
+                        .bc_type(warn_aux_g1_coercion(&online_use.what, drag_model))
                         .bullet_mass(mass_metric * 1000.0) // kg to grams
                         .muzzle_velocity(velocity_metric)
                         .target_distance(max_range_metric)
@@ -10191,11 +11356,14 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         .altitude(altitude_metric)
                         .shooting_angle(shooting_angle)
                         .bullet_diameter(diameter_metric)
-                        .ground_threshold(if ignore_ground_impact {
-                            f64::NEG_INFINITY
-                        } else {
-                            0.0
-                        })
+                        // The rifle the local solve flies: its sight height (omitted, the API
+                        // uses a default of its own). The flight is asked for past the ground:
+                        // the API refuses (HTTP 400) a flight that strikes its ground short of
+                        // the target, which the default 1000 yd from a 60 in bore always does,
+                        // so the ground --bore-height below the muzzle is applied to the answer
+                        // below, as the local solve applies it.
+                        .sight_height(sight_height_metric)
+                        .ground_threshold(f64::NEG_INFINITY)
                         .enable_weather_zones(enable_weather_zones)
                         .enable_3d_weather(enable_3d_weather)
                         .wind_shear_model(wind_shear_model.as_engine_str())
@@ -10223,14 +11391,39 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     if let Some(twist) = twist_rate {
                         request.twist_rate = Some(twist);
                     }
+                    // A typed bullet length is sent (inches imperial, mm metric, as the local
+                    // leg reads it); an omitted one leaves the service its own estimate.
+                    request.bullet_length = bullet_length.map(|length| match cli.units {
+                        UnitSystem::Imperial => length * 0.0254,
+                        UnitSystem::Metric => length * 0.001,
+                    });
 
                     let api_client = ApiClient::new(&api_url, api_timeout)
                         .with_token(ballistics_engine::credentials::load_token());
 
-                    let api_result = api_client.calculate_trajectory(&request);
+                    // The flight ends where it reaches the ground, the bore height plus the
+                    // sight height below the line of sight, unless --ignore-ground-impact.
+                    let api_result =
+                        api_client
+                            .calculate_trajectory(&request)
+                            .map(|mut response| {
+                                let reach = if ignore_ground_impact {
+                                    None
+                                } else {
+                                    response
+                                        .end_at_ground(-(bore_height_metric + sight_height_metric))
+                                };
+                                let short = reach.map(|reach_m| ShortFlight {
+                                    requested_m: max_range_metric,
+                                    reach_m,
+                                    bore_height_m: bore_height_metric,
+                                    cause: ShortFlightCause::Ground,
+                                });
+                                (response, short)
+                            });
 
                     match (&api_result, compare) {
-                        (Ok(api_response), true) => {
+                        (Ok((api_response, api_short)), true) => {
                             // Compare mode: run local calculation first, then display side-by-side (MBA-720)
                             eprintln!("Running comparison between local and API calculations...\n");
 
@@ -10254,6 +11447,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                         .unwrap_or_else(|| {
                                             fallback_bullet_length_m(diameter_metric, mass_metric)
                                         }),
+                                    plastic_tip_length: plastic_tip_length_metric,
                                     muzzle_angle: muzzle_angle.to_radians(),
                                     target_distance: max_range_metric,
                                     azimuth_angle: 0.0,
@@ -10331,6 +11525,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                     } else {
                                         "none".to_string()
                                     },
+                                    wind_layers: wind_layers.clone(),
                                     enable_trajectory_sampling: sample_trajectory,
                                     sample_interval,
                                     // MBA-1403: mirror the main solve so the local
@@ -10410,27 +11605,53 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 local_solver.solve().ok()
                             };
 
-                            // Display API results with ML info
-                            println!("╔════════════════════════════════════════╗");
-                            println!("║     COMPARISON: LOCAL vs API           ║");
-                            println!("╠════════════════════════════════════════╣");
+                            // Display API results with ML info. The box is as wide as the
+                            // drop grid at its foot (four 10-wide columns, 43 inside), so the
+                            // lines above the grid are padded, and truncated, to that width.
+                            const COMPARISON_INNER: usize = 43;
+                            // A line too long for the box (an API correction's name, say)
+                            // continues on the next line, indented, rather than pushing the
+                            // right border out or being cut short.
+                            let text_line = |text: &str| {
+                                let chars: Vec<char> = text.trim_end().chars().collect();
+                                let mut start = 0;
+                                loop {
+                                    let indent = if start == 0 { "" } else { "       " };
+                                    let room = COMPARISON_INNER - indent.len();
+                                    let end = (start + room).min(chars.len());
+                                    let piece: String = chars[start..end].iter().collect();
+                                    println!(
+                                        "║{}║",
+                                        pad_right(&format!("{indent}{piece}"), COMPARISON_INNER)
+                                    );
+                                    start = end;
+                                    if start >= chars.len() {
+                                        break;
+                                    }
+                                }
+                            };
+                            let section_rule = || println!("╠{}╣", "═".repeat(COMPARISON_INNER));
+                            println!("╔{}╗", "═".repeat(COMPARISON_INNER));
+                            text_line("     COMPARISON: LOCAL vs API");
 
+                            // Each optional section draws the rule above itself, so none ends in
+                            // a rule that would double the grid's opening one.
                             if let Some(ref corrections) = api_response.ml_corrections_applied {
                                 if !corrections.is_empty() {
-                                    println!("║ ML Corrections Applied:                ║");
+                                    section_rule();
+                                    text_line(" ML Corrections Applied:");
                                     for correction in corrections {
-                                        println!("║   - {:32} ║", correction);
+                                        text_line(&format!("   - {:32}", correction));
                                     }
-                                    println!("╠════════════════════════════════════════╣");
                                 }
                             }
 
                             if let Some(confidence) = api_response.bc_confidence {
-                                println!(
-                                    "║ BC Confidence:     {:>8.1}%           ║",
+                                section_rule();
+                                text_line(&format!(
+                                    " BC Confidence:     {:>8.1}%",
                                     confidence * 100.0
-                                );
-                                println!("╠════════════════════════════════════════╣");
+                                ));
                             }
 
                             let (dist_unit, _drop_unit, _vel_unit) = match cli.units {
@@ -10438,14 +11659,23 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 UnitSystem::Imperial => ("yd", "in", "fps"),
                             };
 
-                            println!("║ Range {} │ API Drop │Local Drop│  Δ Drop  ║", dist_unit);
+                            // The rule above the grid opens its columns (╤), the rule below its
+                            // header crosses them (╪) and the foot closes them (╧).
+                            println!("╠══════════╤══════════╤══════════╤══════════╣");
+                            println!(
+                                "║{}│ API Drop │Local Drop│  Δ Drop  ║",
+                                pad_right(&format!(" Range {}", dist_unit), 10)
+                            );
                             println!("╠══════════╪══════════╪══════════╪══════════╣");
 
-                            for point in api_response.trajectory.iter().take(10) {
+                            // Every point the API returned, at the --sample-interval asked
+                            // for, so the comparison covers the whole range (it stopped after
+                            // the first ten, about 100 yd at the default 10 m).
+                            for point in &api_response.trajectory {
                                 let range_display =
                                     UnitConverter::distance_from_metric(point.range, cli.units);
                                 let api_drop_display = if cli.units == UnitSystem::Imperial {
-                                    point.drop * 39.3701
+                                    point.drop * ballistics_engine::constants::INCHES_PER_METER
                                 } else {
                                     point.drop
                                 };
@@ -10460,47 +11690,91 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                             pos.y - (bore_height_metric + sight_height_metric);
                                         let local_drop_display =
                                             if cli.units == UnitSystem::Imperial {
-                                                local_drop * 39.3701
+                                                local_drop
+                                                    * ballistics_engine::constants::INCHES_PER_METER
                                             } else {
                                                 local_drop
                                             };
                                         let delta = api_drop_display - local_drop_display;
                                         println!(
-                                            "║ {:>8.1} │ {:>8.2} │ {:>8.2} │ {:>+8.2} ║",
+                                            "║ {:>8.1} │ {:>8} │ {:>8} │ {:>8} ║",
                                             range_display,
-                                            api_drop_display,
-                                            local_drop_display,
-                                            delta
+                                            fixed(api_drop_display, 2),
+                                            fixed(local_drop_display, 2),
+                                            signed_fixed(delta, 2)
                                         );
                                     } else {
                                         println!(
-                                            "║ {:>8.1} │ {:>8.2} │    ---   │    ---   ║",
-                                            range_display, api_drop_display
+                                            "║ {:>8.1} │ {:>8} │    ---   │    ---   ║",
+                                            range_display,
+                                            fixed(api_drop_display, 2)
                                         );
                                     }
                                 } else {
                                     println!(
-                                        "║ {:>8.1} │ {:>8.2} │  error   │    ---   ║",
-                                        range_display, api_drop_display
+                                        "║ {:>8.1} │ {:>8} │  error   │    ---   ║",
+                                        range_display,
+                                        fixed(api_drop_display, 2)
                                     );
                                 }
                             }
                             println!("╚══════════╧══════════╧══════════╧══════════╝");
+                            // Each leg ends at the ground the bore height below the bore, as a
+                            // local trajectory does, and says where, in the same words.
+                            let local_short = local_result
+                                .as_ref()
+                                .filter(|_| !ignore_ground_impact)
+                                .and_then(|local| {
+                                    short_flight(local, max_range_metric, bore_height_metric)
+                                })
+                                .filter(|short| short.cause == ShortFlightCause::Ground);
+                            for (leg, short) in [("API", api_short), ("local", &local_short)] {
+                                if let Some(short) = short {
+                                    println!(
+                                        "Bullet struck ground at {:.0} {} ({leg})",
+                                        UnitConverter::distance_from_metric(
+                                            short.reach_m,
+                                            cli.units
+                                        ),
+                                        card_distance_unit(cli.units)
+                                    );
+                                }
+                            }
                             println!();
                         }
-                        (Ok(api_response), false) => {
-                            // Online mode only: display API results
-                            display_api_trajectory_result(api_response, output, cli.units, full)?;
+                        (Ok((api_response, api_short)), false) => {
+                            // The service zeroes every shot, where the local solve flies the
+                            // --angle it is given unless --auto-zero asks for a zero.
+                            if final_auto_zero.is_none() {
+                                eprintln!(
+                                    "note: the online service zeroes every shot: it flew this one \
+                                     zeroed at 100 {} (choose the range with --auto-zero RANGE)",
+                                    card_distance_unit(cli.units)
+                                );
+                            }
+                            display_api_trajectory_result(
+                                api_response,
+                                *api_short,
+                                output,
+                                cli.units,
+                                full,
+                            )?;
                         }
                         (Err(e), _) => {
                             if offline_fallback {
                                 eprintln!("Warning: API request failed: {}", e);
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Falling back to local calculation...\n");
 
                                 run_trajectory(&traj_config)
                                     .map_err(|error| shot_air_context.error(error, cli.units))?;
                             } else {
                                 eprintln!("Error: API request failed: {}", e);
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Hint: Use --offline-fallback to use local calculation on API failure");
                                 std::process::exit(1);
                             }
@@ -10521,232 +11795,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             }
         }
 
-        Commands::MonteCarlo {
-            velocity,
-            angle,
-            bc,
-            bc_reference,
-            mass,
-            diameter,
-            num_sims,
-            velocity_std,
-            angle_std,
-            bc_std,
-            wind_std,
-            wind_direction_std,
-            wind_speed,
-            wind_direction,
-            wind_ref,
-            shot_direction,
-            wind_vertical,
-            humidity,
-            target_distance,
-            target_radius,
-            drag_table,
-            cd_scale,
-            cant,
-            sight_offset,
-            wez,
-            target_size,
-            wind_call_error,
-            wez_start,
-            wez_end,
-            wez_step,
-            adaptive,
-            confidence,
-            target_ci_half_width,
-            min_samples,
-            max_samples,
-            mc_batch_size,
-            seed,
-            output,
-        } => {
-            let bullet_mass = mass;
-            let bullet_diameter = diameter;
-            // MBA-1396: lateral sight-mount offset (inches imperial / mm metric -> meters).
-            let sight_offset_lateral_m = sight_offset
-                .map(|v| sight_offset_display_to_metric(v, cli.units))
-                .unwrap_or(0.0);
-            // Convert inputs to metric (MBA-716)
-            let velocity_metric = UnitConverter::velocity_to_metric(velocity, cli.units);
-            let mass_metric = UnitConverter::mass_to_metric(bullet_mass, cli.units);
-            let diameter_metric = UnitConverter::diameter_to_metric(bullet_diameter, cli.units);
-            let velocity_std_metric = UnitConverter::velocity_to_metric(velocity_std, cli.units);
-            let wind_std_metric = UnitConverter::wind_to_metric(wind_std, cli.units);
-            let wind_speed_metric = UnitConverter::wind_to_metric(wind_speed, cli.units);
-            let wind_vertical_metric = UnitConverter::wind_to_metric(wind_vertical, cli.units);
-            let target_distance_metric =
-                target_distance.map(|d| UnitConverter::distance_to_metric(d, cli.units));
-            // Hit-zone radius in meters: default 0.3 m, or the user's --target-radius (in the
-            // selected unit). MBA-971.
-            let target_radius_metric = target_radius
-                .map(|r| UnitConverter::distance_to_metric(r, cli.units))
-                .unwrap_or(ballistics_engine::DEFAULT_HIT_RADIUS_M);
-            // Resolve --drag-table; no bc-segments flag exists on this subcommand, so there is
-            // nothing to conflict-warn against (mirrors the trajectory resolve at line ~3338).
-            let custom_drag_table = drag_table.as_deref().map(load_drag_table_or_exit);
-            // MBA-1356: --cd-scale requires --drag-table; validate before any solve. MonteCarlo
-            // has no --bc-adjustment flag, so the pairing error must not suggest one (0.28.1).
-            let cd_scale = resolve_cd_scale(cd_scale, custom_drag_table.is_some(), false)
-                .unwrap_or_else(|e| {
-                    eprintln!("error: {e}");
-                    std::process::exit(1);
-                });
-
-            // MBA-1368: a compass bearing becomes shooter-relative HERE — before
-            // MonteCarloParams is built and therefore before ANY dispersion sampling
-            // (the direction sigma disperses around the converted base). Shooter mode
-            // passes the entered degrees through untouched (bit-identical).
-            let wind_direction_relative_deg = resolve_wind_reference(
-                wind_ref,
-                wind_direction.degrees,
-                wind_direction.was_clock,
-                shot_direction,
-            )?;
-
-            // MBA-1365: --bc-reference army-standard-metro has no effect once a custom
-            // drag table replaces the BC-based retardation model entirely.
-            if custom_drag_table.is_some()
-                && matches!(bc_reference, BcReferenceStandard::ArmyStandardMetro)
-            {
-                eprintln!(
-                    "{}",
-                    ballistics_engine::cli_api::BC_REFERENCE_STANDARD_INERT_WARNING
-                );
-            }
-
-            if wez {
-                // MBA-1317: WEZ (Weapon Employment Zone) sweep mode.
-                // MBA-1352 review I2: --confidence/--seed are genuine no-ops here (the sweep's
-                // per-row p_hit carries no interval at all, and `run_monte_carlo_wez` seeds
-                // itself internally) -- disclosed rather than silent, since an unseeded WEZ run
-                // is itself reproducible run-to-run (compute_wez_with_humidity has no per-call
-                // randomness of its own to seed), which would otherwise make --seed look honored
-                // when tested the obvious way. Additive stderr only; the run still succeeds
-                // unchanged.
-                if confidence.is_some() {
-                    eprintln!(
-                        "note: --confidence has no effect with --wez (the sweep reports a bare hit probability, no confidence interval)"
-                    );
-                }
-                if seed.is_some() {
-                    eprintln!(
-                        "note: --seed has no effect with --wez (the sweep seeds itself internally with a fixed per-range-step seed, not --seed)"
-                    );
-                }
-                let target_size_spec = target_size
-                    .as_deref()
-                    .ok_or("--target-size is required with --wez (e.g. --target-size 18x30)")?;
-                let target_size_parsed = parse_target_size(target_size_spec)
-                    .map_err(|e| format!("--target-size: {e}"))?;
-                let target_size_metric = target_size_parsed.to_metric(cli.units);
-                let wind_call_error_metric =
-                    UnitConverter::wind_to_metric(wind_call_error, cli.units);
-                let wez_start_metric = UnitConverter::distance_to_metric(wez_start, cli.units);
-                let wez_end_metric = UnitConverter::distance_to_metric(wez_end, cli.units);
-                let wez_step_metric = UnitConverter::distance_to_metric(wez_step, cli.units);
-
-                // MBA-1365: `compute_wez_with_humidity` owns its own solve plumbing and has no
-                // `BcReferenceStandard` field to carry the conversion through, so apply the
-                // one ASM->ICAO multiply here instead — to both the mean and its std dev,
-                // which is linear-equivalent to converting every sampled BC downstream
-                // (k*(bc + std*z) == k*bc + (k*std)*z).
-                let bc_wez = resolve_bc_for_reference_standard(bc, bc_reference);
-                let bc_std_wez = resolve_bc_for_reference_standard(bc_std, bc_reference);
-
-                run_monte_carlo_wez(
-                    velocity_metric,
-                    angle,
-                    bc_wez,
-                    mass_metric,
-                    diameter_metric,
-                    num_sims,
-                    velocity_std_metric,
-                    angle_std,
-                    bc_std_wez,
-                    wind_std_metric,
-                    wind_direction_std,
-                    wind_speed_metric,
-                    wind_direction_relative_deg,
-                    wind_vertical_metric,
-                    wind_call_error_metric,
-                    target_size_metric,
-                    wez_start_metric,
-                    wez_end_metric,
-                    wez_step_metric,
-                    custom_drag_table,
-                    cd_scale,
-                    cant,
-                    sight_offset_lateral_m,
-                    humidity,
-                    output,
-                    cli.units,
-                )?;
-            } else if adaptive {
-                // MBA-1352: confidence-controlled sampling. --wez is rejected above (clap
-                // conflicts_with = "wez"), so this and the WEZ branch above are mutually
-                // exclusive by construction.
-                run_monte_carlo_adaptive(
-                    velocity_metric,
-                    angle,
-                    bc,
-                    bc_reference,
-                    mass_metric,
-                    diameter_metric,
-                    velocity_std_metric,
-                    angle_std,
-                    bc_std,
-                    wind_std_metric,
-                    wind_speed_metric,
-                    wind_direction_relative_deg,
-                    wind_vertical_metric,
-                    target_distance_metric,
-                    target_radius_metric,
-                    custom_drag_table,
-                    cd_scale,
-                    cant,
-                    sight_offset_lateral_m,
-                    humidity,
-                    AdaptiveMcCliControls {
-                        confidence,
-                        target_half_width: target_ci_half_width,
-                        min_samples,
-                        max_samples,
-                        batch_size: mc_batch_size,
-                        seed,
-                    },
-                    output,
-                )?;
-            } else {
-                run_monte_carlo(
-                    velocity_metric,
-                    angle,
-                    bc,
-                    bc_reference,
-                    mass_metric,
-                    diameter_metric,
-                    num_sims,
-                    velocity_std_metric,
-                    angle_std,
-                    bc_std,
-                    wind_std_metric,
-                    wind_direction_std,
-                    wind_speed_metric,
-                    wind_direction_relative_deg,
-                    wind_vertical_metric,
-                    target_distance_metric,
-                    target_radius_metric,
-                    custom_drag_table,
-                    cd_scale,
-                    cant,
-                    sight_offset_lateral_m,
-                    humidity,
-                    seed,
-                    confidence.unwrap_or(ConfidenceLevel::P95),
-                    output,
-                )?;
-            }
-        }
+        command @ Commands::MonteCarlo { .. } => run_monte_carlo_command(command, cli.units)?,
 
         Commands::Zero {
             velocity,
@@ -10812,10 +11861,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let diameter_metric = UnitConverter::diameter_to_metric(bullet_diameter, cli.units);
             let target_height_metric = UnitConverter::distance_to_metric(target_height, cli.units);
             // Default sight height: 2 inches for imperial, 50mm for metric
-            let sight_height_default = match cli.units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(cli.units);
             let sight_height_value = sight_height.unwrap_or(sight_height_default);
             let sight_height_metric =
                 UnitConverter::sight_height_to_metric(sight_height_value, cli.units);
@@ -11017,14 +12063,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 cli.units,
                 shot_flag_labels(pressure, pressure_type, cli.units),
             )?;
-            // Zero range (dope-card frame) and sight height, in meters.
+            // Zero range (dope-card frame) and sight height, in meters. An omitted sight height
+            // is every command's 2 in / 50 mm, as the help says (it used to be 0.05 m in both
+            // systems, 1.9685 in imperial).
             let zero_range_m = zero_range.map(|z| UnitConverter::distance_to_metric(z, cli.units));
-            let sight_height_m = sight_height
-                .map(|s| match cli.units {
-                    UnitSystem::Imperial => s * 0.0254,
-                    UnitSystem::Metric => s / 1000.0,
-                })
-                .unwrap_or(0.05);
+            let sight_height = sight_height.unwrap_or_else(|| default_sight_height(cli.units));
+            let sight_height_m = match cli.units {
+                UnitSystem::Imperial => sight_height * 0.0254,
+                UnitSystem::Metric => sight_height / 1000.0,
+            };
 
             // Drop series: from --data (n-point) or the legacy --distance1/--drop1/... pair.
             let drop_raw: Vec<(f64, f64)> = if let Some(s) = &data {
@@ -11044,10 +12091,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
             if drop_raw.is_empty() && vel_raw.is_empty() {
                 return Err(
-                    "No data provided. Supply drop data (--data \"d,drop;...\" or \
-                     --distance1/--drop1/--distance2/--drop2) and/or velocity data \
-                     (--velocity-data \"d,vel;...\")."
-                        .into(),
+                    ballistics_engine::terminal_commands::ESTIMATE_BC_NO_DATA_REFUSAL.into(),
                 );
             }
 
@@ -11289,6 +12333,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // Dial-unit report values are converted back to scope units (÷CF) at
             // display time, so tables echo what the shooter actually dialed.
             let elevation_cf = resolve_tracking_cf(elevation_cf, None, "--elevation-cf")?;
+            // A length no bullet has is refused (0.54.0); it is always inches here.
+            if let Some(length) = bullet_length {
+                check_bullet_length(length, UnitSystem::Imperial, "--bullet-length")?;
+            }
             let observation_cf = if observed.is_empty() || drop_unit != DropUnit::In {
                 elevation_cf
             } else {
@@ -11328,10 +12376,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 UnitSystem::Imperial => zero_distance,
                 UnitSystem::Metric => zero_distance / 0.9144,
             };
-            let sight_height_default = match units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(units);
             let sight_height = sight_height.unwrap_or(sight_height_default);
             let sight_in = match units {
                 UnitSystem::Imperial => sight_height,
@@ -11343,7 +12388,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             };
             let press_inhg = match units {
                 UnitSystem::Imperial => pressure,
-                UnitSystem::Metric => pressure / 33.8639, // hPa to inHg
+                UnitSystem::Metric => pressure / ballistics_engine::constants::HPA_PER_INHG, // hPa to inHg
             };
             let alt_ft = match units {
                 UnitSystem::Imperial => altitude,
@@ -11458,8 +12503,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // Use local if: --offline flag, OR no online feature, OR (no online flag and has bc_table_dir)
             #[cfg(feature = "online")]
             let use_local = offline;
+            // Always local when the online feature is not built, so --offline changes nothing.
             #[cfg(not(feature = "online"))]
-            let use_local = true; // Always use local when online feature not available
+            let use_local = {
+                let _ = offline;
+                true
+            };
 
             let uncertainty_requested = observation_sigma.is_some()
                 || mv_prior.is_some()
@@ -11693,11 +12742,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 // Online mode
                 #[cfg(feature = "online")]
                 {
-                    // Check TOS acceptance first
-                    if !check_tos_accepted() && !prompt_tos_acceptance()? {
-                        eprintln!("Cannot use online features without accepting Terms of Service.");
-                        std::process::exit(1);
-                    }
+                    // Only under an acceptance of the terms in force, in this command's words
+                    // (the user typed no --online).
+                    ensure_tos_accepted(&OnlineUse::true_velocity())?;
 
                     let request = TrueVelocityRequest {
                         measured_drop_mil: measured_drop,
@@ -11756,6 +12803,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         Err(e) => {
                             if offline_fallback {
                                 eprintln!("Warning: API request failed: {}", e);
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Falling back to local calculation...\n");
 
                                 match calculate_true_velocity_local_with_station_presence(
@@ -11819,23 +12869,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 }
                             } else {
                                 eprintln!("API Error: {}", e);
-                                // This endpoint is moving behind auth, and "go
-                                // offline" was the only advice here — which reads
-                                // as an outage when the real cause is a missing or
-                                // expired token, and talks the user out of the
-                                // online path permanently over a fixable problem.
-                                //
-                                // Printed unconditionally rather than through
-                                // `ApiError::cli_hint()`, which would be the
-                                // obvious way to show it only on a 401/402: that
-                                // matches on `ServerError`, and nothing builds one
-                                // here. ureq 3.x's `http_status_as_error` defaults
-                                // on, so an HTTP 401 comes back from `send` as
-                                // `Error::StatusCode` and `map_ureq_error` files it
-                                // under `NetworkError("http status: 401")` — the
-                                // one case this hint exists for is exactly the case
-                                // a conditional hint would stay silent on.
-                                eprintln!("Hint: If the service rejected your credentials, run `ballistics login` (create a token at https://ballisticsinsight.com/account)");
+                                // A 401 or 402 comes back as that status (the client reads a
+                                // status as a status), so its login or subscription hint is
+                                // printed for it alone.
+                                if let Some(hint) = e.cli_hint() {
+                                    eprintln!("Hint: {hint}");
+                                }
                                 eprintln!("Hint: Use --offline for local calculation or --offline-fallback for automatic fallback");
                                 std::process::exit(1);
                             }
@@ -11906,10 +12945,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 UnitSystem::Imperial => zero_distance,
                 UnitSystem::Metric => zero_distance / 0.9144,
             };
-            let sight_height_default = match units {
-                UnitSystem::Imperial => 2.0,
-                UnitSystem::Metric => 50.0,
-            };
+            let sight_height_default = default_sight_height(units);
             let sight_height = sight_height.unwrap_or(sight_height_default);
             let sight_in = match units {
                 UnitSystem::Imperial => sight_height,
@@ -11921,7 +12957,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             };
             let press_inhg = match units {
                 UnitSystem::Imperial => pressure,
-                UnitSystem::Metric => pressure / 33.8639,
+                UnitSystem::Metric => pressure / ballistics_engine::constants::HPA_PER_INHG,
             };
             let alt_ft = match units {
                 UnitSystem::Imperial => altitude,
@@ -12060,7 +13096,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 .as_deref()
                 .map(|name| load_profile_for_units(name, cli.units))
                 .transpose()?;
-            if let Some(profile) = &profile_data {
+            // A profile's drag description travels with its BC, as in trajectory (0.53.0): a
+            // typed --bc flies alone, so only a profile whose BC flies is held to the scalar
+            // plan's terms.
+            let bc_typed = bc.is_some();
+            if let Some(profile) = profile_data.as_ref().filter(|_| !bc_typed) {
                 let has_segments = profile
                     .bc_segments
                     .as_ref()
@@ -12097,24 +13137,39 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             let diameter = diameter
                 .or_else(|| profile_data.as_ref().map(|profile| profile.diameter))
                 .ok_or("--diameter is required unless --profile supplies it")?;
+            if let Some(note) = typed_bc_drag_model_note(
+                bc_typed,
+                drag_model.is_some(),
+                profile_data
+                    .as_ref()
+                    .and_then(|profile| DragModel::from_str(&profile.drag_model)),
+            ) {
+                eprintln!("{note}");
+            }
             let drag_model = drag_model
                 .or_else(|| {
                     profile_data
                         .as_ref()
+                        .filter(|_| !bc_typed)
                         .map(|profile| parse_drag_model_arg_for_truing(&profile.drag_model))
                 })
                 .unwrap_or(DragModelArg::G1);
-            // MBA-1360: explicit --zero-distance > selected zero set > the historical
-            // profile zero_distance/auto_zero chain, via the shared resolver (the set's
-            // dial corrections are irrelevant to a truing plan and are ignored here).
+            // The profile's BC reference with its BC: an Army Standard Metro BC is planned on
+            // as the ICAO-referenced value trajectory flies it as.
+            let bc_reference = match profile_data.as_ref().filter(|_| !bc_typed) {
+                Some(profile) => parse_bc_reference_profile_field(profile.bc_reference.as_deref())
+                    .map_err(|e| format!("saved profile '{}': {e}", profile.name))?,
+                None => BcReferenceStandard::Icao,
+            };
+            // MBA-1360: explicit --zero-distance > selected zero set > the profile's stored
+            // zero (`ProfileData::stored_zero`), via the shared resolver (the set's dial
+            // corrections are irrelevant to a truing plan and are ignored here).
             let zero_distance = resolve_zero_selection(
                 zero_set.as_deref(),
                 profile_data.as_ref(),
                 None,
                 zero_distance,
-                profile_data
-                    .as_ref()
-                    .and_then(|profile| profile.zero_distance.or(profile.auto_zero)),
+                profile_data.as_ref().and_then(ProfileData::stored_zero),
             )?
             .zero_distance
             .unwrap_or(100.0);
@@ -12124,10 +13179,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         .as_ref()
                         .and_then(|profile| profile.sight_height)
                 })
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
+                .unwrap_or(default_sight_height(cli.units));
             // 0.50.0: the station through the one resolver every command that takes a saved
             // profile uses: each field a typed flag, else the profile's stored value, else the
             // default. A stored density altitude is honoured, exactly as `trajectory
@@ -12165,7 +13217,12 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     UnitSystem::Imperial => velocity,
                     UnitSystem::Metric => velocity / 0.3048,
                 },
-                ballistic_coefficient: bc,
+                ballistic_coefficient: match bc_reference {
+                    BcReferenceStandard::Icao => bc,
+                    BcReferenceStandard::ArmyStandardMetro => {
+                        bc * ballistics_engine::constants::ASM_TO_ICAO_BC
+                    }
+                },
                 drag_model,
                 mass_gr: match cli.units {
                     UnitSystem::Imperial => mass,
@@ -12190,7 +13247,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 pressure_inhg: StationReading {
                     value: match cli.units {
                         UnitSystem::Imperial => pressure,
-                        UnitSystem::Metric => pressure / 33.8639,
+                        UnitSystem::Metric => pressure / ballistics_engine::constants::HPA_PER_INHG,
                     },
                     supplied: pressure_supplied,
                 },
@@ -12291,14 +13348,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+                .unwrap_or(default_sight_height(cli.units));
+            // The drag model and drag travel with the BC they qualify: a typed --drag-model,
+            // else the profile's model when the profile's BC flies, else G1; the profile's BC
+            // segments, drag curve and BC reference with the profile's BC (0.53.0).
+            let (final_drag_model, load_drag) = resolve_profile_flight_drag(
+                command_flag_typed(&matches, "drag_model").then_some(drag_model),
+                bc.is_some(),
+                profile_data.as_ref(),
+            )?;
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
             let zero_poi_vertical_m = zero_poi_up
@@ -12321,7 +13379,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 final_mass,
                 final_diameter,
                 final_drag_model,
-                vital_zone,
+                vital_zone.unwrap_or(match cli.units {
+                    // The bare 8.0 used to fly in metric too, as an 8 cm vital zone.
+                    UnitSystem::Imperial => 8.0,
+                    UnitSystem::Metric => 20.0,
+                }),
                 final_sight_height,
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
@@ -12329,6 +13391,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 &station,
                 cli.units,
                 output,
+                &load_drag,
             )?;
         }
 
@@ -12348,6 +13411,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             elevation_click_value,
             windage_click_value,
             elevation_cf,
+            windage_cf,
             sight_height,
             zero_poi_up,
             zero_poi_right,
@@ -12361,6 +13425,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             wind_direction,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -12379,51 +13453,43 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 cli.units,
             )?;
 
-            // MBA-1410: come-ups has no windage column, so --windage-click-value can never
-            // do anything -- warn instead of silently accepting it (the MBA-1414 inert-flag
-            // treatment).
-            if let Some(w) = windage_click_value_noop_warning(windage_click_value.as_deref()) {
-                eprintln!("{w}");
-            }
-
-            // MBA-1358: elevation tracking CF — flag over profile field, validated here.
+            // MBA-1358: tracking CFs — flag over profile field, validated here.
             let elevation_cf = resolve_tracking_cf(
                 elevation_cf,
                 profile_data.as_ref().and_then(|p| p.elevation_cf),
                 "--elevation-cf",
             )?;
-
-            // MBA-1360: selected zero set. --zero-distance is required on this command,
-            // so the set can never change the zero here — only its elevation dial
-            // correction applies (added to the come-up column before the CF division).
-            let zero_selection = resolve_zero_selection(
-                zero_set.as_deref(),
-                profile_data.as_ref(),
-                None,
-                Some(zero_distance),
-                None,
+            let windage_cf = resolve_tracking_cf(
+                windage_cf,
+                profile_data.as_ref().and_then(|p| p.windage_cf),
+                "--windage-cf",
             )?;
 
-            // MBA-1355: resolve the elevation click graduation FIRST — before any of the
-            // work below — so a missing graduation fails fast with a clear flag name.
-            // come-ups has no windage column, so the resolved windage value (which would
-            // otherwise just default to the elevation one) is intentionally discarded.
-            let elevation_click: Option<ClickValue> =
+            // MBA-1360: selected zero set. Its zero flies when --zero-distance is untyped, and
+            // its elevation dial correction is added to the come-up column before the CF
+            // division.
+            let (zero_distance, zero_selection) =
+                card_zero_selection(zero_set.as_deref(), profile_data.as_ref(), zero_distance)?;
+
+            // MBA-1355: resolve the click graduations FIRST — before any of the work below —
+            // so a missing graduation fails fast with a clear flag name. The windage one
+            // (falling back to the elevation one) dials the Wind column.
+            let (elevation_click, windage_click): (Option<ClickValue>, Option<ClickValue>) =
                 if matches!(adjustment_unit, AdjustmentUnit::Clicks) {
                     match resolve_click_values(
                         elevation_click_value.as_deref(),
                         windage_click_value.as_deref(),
                         profile_data.as_ref(),
                     ) {
-                        Ok(Some((el, _wi))) => Some(el),
-                        Ok(None) => None,
+                        Ok(Some((el, wi))) => (Some(el), Some(wi)),
+                        Ok(None) => (None, None),
                         Err(e) => {
                             eprintln!("error: {e}");
                             std::process::exit(1);
                         }
                     }
                 } else {
-                    None
+                    (None, None)
                 };
 
             let final_velocity = resolve_param(velocity, &profile_data, |p| p.velocity)
@@ -12446,41 +13512,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
-            // MBA-1323 Phase 2: a `.a7p`-imported profile's velocity-BC segments / Mach-Cd
-            // drag curve, resolved to engine shapes. come-ups has no --bc-segment/--drag-table
-            // CLI flags of its own, so a saved profile is the only source for these.
-            let bc_segments_data = profile_data
-                .as_ref()
-                .and_then(|p| p.bc_segments.as_ref())
-                .map(|rows| bc_segments_from_profile(rows));
-            let custom_drag_table = profile_data
-                .as_ref()
-                .and_then(|p| p.drag_curve.as_ref())
-                .map(|pts| {
-                    drag_table_from_profile(pts).unwrap_or_else(|e| {
-                        eprintln!("Error: saved profile's drag curve is invalid: {e}");
-                        std::process::exit(1);
-                    })
-                });
-            // MBA-1357: saved profile's DSF table, if any (come-ups has no --drag-table-style
-            // flag of its own for this either — a saved profile is the only source).
-            let dsf_table: Option<DsfTable> = profile_data
-                .as_ref()
-                .and_then(|p| p.dsf_points.clone())
-                .map(|points| {
-                    DsfTable::from_points(points).unwrap_or_else(|e| {
-                        eprintln!("error: saved profile's DSF table is invalid: {e}");
-                        std::process::exit(1);
-                    })
-                });
+                .unwrap_or(default_sight_height(cli.units));
+            // The drag model and drag travel with the BC they qualify: a typed --drag-model,
+            // else the profile's model when the profile's BC flies, else G1; the profile's BC
+            // segments, drag curve and BC reference with the profile's BC (0.53.0).
+            let (final_drag_model, load_drag) = resolve_profile_flight_drag(
+                command_flag_typed(&matches, "drag_model").then_some(drag_model),
+                bc.is_some(),
+                profile_data.as_ref(),
+            )?;
 
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
@@ -12498,6 +13538,20 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_offset_lateral_m))
                 .unwrap_or(0.0);
 
+            // MBA-1410: without a Wind column --windage-click-value does nothing; say so
+            // instead of silently accepting it (the MBA-1414 inert-flag treatment).
+            let wind_column = come_ups_wind_column(
+                wind_speed,
+                zero_poi_horizontal_m,
+                sight_offset_lateral_m,
+                zero_selection.windage_bias_mil,
+            );
+            if let Some(w) =
+                windage_click_value_noop_warning(windage_click_value.as_deref(), wind_column)
+            {
+                eprintln!("{w}");
+            }
+
             handle_come_ups(
                 final_velocity,
                 final_bc,
@@ -12510,8 +13564,11 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 step,
                 adjustment_unit,
                 elevation_click,
+                windage_click,
                 elevation_cf,
+                windage_cf,
                 zero_selection.elevation_bias_mil,
+                zero_selection.windage_bias_mil,
                 final_sight_height,
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
@@ -12521,9 +13578,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 wind_direction.degrees,
                 cli.units,
                 output,
-                bc_segments_data,
-                custom_drag_table,
-                dsf_table,
+                load_drag,
             )?;
         }
 
@@ -12577,10 +13632,9 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             // --max-range (MBA-1357 Task 2 review, Critical #1: sizing this to the
             // observation itself made the 90%-of-solved-range gate below fire
             // unconditionally). Only extend it — with the pre-existing 5% headroom so the
-            // solved points bracket the requested range even when it lands exactly on a
-            // natural stopping point — when the observation lies beyond that default
-            // envelope; in that case the observation legitimately being "near/beyond the
-            // solved max" is real signal, not an artifact of how far we chose to solve.
+            // solved points bracket the requested range — when the observation lies beyond
+            // that default envelope. The 90% gate now fires only for a flight that ended
+            // short of the envelope, so where the envelope sits no longer decides it.
             let default_envelope_m =
                 UnitConverter::distance_to_metric(DSF_DEFAULT_SOLVE_ENVELOPE, cli.units);
             let solve_max_range_m = if range_m > default_envelope_m {
@@ -12599,7 +13653,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 Some(&profile),
                 None,
                 None,
-                profile.auto_zero.or(profile.zero_distance),
+                profile.stored_zero(),
             )?;
             let result = solve_profile_for_dsf(
                 &profile,
@@ -12751,6 +13805,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             windage_cf,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[windage_click_value.as_deref()]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+            // A typed sight height would be silently ignored: lead solves no zero, so none can
+            // move its answer (a saved profile's own sight height is just the rifle, not an ask).
+            if sight_height.is_some() {
+                return Err(LEAD_SIGHT_HEIGHT_REFUSAL.into());
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -12806,16 +13872,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     eprintln!("Error: --diameter is required (or use --profile)");
                     std::process::exit(1);
                 });
-            let final_sight_height = sight_height
-                .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
-            let final_drag_model = match (&profile_data, velocity) {
-                (Some(p), None) => parse_drag_model_arg(&p.drag_model),
-                _ => drag_model,
-            };
+            let final_sight_height = profile_data
+                .as_ref()
+                .and_then(|p| p.sight_height)
+                .unwrap_or(default_sight_height(cli.units));
+            // The drag model and drag travel with the BC they qualify: a typed --drag-model,
+            // else the profile's model when the profile's BC flies, else G1; the profile's BC
+            // segments, drag curve and BC reference with the profile's BC (0.53.0).
+            let (final_drag_model, load_drag) = resolve_profile_flight_drag(
+                command_flag_typed(&matches, "drag_model").then_some(drag_model),
+                bc.is_some(),
+                profile_data.as_ref(),
+            )?;
 
             // Powder temperature plumbing (MBA-1325), identical resolution to the
             // `trajectory` command: --powder-temp serves as either the curve's lookup
@@ -12837,23 +13905,6 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 Some(s) => Some(parse_powder_temp_curve(s, cli.units)?),
                 None => None,
             };
-
-            // MBA-1323 Phase 2: a `.a7p`-imported profile's velocity-BC segments / Mach-Cd
-            // drag curve, resolved to engine shapes. lead has no --bc-segment/--drag-table
-            // CLI flags of its own, so a saved profile is the only source for these.
-            let bc_segments_data = profile_data
-                .as_ref()
-                .and_then(|p| p.bc_segments.as_ref())
-                .map(|rows| bc_segments_from_profile(rows));
-            let custom_drag_table = profile_data
-                .as_ref()
-                .and_then(|p| p.drag_curve.as_ref())
-                .map(|pts| {
-                    drag_table_from_profile(pts).unwrap_or_else(|e| {
-                        eprintln!("Error: saved profile's drag curve is invalid: {e}");
-                        std::process::exit(1);
-                    })
-                });
 
             // MBA-1358: windage-axis tracking CF (mover lead is a dialed quantity).
             let windage_cf = resolve_tracking_cf(
@@ -12888,8 +13939,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 windage_cf,
                 cli.units,
                 output,
-                bc_segments_data,
-                custom_drag_table,
+                load_drag,
             )?;
         }
 
@@ -12981,6 +14031,13 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[windage_click_value.as_deref()]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13037,14 +14094,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+                .unwrap_or(default_sight_height(cli.units));
+            // The drag model and drag travel with the BC they qualify: a typed --drag-model,
+            // else the profile's model when the profile's BC flies, else G1; the profile's BC
+            // segments, drag curve and BC reference with the profile's BC (0.53.0).
+            let (final_drag_model, load_drag) = resolve_profile_flight_drag(
+                command_flag_typed(&matches, "drag_model").then_some(drag_model),
+                bc.is_some(),
+                profile_data.as_ref(),
+            )?;
 
             // Parse wind speeds. An entry that is no finite number
             // stops the run naming it, as `--wind-angles` does, where it used to be dropped (a
@@ -13116,16 +14174,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 "--windage-cf",
             )?;
 
-            // MBA-1360: selected zero set. --zero-distance is required on this command,
-            // so only the set's windage dial correction applies (the whole card is a
-            // windage quantity).
-            let zero_selection = resolve_zero_selection(
-                zero_set.as_deref(),
-                profile_data.as_ref(),
-                None,
-                Some(zero_distance),
-                None,
-            )?;
+            // MBA-1360: selected zero set. Its zero flies when --zero-distance is untyped, and
+            // its windage dial correction applies (the whole card is a windage quantity).
+            let (zero_distance, zero_selection) =
+                card_zero_selection(zero_set.as_deref(), profile_data.as_ref(), zero_distance)?;
 
             handle_wind_card(
                 final_velocity,
@@ -13151,6 +14203,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 &station,
                 cli.units,
                 output,
+                load_drag,
             )?;
         }
 
@@ -13159,6 +14212,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             mass,
             diameter,
             length,
+            plastic_tip_length,
             twist_rate,
             velocity,
             temperature: _,
@@ -13216,14 +14270,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             });
 
             handle_stability(
-                final_mass,
-                final_diameter,
-                length,
-                twist_rate,
-                final_velocity,
-                temperature,
-                pressure,
-                altitude,
+                StabilityRequest {
+                    mass: final_mass,
+                    diameter: final_diameter,
+                    length,
+                    plastic_tip_length: plastic_tip_length.unwrap_or(0.0),
+                    twist_rate,
+                    velocity: final_velocity,
+                    temperature,
+                    pressure,
+                    altitude,
+                    presence: station.presence,
+                },
                 cli.units,
                 output,
             )?;
@@ -13260,6 +14318,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed.
             let typed_station = TypedStation::typed_in(&matches, cli.units)?;
@@ -13324,14 +14392,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 });
             let final_sight_height = sight_height
                 .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                .unwrap_or(match cli.units {
-                    UnitSystem::Imperial => 2.0,
-                    UnitSystem::Metric => 50.0,
-                });
-            let final_drag_model = match (profile_data.as_ref(), velocity) {
-                (Some(profile), None) => parse_drag_model_arg(&profile.drag_model),
-                _ => drag_model,
-            };
+                .unwrap_or(default_sight_height(cli.units));
+            // The drag model and drag travel with the BC they qualify: a typed --drag-model,
+            // else the profile's model when the profile's BC flies, else G1; the profile's BC
+            // segments, drag curve and BC reference with the profile's BC (0.53.0).
+            let (final_drag_model, load_drag) = resolve_profile_flight_drag(
+                command_flag_typed(&matches, "drag_model").then_some(drag_model),
+                bc.is_some(),
+                profile_data.as_ref(),
+            )?;
 
             // MBA-1359: CLI flags (inches imperial / cm metric) win over the profile's
             // stored SI values.
@@ -13360,15 +14429,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 "--windage-cf",
             )?;
 
-            // MBA-1360: selected zero set. --zero-distance is required on this command,
-            // so only the set's dial corrections apply (Drop/Wind columns).
-            let zero_selection = resolve_zero_selection(
-                zero_set.as_deref(),
-                profile_data.as_ref(),
-                None,
-                Some(zero_distance),
-                None,
-            )?;
+            // MBA-1360: selected zero set. Its zero flies when --zero-distance is untyped, and
+            // its dial corrections apply (Drop/Wind columns).
+            let (zero_distance, zero_selection) =
+                card_zero_selection(zero_set.as_deref(), profile_data.as_ref(), zero_distance)?;
 
             handle_range_table(
                 final_velocity,
@@ -13397,6 +14461,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 &station,
                 cli.units,
                 output,
+                load_drag,
             )?;
         }
 
@@ -13426,6 +14491,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             altitude: _,
             output,
         } => {
+            // A malformed click graduation is refused whatever the unit, before any notice, as
+            // the clicks path and the card service refuse it (0.52.0 ignored one beside another
+            // unit).
+            if let Err(e) = check_click_value_flags(&[
+                elevation_click_value.as_deref(),
+                windage_click_value.as_deref(),
+            ]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
             // The station flags as typed (read from the matches, so a typed value equal to the
             // default still counts), each checked as typed. A `--load` spec flies them, else
             // the defaults; a `--profile` load flies its own stored weather where they are not
@@ -13462,50 +14537,38 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
 
             // Assemble the load list: explicit --load specs first, then --profile loads,
             // preserving command-line order within each group. Load #1 is the delta baseline.
-            let mut compare_loads: Vec<CompareLoadSpec> = Vec::new();
+            let mut compare_loads: Vec<CompareLoad> = Vec::new();
             for spec in &loads {
                 compare_loads.push(parse_compare_load_spec(spec, cli.units)?);
             }
+            let mut stored_zeros: Vec<(String, f64)> = Vec::new();
             for name in &profiles {
                 let p = load_profile_for_units(name, cli.units)?;
+                if let Some(zero) = p.stored_zero() {
+                    stored_zeros.push((name.clone(), zero));
+                }
                 let air = flown_profile_station(&typed_station, Some(name), Some(&p), cli.units)?;
-                // MBA-1323 Phase 2 shape: a profile's velocity-BC segments / Mach-Cd
-                // drag curve, resolved to engine shapes and used by zeroing AND the
-                // sampled runs (the scalar-BC-only caveat is lifted for compare).
-                let bc_segments_data = p
-                    .bc_segments
-                    .as_ref()
-                    .map(|rows| bc_segments_from_profile(rows));
-                let custom_drag_table = p
-                    .drag_curve
-                    .as_ref()
-                    .map(|pts| {
-                        drag_table_from_profile(pts).map_err(|e| {
-                            format!("profile '{name}': saved drag curve is invalid: {e}")
-                        })
-                    })
-                    .transpose()?;
-                compare_loads.push(CompareLoadSpec {
+                // A profile is a whole load: its model, BC segments, drag curve and BC
+                // reference fly in the zero AND the sampled runs, as trajectory flies them.
+                let drag_model = parse_drag_model_arg(&p.drag_model);
+                let drag = profile_load_drag(Some(&p), true, drag_model)?;
+                note_profile_dsf(&p, &drag);
+                compare_loads.push(CompareLoad {
                     name: name.clone(),
-                    drag_model: parse_drag_model_arg(&p.drag_model),
+                    drag_model,
                     bc: p.bc,
                     mass: p.mass,
                     velocity: p.velocity,
                     diameter: p.diameter,
-                    bc_segments_data,
-                    custom_drag_table,
+                    drag,
                     air: Some(air),
                 });
             }
-            if compare_loads.len() < 2 {
-                return Err("compare needs at least 2 loads (via --load and/or --profile)".into());
-            }
-            if compare_loads.len() > 8 {
-                return Err("compare supports at most 8 loads".into());
-            }
-            if start >= end {
-                return Err("--start must be less than --end".into());
-            }
+            check_compare_loads(compare_loads.len(), start, end, true)?;
+            let zero_distance = match zero_distance {
+                Some(zero) => zero,
+                None => compare_stored_zero(&stored_zeros, cli.units)?,
+            };
 
             // MBA-1359: compare has no single profile, so the offsets come only from the
             // explicit CLI flags (inches imperial / cm metric), applied to every load.
@@ -13537,7 +14600,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 windage_click,
                 elevation_cf,
                 windage_cf,
-                sight_height,
+                sight_height.unwrap_or_else(|| default_sight_height(cli.units)),
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -13574,6 +14637,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     twist_right,
                     use_bc_segments,
                     bullet_length,
+                    plastic_tip_length,
                     elevation_click,
                     windage_click,
                     clear_click,
@@ -13600,7 +14664,16 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     let temperature_supplied = temperature.is_some();
                     let pressure_supplied = pressure.is_some();
                     let temperature = UnitConverter::resolve_temperature(temperature, cli.units)?;
-                    let pressure = UnitConverter::resolve_pressure(pressure, cli.units)?;
+                    // An omitted pressure is stored unmarked as the omitted default every
+                    // version since 0.49.0 reads as one, 1013.25 hPa or 29.92 inHg (the omitted
+                    // imperial pressure up to 0.52.0), so the file is the one they all wrote;
+                    // every reader flies the standard 1013.25 hPa in its place.
+                    let pressure = match (pressure, cli.units) {
+                        (None, UnitSystem::Imperial) => {
+                            ballistics_engine::constants::LEGACY_OMITTED_PRESSURE_INHG
+                        }
+                        (pressure, units) => UnitConverter::resolve_pressure(pressure, units)?,
+                    };
                     check_station_flag(
                         StationQuantity::Altitude,
                         "--altitude",
@@ -13619,6 +14692,18 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         UnitSystem::Imperial => "imperial",
                         UnitSystem::Metric => "metric",
                     };
+                    // The bullet length and its plastic tip, held to the rules a flight of
+                    // them holds them to, so a saved profile never stores one a run refuses
+                    // (0.54.0; a stored 0 length used to fly a Miller Sg of 0).
+                    if let Some(length) = bullet_length {
+                        check_bullet_length(length, cli.units, "--bullet-length")?;
+                    }
+                    resolve_plastic_tip_length_m(
+                        plastic_tip_length.map(|tip| (tip, "--plastic-tip-length")),
+                        bullet_length,
+                        cli.units,
+                        "--bullet-length",
+                    )?;
 
                     // MBA-1357: `profile save` re-saving an existing profile is otherwise a
                     // full overwrite from the given flags (see `bc_segments`/`drag_curve`
@@ -13876,6 +14961,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         twist_right,
                         use_bc_segments,
                         bullet_length,
+                        plastic_tip_length,
                         elevation_click,
                         windage_click,
                         // `profile save` only accepts a scalar BC/drag-model today; a full
@@ -13918,7 +15004,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     // travel, a non-positive click size, or an incomplete travel/hold pair.
                     if let Some(optic) = profile
                         .optic_profile()
-                        .map_err(|e| format!("optic profile: {e}"))?
+                        .map_err(|e| format!("optic profile: {}", optic_error_in_flags(e)))?
                     {
                         optic
                             .validate()
@@ -14016,16 +15102,53 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                         println!("No saved profiles. Use 'ballistics profile save <name> ...' to create one.");
                     } else {
                         println!("Saved Profiles:");
-                        println!("┌────────────────────┬────────┬───────┬────────┬──────────┬──────────┐");
-                        println!("│ Name               │ Vel    │ BC    │ Mass   │ Diameter │ Drag     │");
-                        println!("├────────────────────┼────────┼───────┼────────┼──────────┼──────────┤");
-                        for p in &profiles {
-                            println!(
-                                "│ {:<18} │{:>7.0} │{:>6.3} │{:>7.1} │{:>9.3} │ {:<8} │",
-                                p.name, p.velocity, p.bc, p.mass, p.diameter, p.drag_model
-                            );
+                        // Every cell keeps one space each side; a long profile name or drag
+                        // model widens its column rather than pushing its row's border out.
+                        let rows: Vec<[String; 6]> = profiles
+                            .iter()
+                            .map(|p| {
+                                [
+                                    p.name.clone(),
+                                    format!("{:>6.0}", p.velocity),
+                                    format!("{:>5.3}", p.bc),
+                                    format!("{:>6.1}", p.mass),
+                                    format!("{:>8.3}", p.diameter),
+                                    p.drag_model.to_string(),
+                                ]
+                            })
+                            .collect();
+                        let headers = ["Name", "Vel", "BC", "Mass", "Diameter", "Drag"];
+                        let minimums = [18, 6, 5, 6, 8, 8];
+                        let widths: Vec<usize> = (0..6)
+                            .map(|j| {
+                                column_width(
+                                    minimums[j],
+                                    rows.iter().map(|r| r[j].as_str()).chain([headers[j]]),
+                                ) + 2
+                            })
+                            .collect();
+                        let cells = |row: &[String]| -> Vec<String> {
+                            row.iter()
+                                .enumerate()
+                                .map(|(j, cell)| {
+                                    // Numbers right-aligned, words left-aligned.
+                                    if (1..5).contains(&j) {
+                                        format!(" {:>w$} ", cell, w = widths[j] - 2)
+                                    } else {
+                                        format!(" {}", cell)
+                                    }
+                                })
+                                .collect()
+                        };
+                        let header_cells: Vec<String> =
+                            headers.iter().map(|h| format!(" {h}")).collect();
+                        println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                        println!("{}", grid_row(&header_cells, &widths));
+                        println!("{}", grid_rule('├', '┼', '┤', &widths));
+                        for row in &rows {
+                            println!("{}", grid_row(&cells(row), &widths));
                         }
-                        println!("└────────────────────┴────────┴───────┴────────┴──────────┴──────────┘");
+                        println!("{}", grid_rule('└', '┴', '┘', &widths));
                     }
                 }
 
@@ -14033,116 +15156,130 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                     let profile = inspect_profile(&name)?;
                     println!();
                     println!("Profile: {}", profile.name);
-                    println!("╔════════════════════════════════════════╗");
-                    println!(
-                        "║  Velocity:      {:>10.1} {:<10}  ║",
+                    let mut summary_box = SummaryBox::new(40);
+                    summary_box.line(format!(
+                        "  Velocity:      {:>10.1} {:<10}",
                         profile.velocity,
                         if profile.units == "metric" {
                             "m/s"
                         } else {
                             "fps"
                         }
-                    );
+                    ));
                     if profile.drag_curve.is_some() {
                         // No scalar BC applies to a full drag curve — see
                         // map_a7p_to_profile's CUSTOM handling. Printing the inert 0.0
                         // sentinel here would read as a real coefficient, so it is
                         // replaced by the "Drag curve:" summary line below instead.
-                        println!("║  BC:            {:<23}║", "not applicable (CUSTOM)");
+                        summary_box.line(format!(
+                            "  BC:            {:<23}",
+                            "not applicable (CUSTOM)"
+                        ));
                     } else {
-                        println!("║  BC:            {:>10.4}             ║", profile.bc);
+                        summary_box.line(format!("  BC:            {:>10.4}", profile.bc));
                     }
-                    println!(
-                        "║  Mass:          {:>10.1} {:<10}  ║",
+                    summary_box.line(format!(
+                        "  Mass:          {:>10.1} {:<10}",
                         profile.mass,
                         if profile.units == "metric" { "g" } else { "gr" }
-                    );
-                    println!(
-                        "║  Diameter:      {:>10.3} {:<10}  ║",
+                    ));
+                    summary_box.line(format!(
+                        "  Diameter:      {:>10.3} {:<10}",
                         profile.diameter,
                         if profile.units == "metric" {
                             "mm"
                         } else {
                             "in"
                         }
-                    );
-                    println!("║  Drag model:    {:>10}             ║", profile.drag_model);
+                    ));
+                    summary_box.line(format!("  Drag model:    {:>10}", profile.drag_model));
                     if let Some(tw) = profile.twist_rate {
-                        println!("║  Twist rate:    {:>10.1}             ║", tw);
+                        summary_box.line(format!("  Twist rate:    {:>10.1}", tw));
                     }
                     if let Some(sh) = profile.sight_height {
-                        println!(
-                            "║  Sight height:  {:>10.2} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Sight height:  {:>10.2} {:<10}",
                             sh,
                             if profile.units == "metric" {
                                 "mm"
                             } else {
                                 "in"
                             }
-                        );
+                        ));
                     }
                     if let Some(zd) = profile.zero_distance {
-                        println!(
-                            "║  Zero distance: {:>10.0} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Zero distance: {:>10.0} {:<10}",
                             zd,
                             if profile.units == "metric" { "m" } else { "yd" }
-                        );
+                        ));
                     }
                     if let Some(ref bn) = profile.bullet_name {
-                        println!("║  Bullet:        {:<24}  ║", bn);
+                        summary_box.line(format!("  Bullet:        {:<24}", bn));
                     }
                     if let Some(ws) = profile.wind_speed {
-                        println!(
-                            "║  Wind speed:    {:>10.1} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Wind speed:    {:>10.1} {:<10}",
                             ws,
                             if profile.units == "metric" {
                                 "m/s"
                             } else {
                                 "mph"
                             }
-                        );
+                        ));
                     }
                     if let Some(wd) = profile.wind_direction {
-                        println!("║  Wind dir:      {:>10.1}°            ║", wd);
+                        summary_box.line(format!("  Wind dir:      {:>10.1}°", wd));
                     }
                     if let Some(sa) = profile.shooting_angle {
-                        println!("║  Shoot angle:   {:>10.1}°            ║", sa);
+                        summary_box.line(format!("  Shoot angle:   {:>10.1}°", sa));
                     }
                     if let Some(az) = profile.auto_zero {
-                        println!(
-                            "║  Auto-zero:     {:>10.0} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Auto-zero:     {:>10.0} {:<10}",
                             az,
                             if profile.units == "metric" { "m" } else { "yd" }
-                        );
+                        ));
                     }
                     if let Some(tr) = profile.twist_right {
-                        println!(
-                            "║  Twist:         {:>10}             ║",
+                        summary_box.line(format!(
+                            "  Twist:         {:>10}",
                             if tr { "Right" } else { "Left" }
-                        );
+                        ));
                     }
                     if let Some(ubc) = profile.use_bc_segments {
-                        println!(
-                            "║  BC segments:   {:>10}             ║",
+                        summary_box.line(format!(
+                            "  BC segments:   {:>10}",
                             if ubc { "Enabled" } else { "Disabled" }
-                        );
+                        ));
                     }
                     if let Some(bl) = profile.bullet_length {
-                        println!(
-                            "║  Bullet length: {:>10.3} {:<10}  ║",
+                        summary_box.line(format!(
+                            "  Bullet length: {:>10.3} {:<10}",
                             bl,
                             if profile.units == "metric" {
                                 "mm"
                             } else {
                                 "in"
                             }
-                        );
+                        ));
+                    }
+                    if let Some(tip) = profile.plastic_tip_length {
+                        summary_box.line(format!(
+                            "  Plastic tip:   {:>10.3} {:<10}",
+                            tip,
+                            if profile.units == "metric" {
+                                "mm"
+                            } else {
+                                "in"
+                            }
+                        ));
                     }
                     if let Some(ref ec) = profile.elevation_click {
-                        println!("║  Elev click:    {:<23}║", ec);
+                        summary_box.line(format!("  Elev click:    {:<23}", ec));
                     }
                     if let Some(ref wc) = profile.windage_click {
-                        println!("║  Wind click:    {:<23}║", wc);
+                        summary_box.line(format!("  Wind click:    {:<23}", wc));
                     }
                     // MBA-1323 Phase 2: velocity-BC bands / Mach-Cd drag curve summaries
                     // (count + range). velocity_mps is always SI (see ProfileBcSegment).
@@ -14155,10 +15292,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             .iter()
                             .map(|s| s.velocity_mps)
                             .fold(f64::NEG_INFINITY, f64::max);
-                        println!(
-                            "║  BC bands:      {:<23}║",
+                        summary_box.line(format!(
+                            "  BC bands:      {:<23}",
                             format!("{} rows, {:.0}-{:.0} m/s", segs.len(), vmin, vmax)
-                        );
+                        ));
                     }
                     if let Some(ref curve) = profile.drag_curve {
                         let mmin = curve.iter().map(|p| p.mach).fold(f64::INFINITY, f64::min);
@@ -14166,44 +15303,44 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                             .iter()
                             .map(|p| p.mach)
                             .fold(f64::NEG_INFINITY, f64::max);
-                        println!(
-                            "║  Drag curve:    {:<23}║",
+                        summary_box.line(format!(
+                            "  Drag curve:    {:<23}",
                             format!("{} pts, Mach {:.2}-{:.2}", curve.len(), mmin, mmax)
-                        );
+                        ));
                     }
-                    println!(
-                        "║  Temperature:   {:>10.1} {:<10}  ║",
+                    summary_box.line(format!(
+                        "  Temperature:   {:>10.1} {:<10}",
                         profile.temperature,
                         if profile.units == "metric" {
                             "°C"
                         } else {
                             "°F"
                         }
-                    );
-                    println!(
-                        "║  Pressure:      {:>10.2} {:<10}  ║",
+                    ));
+                    summary_box.line(format!(
+                        "  Pressure:      {:>10.2} {:<10}",
                         profile.pressure,
                         if profile.units == "metric" {
                             "hPa"
                         } else {
                             "inHg"
                         }
-                    );
+                    ));
                     // The stored value, signless at zero, and what a stored
                     // band reading flies as.
-                    println!(
-                        "║  Humidity:      {:>10.1}%            ║",
+                    summary_box.line(format!(
+                        "  Humidity:      {:>10.1}%",
                         profile.humidity + 0.0
-                    );
+                    ));
                     if let Some(flown) = profile.flown_humidity_note() {
-                        println!("║    flies as:    {:>10.1}%            ║", flown);
+                        summary_box.line(format!("    flies as:    {:>10.1}%", flown));
                     }
-                    println!(
-                        "║  Altitude:      {:>10.0} {:<10}  ║",
+                    summary_box.line(format!(
+                        "  Altitude:      {:>10.0} {:<10}",
                         profile.altitude,
                         if profile.units == "metric" { "m" } else { "ft" }
-                    );
-                    println!("╚════════════════════════════════════════╝");
+                    ));
+                    print!("{}", summary_box.render());
 
                     // MBA-1357: DSF (drop-scale-factor) table, one line per point. Printed
                     // outside the fixed-width box above since the row count varies (1-6).
@@ -14325,11 +15462,15 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                                 if let Some(zd) = s.zero_distance {
                                     parts.push(format!("zero {zd:.0} {dist_unit}"));
                                 }
+                                // Dial corrections (positive = dial UP / RIGHT more), so
+                                // the list says "dial": a bare "right +0.10" could be read
+                                // as the impact.
                                 if let Some(up) = s.poi_up_mil {
-                                    parts.push(format!("up {up:+.2} mil"));
+                                    parts.push(format!("dial up {} mil", signed_fixed(up, 2)));
                                 }
                                 if let Some(right) = s.poi_right_mil {
-                                    parts.push(format!("right {right:+.2} mil"));
+                                    parts
+                                        .push(format!("dial right {} mil", signed_fixed(right, 2)));
                                 }
                                 if parts.is_empty() {
                                     parts.push("(empty)".to_string());
@@ -14356,6 +15497,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             handle_reticle(
                 action,
                 TypedStation::typed_in(&matches, cli.units),
+                command_flag_typed(&matches, "drag_model"),
                 cli.units,
             )?;
         }
@@ -14388,7 +15530,7 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 bc,
                 mass,
                 diameter,
-                drag_model,
+                command_flag_typed(&matches, "drag_model").then_some(drag_model),
                 zero_distance,
                 sight_height,
                 TypedStation::typed_in(&matches, cli.units)?,
@@ -14416,7 +15558,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 reference_mag,
                 zero_distance,
                 max_range,
-                load,
+                InverseSolverLoadArgs {
+                    drag_model_typed: command_flag_typed(&matches, "drag_model"),
+                    ..load
+                },
                 TypedStation::typed_in(&matches, cli.units)?,
                 cli.units,
                 output,
@@ -14438,7 +15583,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
                 focal_plane,
                 residual_warn,
                 zero_distance,
-                load,
+                InverseSolverLoadArgs {
+                    drag_model_typed: command_flag_typed(&matches, "drag_model"),
+                    ..load
+                },
                 TypedStation::typed_in(&matches, cli.units)?,
                 cli.units,
                 output,
@@ -14454,7 +15602,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             handle_optimal_zero(
                 targets,
                 vital,
-                load,
+                InverseSolverLoadArgs {
+                    drag_model_typed: command_flag_typed(&matches, "drag_model"),
+                    ..load
+                },
                 TypedStation::typed_in(&matches, cli.units)?,
                 cli.units,
                 output,
@@ -14554,7 +15705,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
             output,
         } => {
             handle_adaptive_card(
-                load,
+                InverseSolverLoadArgs {
+                    drag_model_typed: command_flag_typed(&matches, "drag_model"),
+                    ..load
+                },
                 TypedStation::typed_in(&matches, cli.units)?,
                 zero_distance,
                 start,
@@ -14579,8 +15733,10 @@ fn run_command(cli: Cli, matches: clap::ArgMatches) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// PDF-specific metadata for dope card generation
+/// PDF-specific metadata for dope card generation. Every run builds it; only the PDF card,
+/// built with the `pdf` feature, reads most of it.
 #[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "pdf"), allow(dead_code))]
 struct PdfMetadata {
     rifle_name: String,
     location_name: String,
@@ -14681,7 +15837,8 @@ fn dope_card_row_from_sample(
             )
             .value,
         ),
-        // Wind: positive = dial right for wind from right
+        // Wind: positive = the bullet drifts right (dial left); a wind from the right
+        // prints negative.
         wind_adj: Some(
             windage_adjustment_display(
                 drift_yd,
@@ -14895,6 +16052,19 @@ enum RingUnit {
     Clicks(ClickValue),
 }
 
+/// The trajectory table's "Transonic Status" for the least damped pitch-damping coefficient
+/// the flight met (`max_pitch_damping`): a positive coefficient destabilizes, one within 2 of
+/// zero damps weakly. Padded to 8 characters, as the summary line prints it.
+fn pitch_damping_status(least_damped: f64) -> &'static str {
+    if least_damped > 0.0 {
+        "UNSTABLE"
+    } else if least_damped > -2.0 {
+        "MARGINAL"
+    } else {
+        "STABLE  "
+    }
+}
+
 fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     // Destructure config for convenient access throughout the function
     let TrajectoryConfig {
@@ -14905,6 +16075,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         mass,
         diameter,
         bullet_length,
+        plastic_tip_length,
         drag_model,
         max_range,
         time_step,
@@ -14919,6 +16090,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         wind_direction,
         wind_vertical,
         ref wind_segments,
+        ref wind_layers,
         output,
         full,
         plot,
@@ -14972,6 +16144,29 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         ref dsf_table,
         solved_zero_angle_deg,
     } = *config;
+    // The dial corrections and the click graduation are the PDF card's alone.
+    #[cfg(not(feature = "pdf"))]
+    let _ = (
+        elevation_cf,
+        zero_set_elevation_bias_mil,
+        zero_set_windage_bias_mil,
+        windage_click,
+        pdf_metadata,
+    );
+    // What a PDF card needs is refused before anything is solved, so the refusal comes alone
+    // (0.52.0 solved first, and a short flight's warning came out ahead of it).
+    #[cfg(feature = "pdf")]
+    if matches!(output, OutputFormat::Pdf) {
+        let pdf_meta = pdf_metadata.as_ref().ok_or(
+            "PDF output requires metadata (use --target-speed, --powder, --bullet-name, etc.)",
+        )?;
+        if pdf_meta.output_file.is_none() {
+            return Err("PDF output requires --output-file".into());
+        }
+        if !sample_trajectory {
+            return Err("PDF output requires --sample-trajectory flag for trajectory data".into());
+        }
+    }
 
     // Mover ring (MBA-1325): a per-point Ring column/field, additive across table/JSON/CSV,
     // enabled only when --target-speed > 0 (same units convention as `lead --target-speed`:
@@ -15030,6 +16225,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         muzzle_velocity: velocity,
         bullet_diameter: diameter,
         bullet_length,
+        plastic_tip_length,
 
         // Targeting and positioning
         muzzle_angle: angle.to_radians(),
@@ -15114,6 +16310,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
         } else {
             "none".to_string()
         },
+        wind_layers: wind_layers.clone(),
         enable_trajectory_sampling: sample_trajectory,
         sample_interval,
         drops_reference: drops_reference.to_engine(),
@@ -15315,14 +16512,17 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     // disabled, so the bullet keeps "falling" past the ground and the only
     // terminator left is the time cap. Without this the summary prints the
     // capped state as a bogus ground impact (e.g. y = -12390 yd at t = 99.99 s).
+    //
+    // Why the flight ended short of --max-range, if it did, is decided once, by the same
+    // shared rule the browser terminal uses: the table names it in its closing line, and
+    // every other form carries it as a stderr warning, the JSON's `truncated` block or the
+    // dope card's footer note.
     const INTEGRATION_TIME_CAP_S: f64 = 100.0;
-    let reached_max_range = result.max_range >= max_range - (max_range.abs() * 1e-3).max(1e-6);
-    let reached_time_cap = result
-        .points
-        .last()
-        .map(|p| p.time >= INTEGRATION_TIME_CAP_S - 0.05)
-        .unwrap_or(false)
-        && !reached_max_range;
+    let short = short_flight(&result, max_range, bore_height);
+    let reached_time_cap = short.is_some_and(|short| short.cause == ShortFlightCause::TimeCap);
+    if let Some(short) = short.filter(|_| !matches!(output, OutputFormat::Table)) {
+        eprintln!("warning: {}", short.message(units));
+    }
 
     // Format output
     match output {
@@ -15355,6 +16555,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 // Pitch-damping diagnostics (MBA-966), only present when
                 // --enable-pitch-damping populated them on the engine result.
                 min_pitch_damping: result.min_pitch_damping,
+                max_pitch_damping: result.max_pitch_damping,
                 transonic_mach: result.transonic_mach,
                 // Precession/nutation diagnostics (MBA-966), only present when
                 // --enable-precession populated them. Angles stay in radians,
@@ -15413,6 +16614,38 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     vec![]
                 },
                 legend: TrajectoryLegend::for_units(units),
+                truncated: short.map(|short| short.json(units)),
+                sampled_trajectory: result.sampled_points.as_ref().map(|samples| {
+                    let (distance, defl, velocity, energy) = match units {
+                        UnitSystem::Metric => ("m", "m", "m/s", "J"),
+                        UnitSystem::Imperial => ("yd", "in", "fps", "ft-lb"),
+                    };
+                    SampledTrajectoryJson {
+                        drop_reference: match drops_reference {
+                            DropsReferenceArg::Los => "los",
+                            DropsReferenceArg::Target => "target",
+                        }
+                        .to_string(),
+                        units: SampledTrajectoryUnits {
+                            distance: distance.to_string(),
+                            drop: defl.to_string(),
+                            drift: defl.to_string(),
+                            velocity: velocity.to_string(),
+                            energy: energy.to_string(),
+                            time: "s".to_string(),
+                        },
+                        line_of_sight_crossings: result
+                            .line_of_sight_crossings_m
+                            .iter()
+                            .map(|&m| UnitConverter::distance_from_metric(m, units))
+                            .collect(),
+                        rows: sampled_trajectory_rows(
+                            samples,
+                            units,
+                            ring_enabled.then_some((target_speed_mps, windage_cf)),
+                        ),
+                    }
+                }),
             };
             println!("{}", serde_json::to_string_pretty(&trajectory_result)?);
         }
@@ -15424,103 +16657,102 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
             };
 
-            if full {
-                // Check if we have sampled points (from --sample-trajectory)
-                if let Some(ref sampled) = result.sampled_points {
-                    // Output sampled trajectory at regular distance intervals
-                    // Drop/drift use the same small-deflection units as the table/API
-                    // (inches for Imperial, meters for Metric), NOT the range unit (MBA-950).
-                    let defl_unit = match units {
-                        UnitSystem::Metric => "m",
-                        UnitSystem::Imperial => "in",
-                    };
-                    // MBA-1403: the drop column header carries the active drops
-                    // reference (drop_target_in vs drop_in); drift is untouched. The
-                    // Los arm formats byte-identically to the historical header.
-                    let drop_col = match drops_reference {
-                        DropsReferenceArg::Los => format!("drop_{}", defl_unit),
-                        DropsReferenceArg::Target => format!("drop_target_{}", defl_unit),
-                    };
-                    let header = format!(
-                        "distance_{},{},drift_{},velocity_{},energy_{},time_s",
-                        dist_unit, drop_col, defl_unit, vel_unit, energy_unit
-                    );
-                    // Mover ring (MBA-1325): extra column, header carries the unit; only
-                    // emitted when --target-speed enabled it (additive, matches JSON).
-                    if ring_enabled {
-                        println!("{},ring_mil", header);
-                    } else {
-                        println!("{}", header);
-                    }
-                    for s in sampled {
-                        let distance = UnitConverter::distance_from_metric(s.distance_m, units);
-                        // Imperial drop/drift in inches (meters * 39.3701); Metric in meters.
-                        let (drop, drift) = match units {
-                            UnitSystem::Imperial => (s.drop_m * 39.3701, s.wind_drift_m * 39.3701),
-                            UnitSystem::Metric => (s.drop_m, s.wind_drift_m),
-                        };
-                        let vel = UnitConverter::velocity_from_metric(s.velocity_mps, units);
-                        let energy = UnitConverter::energy_from_metric(s.energy_j, units);
-                        let row = format!(
-                            "{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
-                            distance, drop, drift, vel, energy, s.time_s
-                        );
-                        if ring_enabled {
-                            let (_, ring_mil) = ballistics_engine::mover_ring(
-                                target_speed_mps,
-                                s.time_s,
-                                s.distance_m,
-                            );
-                            match ring_mil {
-                                // MBA-1358: dialed quantity — divided by the windage
-                                // CF (scope units; /1.0 is exact).
-                                Some(mil) => println!("{},{:.3}", row, mil / windage_cf),
-                                None => println!("{},", row),
-                            }
-                        } else {
-                            println!("{}", row);
-                        }
-                    }
+            // `--sample-trajectory` asked for the sampled rows, so they are the CSV, with or
+            // without --full (0.53.0: they needed --full, and without it the summary below
+            // was printed and the sampling dropped). Each row ends with its flags.
+            if let Some(ref sampled) = result.sampled_points {
+                // Drop/drift use the same small-deflection units as the table/API
+                // (inches for Imperial, meters for Metric), NOT the range unit (MBA-950).
+                let defl_unit = match units {
+                    UnitSystem::Metric => "m",
+                    UnitSystem::Imperial => "in",
+                };
+                // MBA-1403: the drop column header carries the active drops
+                // reference (drop_target_in vs drop_in); drift is untouched. The
+                // Los arm formats byte-identically to the historical header.
+                let drop_col = match drops_reference {
+                    DropsReferenceArg::Los => format!("drop_{}", defl_unit),
+                    DropsReferenceArg::Target => format!("drop_target_{}", defl_unit),
+                };
+                let header = format!(
+                    "distance_{},{},drift_{},velocity_{},energy_{},time_s",
+                    dist_unit, drop_col, defl_unit, vel_unit, energy_unit
+                );
+                // Mover ring (MBA-1325): extra column, header carries the unit; only
+                // emitted when --target-speed enabled it (additive, matches JSON). The
+                // flags are the last column, so every other column keeps its place.
+                if ring_enabled {
+                    println!("{},ring_mil,flags", header);
                 } else {
-                    // Output raw trajectory points (all integration steps)
-                    let header = format!(
-                        "time_s,x_{},y_{},z_{},velocity_{},energy_{}",
-                        dist_unit, dist_unit, dist_unit, vel_unit, energy_unit
+                    println!("{},flags", header);
+                }
+                let rows = sampled_trajectory_rows(
+                    sampled,
+                    units,
+                    ring_enabled.then_some((target_speed_mps, windage_cf)),
+                );
+                for r in rows {
+                    // `fixed`: a value that rounds to zero prints unsigned, never -0.00.
+                    let mut row = format!(
+                        "{},{},{},{},{},{}",
+                        fixed(r.distance, 2),
+                        fixed(r.drop, 2),
+                        fixed(r.drift, 2),
+                        fixed(r.velocity, 2),
+                        fixed(r.energy, 2),
+                        fixed(r.time, 4)
                     );
                     if ring_enabled {
-                        println!("{},ring_mil", header);
-                    } else {
-                        println!("{}", header);
-                    }
-                    for p in result.points {
-                        // Output contract unchanged: x column is lateral, z is downrange.
-                        // McCoy internals: lateral=position.z, downrange=position.x.
-                        let x = UnitConverter::distance_from_metric(p.position.z, units);
-                        let y = UnitConverter::distance_from_metric(p.position.y, units);
-                        let z = UnitConverter::distance_from_metric(p.position.x, units);
-                        let vel = UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
-                        let energy = UnitConverter::energy_from_metric(p.kinetic_energy, units);
-                        let row = format!(
-                            "{:.4},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                            p.time, x, y, z, vel, energy
-                        );
-                        if ring_enabled {
-                            // Downrange is position.x (McCoy frame) regardless of the CSV's
-                            // lateral/downrange column swap above.
-                            let (_, ring_mil) = ballistics_engine::mover_ring(
-                                target_speed_mps,
-                                p.time,
-                                p.position.x,
-                            );
-                            match ring_mil {
-                                // MBA-1358: dialed quantity — divided by the windage
-                                // CF (scope units; /1.0 is exact).
-                                Some(mil) => println!("{},{:.3}", row, mil / windage_cf),
-                                None => println!("{},", row),
-                            }
-                        } else {
-                            println!("{}", row);
+                        match r.ring_mil {
+                            Some(mil) => row.push_str(&format!(",{}", fixed(mil, 3))),
+                            None => row.push(','),
                         }
+                    }
+                    // Several flags on one row are joined with ';', so the cell needs no
+                    // quoting.
+                    println!("{},{}", row, r.flags.join(";"));
+                }
+            } else if full {
+                // Output raw trajectory points (all integration steps)
+                let header = format!(
+                    "time_s,x_{},y_{},z_{},velocity_{},energy_{}",
+                    dist_unit, dist_unit, dist_unit, vel_unit, energy_unit
+                );
+                if ring_enabled {
+                    println!("{},ring_mil", header);
+                } else {
+                    println!("{}", header);
+                }
+                for p in result.points {
+                    // Output contract unchanged: x column is lateral, z is downrange.
+                    // McCoy internals: lateral=position.z, downrange=position.x.
+                    let x = UnitConverter::distance_from_metric(p.position.z, units);
+                    let y = UnitConverter::distance_from_metric(p.position.y, units);
+                    let z = UnitConverter::distance_from_metric(p.position.x, units);
+                    let vel = UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
+                    let energy = UnitConverter::energy_from_metric(p.kinetic_energy, units);
+                    let row = format!(
+                        "{},{},{},{},{},{}",
+                        fixed(p.time, 4),
+                        fixed(x, 2),
+                        fixed(y, 2),
+                        fixed(z, 2),
+                        fixed(vel, 2),
+                        fixed(energy, 2)
+                    );
+                    if ring_enabled {
+                        // Downrange is position.x (McCoy frame) regardless of the CSV's
+                        // lateral/downrange column swap above.
+                        let (_, ring_mil) =
+                            ballistics_engine::mover_ring(target_speed_mps, p.time, p.position.x);
+                        match ring_mil {
+                            // MBA-1358: dialed quantity — divided by the windage
+                            // CF (scope units; /1.0 is exact).
+                            Some(mil) => println!("{},{}", row, fixed(mil / windage_cf, 3)),
+                            None => println!("{},", row),
+                        }
+                    } else {
+                        println!("{}", row);
                     }
                 }
             } else {
@@ -15575,55 +16807,55 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
             };
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║         TRAJECTORY RESULTS             ║");
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Max Range:         {:>8.2} {:3}       ║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("         TRAJECTORY RESULTS");
+            summary_box.rule();
+            summary_box.line(format!(
+                " Max Range:         {:>8.2} {:3}",
                 range_display, range_unit
-            );
-            println!(
-                "║ Max Height:        {:>8.2} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Max Height:        {:>8.2} {:3}",
                 height_display, range_unit
-            );
+            ));
             if let Some(zero_deg) = solved_zero_angle_deg {
-                println!("║ Zero Angle:        {:>8.4}°          ║", zero_deg);
+                summary_box.line(format!(" Zero Angle:        {:>8.4}°", zero_deg));
             }
             if reached_time_cap {
                 // Integration stopped at the time cap, not at an impact: the
                 // "impact" velocity/energy/ToF are the capped state, not a real
                 // terminal-ballistics result, so don't label them as impact.
-                println!(
-                    "║ Final Velocity:    {:>8.2} {:3}       ║",
+                summary_box.line(format!(
+                    " Final Velocity:    {:>8.2} {:3}",
                     velocity_display, velocity_unit
-                );
-                println!(
-                    "║ Time at Cap:       {:>8.3} s          ║",
+                ));
+                summary_box.line(format!(
+                    " Time at Cap:       {:>8.3} s",
                     result.time_of_flight
-                );
-                println!("║ Impact:            No impact (cap)     ║");
+                ));
+                summary_box.line(" Impact:            No impact (cap)");
             } else {
-                println!(
-                    "║ Time of Flight:    {:>8.3} s          ║",
+                summary_box.line(format!(
+                    " Time of Flight:    {:>8.3} s",
                     result.time_of_flight
-                );
-                println!(
-                    "║ Impact Velocity:   {:>8.2} {:3}       ║",
+                ));
+                summary_box.line(format!(
+                    " Impact Velocity:   {:>8.2} {:3}",
                     velocity_display, velocity_unit
-                );
-                println!(
-                    "║ Impact Energy:     {:>8.2} {:5}     ║",
+                ));
+                summary_box.line(format!(
+                    " Impact Energy:     {:>8.2} {:5}",
                     energy_display, energy_unit
-                );
+                ));
             }
             if stability > 0.0 {
-                println!("╠════════════════════════════════════════╣");
-                println!("║ Stability (SG):    {:>8.2}            ║", stability);
+                summary_box.rule();
+                summary_box.line(format!(" Stability (SG):    {:>8.2}", stability));
                 if twist_assumed {
                     // MBA-1135: the twist was synthesized (shooter omitted --twist-rate), so this
                     // Sg is essentially the design target of the assumed twist. Do NOT present a
                     // hard STABLE/UNSTABLE verdict; a note after the box explains the assumption.
-                    println!("║ Status:            {:>8}            ║", "assumed");
+                    summary_box.line(format!(" Status:            {:>8}", "assumed"));
                 } else {
                     let stability_status = if stability < 1.0 {
                         "UNSTABLE"
@@ -15632,67 +16864,73 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     } else {
                         "STABLE  "
                     };
-                    println!("║ Status:            {:>8}            ║", stability_status);
+                    summary_box.line(format!(" Status:            {:>8}", stability_status));
                 }
             }
             if spin_drift.abs() > 0.0001 {
                 let drift_display = UnitConverter::distance_from_metric(spin_drift.abs(), units);
                 let direction = if spin_drift > 0.0 { "Right" } else { "Left" };
-                println!("╠════════════════════════════════════════╣");
-                println!(
-                    "║ Spin Drift:        {:>8.2} {:3}       ║",
+                summary_box.rule();
+                summary_box.line(format!(
+                    " Spin Drift:        {:>8.2} {:3}",
                     drift_display, range_unit
-                );
-                println!("║ Direction:         {:>8}            ║", direction);
+                ));
+                summary_box.line(format!(" Direction:         {:>8}", direction));
             }
 
-            // Display pitch damping analysis if available
-            if let Some(min_damping) = result.min_pitch_damping {
-                println!("╠════════════════════════════════════════╣");
-                println!("║ Min Pitch Damping: {:>8.3}            ║", min_damping);
-                let stability_warning = if min_damping > 0.0 {
-                    "UNSTABLE" // Positive damping in transonic can cause instability
-                } else if min_damping > -2.0 {
-                    "MARGINAL"
-                } else {
-                    "STABLE  "
-                };
-                println!("║ Transonic Status:  {:>8}            ║", stability_warning);
+            // Display pitch damping analysis if available. The verdict reads the LEAST damped
+            // point of the flight (the maximum coefficient): a positive coefficient anywhere
+            // means the flight crossed a destabilizing band, however well damped the rest of
+            // it was. Through 0.52.0 it read the minimum, so a flight through the positive
+            // band still said STABLE.
+            if let (Some(min_damping), Some(max_damping)) =
+                (result.min_pitch_damping, result.max_pitch_damping)
+            {
+                summary_box.rule();
+                summary_box.line(format!(" Min Pitch Damping: {:>8.3}", min_damping));
+                summary_box.line(format!(" Max Pitch Damping: {:>8.3}", max_damping));
+                summary_box.line(format!(
+                    " Transonic Status:  {:>8}",
+                    pitch_damping_status(max_damping)
+                ));
                 if let Some(mach) = result.transonic_mach {
-                    println!("║ Entered at Mach:   {:>8.2}            ║", mach);
+                    summary_box.line(format!(" Entered at Mach:   {:>8.2}", mach));
                 }
             }
 
             // Display angular motion analysis if available
             if let Some(ref angular_state) = result.angular_state {
-                println!("╠════════════════════════════════════════╣");
-                println!("║       Angular Motion Analysis          ║");
-                println!("╠════════════════════════════════════════╣");
-                println!(
-                    "║ Final Pitch Angle: {:>8.4} rad        ║",
+                summary_box.rule();
+                summary_box.line("       Angular Motion Analysis");
+                summary_box.rule();
+                summary_box.line(format!(
+                    " Final Pitch Angle: {:>8.4} rad",
                     angular_state.pitch_angle
-                );
-                println!(
-                    "║ Final Yaw Angle:   {:>8.4} rad        ║",
+                ));
+                summary_box.line(format!(
+                    " Final Yaw Angle:   {:>8.4} rad",
                     angular_state.yaw_angle
-                );
+                ));
                 if let Some(max_yaw) = result.max_yaw_angle {
-                    println!("║ Max Yaw Angle:     {:>8.4} rad        ║", max_yaw);
-                    println!(
-                        "║                   ({:>8.2}°)          ║",
+                    summary_box.line(format!(" Max Yaw Angle:     {:>8.4} rad", max_yaw));
+                    summary_box.line(format!(
+                        "                   ({:>8.2}°)",
                         max_yaw.to_degrees()
-                    );
+                    ));
                 }
-                if let Some(max_prec) = result.max_precession_angle {
-                    println!("║ Max Precession:    {:>8.4} rad        ║", max_prec);
+                // The precession angle is the coning's accumulated phase (it grows all
+                // flight), so it is labelled as a phase, like the nutation line below; it is
+                // not an angle the nose reaches (that is Max Yaw Angle above).
+                if let Some(precession_phase) = result.max_precession_angle {
+                    summary_box.line(format!(" Precession Phase:  {:>8.2} rad", precession_phase));
                 }
-                println!(
-                    "║ Nutation Phase:    {:>8.2} rad        ║",
+                summary_box.line(format!(
+                    " Nutation Phase:    {:>8.2} rad",
                     angular_state.nutation_phase
-                );
+                ));
             }
 
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
 
             // MBA-1135: be explicit when the twist was synthesized rather than supplied. The Sg
             // (and any spin-drift) above are estimates computed from an assumed twist, not values
@@ -15727,19 +16965,20 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                      or remove --ignore-ground-impact).",
                     INTEGRATION_TIME_CAP_S
                 );
-            } else if let Some(last_point) = result.points.last() {
-                let last_height = last_point.position.y;
-                let last_range = last_point.position.x;
-
-                // Ground threshold is typically around 0, so if y is close to or below 0, it hit ground
-                if last_height <= 0.001 {
-                    println!();
-                    let range_display = UnitConverter::distance_from_metric(last_range, units);
-                    println!(
-                        "Bullet struck ground at {:.0} {}",
-                        range_display, range_unit
-                    );
-                }
+            } else if let (Some(_), Some(last_point)) = (
+                short.filter(|short| short.cause == ShortFlightCause::Ground),
+                result.points.last(),
+            ) {
+                // What ended the flight (the shared rule), not the last point's height, which
+                // called a full-range --ignore-ground-impact flight that ended below the ground
+                // plane a ground strike.
+                println!();
+                let range_display =
+                    UnitConverter::distance_from_metric(last_point.position.x, units);
+                println!(
+                    "Bullet struck ground at {:.0} {}",
+                    range_display, range_unit
+                );
             }
 
             // MBA-1395: equivalent horizontal range (BDC shoot-to) for inclined shots —
@@ -15777,28 +17016,46 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     1
                 };
 
-                // Mover ring (MBA-1325) is a whole extra column, so the table is rendered
-                // as two distinct layouts rather than splicing a conditional cell into a
-                // fixed format string — this keeps the ring_enabled == false path (the
-                // default) byte-identical to the pre-MBA-1325 table.
+                // Mover ring (MBA-1325) is a whole extra column, present only with a target
+                // speed. A column is 10 wide, or as wide as its header needs ("Energy(ft-lb)"
+                // is 13, "Ring(clicks)" 12 with its leading space), so the header row and
+                // the data rows share one set of edges.
+                let energy_header = format!("Energy{}", energy_hdr);
+                let energy_w = energy_header.chars().count().max(10);
+                let mut widths = vec![10, 10, 10, 10, energy_w];
+                let mut headers = vec![
+                    " Time (s)".to_string(),
+                    format!("  X {:5}", dist_hdr),
+                    format!("  Y {:5}", dist_hdr),
+                    format!(" Vel{:5}", vel_hdr),
+                    energy_header,
+                ];
+                let ring_header = format!(" {}", ring_hdr);
+                let ring_w = ring_header.chars().count().max(10);
                 if ring_enabled {
-                    println!("┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐");
-                    println!(
-                        "│ Time (s) │  X {:5} │  Y {:5} │ Vel{:5} │Energy{:5}│ {}│",
-                        dist_hdr, dist_hdr, vel_hdr, energy_hdr, ring_hdr
-                    );
-                    println!("├──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤");
+                    widths.push(ring_w);
+                    headers.push(ring_header);
+                }
+                println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                println!("{}", grid_row(&headers, &widths));
+                println!("{}", grid_rule('├', '┼', '┤', &widths));
 
-                    for (i, p) in result.points.iter().enumerate() {
-                        if i % step == 0 || i == result.points.len() - 1 {
-                            let x_display =
-                                UnitConverter::distance_from_metric(p.position.x, units); // X column = downrange (position.x; McCoy frame)
-                            let y_display =
-                                UnitConverter::distance_from_metric(p.position.y, units);
-                            let vel_display =
-                                UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
-                            let energy_display =
-                                UnitConverter::energy_from_metric(p.kinetic_energy, units);
+                for (i, p) in result.points.iter().enumerate() {
+                    if i % step == 0 || i == result.points.len() - 1 {
+                        let x_display = UnitConverter::distance_from_metric(p.position.x, units); // X column = downrange (position.x; McCoy frame)
+                        let y_display = UnitConverter::distance_from_metric(p.position.y, units);
+                        let vel_display =
+                            UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
+                        let energy_display =
+                            UnitConverter::energy_from_metric(p.kinetic_energy, units);
+                        let mut cells = vec![
+                            format!(" {:>8.3} ", p.time),
+                            format!(" {:>8.2} ", x_display),
+                            format!(" {:>8.2} ", y_display),
+                            format!(" {:>8.2} ", vel_display),
+                            format!(" {:>w$.2} ", energy_display, w = energy_w - 2),
+                        ];
+                        if ring_enabled {
                             let (_, ring_mil) = ballistics_engine::mover_ring(
                                 target_speed_mps,
                                 p.time,
@@ -15820,49 +17077,16 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                                 },
                                 None => format!("{:>8}", "-"),
                             };
-
-                            println!(
-                                "│ {:>8.3} │ {:>8.2} │ {:>8.2} │ {:>8.2} │ {:>8.2} │ {} │",
-                                p.time,
-                                x_display,
-                                y_display,
-                                vel_display,
-                                energy_display,
-                                ring_cell
-                            );
+                            cells.push(format!(" {:>w$} ", ring_cell, w = ring_w - 2));
                         }
+                        println!("{}", grid_row(&cells, &widths));
                     }
-                    println!("└──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘");
-                } else {
-                    println!("┌──────────┬──────────┬──────────┬──────────┬──────────┐");
-                    println!(
-                        "│ Time (s) │  X {:5} │  Y {:5} │ Vel{:5} │Energy{:5}│",
-                        dist_hdr, dist_hdr, vel_hdr, energy_hdr
-                    );
-                    println!("├──────────┼──────────┼──────────┼──────────┼──────────┤");
-
-                    for (i, p) in result.points.iter().enumerate() {
-                        if i % step == 0 || i == result.points.len() - 1 {
-                            let x_display =
-                                UnitConverter::distance_from_metric(p.position.x, units); // X column = downrange (position.x; McCoy frame)
-                            let y_display =
-                                UnitConverter::distance_from_metric(p.position.y, units);
-                            let vel_display =
-                                UnitConverter::velocity_from_metric(p.velocity_magnitude, units);
-                            let energy_display =
-                                UnitConverter::energy_from_metric(p.kinetic_energy, units);
-
-                            println!(
-                                "│ {:>8.3} │ {:>8.2} │ {:>8.2} │ {:>8.2} │ {:>8.2} │",
-                                p.time, x_display, y_display, vel_display, energy_display
-                            );
-                        }
-                    }
-                    println!("└──────────┴──────────┴──────────┴──────────┴──────────┘");
                 }
+                println!("{}", grid_rule('└', '┴', '┘', &widths));
             }
 
-            // Display sampled trajectory points if available
+            // Display sampled trajectory points if available. The Flags column prints the
+            // sampler's flags: each line-of-sight crossing on the sample nearest it.
             if let Some(ref samples) = result.sampled_points {
                 if !samples.is_empty() {
                     println!();
@@ -15881,49 +17105,12 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                     };
 
                     // MBA-1403: label the drop column with the active drops reference.
-                    // The target-plane variant needs a wider column for its label; the
-                    // LOS branch prints the historical header byte-identically.
+                    // The target-plane variant needs a wider column for its label. The Flags
+                    // column widens for a sample carrying several flags ("Zero,Apex"), so
+                    // every row keeps the header's edges.
                     let target_drops = drops_reference == DropsReferenceArg::Target;
-                    if target_drops {
-                        println!(
-                            "┌──────────┬───────────────────┬──────────┬──────────┬──────────┐"
-                        );
-                        println!(
-                            "│ Dist{:4} │ {:>17} │Drift{:4} │ Vel{:5} │  Flags   │",
-                            dist_hdr,
-                            format!("Drop (target){}", drop_hdr),
-                            drift_hdr,
-                            vel_hdr
-                        );
-                        println!(
-                            "├──────────┼───────────────────┼──────────┼──────────┼──────────┤"
-                        );
-                    } else {
-                        println!("┌──────────┬──────────┬──────────┬──────────┬──────────┐");
-                        println!(
-                            "│ Dist{:4} │ Drop{:4} │Drift{:4} │ Vel{:5} │  Flags   │",
-                            dist_hdr, drop_hdr, drift_hdr, vel_hdr
-                        );
-                        println!("├──────────┼──────────┼──────────┼──────────┼──────────┤");
-                    }
-
-                    for sample in samples.iter() {
-                        let dist_display =
-                            UnitConverter::distance_from_metric(sample.distance_m, units);
-                        let drop_display = if units == UnitSystem::Imperial {
-                            sample.drop_m * 39.3701 // Convert to inches for imperial
-                        } else {
-                            sample.drop_m
-                        };
-                        let drift_display = if units == UnitSystem::Imperial {
-                            sample.wind_drift_m * 39.3701 // Convert to inches for imperial
-                        } else {
-                            sample.wind_drift_m
-                        };
-                        let vel_display =
-                            UnitConverter::velocity_from_metric(sample.velocity_mps, units);
-
-                        let flags_str = sample
+                    let flags_of = |sample: &trajectory_sampling::TrajectorySample| {
+                        let flags = sample
                             .flags
                             .iter()
                             .map(|f| match f {
@@ -15933,43 +17120,83 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                             })
                             .collect::<Vec<_>>()
                             .join(",");
-
-                        if target_drops {
-                            println!(
-                                "│ {:>8.1} │ {:>17.2} │ {:>8.2} │ {:>8.1} │ {:8} │",
-                                dist_display,
-                                drop_display,
-                                drift_display,
-                                vel_display,
-                                if flags_str.is_empty() {
-                                    "-"
-                                } else {
-                                    &flags_str
-                                }
-                            );
+                        if flags.is_empty() {
+                            "-".to_string()
                         } else {
-                            println!(
-                                "│ {:>8.1} │ {:>8.2} │ {:>8.2} │ {:>8.1} │ {:8} │",
-                                dist_display,
-                                drop_display,
-                                drift_display,
-                                vel_display,
-                                if flags_str.is_empty() {
-                                    "-"
-                                } else {
-                                    &flags_str
-                                }
-                            );
+                            flags
                         }
+                    };
+                    let flags_w = samples
+                        .iter()
+                        .map(|sample| flags_of(sample).chars().count() + 2)
+                        .max()
+                        .unwrap_or(0)
+                        .max(10);
+                    let drop_w = if target_drops { 19 } else { 10 };
+                    let widths = [10, drop_w, 10, 10, flags_w];
+                    let drop_header = if target_drops {
+                        format!(" {:>17}", format!("Drop (target){}", drop_hdr))
+                    } else {
+                        format!(" Drop{:4}", drop_hdr)
+                    };
+                    println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                    println!(
+                        "{}",
+                        grid_row(
+                            &[
+                                format!(" Dist{:4}", dist_hdr),
+                                drop_header,
+                                format!("Drift{:4}", drift_hdr),
+                                format!(" Vel{:5}", vel_hdr),
+                                "  Flags".to_string(),
+                            ],
+                            &widths
+                        )
+                    );
+                    println!("{}", grid_rule('├', '┼', '┤', &widths));
+
+                    for sample in samples.iter() {
+                        let dist_display =
+                            UnitConverter::distance_from_metric(sample.distance_m, units);
+                        let drop_display = if units == UnitSystem::Imperial {
+                            sample.drop_m * ballistics_engine::constants::INCHES_PER_METER
+                        // Convert to inches for imperial
+                        } else {
+                            sample.drop_m
+                        };
+                        let drift_display = if units == UnitSystem::Imperial {
+                            sample.wind_drift_m * ballistics_engine::constants::INCHES_PER_METER
+                        // Convert to inches for imperial
+                        } else {
+                            sample.wind_drift_m
+                        };
+                        let vel_display =
+                            UnitConverter::velocity_from_metric(sample.velocity_mps, units);
+
+                        println!(
+                            "{}",
+                            grid_row(
+                                &[
+                                    format!(" {:>8.1} ", dist_display),
+                                    // `fixed`: the zero row reads 0.00, never -0.00.
+                                    format!(" {:>w$} ", fixed(drop_display, 2), w = drop_w - 2),
+                                    format!(" {:>8} ", fixed(drift_display, 2)),
+                                    format!(" {:>8.1} ", vel_display),
+                                    format!(" {}", flags_of(sample)),
+                                ],
+                                &widths
+                            )
+                        );
                     }
 
-                    if target_drops {
-                        println!(
-                            "└──────────┴───────────────────┴──────────┴──────────┴──────────┘"
-                        );
-                    } else {
-                        println!("└──────────┴──────────┴──────────┴──────────┴──────────┘");
-                    }
+                    println!("{}", grid_rule('└', '┴', '┘', &widths));
+                    println!(
+                        "{}",
+                        crossings_line(
+                            &result.line_of_sight_crossings_m,
+                            units == UnitSystem::Imperial
+                        )
+                    );
                 }
             }
 
@@ -16116,7 +17343,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
             let header_air = HeaderAtmosphere::new(
                 pdf_meta.temperature_f,
                 pdf_meta.pressure_inhg,
-                pdf_meta.pressure_inhg * 33.8639,
+                pdf_meta.pressure_inhg * ballistics_engine::constants::HPA_PER_INHG,
             )
             .as_flown(
                 (temperature, pressure),
@@ -16124,7 +17351,7 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
             );
 
             // Build PDF config
-            let pdf_config = DopeCardConfig {
+            let mut pdf_config = DopeCardConfig {
                 rifle_name: pdf_meta.rifle_name.clone(),
                 location: pdf_meta.location_name.clone(),
                 density_altitude_ft: header_air.density_altitude_ft,
@@ -16134,20 +17361,17 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 altitude_ft: pdf_meta.altitude_ft,
                 wind_speed_mph: pdf_meta.wind_speed_mph,
                 target_speed_mph: pdf_meta.target_speed_mph,
-                solver_mode: if cfg!(feature = "online") {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                },
+                // Solved here: an `--online` run has no PDF form.
+                solver_mode: LOCAL_SOLVER_LABEL.to_string(),
                 powder: pdf_meta.powder.clone(),
                 bullet: pdf_meta.bullet_name.clone(),
                 weight_gr: pdf_meta.weight_gr,
                 bc,
                 drag_model: drag_model.to_string(),
-                // The scalar, as before. Under a BC ladder (--bc-segment, --bc-table-dir,
-                // --use-bc-segments) it may not be the BC the rows flew; printing the ladder
-                // range here with pdf_dope_card::ladder_bc_label is a separate follow-up.
-                bc_label: String::new(),
+                // What the rows flew (0.53.0; through 0.52.0 the scalar BC, whatever flew): a
+                // drag curve, or the BC range of the ladder (--bc-segment, --bc-table-dir,
+                // --use-bc-segments, a saved profile's segments), else the scalar.
+                bc_label: ballistics_engine::pdf_dope_card::flown_bc_label(&inputs),
                 velocity_fps: pdf_meta.velocity_fps,
                 font_scale: pdf_meta.font_scale,
                 bold_data: pdf_meta.bold_data,
@@ -16159,9 +17383,8 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
                 // correction-table version is knowable here, so none is claimed.
                 engine_version: env!("CARGO_PKG_VERSION").to_string(),
                 table_version: String::new(),
-                // `trajectory -o pdf` prints the sampled points the solve produced, from the
-                // zero range out to wherever the flight ended — there is no requested last
-                // row for it to fall short of, so there is nothing to declare.
+                // Set below, once the last row is known, when the flight ended short of
+                // --max-range: the card says where it stops and why.
                 truncation_note: String::new(),
             };
 
@@ -16188,6 +17411,9 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
 
             if rows.is_empty() {
                 return Err("No trajectory data available for PDF output. Ensure --sample-trajectory is enabled and range > 100 yards.".into());
+            }
+            if let (Some(short), Some(last_row)) = (short, rows.last()) {
+                pdf_config.truncation_note = short.printed_note(last_row.range, units);
             }
 
             // Generate PDF. Dope-card ranges are always yards (see the range_yd
@@ -16217,20 +17443,30 @@ fn run_trajectory(config: &TrajectoryConfig) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Display trajectory results from API response
+/// Display trajectory results from API response. `short` is the ground the flight ended at,
+/// short of the requested range ([`TrajectoryResponse::end_at_ground`]), said as a local
+/// trajectory says it: the table's closing line, a stderr warning and the JSON's `truncated`
+/// block otherwise.
+///
+/// [`TrajectoryResponse::end_at_ground`]: ballistics_engine::api_client::TrajectoryResponse::end_at_ground
 #[cfg(feature = "online")]
 fn display_api_trajectory_result(
     response: &ballistics_engine::api_client::TrajectoryResponse,
+    short: Option<ShortFlight>,
     output: OutputFormat,
     units: UnitSystem,
     full: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(short) = short.filter(|_| !matches!(output, OutputFormat::Table)) {
+        eprintln!("warning: {}", short.message(units));
+    }
     match output {
         OutputFormat::Json => {
             // Re-serialize the response as JSON
             let result = serde_json::json!({
                 "source": "api",
                 "zero_angle_degrees": response.zero_angle.to_degrees(),
+                "max_range": response.max_range,
                 "time_of_flight": response.time_of_flight,
                 "bc_confidence": response.bc_confidence,
                 "ml_corrections_applied": response.ml_corrections_applied,
@@ -16250,7 +17486,10 @@ fn display_api_trajectory_result(
                     }).collect::<Vec<_>>()
                 } else {
                     vec![]
-                }
+                },
+                // As a local trajectory's: where the flight ended short of the range asked
+                // for, in the --units distance unit.
+                "truncated": short.map(|short| short.json(units)),
             });
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -16269,25 +17508,37 @@ fn display_api_trajectory_result(
                 for p in &response.trajectory {
                     let range = UnitConverter::distance_from_metric(p.range, units);
                     let drop = if units == UnitSystem::Imperial {
-                        p.drop * 39.3701 // meters to inches
+                        p.drop * ballistics_engine::constants::INCHES_PER_METER // meters to inches
                     } else {
                         p.drop
                     };
                     let drift = if units == UnitSystem::Imperial {
-                        p.drift * 39.3701
+                        p.drift * ballistics_engine::constants::INCHES_PER_METER
                     } else {
                         p.drift
                     };
                     let vel = UnitConverter::velocity_from_metric(p.velocity, units);
                     let energy = UnitConverter::energy_from_metric(p.energy, units);
                     println!(
-                        "{:.2},{:.2},{:.2},{:.2},{:.2},{:.4}",
-                        range, drop, drift, vel, energy, p.time
+                        "{:.2},{},{},{:.2},{:.2},{:.4}",
+                        range,
+                        fixed(drop, 2),
+                        fixed(drift, 2),
+                        vel,
+                        energy,
+                        p.time
                     );
                 }
             } else {
                 println!("metric,value,unit");
                 println!("source,api,");
+                if let Some(max_range) = response.max_range {
+                    println!(
+                        "max_range,{:.2},{}",
+                        UnitConverter::distance_from_metric(max_range, units),
+                        dist_unit
+                    );
+                }
                 println!("time_of_flight,{:.4},s", response.time_of_flight);
                 println!("zero_angle,{:.4},degrees", response.zero_angle.to_degrees());
                 if let Some(confidence) = response.bc_confidence {
@@ -16305,65 +17556,79 @@ fn display_api_trajectory_result(
                 UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
             };
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║    TRAJECTORY RESULTS (API/ML)         ║");
-            println!("╠════════════════════════════════════════╣");
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("    TRAJECTORY RESULTS (API/ML)");
+            summary_box.rule();
 
             // Display ML corrections if available
             if let Some(ref corrections) = response.ml_corrections_applied {
                 if !corrections.is_empty() {
-                    println!("║ ML Corrections Applied:                ║");
+                    summary_box.line(" ML Corrections Applied:");
                     for correction in corrections.iter().take(3) {
                         let truncated: String = correction.chars().take(32).collect();
-                        println!("║   • {:32} ║", truncated);
+                        summary_box.line(format!("   • {:32}", truncated));
                     }
-                    println!("╠════════════════════════════════════════╣");
+                    summary_box.rule();
                 }
             }
 
             // Display BC confidence if available
             if let Some(confidence) = response.bc_confidence {
-                println!(
-                    "║ BC Confidence:     {:>8.1}%           ║",
-                    confidence * 100.0
-                );
-                println!("╠════════════════════════════════════════╣");
+                summary_box.line(format!(" BC Confidence:     {:>8.1}%", confidence * 100.0));
+                summary_box.rule();
             }
 
-            println!(
-                "║ Time of Flight:    {:>8.3} s          ║",
+            if let Some(max_range) = response.max_range {
+                summary_box.line(format!(
+                    " Max Range:         {:>8.2} {:3}",
+                    UnitConverter::distance_from_metric(max_range, units),
+                    range_unit
+                ));
+            }
+            summary_box.line(format!(
+                " Time of Flight:    {:>8.3} s",
                 response.time_of_flight
-            );
-            println!(
-                "║ Zero Angle:        {:>8.4}°          ║",
+            ));
+            summary_box.line(format!(
+                " Zero Angle:        {:>8.4}°",
                 response.zero_angle.to_degrees()
-            );
+            ));
 
             if let Some(max_ord) = response.max_ordinate {
                 let max_ord_display = UnitConverter::distance_from_metric(max_ord, units);
-                println!(
-                    "║ Max Ordinate:      {:>8.2} {:3}       ║",
+                summary_box.line(format!(
+                    " Max Ordinate:      {:>8.2} {:3}",
                     max_ord_display, range_unit
-                );
+                ));
             }
 
             if let Some(impact_vel) = response.impact_velocity {
                 let vel_display = UnitConverter::velocity_from_metric(impact_vel, units);
-                println!(
-                    "║ Impact Velocity:   {:>8.2} {:3}       ║",
+                summary_box.line(format!(
+                    " Impact Velocity:   {:>8.2} {:3}",
                     vel_display, vel_unit
-                );
+                ));
             }
 
             if let Some(impact_e) = response.impact_energy {
                 let energy_display = UnitConverter::energy_from_metric(impact_e, units);
-                println!(
-                    "║ Impact Energy:     {:>8.2} {:5}     ║",
+                summary_box.line(format!(
+                    " Impact Energy:     {:>8.2} {:5}",
                     energy_display, energy_unit
-                );
+                ));
             }
 
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
+
+            // The same closing line a local trajectory's table prints.
+            if let Some(short) = short {
+                println!();
+                println!(
+                    "Bullet struck ground at {:.0} {}",
+                    UnitConverter::distance_from_metric(short.reach_m, units),
+                    range_unit
+                );
+            }
 
             // Display trajectory points if full mode
             if full && !response.trajectory.is_empty() {
@@ -16392,20 +17657,24 @@ fn display_api_trajectory_result(
                     if i % step == 0 || i == response.trajectory.len() - 1 {
                         let range_display = UnitConverter::distance_from_metric(p.range, units);
                         let drop_display = if units == UnitSystem::Imperial {
-                            p.drop * 39.3701
+                            p.drop * ballistics_engine::constants::INCHES_PER_METER
                         } else {
                             p.drop
                         };
                         let drift_display = if units == UnitSystem::Imperial {
-                            p.drift * 39.3701
+                            p.drift * ballistics_engine::constants::INCHES_PER_METER
                         } else {
                             p.drift
                         };
                         let vel_display = UnitConverter::velocity_from_metric(p.velocity, units);
 
                         println!(
-                            "│ {:>8.1} │ {:>8.2} │ {:>8.2} │ {:>8.1} │ {:>8.4} │",
-                            range_display, drop_display, drift_display, vel_display, p.time
+                            "│ {:>8.1} │ {:>8} │ {:>8} │ {:>8.1} │ {:>8.4} │",
+                            range_display,
+                            fixed(drop_display, 2),
+                            fixed(drift_display, 2),
+                            vel_display,
+                            p.time
                         );
                     }
                 }
@@ -16413,132 +17682,79 @@ fn display_api_trajectory_result(
             }
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for API trajectory results.");
-            eprintln!(
-                "Hint: Use local calculation (without --online) for PDF dope card generation."
-            );
-        }
+        // Refused before the request (see the online dispatch); kept as an error here too.
+        OutputFormat::Pdf => return Err(API_TRAJECTORY_PDF_REFUSAL.into()),
     }
 
     Ok(())
 }
 
 // ============================================================================
-// WEZ (Weapon Employment Zone) sweep mode -- MBA-1317
-//
-// The compute path (target-size parsing, the seeded sweep, and variance attribution) lives in
-// ballistics_engine::wez (MBA-1343 Phase B) so non-CLI front ends (e.g. the WASM terminal) can
-// reuse it; only the three renderers (summary table / statistics CSV / full JSON) remain here.
+// `monte-carlo`: the run and every byte it prints live in the library
+// (`ballistics_engine::terminal_commands::monte_carlo`), which the browser terminal runs too, so
+// the same flags draw the same shots and print the same output on both. Only what reads the
+// command line and the disk stays here.
 // ============================================================================
 
-/// Dominant-bucket label shared by the summary-table and statistics-CSV renderers.
-fn wez_dominant_label(row: &WezRow) -> String {
-    if row.attribution_unavailable {
-        "n/a".to_string()
-    } else {
-        row.dominant_error_source
-            .map(|b| b.to_string())
-            .unwrap_or_else(|| "none".to_string())
+/// `monte-carlo`: the sight-height note, the `--drag-table` file and `--cd-scale`, then the
+/// shared run ([`monte_carlo`]), its stderr lines as it says them and its stdout after.
+fn run_monte_carlo_command(command: Commands, units: UnitSystem) -> Result<(), Box<dyn Error>> {
+    let Commands::MonteCarlo {
+        sight_height,
+        cant,
+        wez,
+        auto_zero,
+        ref drag_table,
+        cd_scale,
+        ..
+    } = command
+    else {
+        unreachable!("run_monte_carlo_command runs monte-carlo only");
+    };
+    // Every command's 2 in / 50 mm when omitted (0.05 m flew whatever the units up to
+    // 0.51.0, with no flag to change it).
+    let sight_height_m = UnitConverter::sight_height_to_metric(
+        sight_height.unwrap_or_else(|| default_sight_height(units)),
+        units,
+    );
+    if !sight_height_m.is_finite() {
+        return Err("--sight-height must be a finite number".into());
     }
-}
-
-/// `-o full`: the entire [`WezResult`] as pretty JSON (the 0.25.0 JSON contract).
-fn print_wez_full(result: &WezResult) -> Result<(), Box<dyn Error>> {
-    println!("{}", serde_json::to_string_pretty(result)?);
+    if let Some(note) =
+        monte_carlo_sight_height_note(sight_height.is_some(), cant, wez, auto_zero.is_some())
+    {
+        eprintln!("{note}");
+    }
+    // No bc-segments flag exists on this subcommand, so there is nothing to conflict-warn
+    // against (mirrors the trajectory resolve).
+    let custom_drag_table = drag_table.as_deref().map(load_drag_table_or_exit);
+    // MBA-1356: --cd-scale requires --drag-table; validate before any solve. MonteCarlo has no
+    // --bc-adjustment flag, so the pairing error must not suggest one (0.28.1).
+    let cd_scale =
+        resolve_cd_scale(cd_scale, custom_drag_table.is_some(), false).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+    let request = monte_carlo_request(command, custom_drag_table, cd_scale);
+    let stdout = monte_carlo(request, units, &mut |note| eprintln!("{note}"))?;
+    print!("{stdout}");
     Ok(())
 }
 
-/// `-o statistics`: one CSV row per range step.
-fn print_wez_statistics(result: &WezResult, units: UnitSystem) {
-    println!("range,p_hit,dominant_error_source,wind_call_share,mv_sd_share,other_share");
-    for row in &result.rows {
-        println!(
-            "{:.2},{:.4},{},{:.4},{:.4},{:.4}",
-            UnitConverter::distance_from_metric(row.range_m, units),
-            row.p_hit,
-            wez_dominant_label(row),
-            row.wind_call_share,
-            row.mv_sd_share,
-            row.other_share
-        );
-    }
-}
-
-/// Default `-o summary`: the human-readable sweep table.
-fn print_wez_summary(result: &WezResult, units: UnitSystem) {
-    let dist_unit = match units {
-        UnitSystem::Imperial => "yd",
-        UnitSystem::Metric => "m",
-    };
-    let wind_unit = match units {
-        UnitSystem::Imperial => "mph",
-        UnitSystem::Metric => "m/s",
-    };
-    println!(
-        "WEZ sweep: {} sims/step, wind call {:.2} {wind_unit} + wind std {:.2} {wind_unit} (quadrature) = {:.2} {wind_unit} effective",
-        result.num_sims_per_step,
-        UnitConverter::wind_from_metric(result.wind_call_error_mps, units),
-        UnitConverter::wind_from_metric(result.wind_speed_std_mps, units),
-        UnitConverter::wind_from_metric(result.combined_wind_speed_std_mps, units),
-    );
-    println!("┌────────────┬──────────┬───────────────┬───────────┬───────────┬───────────┐");
-    println!(
-        "│ Range ({dist_unit:>3}) │  P(hit)  │ Dominant      │ Wind call │  MV SD    │ Other/grp │"
-    );
-    println!("├────────────┼──────────┼───────────────┼───────────┼───────────┼───────────┤");
-    for row in &result.rows {
-        println!(
-            "│ {:>10.1} │ {:>7.1}% │ {:<13} │ {:>8.1}% │ {:>8.1}% │ {:>8.1}% │",
-            UnitConverter::distance_from_metric(row.range_m, units),
-            row.p_hit * 100.0,
-            wez_dominant_label(row),
-            row.wind_call_share * 100.0,
-            row.mv_sd_share * 100.0,
-            row.other_share * 100.0,
-        );
-    }
-    println!("└────────────┴──────────┴───────────────┴───────────┴───────────┴───────────┘");
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat arguments mirror the stable Monte Carlo CLI command shape (MBA-1317)"
-)]
-fn run_monte_carlo_wez(
-    velocity: f64,
-    angle: f64,
-    bc: f64,
-    mass: f64,
-    diameter: f64,
-    num_sims: usize,
-    velocity_std: f64,
-    angle_std: f64,
-    bc_std: f64,
-    wind_std: f64,
-    wind_direction_std: f64,
-    wind_speed: f64,
-    wind_direction: f64,
-    wind_vertical: f64,
-    wind_call_error: f64,
-    target_size: TargetSizeMetric,
-    wez_start: f64,
-    wez_end: f64,
-    wez_step: f64,
+/// The [`MonteCarloRequest`] a parsed `monte-carlo` command line asks for, flying
+/// `custom_drag_table` (`--drag-table`, loaded) at `cd_scale` (`--cd-scale`, resolved).
+fn monte_carlo_request(
+    command: Commands,
     custom_drag_table: Option<ballistics_engine::drag::DragTable>,
     cd_scale: f64,
-    cant: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
-    sight_offset_lateral_m: f64,
-    // Relative humidity, PERCENT (clap has range-checked it).
-    humidity: f64,
-    output: MonteCarloOutput,
-    units: UnitSystem,
-) -> Result<(), Box<dyn Error>> {
-    let result = compute_wez_with_humidity(
+) -> MonteCarloRequest {
+    let Commands::MonteCarlo {
         velocity,
         angle,
+        auto_zero,
         bc,
+        drag_model,
+        bc_reference,
         mass,
         diameter,
         num_sims,
@@ -16549,553 +17765,148 @@ fn run_monte_carlo_wez(
         wind_direction_std,
         wind_speed,
         wind_direction,
+        wind_ref,
+        shot_direction,
         wind_vertical,
-        wind_call_error,
+        humidity,
+        target_distance,
+        target_radius,
+        drag_table: _,
+        cd_scale: _,
+        cant,
+        sight_offset,
+        sight_height,
+        wez,
         target_size,
+        wind_call_error,
         wez_start,
         wez_end,
         wez_step,
-        // The native `monte-carlo` subcommand has no --drag-model flag, so the sweep
-        // always runs the G1 default `BallisticInputs` has always used (the WASM
-        // terminal's monte-carlo, which does expose --drag-model, passes it through).
-        DragModel::G1,
+        adaptive,
+        confidence,
+        target_ci_half_width,
+        min_samples,
+        max_samples,
+        mc_batch_size,
+        seed,
+        output,
+    } = command
+    else {
+        unreachable!("monte_carlo_request reads monte-carlo only");
+    };
+    // clap's `conflicts_with` keeps --adaptive and --wez apart, and its `requires` keeps their
+    // own flags with them.
+    let mode = if wez {
+        MonteCarloMode::Wez(MonteCarloWez {
+            target_size,
+            wind_call_error,
+            start: wez_start,
+            end: wez_end,
+            step: wez_step,
+        })
+    } else if adaptive {
+        MonteCarloMode::Adaptive(MonteCarloAdaptive {
+            target_half_width: target_ci_half_width,
+            min_samples,
+            max_samples,
+            batch_size: mc_batch_size,
+        })
+    } else {
+        MonteCarloMode::Fixed
+    };
+    MonteCarloRequest {
+        velocity,
+        angle,
+        auto_zero,
+        bc,
+        drag_model,
+        bc_reference,
+        mass,
+        diameter,
+        num_sims,
+        velocity_std,
+        angle_std,
+        bc_std,
+        wind_std,
+        wind_direction_std,
+        wind_speed,
+        wind_direction,
+        wind_reference: match wind_ref {
+            WindReferenceArg::Shooter => ballistics_engine::wind::WindReference::Shooter,
+            WindReferenceArg::Compass => ballistics_engine::wind::WindReference::Compass,
+        },
+        shot_direction,
+        wind_vertical,
+        humidity,
+        target_distance,
+        target_radius,
         custom_drag_table,
         cd_scale,
         cant,
-        sight_offset_lateral_m,
-        RelativeHumidity::try_percent(humidity)?,
-    )?;
-
-    match output {
-        MonteCarloOutput::Full => print_wez_full(&result)?,
-        MonteCarloOutput::Statistics => print_wez_statistics(&result, units),
-        MonteCarloOutput::Summary => print_wez_summary(&result, units),
+        sight_offset,
+        sight_height,
+        mode,
+        confidence,
+        seed,
+        format: match output {
+            MonteCarloOutput::Summary => MonteCarloFormat::Summary,
+            MonteCarloOutput::Full => MonteCarloFormat::Json,
+            MonteCarloOutput::Statistics => MonteCarloFormat::Statistics,
+        },
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
-mod wez_tests {
+mod monte_carlo_command_tests {
     use super::*;
 
-    // The compute-path tests (parse_target_size, step function, monotonicity, variance shares)
-    // moved to ballistics_engine::wez alongside the code they exercise (MBA-1343 Phase B). This
-    // one stays: it pins the CLI wrapper `run_monte_carlo_wez` (compute + print dispatch)
-    // end-to-end.
+    /// The parsed command line `args` (after the program name).
+    fn parsed(args: &str) -> Commands {
+        let matches = cli_command()
+            .try_get_matches_from(std::iter::once("ballistics").chain(args.split_whitespace()))
+            .expect("the line parses");
+        Cli::from_arg_matches(&matches).expect("a Cli").command
+    }
 
-    // ---- Solver-invalid input is a clean error, not a panic (MBA-1317) ---------------------
-
-    /// `-v 0` passes clap's own `0.0..=6000` velocity range check (clap permits the lower bound)
-    /// but fails `TrajectorySolver::solve()`'s stricter "> 0" gate. Before the fix,
-    /// `wez_solve_target_plane`'s `.expect(...)` on that failure turned this into a panic
-    /// (exit 101 with a backtrace) instead of the clean `Err` the base (non-WEZ) `monte-carlo`
-    /// command already returns for the identical input. This must return `Err`, never panic.
+    /// The browser terminal starts from [`MonteCarloRequest::new`] and changes only what its
+    /// line types, so the library's defaults must be the CLI's own: a bare load asks for the
+    /// same run on both surfaces. (On a big stack: building the whole command tree overflows a
+    /// test thread's 2 MiB in a debug build.)
     #[test]
-    fn zero_muzzle_velocity_is_a_clean_error_not_a_panic() {
-        let result = run_monte_carlo_wez(
-            /* velocity */ 0.0,
-            /* angle */ 0.0,
-            /* bc */ 0.475,
-            /* mass */ 0.010_886,
-            /* diameter */ 0.007_82,
-            /* num_sims */ 10,
-            /* velocity_std */ 0.0,
-            /* angle_std */ 0.0,
-            /* bc_std */ 0.0,
-            /* wind_std */ 0.0,
-            /* wind_direction_std */ 0.0,
-            /* wind_speed */ 0.0,
-            /* wind_direction */ 0.0,
-            /* wind_vertical */ 0.0,
-            /* wind_call_error */ 0.0,
-            TargetSizeMetric::Rect {
-                width_m: 0.4572,
-                height_m: 0.762,
-            },
-            /* wez_start */ 200.0,
-            /* wez_end */ 300.0,
-            /* wez_step */ 100.0,
-            /* custom_drag_table */ None,
-            /* cd_scale */ 1.0,
-            /* cant */ 0.0,
-            /* sight_offset_lateral_m */ 0.0,
-            /* humidity */ DEFAULT_HUMIDITY_PERCENT,
-            MonteCarloOutput::Summary,
-            UnitSystem::Metric,
+    fn the_shared_defaults_are_the_clis() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(shared_defaults_are_the_clis)
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    fn shared_defaults_are_the_clis() {
+        let cli = monte_carlo_request(
+            parsed("monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308"),
+            None,
+            1.0,
         );
-        let err = result.expect_err("a zero muzzle velocity must not solve successfully");
-        assert!(
-            err.to_string().contains("muzzle_velocity"),
-            "expected a muzzle_velocity validation error, got: {err}"
-        );
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat arguments mirror the stable Monte Carlo CLI command shape"
-)]
-fn run_monte_carlo(
-    velocity: f64,
-    angle: f64,
-    bc: f64,
-    bc_reference_standard: BcReferenceStandard,
-    mass: f64,
-    diameter: f64,
-    num_sims: usize,
-    velocity_std: f64,
-    angle_std: f64,
-    bc_std: f64,
-    wind_std: f64,
-    wind_direction_std: f64,
-    wind_speed: f64,
-    wind_direction: f64,
-    wind_vertical: f64,
-    target_distance: Option<f64>,
-    target_radius: f64,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
-    cd_scale: f64,
-    cant: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
-    // monte-carlo solves no zero, so only the physical initial displacement applies.
-    sight_offset_lateral_m: f64,
-    // Relative humidity, PERCENT (clap has range-checked it); every sample flies it.
-    humidity: f64,
-    // MBA-1352: an explicit --seed makes this run reproducible (branches to the `_seeded`
-    // entry point below); `None` preserves the exact prior unseeded call, so a run without
-    // --seed is byte-for-byte the same code path as before this flag existed.
-    seed: Option<u64>,
-    // MBA-1352: confidence level for the additive Wilson companion below. Default (95) is
-    // ConfidenceLevel::P95, matching `run_monte_carlo_adaptive_seeded`'s own default level.
-    confidence: ConfidenceLevel,
-    output: MonteCarloOutput,
-) -> Result<(), Box<dyn Error>> {
-    // Create base inputs. MBA-967: use the same bore-height/ground convention as the
-    // `trajectory` subcommand (standard 1.5 m bore height; this helper works in metric) so each
-    // simulation stops at a realistic ground impact instead of flying to the integrator's range
-    // cap. Without this, "Mean Range" reports the ~1000 m cap rather than the ground-impact range.
-    let bore_height_metric = 1.5_f64;
-    // The base inputs are what each Monte Carlo sample perturbs, so the drag table must be set
-    // here for the deck to apply to every simulated shot (MBA-1285). MBA-1365:
-    // `bc_reference_standard` rides the same base_inputs into every per-sample
-    // `TrajectorySolver::new` call inside `run_monte_carlo_with_wind_and_direction_std_dev`,
-    // so the ASM->ICAO conversion is inherited by every simulation with no separate code path.
-    let base_inputs = BallisticInputs {
-        muzzle_velocity: velocity,
-        muzzle_angle: angle.to_radians(),
-        bc_value: bc,
-        bc_reference_standard,
-        bullet_mass: mass,
-        bullet_diameter: diameter,
-        muzzle_height: bore_height_metric,
-        ground_threshold: 0.0,
-        custom_drag_table,
-        cd_scale,
-        cant_angle: cant.to_radians(),
-        sight_offset_lateral_m,
-        // The Monte Carlo sampler builds every trial's atmosphere from these inputs.
-        humidity_percent: humidity,
-        ..Default::default()
-    };
-
-    // Create base wind conditions
-    let base_wind = WindConditions {
-        speed: wind_speed,
-        direction: wind_direction.to_radians(),
-        vertical_speed: wind_vertical,
-    };
-
-    // Set up Monte Carlo parameters
-    let mc_params = MonteCarloParams {
-        num_simulations: num_sims,
-        velocity_std_dev: velocity_std,
-        angle_std_dev: angle_std.to_radians(),
-        bc_std_dev: bc_std,
-        wind_speed_std_dev: wind_std,
-        target_distance,
-        base_wind_speed: wind_speed,
-        base_wind_direction: wind_direction.to_radians(),
-        azimuth_std_dev: angle_std.to_radians() * 0.5, // Use half of elevation std for horizontal spread
-    };
-
-    // Run Monte Carlo simulation. MBA-1352: an explicit --seed routes through the `_seeded`
-    // entry point for reproducible output; omitting it is the exact call this file made before
-    // --seed existed (same function, same argument order), so the no-seed default path is
-    // untouched byte-for-byte.
-    let results = match seed {
-        Some(seed) => ballistics_engine::run_monte_carlo_with_wind_and_direction_std_dev_seeded(
-            base_inputs,
-            base_wind,
-            mc_params,
-            wind_direction_std.to_radians(),
-            seed,
-        )?,
-        None => ballistics_engine::run_monte_carlo_with_wind_and_direction_std_dev(
-            base_inputs,
-            base_wind,
-            mc_params,
-            wind_direction_std.to_radians(),
-        )?,
-    };
-
-    // Calculate statistics
-    let mean_range = results.ranges.iter().sum::<f64>() / results.ranges.len() as f64;
-    let variance_range: f64 = results
-        .ranges
-        .iter()
-        .map(|r| (r - mean_range).powi(2))
-        .sum::<f64>()
-        / results.ranges.len() as f64;
-    let std_range = variance_range.sqrt();
-
-    let mean_velocity =
-        results.impact_velocities.iter().sum::<f64>() / results.impact_velocities.len() as f64;
-    let variance_velocity: f64 = results
-        .impact_velocities
-        .iter()
-        .map(|v| (v - mean_velocity).powi(2))
-        .sum::<f64>()
-        / results.impact_velocities.len() as f64;
-    let std_velocity = variance_velocity.sqrt();
-
-    // CEP is conditional on actually reaching the target plane. Samples that fall short stay in
-    // all result vectors (and in the hit-probability denominator), but their finite -1e9 marker is
-    // not a physical target-plane impact and must not become the median (MBA-1159).
-    let cep = results.target_plane_cep();
-    let target_shortfall_fraction = results.target_shortfall_fraction();
-
-    // Calculate hit probability if target distance specified
-    // MBA-971: hit probability is the fraction of samples landing within the hit radius of the
-    // point of aim at the target plane (shared MonteCarloResults::hit_probability), matching the
-    // FFI. The old range-precision notion (ground-impact range within 1 m of the target) reported
-    // 0% for any target short of the impact range.
-    let hit_probability = target_distance.map(|_target| results.hit_probability(target_radius));
-    // MBA-1352: additive Wilson companion to the point estimate above -- `Some` under the exact
-    // same condition as `hit_probability` (only when --target-distance was given), and its
-    // `p_hat` is byte-identical to `hit_probability`'s since `hit_probability_wilson` calls the
-    // very same `MonteCarloResults::hit_probability` internally (see cli_api.rs). Existing
-    // numeric estimates above are computed and printed exactly as before this addition.
-    let hit_probability_ci =
-        target_distance.map(|_target| results.hit_probability_wilson(target_radius, confidence));
-
-    match output {
-        MonteCarloOutput::Summary => {
-            println!("╔════════════════════════════════════════╗");
-            println!("║      MONTE CARLO RESULTS               ║");
-            println!("║      {} simulations                   ║", num_sims);
-            println!("╠════════════════════════════════════════╣");
-            println!("║ Mean Range:        {:>8.2} m          ║", mean_range);
-            println!("║ Std Dev Range:     {:>8.2} m          ║", std_range);
-            println!("║ Mean Impact Vel:   {:>8.2} m/s        ║", mean_velocity);
-            println!("║ Std Dev Velocity:  {:>8.2} m/s        ║", std_velocity);
-            if let Some(cep) = cep {
-                println!("║ CEP (arrivals):    {:>8.2} m          ║", cep);
-            } else {
-                println!("║ CEP (arrivals):         N/A            ║");
-            }
-            println!(
-                "║ Target Shortfall:  {:>8.1} %          ║",
-                target_shortfall_fraction * 100.0
-            );
-            if let Some(prob) = hit_probability {
-                println!("║ Hit Probability:   {:>8.1} %          ║", prob * 100.0);
-            }
-            println!("╚════════════════════════════════════════╝");
-            // MBA-1352: additive line, printed after the box (not padded into its fixed-width
-            // frame -- [lo, hi] has no fixed width, unlike every field the box itself prints).
-            // Probability units throughout, matching --target-ci-half-width's own units rule.
-            if let Some((_, (lo, hi), n)) = hit_probability_ci {
-                // 4 decimal places, matching the adaptive block's precision (T5-2 review fix):
-                // at 3 dp a small-p, large-n interval can round both bounds to the same
-                // "[0.000, 0.000]", understating a real (if tiny) width rather than misstating
-                // it -- the interval is still narrower than 0.001 whenever that happens, so the
-                // reader's conclusion stays correct, but the extra digit keeps it informative.
-                println!(
-                    "Hit probability {}% CI: [{lo:.4}, {hi:.4}] (Wilson, n={n})",
-                    confidence.as_percent()
-                );
-            }
-        }
-
-        MonteCarloOutput::Full => {
-            let mc_result = MonteCarloResult {
-                mean_range,
-                std_range,
-                mean_impact_velocity: mean_velocity,
-                std_impact_velocity: std_velocity,
-                cep,
-                target_shortfall_fraction,
-                hit_probability,
-                hit_probability_ci: hit_probability_ci.map(|(_, (lo, hi), n)| HitProbabilityCi {
-                    method: MC_FIXED_COUNT_CI_METHOD.to_string(),
-                    confidence_percent: confidence.as_percent(),
-                    low: lo,
-                    high: hi,
-                    samples: n,
-                }),
-            };
-            println!("{}", serde_json::to_string_pretty(&mc_result)?);
-        }
-
-        MonteCarloOutput::Statistics => {
-            println!("range_min,range_max,range_mean,range_std,vel_min,vel_max,vel_mean,vel_std");
-            let range_min = results.ranges.iter().fold(f64::INFINITY, |a, &b| a.min(b));
-            let range_max = results
-                .ranges
-                .iter()
-                .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-            let vel_min = results
-                .impact_velocities
-                .iter()
-                .fold(f64::INFINITY, |a, &b| a.min(b));
-            let vel_max = results
-                .impact_velocities
-                .iter()
-                .fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-
-            println!(
-                "{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2}",
-                range_min,
-                range_max,
-                mean_range,
-                std_range,
-                vel_min,
-                vel_max,
-                mean_velocity,
-                std_velocity
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// CLI-resolved `--adaptive` controls (MBA-1352), bundled into one argument so
-/// [`run_monte_carlo_adaptive`]'s signature does not grow a further trailing scalar parameter
-/// for every knob [`McConvergence`] exposes.
-///
-/// `confidence`/`min_samples`/`max_samples` stay `Option` all the way to
-/// [`run_monte_carlo_adaptive`] (rather than being defaulted at the clap layer) so that
-/// function can tell a value the user typed from one it didn't -- needed both to name
-/// `--max-samples`/`--min-samples` (not the library's `McConvergence` field names) in the
-/// cross-field validation error, and to say which side of it is an untouched default
-/// (review I3).
-struct AdaptiveMcCliControls {
-    confidence: Option<ConfidenceLevel>,
-    target_half_width: f64,
-    min_samples: Option<u64>,
-    max_samples: Option<u64>,
-    batch_size: u64,
-    seed: Option<u64>,
-}
-
-/// [`McConvergence::min_samples`]'s default, mirrored here (rather than a clap
-/// `default_value`) so [`run_monte_carlo_adaptive`] can state, in its own words, when an
-/// out-of-order `--min-samples`/`--max-samples` pair involves a value the user never typed
-/// (review I3).
-const DEFAULT_MC_MIN_SAMPLES: u64 = 1_000;
-/// [`McConvergence::max_samples`]'s default; see [`DEFAULT_MC_MIN_SAMPLES`].
-const DEFAULT_MC_MAX_SAMPLES: u64 = 100_000;
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "flat arguments mirror run_monte_carlo's stable CLI command shape; the six \
-              --adaptive-only knobs are bundled into AdaptiveMcCliControls rather than adding \
-              six more trailing scalars"
-)]
-fn run_monte_carlo_adaptive(
-    velocity: f64,
-    angle: f64,
-    bc: f64,
-    bc_reference_standard: BcReferenceStandard,
-    mass: f64,
-    diameter: f64,
-    velocity_std: f64,
-    angle_std: f64,
-    bc_std: f64,
-    wind_std: f64,
-    wind_speed: f64,
-    wind_direction: f64,
-    wind_vertical: f64,
-    target_distance: Option<f64>,
-    target_radius: f64,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
-    cd_scale: f64,
-    cant: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (positive = sight right of bore).
-    sight_offset_lateral_m: f64,
-    // Relative humidity, PERCENT (clap has range-checked it); every trial flies it.
-    humidity: f64,
-    controls: AdaptiveMcCliControls,
-    output: MonteCarloOutput,
-) -> Result<(), Box<dyn Error>> {
-    // Same bore-height/ground convention as run_monte_carlo (MBA-967): a realistic ground
-    // impact instead of the integrator's range cap.
-    let bore_height_metric = 1.5_f64;
-    let base_inputs = BallisticInputs {
-        muzzle_velocity: velocity,
-        muzzle_angle: angle.to_radians(),
-        bc_value: bc,
-        bc_reference_standard,
-        bullet_mass: mass,
-        bullet_diameter: diameter,
-        muzzle_height: bore_height_metric,
-        ground_threshold: 0.0,
-        custom_drag_table,
-        cd_scale,
-        cant_angle: cant.to_radians(),
-        sight_offset_lateral_m,
-        // The Monte Carlo sampler builds every trial's atmosphere from these inputs.
-        humidity_percent: humidity,
-        ..Default::default()
-    };
-
-    let base_wind = WindConditions {
-        speed: wind_speed,
-        direction: wind_direction.to_radians(),
-        vertical_speed: wind_vertical,
-    };
-
-    // `num_simulations: 0` makes "ignored by the adaptive driver" visible in the value itself
-    // rather than only in a comment: --min-samples is the floor instead (see
-    // `run_monte_carlo_adaptive_seeded`'s own doc comment on the library side). There is no
-    // --wind-direction-std field here at all -- MonteCarloParams carries no direction-sigma
-    // field, and the adaptive driver always passes 0.0 (matching `run_monte_carlo_with_wind`),
-    // so that CLI flag has no effect under --adaptive; this is documented on the flag itself
-    // rather than silently threaded through to nowhere.
-    let mc_params = MonteCarloParams {
-        num_simulations: 0,
-        velocity_std_dev: velocity_std,
-        angle_std_dev: angle_std.to_radians(),
-        bc_std_dev: bc_std,
-        wind_speed_std_dev: wind_std,
-        target_distance,
-        base_wind_speed: wind_speed,
-        base_wind_direction: wind_direction.to_radians(),
-        azimuth_std_dev: angle_std.to_radians() * 0.5,
-    };
-
-    let min_samples = controls.min_samples.unwrap_or(DEFAULT_MC_MIN_SAMPLES);
-    let max_samples = controls.max_samples.unwrap_or(DEFAULT_MC_MAX_SAMPLES);
-
-    // MBA-1352 review I3: pre-validated here, at the CLI boundary, so an out-of-order pair is a
-    // clap-adjacent usage error naming `--max-samples`/`--min-samples` -- not
-    // `McConvergence::validate`'s field-qualified "McConvergence.max_samples ... must be at
-    // least McConvergence.min_samples ...", which names a library struct the CLI user has never
-    // heard of. `McConvergence::validate` itself is untouched and still gives that message to
-    // direct library callers; this short-circuits the CLI from ever reaching it for this one
-    // case. Each side of the message also states when its value is an untouched default rather
-    // than something the user typed, since `--min-samples 200000` alone quotes
-    // `DEFAULT_MC_MAX_SAMPLES` in the comparison without that qualifier being confusing about
-    // where the number came from.
-    if max_samples < min_samples {
-        let describe = |flag: &str, value: Option<u64>, default: u64| match value {
-            Some(v) => format!("{flag} ({v})"),
-            None => format!("{flag} (default {default})"),
-        };
-        return Err(format!(
-            "{} must be at least {}",
-            describe(
-                "--max-samples",
-                controls.max_samples,
-                DEFAULT_MC_MAX_SAMPLES
+        let library = MonteCarloRequest::new(2700.0, 0.475, 168.0, 0.308);
+        assert_eq!(format!("{cli:?}"), format!("{library:?}"));
+        for (flag, mode) in [
+            ("--wez", MonteCarloMode::Wez(MonteCarloWez::default())),
+            (
+                "--adaptive",
+                MonteCarloMode::Adaptive(MonteCarloAdaptive::default()),
             ),
-            describe(
-                "--min-samples",
-                controls.min_samples,
-                DEFAULT_MC_MIN_SAMPLES
-            ),
-        )
-        .into());
-    }
-
-    let convergence = McConvergence {
-        level: controls.confidence.unwrap_or(ConfidenceLevel::P95),
-        target_half_width: controls.target_half_width,
-        min_samples,
-        max_samples,
-        batch_size: controls.batch_size,
-    };
-
-    // No --seed: draw one fresh random seed for this run -- the same "unseeded means
-    // nondeterministic run to run" contract the fixed-count path keeps.
-    // `run_monte_carlo_adaptive_seeded` has no unseeded entry point of its own to delegate to,
-    // since every caller (this one included) must supply *some* concrete seed.
-    // `RngExt`, not `Rng`: rand 0.10 moved the `random::<T>()` extension method off `Rng` onto
-    // `RngExt` (see `mc_stats.rs`'s own tests for the same divergence).
-    use rand::RngExt as _;
-    let seed = controls.seed.unwrap_or_else(|| rand::rng().random::<u64>());
-
-    let report = run_monte_carlo_adaptive_seeded(
-        &base_inputs,
-        &base_wind,
-        &mc_params,
-        &convergence,
-        target_radius,
-        seed,
-    )
-    .map_err(|e| format!("--adaptive: {e}"))?;
-
-    match output {
-        MonteCarloOutput::Summary => print_adaptive_mc_summary(&report),
-        MonteCarloOutput::Full => println!("{}", serde_json::to_string_pretty(&report)?),
-        MonteCarloOutput::Statistics => {
-            // The adaptive driver retains no per-trial ranges/velocities (that O(1)-memory
-            // property is the whole point, see `AdaptiveMcReportV1`'s own doc comment), so
-            // there is nothing to tabulate the way the fixed-count path's CSV rows do. An
-            // honest usage error naming the flag beats either silently falling back to another
-            // format or fabricating a single-row CSV out of the summary statistics.
-            return Err(
-                "--output statistics is not supported with --adaptive (the adaptive \
-                driver retains no per-trial data to tabulate); use --output summary or \
-                --output full/json instead"
-                    .into(),
+        ] {
+            let cli = monte_carlo_request(
+                parsed(&format!(
+                    "monte-carlo -v 2700 -b 0.475 -m 168 -d 0.308 {flag}"
+                )),
+                None,
+                1.0,
             );
+            assert_eq!(cli.mode, mode, "{flag}");
         }
     }
-
-    Ok(())
-}
-
-/// The `--adaptive` table-output summary block (MBA-1352): p_hit, its interval, the three
-/// sample cardinalities, why the run stopped, the method/level, the hit geometry, and the six
-/// Welford statistics -- everything [`AdaptiveMcReportV1`] carries except `schema_version` and
-/// the `assumptions` sentences (see `-o json`/`-o full` for those verbatim). `stop_reason` is
-/// spelled out with the identical snake_case token the JSON wire form serializes
-/// ([`McStopReason`]'s `#[serde(rename_all = "snake_case")]`), so the two output formats read
-/// as one report told twice, not two reports that happen to agree.
-fn print_adaptive_mc_summary(report: &AdaptiveMcReportV1) {
-    let stop_reason = match report.stop_reason {
-        McStopReason::TargetHalfWidthMet => "target_half_width_met",
-        McStopReason::MaxSamplesReached => "max_samples_reached",
-    };
-    println!("Adaptive Monte Carlo (confidence-controlled sampling, MBA-1352)");
-    println!("  method:            {}", report.method);
-    println!("  confidence level:  {}%", report.confidence_percent);
-    println!(
-        "  hit probability:   {:.4}  ({}% CI: [{:.4}, {:.4}])",
-        report.hit_probability, report.confidence_percent, report.ci_low, report.ci_high
-    );
-    println!(
-        "  samples:           {}  (attempts: {}, arrivals: {})",
-        report.samples, report.attempts, report.arrivals
-    );
-    println!("  stop reason:       {stop_reason}");
-    println!("  hit radius:        {:.4} m", report.hit_radius_m);
-    println!("  target distance:   {:.4} m", report.target_distance_m);
-    println!(
-        "  impact velocity:   mean {:.3} m/s, std {:.3} m/s",
-        report.mean_impact_velocity_mps, report.std_impact_velocity_mps
-    );
-    println!(
-        "  drop at target:    mean {:.4} m, std {:.4} m",
-        report.mean_drop_at_target_m, report.std_drop_at_target_m
-    );
-    println!(
-        "  drift at target:   mean {:.4} m, std {:.4} m",
-        report.mean_wind_drift_at_target_m, report.std_wind_drift_at_target_m
-    );
 }
 
 /// Ground stop for the `zero` command's solves. The library default (-100 m) stands in for
@@ -17106,6 +17917,31 @@ fn zero_ground_threshold(los_target_height_m: f64) -> f64 {
     BallisticInputs::default()
         .ground_threshold
         .min(los_target_height_m - 1.0)
+}
+
+/// The highest point of a zeroed path above its line of sight, the max ordinate as `mpbr`
+/// reports it: the sight line runs from `sight_height` at the muzzle to
+/// `sight_height + target_height` at `zero_range_m`. Returns the height (metres) and whether
+/// the path turned over inside the solve: its peak above that line strictly before the last
+/// point and strictly above it. Up to 0.52.0 `zero` reported the path's highest point above
+/// the bore instead, a sight height more than this (0.53.0).
+fn max_ordinate_above_sight_line(
+    points: &[ballistics_engine::TrajectoryPoint],
+    sight_height: f64,
+    target_height: f64,
+    zero_range_m: f64,
+) -> Option<(f64, bool)> {
+    let heights: Vec<f64> = points
+        .iter()
+        .map(|p| p.position.y - (sight_height + target_height * (p.position.x / zero_range_m)))
+        .collect();
+    let (peak_index, peak) = heights
+        .iter()
+        .copied()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+    let last = *heights.last()?;
+    Some((peak, peak_index + 1 < heights.len() && peak > last + 1e-9))
 }
 
 #[allow(
@@ -17244,6 +18080,15 @@ fn run_zero_calculation(
             }
         })
         .unwrap_or(trajectory.max_range);
+    // The max ordinate above the line of sight, as `mpbr` reports it. The solve runs to three
+    // times the zero, past the descending crossing, so the path has turned over.
+    let max_ordinate = max_ordinate_above_sight_line(
+        &trajectory.points,
+        sight_height,
+        target_height,
+        target_distance,
+    )
+    .map_or(trajectory.max_height - sight_height, |(height, _)| height);
 
     match output {
         OutputFormat::Json => {
@@ -17257,7 +18102,8 @@ fn run_zero_calculation(
                 "zero_angle_moa": zero_angle.to_degrees() * 60.0 / elevation_cf,
                 "zero_angle_mrad": zero_angle * 1000.0 / elevation_cf,
                 "sight_adjustment_moa": sight_adjustment_moa,
-                "max_ordinate": UnitConverter::distance_from_metric(trajectory.max_height, units),
+                "max_ordinate": UnitConverter::distance_from_metric(max_ordinate, units),
+                "max_ordinate_reference": "line_of_sight",
                 "point_blank_range": UnitConverter::distance_from_metric(point_blank_range, units),
             });
             println!("{}", serde_json::to_string_pretty(&result)?);
@@ -17274,7 +18120,7 @@ fn run_zero_calculation(
                 "zero_angle_mrad,{:.2},mrad",
                 zero_angle * 1000.0 / elevation_cf
             );
-            println!("max_ordinate,{:.3},meters", trajectory.max_height);
+            println!("max_ordinate,{:.3},meters", max_ordinate);
         }
 
         OutputFormat::Table => {
@@ -17282,53 +18128,49 @@ fn run_zero_calculation(
             let target_dist_display = UnitConverter::distance_from_metric(target_distance, units);
             let target_height_display = UnitConverter::distance_from_metric(target_height, units);
             let sight_height_display = UnitConverter::distance_from_metric(sight_height, units);
-            let max_ordinate_display =
-                UnitConverter::distance_from_metric(trajectory.max_height, units);
+            let max_ordinate_display = UnitConverter::distance_from_metric(max_ordinate, units);
 
             let dist_unit = match units {
                 UnitSystem::Metric => "m",
                 UnitSystem::Imperial => "yd",
             };
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║          ZERO CALCULATION              ║");
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Target Distance:   {:>8.1} {:3}       ║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("          ZERO CALCULATION");
+            summary_box.rule();
+            summary_box.line(format!(
+                " Target Distance:   {:>8.1} {:3}",
                 target_dist_display, dist_unit
-            );
-            println!(
-                "║ Target Height:     {:>8.2} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Target Height:     {:>8.2} {:3}",
                 target_height_display, dist_unit
-            );
-            println!(
-                "║ Sight Height:      {:>8.3} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Sight Height:      {:>8.3} {:3}",
                 sight_height_display, dist_unit
-            );
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Zero Angle:        {:>8.4}°          ║",
+            ));
+            summary_box.rule();
+            summary_box.line(format!(
+                " Zero Angle:        {:>8.4}°",
                 zero_angle.to_degrees()
-            );
-            println!(
-                "║ Zero Angle (MOA):  {:>8.2} MOA        ║",
+            ));
+            summary_box.line(format!(
+                " Zero Angle (MOA):  {:>8.2} MOA",
                 zero_angle.to_degrees() * 60.0 / elevation_cf
-            );
-            println!(
-                "║ Zero Angle (mrad): {:>8.2} mrad       ║",
+            ));
+            summary_box.line(format!(
+                " Zero Angle (mrad): {:>8.2} mrad",
                 zero_angle * 1000.0 / elevation_cf
-            );
-            println!(
-                "║ Max Ordinate:      {:>8.3} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Max Ord. above LOS:{:>8.3} {:3}",
                 max_ordinate_display, dist_unit
-            );
-            println!("╚════════════════════════════════════════╝");
+            ));
+            print!("{}", summary_box.render());
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for zero calculation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("zero calculation")),
     }
 
     Ok(())
@@ -17514,21 +18356,16 @@ fn run_zero_range_calculation(
     // showed the tests were right and the claim was wrong — the "obviously bogus" 45-degree
     // apex was a genuine G1 apex all along. The far-crossing case is a subset: an apex between
     // two crossings has, by construction, turned over.)
-    let apex_is_contained = {
-        let ys: Vec<f64> = trajectory.points.iter().map(|p| p.position.y).collect();
-        match (
-            ys.iter()
-                .cloned()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)),
-            ys.last(),
-        ) {
-            (Some((peak_index, peak_y)), Some(&last_y)) => {
-                peak_index + 1 < ys.len() && peak_y > last_y + 1e-9
-            }
-            _ => false,
-        }
-    };
+    //
+    // 0.53.0: the apex is the path's highest point above the line of sight (the max ordinate
+    // `mpbr` and the forward `zero` report), not above the bore.
+    let (max_ordinate, apex_is_contained) = max_ordinate_above_sight_line(
+        &trajectory.points,
+        sight_height,
+        target_height,
+        primary_range,
+    )
+    .unwrap_or((trajectory.max_height - sight_height, false));
 
     let dist_unit = match units {
         UnitSystem::Metric => "m",
@@ -17568,10 +18405,9 @@ fn run_zero_range_calculation(
             // solve was still climbing at its envelope. Previously this key carried the height
             // at the truncation point in that case, which is not a max ordinate.
             if apex_is_contained {
-                result["max_ordinate"] = serde_json::json!(UnitConverter::distance_from_metric(
-                    trajectory.max_height,
-                    units
-                ));
+                result["max_ordinate"] =
+                    serde_json::json!(UnitConverter::distance_from_metric(max_ordinate, units));
+                result["max_ordinate_reference"] = serde_json::json!("line_of_sight");
             }
             // Tier 2 review C2: additive, skip-when-absent keys for both crossings (mirrors
             // MBA-1402's skip_serializing_if pattern) -- a bore angle generally implies two
@@ -17607,55 +18443,66 @@ fn run_zero_range_calculation(
             }
             // MBA-1419 item 3: row omitted when the solve was still climbing at its envelope.
             if apex_is_contained {
-                println!("max_ordinate,{:.3},meters", trajectory.max_height);
+                println!("max_ordinate,{:.3},meters", max_ordinate);
             }
         }
 
         OutputFormat::Table => {
             let target_height_display = UnitConverter::distance_from_metric(target_height, units);
             let sight_height_display = UnitConverter::distance_from_metric(sight_height, units);
-            let max_ordinate_display =
-                UnitConverter::distance_from_metric(trajectory.max_height, units);
+            let max_ordinate_display = UnitConverter::distance_from_metric(max_ordinate, units);
 
-            println!("╔════════════════════════════════════════╗");
-            println!("║     ZERO RANGE FROM STORED ANGLE       ║");
-            println!("╠════════════════════════════════════════╣");
-            println!(
-                "║ Input Zero Angle:  {:>8.4}°          ║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("     ZERO RANGE FROM STORED ANGLE");
+            summary_box.rule();
+            summary_box.line(format!(
+                " Input Zero Angle:  {:>8.4}°",
                 zero_angle_rad.to_degrees()
-            );
+            ));
             // MBA-1358: the MOA/mrad representations are dial units and scale with the
             // CF, matching this path's own JSON/CSV zero_angle_moa/mrad; the degrees
             // echo above stays the raw stored bore angle.
-            println!(
-                "║ Input Zero Angle:  {:>8.2} MOA        ║",
+            summary_box.line(format!(
+                " Input Zero Angle:  {:>8.2} MOA",
                 zero_angle_rad.to_degrees() * 60.0 / elevation_cf
-            );
-            println!(
-                "║ Input Zero Angle:  {:>8.2} mrad       ║",
+            ));
+            summary_box.line(format!(
+                " Input Zero Angle:  {:>8.2} mrad",
                 zero_angle_rad * 1000.0 / elevation_cf
-            );
-            println!("╠════════════════════════════════════════╣");
+            ));
+            summary_box.rule();
             // Tier 2 review C2: a bore angle generally crosses the line of sight twice --
             // report both, clearly labelled, rather than silently picking one.
             match near_range_display {
                 Some(near) => {
-                    println!("║ Near Zero (ascending): {:>8.1} {:3}   ║", near, dist_unit)
+                    summary_box.line(format!(
+                        " Near Zero (ascending): {:>8.1} {:3}",
+                        near, dist_unit
+                    ));
                 }
-                None => println!("║ Near Zero:  not in solved range        ║"),
+                None => {
+                    summary_box.line(" Near Zero:  not in solved range");
+                }
             }
             match far_range_display {
-                Some(far) => println!("║ Far Zero (descending): {:>8.1} {:3}   ║", far, dist_unit),
-                None => println!("║ Far Zero:   not in solved range        ║"),
+                Some(far) => {
+                    summary_box.line(format!(
+                        " Far Zero (descending): {:>8.1} {:3}",
+                        far, dist_unit
+                    ));
+                }
+                None => {
+                    summary_box.line(" Far Zero:   not in solved range");
+                }
             }
-            println!(
-                "║ Target Height:     {:>8.2} {:3}       ║",
+            summary_box.line(format!(
+                " Target Height:     {:>8.2} {:3}",
                 target_height_display, dist_unit
-            );
-            println!(
-                "║ Sight Height:      {:>8.3} {:3}       ║",
+            ));
+            summary_box.line(format!(
+                " Sight Height:      {:>8.3} {:3}",
                 sight_height_display, dist_unit
-            );
+            ));
             // Tier 2 re-review N2: the diagnostics solve is sized off the primary crossing, so
             // a truncated solve reports the height at the truncation point rather than the real
             // apex -- a 5 deg launch reported 0.167 yd.
@@ -17666,20 +18513,17 @@ fn run_zero_range_calculation(
             // accepted was a real G1 apex, not truncation. The proxy it defended withheld real
             // apexes in every near-only case that turned over.
             if apex_is_contained {
-                println!(
-                    "║ Max Ordinate:      {:>8.3} {:3}       ║",
+                summary_box.line(format!(
+                    " Max Ord. above LOS:{:>8.3} {:3}",
                     max_ordinate_display, dist_unit
-                );
+                ));
             } else {
-                println!("║ Max Ordinate:  still climbing at limit ║");
+                summary_box.line(" Max Ordinate:  still climbing at limit");
             }
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for zero calculation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("zero calculation")),
     }
 
     Ok(())
@@ -17756,19 +18600,19 @@ fn run_bc_segment_generation(
         }
 
         OutputFormat::Table => {
-            println!("╔════════════════════════════════════════╗");
-            println!("║        BC SEGMENT GENERATION           ║");
-            println!("╠════════════════════════════════════════╣");
-            println!("║ Base BC:         {:.3}                 ║", bc);
-            println!("║ Caliber:         {:.3} inches          ║", caliber_inches);
-            println!("║ Weight:          {:.1} grains          ║", weight_grains);
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line("        BC SEGMENT GENERATION");
+            summary_box.rule();
+            summary_box.line(format!(" Base BC:         {:.3}", bc));
+            summary_box.line(format!(" Caliber:         {:.3} inches", caliber_inches));
+            summary_box.line(format!(" Weight:          {:.1} grains", weight_grains));
             if !model.is_empty() {
-                println!("║ Model:           {:20}  ║", model);
+                summary_box.line(format!(" Model:           {:20}", model));
             }
-            println!("║ Drag Model:      {:20}  ║", drag_model);
-            println!("╠════════════════════════════════════════╣");
-            println!("║         VELOCITY SEGMENTS              ║");
-            println!("╠════════════════════════════════════════╣");
+            summary_box.line(format!(" Drag Model:      {:20}", drag_model));
+            summary_box.rule();
+            summary_box.line("         VELOCITY SEGMENTS");
+            summary_box.rule();
 
             for segment in &segments {
                 let vel_display = if units == UnitSystem::Imperial {
@@ -17779,20 +18623,17 @@ fn run_bc_segment_generation(
                 } else {
                     format!(
                         "{:.0}-{:.0} m/s",
-                        segment.velocity_min / 3.28084,
-                        segment.velocity_max / 3.28084
+                        segment.velocity_min / ballistics_engine::constants::MPS_TO_FPS,
+                        segment.velocity_max / ballistics_engine::constants::MPS_TO_FPS
                     )
                 };
-                println!("║ {:18} → BC: {:.4}     ║", vel_display, segment.bc_value);
+                summary_box.line(format!(" {:18} → BC: {:.4}", vel_display, segment.bc_value));
             }
 
-            println!("╚════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for BC segment generation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("BC segment generation")),
     }
 
     Ok(())
@@ -18062,10 +18903,7 @@ fn run_bc_estimation_multi(
             }
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for BC estimation.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("BC estimation")),
     }
 
     Ok(())
@@ -18117,7 +18955,7 @@ fn display_true_velocity_result(
         OutputFormat::Csv => {
             println!("effective_velocity,unit,adjustment,adjustment_pct,confidence,iterations,final_error_mil,calculated_drop_mil,used_bc_table");
             println!(
-                "{:.1},{},{},{},{},{},{:.4},{:.2},{}",
+                "{:.1},{},{},{},{},{},{},{:.2},{}",
                 effective_vel,
                 vel_unit,
                 velocity_adjustment
@@ -18126,77 +18964,69 @@ fn display_true_velocity_result(
                             UnitSystem::Imperial => v,
                             UnitSystem::Metric => v * 0.3048,
                         };
-                        format!("{:.1}", adj)
+                        fixed(adj, 1)
                     })
                     .unwrap_or_default(),
-                adjustment_percent
-                    .map(|v| format!("{:.2}", v))
-                    .unwrap_or_default(),
+                adjustment_percent.map(|v| fixed(v, 2)).unwrap_or_default(),
                 confidence,
                 iterations,
-                final_error_mil,
+                fixed(final_error_mil, 4),
                 calculated_drop_mil,
                 used_bc_table,
             );
         }
         OutputFormat::Table => {
             println!();
-            println!("╔════════════════════════════════════════════════════════════╗");
-            println!("║           VELOCITY TRUING RESULTS                          ║");
-            println!("╠════════════════════════════════════════════════════════════╣");
-            println!(
-                "║  Effective Muzzle Velocity: {:>8.1} {:>4}                 ║",
+            let mut summary_box = SummaryBox::new(60);
+            summary_box.line("           VELOCITY TRUING RESULTS");
+            summary_box.rule();
+            summary_box.line(format!(
+                "  Effective Muzzle Velocity: {:>8.1} {:>4}",
                 effective_vel, vel_unit
-            );
+            ));
             if let Some(adj) = velocity_adjustment {
                 let adj_display = match units {
                     UnitSystem::Imperial => adj,
                     UnitSystem::Metric => adj * 0.3048,
                 };
-                println!(
-                    "║  Adjustment from Chrono:    {:>+8.1} {:>4}                 ║",
-                    adj_display, vel_unit
-                );
+                summary_box.line(format!(
+                    "  Adjustment from Chrono:    {:>8} {:>4}",
+                    signed_fixed(adj_display, 1),
+                    vel_unit
+                ));
                 if let Some(pct) = adjustment_percent {
-                    println!(
-                        "║  Adjustment Percentage:     {:>+8.2}%                      ║",
-                        pct
-                    );
+                    summary_box.line(format!(
+                        "  Adjustment Percentage:     {:>8}%",
+                        signed_fixed(pct, 2)
+                    ));
                 }
             }
-            println!("╠════════════════════════════════════════════════════════════╣");
-            println!(
-                "║  Confidence:                {:>8}                        ║",
-                confidence
-            );
-            println!(
-                "║  Iterations:                {:>8}                        ║",
-                iterations
-            );
-            println!(
-                "║  Final Error:               {:>8.4} MIL                  ║",
-                final_error_mil
-            );
-            println!(
-                "║  Calculated Drop:           {:>8.2} MIL                  ║",
+            summary_box.rule();
+            summary_box.line(format!("  Confidence:                {:>8}", confidence));
+            summary_box.line(format!("  Iterations:                {:>8}", iterations));
+            // A search that reproduces the drop leaves an error that rounds to zero: never
+            // printed "-0.0000".
+            summary_box.line(format!(
+                "  Final Error:               {:>8} MIL",
+                fixed(final_error_mil, 4)
+            ));
+            summary_box.line(format!(
+                "  Calculated Drop:           {:>8.2} MIL",
                 calculated_drop_mil
-            );
-            println!(
-                "║  Measured Drop:             {:>8.2} MIL                  ║",
+            ));
+            summary_box.line(format!(
+                "  Measured Drop:             {:>8.2} MIL",
                 measured_drop
-            );
+            ));
             if used_bc_table {
-                println!("╠════════════════════════════════════════════════════════════╣");
-                println!("║  BC5D Table:                     Yes                       ║");
+                summary_box.rule();
+                summary_box.line("  BC5D Table:                     Yes");
             }
-            println!("╚════════════════════════════════════════════════════════════╝");
+            print!("{}", summary_box.render());
             println!();
         }
 
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for velocity truing results.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("velocity truing results")),
     }
 
     Ok(())
@@ -18388,8 +19218,7 @@ fn run_multi_observation_truing(
     // helper is a no-op (/1.0 exact) without a CF, keeping output byte-identical.
     let display_report =
         ballistics_engine::truing::scale_report_dial_values(&report, observation_cf);
-    display_multi_truing_result(&display_report, drop_unit, units, chrono_fps, output);
-    Ok(())
+    display_multi_truing_result(&display_report, drop_unit, units, chrono_fps, output)
 }
 
 // rms_at and truing_quality_line moved to ballistics_engine::truing (MBA-1343).
@@ -18401,7 +19230,7 @@ fn display_multi_truing_result(
     units: UnitSystem,
     chrono_fps: Option<f64>,
     output: OutputFormat,
-) {
+) -> Result<(), Box<dyn Error>> {
     let vel_unit = match units {
         UnitSystem::Imperial => "fps",
         UnitSystem::Metric => "m/s",
@@ -18518,20 +19347,17 @@ fn display_multi_truing_result(
                 Some((_, hi_m)) => serde_json::json!(hi_m),
                 None => serde_json::Value::Null,
             };
-            match serde_json::to_string_pretty(&json_output) {
-                Ok(s) => println!("{s}"),
-                Err(e) => eprintln!("Error serializing JSON: {e}"),
-            }
+            println!("{}", serde_json::to_string_pretty(&json_output)?);
         }
         OutputFormat::Csv => {
             println!("range_{range_unit},observed_drop_{drop_label},predicted_drop_{drop_label},residual_{drop_label}");
             for (i, o) in report.observations.iter().enumerate() {
                 println!(
-                    "{:.1},{:.4},{:.4},{:+.4}",
+                    "{:.1},{:.4},{:.4},{}",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed(report.residuals[i], 4)
                 );
             }
             println!();
@@ -18570,9 +19396,13 @@ fn display_multi_truing_result(
                 );
             }
             if let Some(adj) = adj_display {
-                println!("  Adjustment from chrono: {:>+9.1} {}", adj, vel_unit);
+                println!(
+                    "  Adjustment from chrono: {} {}",
+                    signed_fixed_w(adj, 9, 1),
+                    vel_unit
+                );
                 if let Some(pct) = adj_pct {
-                    println!("  Adjustment percentage:  {:>+9.2}%", pct);
+                    println!("  Adjustment percentage:  {}%", signed_fixed_w(pct, 9, 2));
                 }
             }
             println!();
@@ -18586,11 +19416,11 @@ fn display_multi_truing_result(
             println!("  {}", "-".repeat(56));
             for (i, o) in report.observations.iter().enumerate() {
                 println!(
-                    "  {:>10.1}  {:>14.3}  {:>14.3}  {:>+12.3}",
+                    "  {:>10.1}  {:>14.3}  {:>14.3}  {}",
                     range_display(o.range_yd),
                     o.drop,
                     report.predicted[i],
-                    report.residuals[i]
+                    signed_fixed_w(report.residuals[i], 12, 3)
                 );
             }
             println!("  {}", "-".repeat(56));
@@ -18646,11 +19476,9 @@ fn display_multi_truing_result(
             println!("  for optimal observation ranges run: ballistics plan-truing");
             println!();
         }
-        OutputFormat::Pdf => {
-            eprintln!("Error: PDF output is not supported for velocity truing results.");
-            eprintln!("Hint: Use --output json, --output csv, or --output table instead.");
-        }
+        OutputFormat::Pdf => return Err(pdf_not_supported("velocity truing results")),
     }
+    Ok(())
 }
 
 /// Convert a Rust enum's stable CamelCase variant name into the snake_case code
@@ -19299,8 +20127,8 @@ fn display_uncertainty_truing_result(
                         bc.lower, bc.upper, bc.standard_deviation
                     );
                     println!(
-                        "  MV/BC correlation: {:+.5}",
-                        approximation.mv_bc_correlation
+                        "  MV/BC correlation: {}",
+                        signed_fixed(approximation.mv_bc_correlation, 5)
                     );
                 }
                 TruingApproximationV1::Unavailable(failure) => {
@@ -19322,12 +20150,12 @@ fn display_uncertainty_truing_result(
             );
             for observation in &report.observations {
                 println!(
-                    "  {:>10.1}  {:>12.4}  {:>9.4}  {:>12.4}  {:>+10.3}",
+                    "  {:>10.1}  {:>12.4}  {:>9.4}  {:>12.4}  {}",
                     range(observation.range_yd),
                     observation.observed_drop,
                     observation.sigma,
                     observation.predicted_drop,
-                    observation.standardized_residual,
+                    signed_fixed_w(observation.standardized_residual, 10, 3),
                 );
             }
             println!();
@@ -19390,24 +20218,6 @@ fn display_uncertainty_truing_result(
 // MPBR, Come-Ups, Wind Card Handler Functions
 // ============================================================================
 
-/// MBA-1359: convert a `--zero-poi-up`/`--zero-poi-right` CLI value (inches for imperial,
-/// centimeters for metric — Kestrel-style small POI offsets) to meters.
-fn zero_poi_display_to_metric(value: f64, units: UnitSystem) -> f64 {
-    match units {
-        UnitSystem::Imperial => value * 0.0254, // inches -> meters
-        UnitSystem::Metric => value * 0.01,     // centimeters -> meters
-    }
-}
-
-/// MBA-1396: convert a `--sight-offset` CLI value (inches for imperial, millimeters for
-/// metric — mount geometry, same units as `--sight-height`) to meters.
-fn sight_offset_display_to_metric(value: f64, units: UnitSystem) -> f64 {
-    match units {
-        UnitSystem::Imperial => value * 0.0254, // inches -> meters
-        UnitSystem::Metric => value * 0.001,    // millimeters -> meters
-    }
-}
-
 /// Resolve bullet parameters: CLI arg overrides profile value
 fn resolve_param(
     cli_val: Option<f64>,
@@ -19442,6 +20252,9 @@ fn handle_mpbr(
     station: &FlownStation,
     units: UnitSystem,
     output: OutputFormat,
+    // A saved profile's BC segments, drag curve and BC reference (`profile_load_drag`), flown
+    // in every zero and flight.
+    drag: &LoadDrag,
 ) -> Result<(), Box<dyn Error>> {
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
@@ -19497,7 +20310,7 @@ fn handle_mpbr(
         // Create inputs for zero calculation at test_zero_m
         let drag_model_enum = drag_model;
 
-        let zero_inputs = BallisticInputs {
+        let mut zero_inputs = BallisticInputs {
             bc_value: bc,
             bc_type: drag_model_enum,
             bullet_mass: mass_kg,
@@ -19511,6 +20324,7 @@ fn handle_mpbr(
             sight_offset_lateral_m,
             ..Default::default()
         };
+        drag.apply_to(&mut zero_inputs);
 
         let atmosphere = AtmosphericConditions {
             temperature: temperature_c,
@@ -19538,7 +20352,7 @@ fn handle_mpbr(
         };
 
         // Run trajectory with this zero, sampling every ~1 yard
-        let samples = match run_sampled_flight_with_station_presence(
+        let samples = match run_sampled_flight_with_drag(
             velocity_m,
             bc,
             mass_kg,
@@ -19554,11 +20368,7 @@ fn handle_mpbr(
             test_zero_m * 1.5, // max range past zero
             UnitConverter::distance_to_metric(1.0, UnitSystem::Imperial), // ~1 yd sample interval
             zero_angle,
-            // MPBR does not yet consume saved-profile bc_segments/drag_curve (MBA-1323
-            // Phase 2 follow-up) — see CLI_USAGE.md's a7p import section.
-            None,
-            None,
-            None,
+            drag,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
@@ -19633,7 +20443,7 @@ fn handle_mpbr(
     // Now run the final trajectory at optimal zero to find MPBR, near zero, far zero
     let drag_model_enum = drag_model;
 
-    let final_inputs = BallisticInputs {
+    let mut final_inputs = BallisticInputs {
         bc_value: bc,
         bc_type: drag_model_enum,
         bullet_mass: mass_kg,
@@ -19647,6 +20457,7 @@ fn handle_mpbr(
         sight_offset_lateral_m,
         ..Default::default()
     };
+    drag.apply_to(&mut final_inputs);
 
     let atmosphere = AtmosphericConditions {
         temperature: temperature_c,
@@ -19665,7 +20476,7 @@ fn handle_mpbr(
     )
     .map_err(|e| station.labels().error(e, units))?;
 
-    let final_samples = run_sampled_flight_with_station_presence(
+    let final_samples = run_sampled_flight_with_drag(
         velocity_m,
         bc,
         mass_kg,
@@ -19681,9 +20492,7 @@ fn handle_mpbr(
         best_zero_m * 2.0,
         UnitConverter::distance_to_metric(1.0, UnitSystem::Imperial),
         final_zero_angle,
-        None,
-        None,
-        None,
+        drag,
         zero_poi_vertical_m,
         zero_poi_horizontal_m,
         sight_offset_lateral_m,
@@ -19815,101 +20624,40 @@ fn handle_mpbr(
                 "MPBR Analysis (vital zone: {:.1} {})",
                 vital_zone_display, size_unit
             );
-            println!("╔════════════════════════════════════════╗");
-            println!(
-                "║  MPBR:            {:>6.0} {:<14}║",
+            let mut summary_box = SummaryBox::new(40);
+            summary_box.line(format!(
+                "  MPBR:            {:>6.0} {:<14}",
                 mpbr_display, dist_unit
-            );
-            println!(
-                "║  Optimal zero:    {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Optimal zero:    {:>6.0} {:<14}",
                 optimal_zero_display, dist_unit
-            );
-            println!(
-                "║  Near zero:       {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Near zero:       {:>6.0} {:<14}",
                 near_zero_display, dist_unit
-            );
-            println!(
-                "║  Far zero:        {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Far zero:        {:>6.0} {:<14}",
                 far_zero_display, dist_unit
-            );
-            println!(
-                "║  Max ordinate:    {:>6.1} {} at {:.0} {}  ║",
+            ));
+            summary_box.line(format!(
+                "  Max ordinate:    {:>6.1} {} at {:.0} {}",
                 max_ord_display, size_unit, max_ord_dist_display, dist_unit
-            );
-            println!(
-                "║  Impact velocity: {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Impact velocity: {:>6.0} {:<14}",
                 impact_vel_display, vel_unit
-            );
-            println!(
-                "║  Impact energy:   {:>6.0} {:<14}║",
+            ));
+            summary_box.line(format!(
+                "  Impact energy:   {:>6.0} {:<14}",
                 impact_energy_display, energy_unit
-            );
-            println!("╚════════════════════════════════════════╝");
+            ));
+            print!("{}", summary_box.render());
         }
     }
 
     Ok(())
-}
-
-/// Read one card row's sample off a solved flight, or fail loudly (MBA-1476).
-///
-/// The four card surfaces (`come-ups`, `range-table`, `wind-card`, `compare`) used to pick
-/// the sample NEAREST the requested range out of a grid whose spacing was the card's own
-/// `--step`, accepting anything within one and a half whole steps. That grid is anchored at
-/// zero, so any card whose `--start` was not a multiple of its `--step` had every row sitting
-/// between two samples, and the row then reported a neighbouring range's drop, drift,
-/// velocity and time with nothing in the output to say so. Sampling is now on the engine's
-/// own [`CARD_SAMPLE_INTERVAL_M`] grid, independent of the requested rows, and the value at a
-/// range is interpolated exactly at that range — so a range's row is the same row on every
-/// card that contains it, whatever `--start`, `--end` and `--step` were.
-///
-/// A range the solved flight does not span yields `None`: never a substitution, and never a
-/// row quietly dropped. The card ends there, prints the rows it does have, and says so — see
-/// [`CardTruncation`] and `warn_card_truncated`.
-fn card_row_sample(
-    samples: &[trajectory_sampling::TrajectorySample],
-    range_display: f64,
-    units: UnitSystem,
-) -> Option<trajectory_sampling::TrajectorySample> {
-    sample_at_range(
-        samples,
-        UnitConverter::distance_to_metric(range_display, units),
-    )
-}
-
-/// The label a card prints its ranges in.
-fn card_distance_unit(units: UnitSystem) -> &'static str {
-    match units {
-        UnitSystem::Imperial => "yd",
-        UnitSystem::Metric => "m",
-    }
-}
-
-/// Build the truncation record for a card whose row loop stopped early (MBA-1476 follow-up).
-///
-/// `reach_m` is the solved flight's own terminal distance, so the figure the shooter is told
-/// is a property of the load and not of the `--end` they happened to type.
-fn card_truncation(
-    requested_end: f64,
-    last_row: f64,
-    reach_m: f64,
-    units: UnitSystem,
-) -> CardTruncation {
-    CardTruncation {
-        requested_end,
-        last_row,
-        reach: UnitConverter::distance_from_metric(reach_m, units),
-    }
-}
-
-/// A card whose flight reaches NONE of its rows has nothing to print, so it stays a refusal
-/// (MBA-1476 follow-up) — naming the first row it could not supply and how far the load flew.
-fn card_no_rows_error(first_row: f64, reach_m: f64, units: UnitSystem) -> Box<dyn Error> {
-    Box::<dyn Error>::from(range_not_sampled_message(
-        first_row,
-        UnitConverter::distance_from_metric(reach_m, units),
-        card_distance_unit(units),
-    ))
 }
 
 /// Tell a CLI reader, visibly, that the card they are looking at stops short of what they
@@ -19920,18 +20668,26 @@ fn warn_card_truncated(truncation: &CardTruncation, units: UnitSystem) {
     eprintln!("warning: {}", truncation.message(card_distance_unit(units)));
 }
 
-/// The machine-readable half of the same notice, for the JSON card surfaces. Emitted ONLY on
-/// a truncated card, so an untruncated one is byte-identical to before.
-fn card_truncation_json(truncation: &CardTruncation, units: UnitSystem) -> serde_json::Value {
-    serde_json::json!({
-        "requested_end": truncation.requested_end,
-        "last_row": truncation.last_row,
-        "reach": truncation.reach,
-        "message": truncation.message(card_distance_unit(units)),
-    })
+/// The shared commands' output format for the CLI's `-o`.
+fn command_format(output: OutputFormat) -> CommandFormat {
+    match output {
+        OutputFormat::Table => CommandFormat::Table,
+        OutputFormat::Json => CommandFormat::Json,
+        OutputFormat::Csv => CommandFormat::Csv,
+        OutputFormat::Pdf => CommandFormat::Pdf,
+    }
 }
 
-/// Come-ups handler
+/// Print a shared command's output: the card on stdout, then its warnings on stderr.
+fn print_command_output(output: &CommandOutput) {
+    print!("{}", output.stdout);
+    for warning in &output.warnings {
+        eprintln!("{warning}");
+    }
+}
+
+/// Come-ups handler: the arguments the `ComeUps` dispatch resolved, solved and printed by the
+/// library's `come_ups`, which the browser terminal runs too.
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable come-ups CLI command shape"
@@ -19951,21 +20707,22 @@ fn handle_come_ups(
     // Some(...) iff adjustment_unit == Clicks (resolved once, eagerly, in the ComeUps
     // command's dispatch — see resolve_click_values); None otherwise.
     elevation_click: Option<ClickValue>,
-    // MBA-1358: elevation-axis tracking CF (resolved flag-over-profile by the
-    // dispatch); the come-up column's dial values are divided by it exactly once via
-    // adjustment_display.
+    // The windage graduation for the Wind column: Some(...) iff adjustment_unit == Clicks.
+    windage_click: Option<ClickValue>,
+    // MBA-1358: elevation-axis tracking CF (resolved flag-over-profile by the dispatch).
     elevation_cf: f64,
-    // MBA-1360: the selected zero set's elevation dial correction (MILs; 0.0 = no set),
-    // added to the true angular need BEFORE the CF division, at the same shared
-    // adjustment_display boundary.
+    // The windage-axis tracking CF, for the Wind column.
+    windage_cf: f64,
+    // MBA-1360: the selected zero set's elevation dial correction (MILs; 0.0 = no set).
     zero_set_elevation_bias_mil: f64,
+    // The selected zero set's windage dial correction (MILs; 0.0 = no set).
+    zero_set_windage_bias_mil: f64,
     sight_height: f64,
     // MBA-1359: deliberate POI offset at the zero range, METERS (already resolved
     // CLI-over-profile and converted by the dispatch).
     zero_poi_vertical_m: f64,
     zero_poi_horizontal_m: f64,
-    // MBA-1396: lateral sight-mount offset, METERS (lateral-only; the elevation table is
-    // unaffected, but the solve carries the true geometry).
+    // MBA-1396: lateral sight-mount offset, METERS.
     sight_offset_lateral_m: f64,
     // The station the command flies (`flown_profile_station`): each reading a typed flag, else
     // the saved profile's stored value, else the default, with its presence and its name.
@@ -19974,335 +20731,42 @@ fn handle_come_ups(
     wind_direction: f64,
     units: UnitSystem,
     output: OutputFormat,
-    // MBA-1323 Phase 2: saved-profile velocity-BC segments / Mach-Cd drag curve, already
-    // resolved to engine shapes by the caller. See build_trajectory_components's doc comment.
-    bc_segments_data: Option<Vec<BCSegmentData>>,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
-    // MBA-1357: saved profile's DSF table, already validated by the caller. `Some` only
-    // when --profile pointed at a profile carrying dsf_points.
-    dsf_table: Option<DsfTable>,
+    // A saved profile's BC segments, drag curve, BC reference and DSF table
+    // (`profile_load_drag`).
+    drag: LoadDrag,
 ) -> Result<(), Box<dyn Error>> {
-    let (temperature, pressure, humidity, altitude, station_presence) = (
-        station.temperature,
-        station.pressure,
-        station.humidity,
-        station.altitude,
-        station.presence,
-    );
-    // Convert to metric
-    let velocity_m = UnitConverter::velocity_to_metric(velocity, units);
-    let mass_kg = UnitConverter::mass_to_metric(mass, units);
-    let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
-    let sight_height_m = UnitConverter::sight_height_to_metric(sight_height, units);
-    let zero_distance_m = UnitConverter::distance_to_metric(zero_distance, units);
-    let temperature_c = UnitConverter::temperature_to_metric(temperature, units);
-    let pressure_hpa = UnitConverter::pressure_to_metric(pressure, units);
-    let altitude_m = UnitConverter::altitude_to_metric(altitude, units);
-    let wind_speed_m = UnitConverter::wind_to_metric(wind_speed, units);
-    let end_m = UnitConverter::distance_to_metric(end, units);
-
-    // Calculate zero angle
-    let drag_model_enum = drag_model;
-
-    // The zero-angle solve must use the SAME velocity-keyed BC / drag curve as the flight
-    // below it (otherwise a segment or curve that changes early-flight drag would mis-zero
-    // the shot) — same reasoning as the `trajectory` command's shared resolution.
-    let zero_inputs = BallisticInputs {
-        bc_value: bc,
-        bc_type: drag_model_enum,
-        bullet_mass: mass_kg,
-        muzzle_velocity: velocity_m,
-        bullet_diameter: diameter_m,
-        bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
-        sight_height: sight_height_m,
-        use_rk4: true,
-        use_bc_segments: bc_segments_data.is_some(),
-        bc_segments_data: bc_segments_data.clone(),
-        custom_drag_table: custom_drag_table.clone(),
-        zero_poi_vertical_m,
-        zero_poi_horizontal_m,
-        sight_offset_lateral_m,
-        ..Default::default()
-    };
-
-    let atmosphere = AtmosphericConditions {
-        temperature: temperature_c,
-        pressure: pressure_hpa,
-        humidity,
-        altitude: altitude_m,
-    };
-    // The air refused up front, in the CLI's words, before any solve.
-    refuse_cli_air(&atmosphere, station_presence, units, station.labels())?;
-
-    let zero_angle = ballistics_engine::calculate_zero_angle_with_station_presence(
-        zero_inputs,
-        zero_distance_m,
-        sight_height_m,
-        WindConditions::default(),
-        atmosphere,
-        station_presence,
-    )
-    .map_err(|e| station.labels().error(e, units))?;
-
-    // Run trajectory with sampling
-    let flight = run_sampled_flight_with_station_presence(
-        velocity_m,
-        bc,
-        mass_kg,
-        diameter_m,
-        drag_model,
-        sight_height_m,
-        temperature_c,
-        pressure_hpa,
-        humidity,
-        altitude_m,
-        wind_speed_m,
-        wind_direction, // degrees, converted internally
-        // MBA-1476: at least one whole grid cell past the last row asked for — see
-        // card_sample_max_range_m for why that headroom decides reachability.
-        card_sample_max_range_m(end_m),
-        // MBA-1476: the engine's own card grid, never the requested row spacing.
-        CARD_SAMPLE_INTERVAL_M,
-        zero_angle,
-        bc_segments_data,
-        custom_drag_table,
-        dsf_table.as_ref(),
-        zero_poi_vertical_m,
-        zero_poi_horizontal_m,
-        sight_offset_lateral_m,
-        Some(zero_distance_m),
-        station_presence,
-    )
-    .map_err(|e| station.labels().error(e, units))?;
-
-    // Build output rows at the requested range intervals
-    let adj_label = match adjustment_unit {
-        AdjustmentUnit::Mil => "MIL",
-        AdjustmentUnit::Moa => "MOA",
-        AdjustmentUnit::Smoa => "SMOA",
-        AdjustmentUnit::Iphy => "IPHY",
-        AdjustmentUnit::Clicks => "CLICKS",
-    };
-
-    let (dist_unit, vel_unit, energy_unit) = match units {
-        UnitSystem::Imperial => ("yd", "fps", "ft-lb"),
-        UnitSystem::Metric => ("m", "m/s", "J"),
-    };
-
-    let mut rows: Vec<CardRow> = Vec::new();
-    let mut truncation: Option<CardTruncation> = None;
-    let mut current_range = start;
-    let mut prev_drop_adj: f64 = 0.0;
-
-    while current_range <= end + 0.1 {
-        let Some(sample) = card_row_sample(&flight.samples, current_range, units) else {
-            // MBA-1476 follow-up: the rows the flight DOES reach are still the shooter's
-            // card. Stop here, print them, and say what was left out.
-            let Some(last) = rows.last() else {
-                return Err(card_no_rows_error(current_range, flight.reach_m, units));
-            };
-            truncation = Some(card_truncation(end, last.range, flight.reach_m, units));
-            break;
-        };
-        let drop_yd = UnitConverter::distance_from_metric(sample.drop_m, units);
-        // MBA-1476: the row's OWN range — the angular conversion divides by the distance
-        // the row is labelled with, not by some nearby sample's.
-        let drop_adj = adjustment_display(
-            drop_yd,
-            current_range,
+    let output = come_ups(
+        ComeUpsRequest {
+            velocity,
+            bc,
+            mass,
+            diameter,
+            drag_model,
+            zero_distance,
+            start,
+            end,
+            step,
             adjustment_unit,
             elevation_click,
-            zero_set_elevation_bias_mil,
+            windage_click,
             elevation_cf,
-        )
-        .value;
-        let come_up = drop_adj - prev_drop_adj;
-
-        rows.push(CardRow {
-            range: current_range,
-            drop_linear: None,
-            drop_adj: Some(drop_adj),
-            come_up: Some(come_up),
-            wind_linear: None,
-            wind_adj: None,
-            velocity: Some(UnitConverter::velocity_from_metric(
-                sample.velocity_mps,
-                units,
-            )),
-            energy: Some(UnitConverter::energy_from_metric(sample.energy_j, units)),
-            time: Some(sample.time_s),
-            lead_adj: None,
-            wind_columns: Vec::new(),
-        });
-
-        prev_drop_adj = drop_adj;
-        current_range += step;
-    }
-
-    match output {
-        OutputFormat::Json => {
-            let json_rows: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "range": r.range,
-                        "drop": r.drop_adj,
-                        "come_up": r.come_up,
-                        "velocity": r.velocity,
-                        "energy": r.energy,
-                        "time": r.time,
-                    })
-                })
-                .collect();
-            let mut json = serde_json::json!({
-                "zero_distance": zero_distance,
-                "adjustment_unit": adj_label,
-                "distance_unit": dist_unit,
-                "velocity_unit": vel_unit,
-                "energy_unit": energy_unit,
-                "data": json_rows,
-            });
-            if let Some(truncation) = &truncation {
-                json["truncated"] = card_truncation_json(truncation, units);
-            }
-            println!("{}", serde_json::to_string_pretty(&json)?);
-        }
-        OutputFormat::Csv => {
-            println!(
-                "range_{},drop_{},come_up_{},velocity_{},energy_{},time_s",
-                dist_unit,
-                adj_label.to_lowercase(),
-                adj_label.to_lowercase(),
-                vel_unit,
-                energy_unit
-            );
-            // MBA-1355: clicks are whole numbers — drop the 3-decimal formatting used by
-            // every angular unit so a clicks CSV doesn't print "10.000".
-            let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
-            for r in &rows {
-                if is_clicks {
-                    println!(
-                        "{:.0},{:.0},{:.0},{:.0},{:.0},{:.3}",
-                        r.range,
-                        r.drop_adj.unwrap(),
-                        r.come_up.unwrap(),
-                        r.velocity.unwrap(),
-                        r.energy.unwrap(),
-                        r.time.unwrap()
-                    );
-                } else {
-                    println!(
-                        "{:.0},{:.3},{:.3},{:.0},{:.0},{:.3}",
-                        r.range,
-                        r.drop_adj.unwrap(),
-                        r.come_up.unwrap(),
-                        r.velocity.unwrap(),
-                        r.energy.unwrap(),
-                        r.time.unwrap()
-                    );
-                }
-            }
-        }
-        OutputFormat::Table | OutputFormat::Pdf => {
-            println!();
-            println!(
-                "Come-Up Table (zero: {:.0} {}, {})",
-                zero_distance, dist_unit, adj_label
-            );
-            // MBA-1355 Task 2 fix pass: the Drop column's border/data width grows with
-            // the adjustment label so "Drop (SMOA)"/"Drop (IPHY)" (4 chars) and
-            // "Drop (CLICKS)" (6 chars) no longer overflow the original 3-char-label
-            // (MIL/MOA) column. MIL/MOA keep the original 10-wide column exactly —
-            // `come_up_drop_label_width` floors at 3 — so `default_trajectory_header_is_stable`
-            // stays byte-identical.
-            let drop_label_w = come_up_drop_label_width(adj_label);
-            let drop_dashes = "─".repeat(drop_label_w + 7);
-            let ten = "─".repeat(10);
-            println!("┌{ten}┬{drop_dashes}┬{ten}┬{ten}┬{ten}┬{ten}┐");
-            println!("{}", come_up_header_line(dist_unit, adj_label, vel_unit));
-            println!("├{ten}┼{drop_dashes}┼{ten}┼{ten}┼{ten}┼{ten}┤");
-            // MBA-1355: clicks are whole numbers — the Drop/Come-Up columns drop the
-            // 3-decimal formatting used by every angular unit so the table shows clean
-            // integer click counts instead of e.g. "10.000".
-            let is_clicks = matches!(adjustment_unit, AdjustmentUnit::Clicks);
-            let drop_field_w = drop_label_w + 6;
-            for (i, r) in rows.iter().enumerate() {
-                println!("{}", come_up_row_line(r, i, is_clicks, drop_field_w));
-            }
-            println!("└{ten}┴{drop_dashes}┴{ten}┴{ten}┴{ten}┴{ten}┘");
-
-            // MBA-1357: table-output-only note that a saved profile's DSF table was
-            // applied — the Drop/Come-Up columns above already reflect it (scaled inside
-            // run_sampled_trajectory, for every output format). JSON/CSV get no
-            // equivalent text or top-level field (purity rule).
-            if let Some(table) = dsf_table.as_ref() {
-                println!("DSF table active ({})", dsf_table_summary(table.points()));
-            }
-        }
-    }
-
-    if let Some(truncation) = &truncation {
-        warn_card_truncated(truncation, units);
-    }
-
+            windage_cf,
+            zero_set_elevation_bias_mil,
+            zero_set_windage_bias_mil,
+            sight_height,
+            zero_poi_vertical_m,
+            zero_poi_horizontal_m,
+            sight_offset_lateral_m,
+            wind_speed,
+            wind_direction,
+            drag,
+        },
+        station,
+        units,
+        command_format(output),
+    )?;
+    print_command_output(&output);
     Ok(())
-}
-
-/// Width of the Drop column's `(LABEL)` slot: the original 3-char assumption (MIL/MOA)
-/// floors it, so those two keep the exact pre-existing 10-wide column; SMOA/IPHY (4
-/// chars) and CLICKS (6 chars) widen it so the label doesn't overflow the border
-/// (MBA-1355 Task 2 fix pass).
-fn come_up_drop_label_width(adj_label: &str) -> usize {
-    adj_label.len().max(3)
-}
-
-/// Come-ups Table header line, extracted so its exact text for the default unit can be
-/// pinned by a test without spinning up the whole CLI (MBA-1355 regression guard: a
-/// future Clicks-formatting change must not silently reformat the existing MIL/MOA/
-/// SMOA/IPHY header).
-fn come_up_header_line(dist_unit: &str, adj_label: &str, vel_unit: &str) -> String {
-    let w = come_up_drop_label_width(adj_label);
-    format!(
-        "│Range ({:>2})|Drop ({:>w$})|Come-Up   │ Vel ({:>3})│Energy    │ Time (s) │",
-        dist_unit,
-        adj_label,
-        vel_unit,
-        w = w
-    )
-}
-
-/// Come-ups Table data row, extracted (0.33.0 decision-support Task 9) so the
-/// range/drop/come-up/velocity/energy/time column wiring is unit-testable without
-/// spinning up the whole CLI -- see `card_row_sentinel_tests` for the anti-transposition
-/// regression guard this enables. `i == 0` prints the em-dash placeholder in the Come-Up
-/// column (there is no prior row to compute a come-up from).
-fn come_up_row_line(r: &CardRow, i: usize, is_clicks: bool, drop_field_w: usize) -> String {
-    let drop_adj = r.drop_adj.unwrap();
-    let drop_str = if is_clicks {
-        format!("{:>drop_field_w$.0}", drop_adj)
-    } else {
-        format!("{:>drop_field_w$.3}", drop_adj)
-    };
-    // `come_up` is only unwrapped in the branches that actually read it: the i == 0 row has
-    // no prior row to compute a come-up from and never touches the value, so a `None` there
-    // (unlike every other row, which `adaptive_card`/the come-ups loop always populates) must
-    // not panic on a value this branch is about to discard anyway.
-    let come_up_str = if i == 0 {
-        "    —     ".to_string()
-    } else if is_clicks {
-        format!("{:>9.0} ", r.come_up.unwrap())
-    } else {
-        format!("{:>9.3} ", r.come_up.unwrap())
-    };
-    format!(
-        "│{:>9.0} │{} │{}│{:>9.0} │{:>9.0} │{:>9.3} │",
-        r.range,
-        drop_str,
-        come_up_str,
-        r.velocity.unwrap(),
-        r.energy.unwrap(),
-        r.time.unwrap()
-    )
 }
 
 /// Standalone powder-temperature velocity resolution (MBA-737) — no trajectory solve.
@@ -20479,8 +20943,10 @@ fn handle_powder(
                 println!("  {:<20}{:.1} {}", temp_label, r.temp_display, temp_unit);
                 match r.shift_display {
                     Some(s) => println!(
-                        "  Resolved velocity:  {:.1} {}  ({:+.1})",
-                        r.velocity_display, vel_unit, s
+                        "  Resolved velocity:  {:.1} {}  ({})",
+                        r.velocity_display,
+                        vel_unit,
+                        signed_fixed(s, 1)
                     ),
                     None => println!(
                         "  Resolved velocity:  {:.1} {}",
@@ -20704,7 +21170,9 @@ fn handle_recoil(
         UnitSystem::Metric => result.recoil_velocity_mps,
     };
     let recoil_energy_display = match units {
-        UnitSystem::Imperial => result.recoil_energy_j * 0.737562, // J -> ft-lb
+        UnitSystem::Imperial => {
+            result.recoil_energy_j * ballistics_engine::constants::FOOT_POUNDS_PER_JOULE
+        } // J -> ft-lb
         UnitSystem::Metric => result.recoil_energy_j,
     };
     let impulse_display = match units {
@@ -20970,10 +21438,8 @@ fn handle_lead(
     windage_cf: f64,
     units: UnitSystem,
     output: OutputFormat,
-    // MBA-1323 Phase 2: saved-profile velocity-BC segments / Mach-Cd drag curve, already
-    // resolved to engine shapes by the caller. See build_trajectory_components's doc comment.
-    bc_segments_data: Option<Vec<BCSegmentData>>,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
+    // A saved profile's BC segments, drag curve and BC reference (`profile_load_drag`).
+    drag: LoadDrag,
 ) -> Result<(), Box<dyn Error>> {
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
@@ -21014,14 +21480,15 @@ fn handle_lead(
         wind_direction,
         end_m,
         step_m,
-        bc_segments_data,
-        custom_drag_table,
+        drag.bc_segments.clone(),
+        drag.drag_table.clone(),
         // MBA-1359: `lead` solves no zero, so a zero POI offset has nothing to bias here.
         0.0,
         0.0,
         // MBA-1396: lead exposes no --sight-offset flag (not a zero-solving command).
         0.0,
     );
+    drag.apply_to(&mut inputs);
     // The air refused up front, so a lead table whose every row would fail on it exits 1
     // with the cause instead of printing a table of failed rows and exiting 0.
     refuse_cli_air(&atmosphere, station_presence, units, station.labels())?;
@@ -21209,90 +21676,67 @@ fn handle_lead(
             println!("Positive lead = hold in the direction of target travel.");
             println!();
 
+            // The dial column is as wide as its header needs ("Lead (CLICKS)" is 13), so the
+            // header row and the data rows share one set of edges.
+            let lead_header = format!("Lead ({:>3})", adj_label);
+            let lead_w = lead_header.chars().count().max(10);
+            let mut widths = vec![10, 10, 10, lead_w, 10];
+            let mut headers = vec![
+                format!("Range ({:>2})", dist_unit),
+                "TOF (s)".to_string(),
+                format!("Lead ({:>3})", dist_unit),
+                lead_header,
+                "Intercept".to_string(),
+            ];
             if has_bodies {
-                println!("┌──────────┬──────────┬──────────┬──────────┬──────────┬──────────┐");
-                println!(
-                    "│Range ({:>2})│TOF (s)   │Lead ({:>3})│Lead ({:>3})│Intercept │Bodies    │",
-                    dist_unit, dist_unit, adj_label
-                );
-                println!("├──────────┼──────────┼──────────┼──────────┼──────────┼──────────┤");
-                for r in &rows {
-                    match &r.result {
-                        Ok(sol) => {
-                            let lead_disp = UnitConverter::distance_from_metric(sol.lead_m, units);
-                            // MBA-1358: dialed quantity — divided by the windage CF,
-                            // exactly once.
-                            let lead_adj = match adjustment_unit {
-                                AdjustmentUnit::Mil => sol.lead_mil / windage_cf,
-                                AdjustmentUnit::Moa => sol.lead_moa / windage_cf,
-                                AdjustmentUnit::Smoa | AdjustmentUnit::Iphy => {
-                                    sol.lead_mil * smoa_per_mil() / windage_cf
-                                }
-                                AdjustmentUnit::Clicks => windage_click
-                                    .map(|c| clicks_for(lead_disp / windage_cf, r.range, &c) as f64)
-                                    .unwrap_or(sol.lead_mil / windage_cf),
-                            };
-                            let intercept_disp =
-                                UnitConverter::distance_from_metric(sol.corrected_range_m, units);
-                            println!(
-                                "│{:>9.0} │{:>9.3} │{:>9.2} │{:>9.3} │{:>9.1} │{:>9.2} │",
-                                r.range,
-                                sol.time_of_flight_s,
-                                lead_disp,
-                                lead_adj,
-                                intercept_disp,
-                                r.bodies.unwrap_or(0.0)
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "│{:>9.0} │{:>9} │{:>9} │{:>9} │{:>9} │{:>9} │  {}",
-                                r.range, "--", "--", "--", "--", "--", e
-                            );
-                        }
-                    }
-                }
-                println!("└──────────┴──────────┴──────────┴──────────┴──────────┴──────────┘");
-            } else {
-                println!("┌──────────┬──────────┬──────────┬──────────┬──────────┐");
-                println!(
-                    "│Range ({:>2})│TOF (s)   │Lead ({:>3})│Lead ({:>3})│Intercept │",
-                    dist_unit, dist_unit, adj_label
-                );
-                println!("├──────────┼──────────┼──────────┼──────────┼──────────┤");
-                for r in &rows {
-                    match &r.result {
-                        Ok(sol) => {
-                            let lead_disp = UnitConverter::distance_from_metric(sol.lead_m, units);
-                            // MBA-1358: dialed quantity — divided by the windage CF,
-                            // exactly once.
-                            let lead_adj = match adjustment_unit {
-                                AdjustmentUnit::Mil => sol.lead_mil / windage_cf,
-                                AdjustmentUnit::Moa => sol.lead_moa / windage_cf,
-                                AdjustmentUnit::Smoa | AdjustmentUnit::Iphy => {
-                                    sol.lead_mil * smoa_per_mil() / windage_cf
-                                }
-                                AdjustmentUnit::Clicks => windage_click
-                                    .map(|c| clicks_for(lead_disp / windage_cf, r.range, &c) as f64)
-                                    .unwrap_or(sol.lead_mil / windage_cf),
-                            };
-                            let intercept_disp =
-                                UnitConverter::distance_from_metric(sol.corrected_range_m, units);
-                            println!(
-                                "│{:>9.0} │{:>9.3} │{:>9.2} │{:>9.3} │{:>9.1} │",
-                                r.range, sol.time_of_flight_s, lead_disp, lead_adj, intercept_disp
-                            );
-                        }
-                        Err(e) => {
-                            println!(
-                                "│{:>9.0} │{:>9} │{:>9} │{:>9} │{:>9} │  {}",
-                                r.range, "--", "--", "--", "--", e
-                            );
-                        }
-                    }
-                }
-                println!("└──────────┴──────────┴──────────┴──────────┴──────────┘");
+                widths.push(10);
+                headers.push("Bodies".to_string());
             }
+            println!("{}", grid_rule('┌', '┬', '┐', &widths));
+            println!("{}", grid_row(&headers, &widths));
+            println!("{}", grid_rule('├', '┼', '┤', &widths));
+            for r in &rows {
+                match &r.result {
+                    Ok(sol) => {
+                        let lead_disp = UnitConverter::distance_from_metric(sol.lead_m, units);
+                        // MBA-1358: dialed quantity — divided by the windage CF,
+                        // exactly once.
+                        let lead_adj = match adjustment_unit {
+                            AdjustmentUnit::Mil => sol.lead_mil / windage_cf,
+                            AdjustmentUnit::Moa => sol.lead_moa / windage_cf,
+                            AdjustmentUnit::Smoa | AdjustmentUnit::Iphy => {
+                                sol.lead_mil * smoa_per_mil() / windage_cf
+                            }
+                            AdjustmentUnit::Clicks => windage_click
+                                .map(|c| clicks_for(lead_disp / windage_cf, r.range, &c) as f64)
+                                .unwrap_or(sol.lead_mil / windage_cf),
+                        };
+                        let intercept_disp =
+                            UnitConverter::distance_from_metric(sol.corrected_range_m, units);
+                        let mut cells = vec![
+                            format!("{:>9.0} ", r.range),
+                            format!("{:>9.3} ", sol.time_of_flight_s),
+                            format!("{:>9.2} ", lead_disp),
+                            format!("{:>w$.3} ", lead_adj, w = lead_w - 1),
+                            format!("{:>9.1} ", intercept_disp),
+                        ];
+                        if has_bodies {
+                            cells.push(format!("{:>9.2} ", r.bodies.unwrap_or(0.0)));
+                        }
+                        println!("{}", grid_row(&cells, &widths));
+                    }
+                    Err(e) => {
+                        let mut cells = vec![format!("{:>9.0} ", r.range)];
+                        cells.extend(
+                            widths[1..]
+                                .iter()
+                                .map(|&w| format!("{:>w$} ", "--", w = w - 1)),
+                        );
+                        println!("{}  {}", grid_row(&cells, &widths), e);
+                    }
+                }
+            }
+            println!("{}", grid_rule('└', '┴', '┘', &widths));
         }
     }
 
@@ -21343,6 +21787,9 @@ fn handle_wind_card(
     station: &FlownStation,
     units: UnitSystem,
     output: OutputFormat,
+    // A saved profile's BC segments, drag curve and BC reference (`profile_load_drag`), flown
+    // in the zero and every flight.
+    drag: LoadDrag,
 ) -> Result<(), Box<dyn Error>> {
     let (temperature, pressure, humidity, altitude, station_presence) = (
         station.temperature,
@@ -21365,7 +21812,7 @@ fn handle_wind_card(
     // Calculate zero angle (no wind)
     let drag_model_enum = drag_model;
 
-    let zero_inputs = BallisticInputs {
+    let mut zero_inputs = BallisticInputs {
         bc_value: bc,
         bc_type: drag_model_enum,
         bullet_mass: mass_kg,
@@ -21379,6 +21826,7 @@ fn handle_wind_card(
         sight_offset_lateral_m,
         ..Default::default()
     };
+    drag.apply_to(&mut zero_inputs);
 
     let atmosphere = AtmosphericConditions {
         temperature: temperature_c,
@@ -21436,7 +21884,7 @@ fn handle_wind_card(
         for &ws in wind_speeds {
             let ws_m = UnitConverter::wind_to_metric(ws, units);
 
-            let flight = run_sampled_flight_with_station_presence(
+            let flight = run_sampled_flight_with_drag(
                 velocity_m,
                 bc,
                 mass_kg,
@@ -21455,11 +21903,7 @@ fn handle_wind_card(
                 // MBA-1476: the engine's own card grid, never the requested row spacing.
                 CARD_SAMPLE_INTERVAL_M,
                 zero_angle,
-                // wind-card does not yet consume saved-profile bc_segments/drag_curve
-                // (MBA-1323 Phase 2 follow-up) — see CLI_USAGE.md's a7p import section.
-                None,
-                None,
-                None,
+                &drag,
                 zero_poi_vertical_m,
                 zero_poi_horizontal_m,
                 sight_offset_lateral_m,
@@ -21480,8 +21924,10 @@ fn handle_wind_card(
                 };
                 let drift_yd = UnitConverter::distance_from_metric(sample.wind_drift_m, units);
                 // MBA-1358: windage CF applied once at the conversion boundary.
-                // MBA-1360: zero-set windage bias added before that division.
-                let drift_adj = adjustment_display(
+                // MBA-1360: the zero set's windage dial correction joins before that
+                // division, through the windage entry point (which flips its sign onto
+                // this drift-signed column).
+                let drift_adj = windage_adjustment_display(
                     drift_yd,
                     range_display,
                     adjustment_unit,
@@ -21601,46 +22047,57 @@ fn handle_wind_card(
                     );
                 }
 
-                // Header
-                let col_width = 10;
+                // Every cell is right-aligned with one space before the column's right edge;
+                // a column is 10 wide, or as wide as its header or widest drift needs, so the
+                // header row (`5 mph`) and the drift rows share one set of edges.
                 let range_header = format!("Range ({:>2})", dist_unit);
-                let mut header = format!("┌{:─>w$}", "", w = col_width);
-                for _ in wind_speeds {
-                    header += &format!("┬{:─>w$}", "", w = col_width);
+                let range_cells: Vec<String> = wind_rows
+                    .iter()
+                    .map(|r| format!("{:.0}", r.range))
+                    .collect();
+                let speed_headers: Vec<String> = wind_speeds
+                    .iter()
+                    .map(|ws| format!("{} {}", ws, wind_unit))
+                    .collect();
+                // `fixed`: a drift that rounds to zero reads 0.0, never -0.0.
+                let drift_cells: Vec<Vec<String>> = wind_rows
+                    .iter()
+                    .map(|r| r.wind_columns.iter().map(|d| fixed(*d, 1)).collect())
+                    .collect();
+                // The range header fills its column; every other cell keeps one trailing space.
+                let mut widths = vec![range_cells
+                    .iter()
+                    .map(|c| c.chars().count() + 1)
+                    .chain([range_header.chars().count(), 10])
+                    .max()
+                    .unwrap_or(10)];
+                for (j, header) in speed_headers.iter().enumerate() {
+                    let widest = drift_cells
+                        .iter()
+                        .filter_map(|row| row.get(j))
+                        .chain(std::iter::once(header))
+                        .map(|c| c.chars().count() + 1)
+                        .max()
+                        .unwrap_or(0);
+                    widths.push(widest.max(10));
                 }
-                header += "┐";
-                println!("{}", header);
+                let right = |text: &str, width: usize| format!("{:>w$} ", text, w = width - 1);
 
-                let mut label_row = format!("│{:<w$}", range_header, w = col_width);
-                for ws in wind_speeds {
-                    label_row += &format!("│{:>8} {} ", ws, wind_unit);
+                println!("{}", grid_rule('┌', '┬', '┐', &widths));
+                let mut header_cells = vec![range_header.clone()];
+                for (j, header) in speed_headers.iter().enumerate() {
+                    header_cells.push(right(header, widths[j + 1]));
                 }
-                label_row += "│";
-                println!("{}", label_row);
-
-                let mut sep = format!("├{:─>w$}", "", w = col_width);
-                for _ in wind_speeds {
-                    sep += &format!("┼{:─>w$}", "", w = col_width);
-                }
-                sep += "┤";
-                println!("{}", sep);
-
-                for r in &wind_rows {
-                    let mut row_str = format!("│{:>9.0} ", r.range);
-                    for d in &r.wind_columns {
-                        let d = if d.abs() < 1e-9 { 0.0 } else { *d };
-                        row_str += &format!("│{:>9.1} ", d);
+                println!("{}", grid_row(&header_cells, &widths));
+                println!("{}", grid_rule('├', '┼', '┤', &widths));
+                for (range_cell, row) in range_cells.iter().zip(&drift_cells) {
+                    let mut cells = vec![right(range_cell, widths[0])];
+                    for (j, cell) in row.iter().enumerate() {
+                        cells.push(right(cell, widths[j + 1]));
                     }
-                    row_str += "│";
-                    println!("{}", row_str);
+                    println!("{}", grid_row(&cells, &widths));
                 }
-
-                let mut footer = format!("└{:─>w$}", "", w = col_width);
-                for _ in wind_speeds {
-                    footer += &format!("┴{:─>w$}", "", w = col_width);
-                }
-                footer += "┘";
-                println!("{}", footer);
+                println!("{}", grid_rule('└', '┴', '┘', &widths));
             }
         }
     }
@@ -21665,166 +22122,18 @@ fn handle_wind_card(
 // Stability Analysis Handler (MBA-734)
 // ============================================================================
 
-/// Calculate the Miller stability factor and minimum twist rates
+/// Calculate the Miller stability factor and minimum twist rates: printed by the library's
+/// `stability`, which the browser terminal runs too.
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable stability CLI command shape"
 )]
 fn handle_stability(
-    mass: f64,
-    diameter: f64,
-    length: f64,
-    twist_rate: f64,
-    velocity: f64,
-    temperature: f64,
-    pressure: f64,
-    altitude: f64,
+    request: StabilityRequest,
     units: UnitSystem,
     output: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    // Convert to metric (SI) for the stability calculation
-    let mass_kg = UnitConverter::mass_to_metric(mass, units);
-    let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
-    let length_m = UnitConverter::sight_height_to_metric(length, units); // inches/mm to meters
-    let velocity_m = UnitConverter::velocity_to_metric(velocity, units);
-    let temperature_c = UnitConverter::temperature_to_metric(temperature, units);
-    let pressure_hpa = UnitConverter::pressure_to_metric(pressure, units);
-    let altitude_m = UnitConverter::altitude_to_metric(altitude, units);
-
-    // Twist rate: for imperial it's inches/turn, for metric it's mm/turn
-    // compute_stability_coefficient expects twist_rate in inches/turn
-    let twist_rate_inches = match units {
-        UnitSystem::Imperial => twist_rate,
-        UnitSystem::Metric => twist_rate / 25.4, // mm to inches
-    };
-
-    // Build BallisticInputs for the stability calculation
-    let inputs = BallisticInputs {
-        bullet_mass: mass_kg,
-        bullet_diameter: diameter_m,
-        bullet_length: length_m,
-        muzzle_velocity: velocity_m,
-        twist_rate: twist_rate_inches,
-        ..Default::default()
-    };
-
-    let atmo_params = (altitude_m, temperature_c, pressure_hpa, 1.0);
-
-    // Calculate stability factor
-    let sg = ballistics_engine::stability::compute_stability_coefficient(&inputs, atmo_params);
-
-    let status = if sg >= 1.5 {
-        "Fully Stable"
-    } else if sg >= 1.0 {
-        "Marginally Stable"
-    } else {
-        "UNSTABLE"
-    };
-
-    // Calculate minimum twist rate for Sg=1.5 and Sg=1.0 by binary search.
-    // Lower twist number = faster spin = higher Sg.
-    let find_twist_for_sg = |target_sg: f64| -> f64 {
-        let mut low = 1.0_f64; // 1 inch/turn (extremely fast)
-        let mut high = 40.0_f64; // 40 inches/turn (very slow)
-
-        for _ in 0..100 {
-            let mid = (low + high) / 2.0;
-            let test_inputs = BallisticInputs {
-                bullet_mass: mass_kg,
-                bullet_diameter: diameter_m,
-                bullet_length: length_m,
-                muzzle_velocity: velocity_m,
-                twist_rate: mid,
-                ..Default::default()
-            };
-            let test_sg = ballistics_engine::stability::compute_stability_coefficient(
-                &test_inputs,
-                atmo_params,
-            );
-            if test_sg > target_sg {
-                low = mid;
-            } else {
-                high = mid;
-            }
-            if (test_sg - target_sg).abs() < 0.001 {
-                break;
-            }
-        }
-        (low + high) / 2.0
-    };
-
-    let min_twist_1_5 = find_twist_for_sg(1.5);
-    let min_twist_1_0 = find_twist_for_sg(1.0);
-
-    // min_twist_* are in INCHES (compute_stability_coefficient treats twist_rate as inches/turn);
-    // convert to mm for metric so the JSON/CSV values match their labeled unit (the Table path
-    // already converts). Imperial is unchanged.
-    let (min15_out, min10_out) = match units {
-        UnitSystem::Imperial => (min_twist_1_5, min_twist_1_0),
-        UnitSystem::Metric => (min_twist_1_5 * 25.4, min_twist_1_0 * 25.4),
-    };
-
-    // Display units
-    let (len_unit, vel_unit, twist_display, min15_display, min10_display) = match units {
-        UnitSystem::Imperial => (
-            "\"",
-            "fps",
-            format!("1:{:.0}\" RH", twist_rate),
-            format!("1:{:.1}\"", min_twist_1_5),
-            format!("1:{:.1}\"", min_twist_1_0),
-        ),
-        UnitSystem::Metric => (
-            "mm",
-            "m/s",
-            format!("1:{:.0}mm RH", twist_rate),
-            format!("1:{:.1}mm", min_twist_1_5 * 25.4),
-            format!("1:{:.1}mm", min_twist_1_0 * 25.4),
-        ),
-    };
-
-    match output {
-        OutputFormat::Json => {
-            let json = serde_json::json!({
-                "stability_factor": (sg * 100.0).round() / 100.0,
-                "status": status,
-                "twist_rate": twist_rate,
-                "twist_rate_unit": if units == UnitSystem::Imperial { "in/turn" } else { "mm/turn" },
-                "min_twist_sg_1_5": (min15_out * 100.0).round() / 100.0,
-                "min_twist_sg_1_0": (min10_out * 100.0).round() / 100.0,
-                "bullet_length": length,
-                "bullet_diameter": diameter,
-                "bullet_mass": mass,
-                "muzzle_velocity": velocity,
-                "units": if units == UnitSystem::Imperial { "imperial" } else { "metric" },
-            });
-            println!("{}", serde_json::to_string_pretty(&json)?);
-        }
-        OutputFormat::Csv => {
-            println!("sg,status,twist_rate,min_twist_sg1.5,min_twist_sg1.0,length,velocity");
-            println!(
-                "{:.2},{},{:.1},{:.1},{:.1},{:.3},{:.0}",
-                sg, status, twist_rate, min15_out, min10_out, length, velocity
-            );
-        }
-        OutputFormat::Table | OutputFormat::Pdf => {
-            println!();
-            println!("╔════════════════════════════════════════╗");
-            println!("║         Stability Analysis            ║");
-            println!("╠════════════════════════════════════════╣");
-            println!("║ Stability Factor (Sg):  {:>12.2}  ║", sg);
-            println!("║ Status:              {:>14}  ║", status);
-            println!("║ Twist Rate:          {:>14}  ║", twist_display);
-            println!("║ Min Twist (Sg=1.5):  {:>14}  ║", min15_display);
-            println!("║ Min Twist (Sg=1.0):  {:>14}  ║", min10_display);
-            println!("║ Bullet Length:     {:>12.3}{:>4}  ║", length, len_unit);
-            println!(
-                "║ Muzzle Velocity:     {:>10.0} {:<3}  ║",
-                velocity, vel_unit
-            );
-            println!("╚════════════════════════════════════════╝");
-        }
-    }
-
+    print!("{}", stability(request, units, command_format(output))?);
     Ok(())
 }
 
@@ -21832,7 +22141,8 @@ fn handle_stability(
 // Range Table Handler (MBA-733)
 // ============================================================================
 
-/// Generate a comprehensive range table combining drop, wind, velocity, energy, and ToF
+/// Generate a comprehensive range table combining drop, wind, velocity, energy, and ToF:
+/// printed by the library's `range_table`, which the browser terminal runs too.
 #[allow(
     clippy::too_many_arguments,
     reason = "flat arguments mirror the stable range-table CLI command shape"
@@ -21850,461 +22160,72 @@ fn handle_range_table(
     wind_speed: f64,
     wind_direction: f64,
     adjustment_unit: AdjustmentUnit,
-    // MBA-1410: independent windage-axis unit for the Wind column (Drop stays on
-    // `adjustment_unit`, the elevation axis) — already resolved/validated by the caller
-    // (`resolve_windage_unit`).
+    // MBA-1410: independent windage-axis unit for the Wind column — already
+    // resolved/validated by the caller (`resolve_windage_unit`).
     windage_unit: AdjustmentUnit,
-    // Resolved turret click graduations for `--adjustment-unit clicks`: Some(...) iff
-    // that axis's own unit is Clicks (see the caller's `resolve_click_values` +
-    // `resolve_windage_unit` gating), None otherwise.
+    // Resolved turret click graduations for `--adjustment-unit clicks`.
     elevation_click: Option<ClickValue>,
     windage_click: Option<ClickValue>,
-    // MBA-1358: per-axis tracking CFs (flag-over-profile, resolved by the caller):
-    // Drop dial values ÷elevation_cf, Wind dial values ÷windage_cf, exactly once each
-    // via the shared adjustment_display boundary. Raw inches never scale.
+    // MBA-1358: per-axis tracking CFs (flag-over-profile, resolved by the caller).
     elevation_cf: f64,
     windage_cf: f64,
-    // MBA-1360: the selected zero set's per-axis dial corrections (MILs; 0.0 = no
-    // set), added to the true angular need before each CF division above.
+    // MBA-1360: the selected zero set's per-axis dial corrections (MILs; 0.0 = no set).
     zero_set_elevation_bias_mil: f64,
     zero_set_windage_bias_mil: f64,
     sight_height: f64,
-    // MBA-1359: deliberate POI offset at the zero range, METERS (already resolved
-    // CLI-over-profile and converted by the dispatch).
+    // MBA-1359: deliberate POI offset at the zero range, METERS.
     zero_poi_vertical_m: f64,
     zero_poi_horizontal_m: f64,
     // MBA-1396: lateral sight-mount offset, METERS.
     sight_offset_lateral_m: f64,
-    // The station the command flies (`flown_profile_station`): each reading a typed flag, else
-    // the saved profile's stored value, else the default, with its presence and its name.
+    // The station the command flies (`flown_profile_station`).
     station: &FlownStation,
     units: UnitSystem,
     output: OutputFormat,
+    // A saved profile's BC segments, drag curve and BC reference (`profile_load_drag`).
+    drag: LoadDrag,
 ) -> Result<(), Box<dyn Error>> {
-    let (temperature, pressure, humidity, altitude, station_presence) = (
-        station.temperature,
-        station.pressure,
-        station.humidity,
-        station.altitude,
-        station.presence,
-    );
-    // Convert to metric
-    let velocity_m = UnitConverter::velocity_to_metric(velocity, units);
-    let mass_kg = UnitConverter::mass_to_metric(mass, units);
-    let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
-    let sight_height_m = UnitConverter::sight_height_to_metric(sight_height, units);
-    let zero_distance_m = UnitConverter::distance_to_metric(zero_distance, units);
-    let temperature_c = UnitConverter::temperature_to_metric(temperature, units);
-    let pressure_hpa = UnitConverter::pressure_to_metric(pressure, units);
-    let altitude_m = UnitConverter::altitude_to_metric(altitude, units);
-    let wind_speed_m = UnitConverter::wind_to_metric(wind_speed, units);
-    let end_m = UnitConverter::distance_to_metric(end, units);
-
-    // Calculate zero angle (no wind for clean zero)
-    let drag_model_enum = drag_model;
-
-    let zero_inputs = BallisticInputs {
-        bc_value: bc,
-        bc_type: drag_model_enum,
-        bullet_mass: mass_kg,
-        muzzle_velocity: velocity_m,
-        bullet_diameter: diameter_m,
-        bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
-        sight_height: sight_height_m,
-        use_rk4: true,
-        zero_poi_vertical_m,
-        zero_poi_horizontal_m,
-        sight_offset_lateral_m,
-        ..Default::default()
-    };
-
-    let atmosphere = AtmosphericConditions {
-        temperature: temperature_c,
-        pressure: pressure_hpa,
-        humidity,
-        altitude: altitude_m,
-    };
-    // The air refused up front, in the CLI's words, before any solve.
-    refuse_cli_air(&atmosphere, station_presence, units, station.labels())?;
-
-    let zero_angle = ballistics_engine::calculate_zero_angle_with_station_presence(
-        zero_inputs,
-        zero_distance_m,
-        sight_height_m,
-        WindConditions::default(),
-        atmosphere,
-        station_presence,
-    )
-    .map_err(|e| station.labels().error(e, units))?;
-
-    // Run trajectory WITH wind (for wind drift values)
-    // range-table does not yet consume saved-profile bc_segments/drag_curve (MBA-1323
-    // Phase 2 follow-up) — see CLI_USAGE.md's a7p import section.
-    let wind_flight = run_sampled_flight_with_station_presence(
-        velocity_m,
-        bc,
-        mass_kg,
-        diameter_m,
-        drag_model,
-        sight_height_m,
-        temperature_c,
-        pressure_hpa,
-        humidity,
-        altitude_m,
-        wind_speed_m,
-        wind_direction,
-        // MBA-1476: at least one whole grid cell past the last row asked for — see
-        // card_sample_max_range_m for why that headroom decides reachability.
-        card_sample_max_range_m(end_m),
-        // MBA-1476: the engine's own card grid, never the requested row spacing.
-        CARD_SAMPLE_INTERVAL_M,
-        zero_angle,
-        None,
-        None,
-        None,
-        zero_poi_vertical_m,
-        zero_poi_horizontal_m,
-        sight_offset_lateral_m,
-        Some(zero_distance_m),
-        station_presence,
-    )
-    .map_err(|e| station.labels().error(e, units))?;
-
-    // Run trajectory WITHOUT wind (for pure drop)
-    let no_wind_flight = run_sampled_flight_with_station_presence(
-        velocity_m,
-        bc,
-        mass_kg,
-        diameter_m,
-        drag_model,
-        sight_height_m,
-        temperature_c,
-        pressure_hpa,
-        humidity,
-        altitude_m,
-        0.0,
-        0.0,
-        // MBA-1476: at least one whole grid cell past the last row asked for — see
-        // card_sample_max_range_m for why that headroom decides reachability.
-        card_sample_max_range_m(end_m),
-        // MBA-1476: the engine's own card grid, never the requested row spacing.
-        CARD_SAMPLE_INTERVAL_M,
-        zero_angle,
-        None,
-        None,
-        None,
-        zero_poi_vertical_m,
-        zero_poi_horizontal_m,
-        sight_offset_lateral_m,
-        Some(zero_distance_m),
-        station_presence,
-    )
-    .map_err(|e| station.labels().error(e, units))?;
-
-    // Build output rows. MBA-1410: Drop is the elevation axis, Wind the (possibly
-    // different) windage axis.
-    let elev_label = adjustment_unit_label(adjustment_unit);
-    let wind_label = adjustment_unit_label(windage_unit);
-
-    let (dist_unit, vel_unit, energy_unit, drop_unit, wind_unit_label) = match units {
-        UnitSystem::Imperial => ("yd", "fps", "ft-lb", "in", "mph"),
-        UnitSystem::Metric => ("m", "m/s", "J", "mm", "m/s"),
-    };
-
-    // Both flights feed every row, so the card can only run as far as the shorter of them.
-    let reach_m = wind_flight.reach_m.min(no_wind_flight.reach_m);
-
-    let mut rows: Vec<CardRow> = Vec::new();
-    let mut truncation: Option<CardTruncation> = None;
-    let mut current_range = start;
-
-    while current_range <= end + 0.1 {
-        let (Some(nw), Some(w)) = (
-            card_row_sample(&no_wind_flight.samples, current_range, units),
-            card_row_sample(&wind_flight.samples, current_range, units),
-        ) else {
-            // MBA-1476 follow-up: the rows the flight DOES reach are still the shooter's
-            // card. Stop here, print them, and say what was left out.
-            let Some(last) = rows.last() else {
-                return Err(card_no_rows_error(current_range, reach_m, units));
-            };
-            truncation = Some(card_truncation(end, last.range, reach_m, units));
-            break;
-        };
-        // MBA-1476: the row's OWN range on both axes.
-        let range_display = current_range;
-
-        let drop_linear = match units {
-            UnitSystem::Imperial => nw.drop_m / 0.0254,
-            UnitSystem::Metric => nw.drop_m * 1000.0,
-        };
-
-        let drop_yd = UnitConverter::distance_from_metric(nw.drop_m, units);
-        let drop_adj = adjustment_display(
-            drop_yd,
-            range_display,
+    let output = range_table(
+        RangeTableRequest {
+            velocity,
+            bc,
+            mass,
+            diameter,
+            drag_model,
+            zero_distance,
+            start,
+            end,
+            step,
+            wind_speed,
+            wind_direction,
             adjustment_unit,
-            elevation_click,
-            zero_set_elevation_bias_mil,
-            elevation_cf,
-        )
-        .value;
-
-        let wind_linear = match units {
-            UnitSystem::Imperial => w.wind_drift_m / 0.0254,
-            UnitSystem::Metric => w.wind_drift_m * 1000.0,
-        };
-
-        let drift_yd = UnitConverter::distance_from_metric(w.wind_drift_m, units);
-        let wind_adj = windage_adjustment_display(
-            drift_yd,
-            range_display,
             windage_unit,
+            elevation_click,
             windage_click,
-            zero_set_windage_bias_mil,
+            elevation_cf,
             windage_cf,
-        )
-        .value;
-
-        rows.push(CardRow {
-            range: current_range,
-            drop_linear: Some(drop_linear),
-            drop_adj: Some(drop_adj),
-            come_up: None,
-            wind_linear: Some(wind_linear),
-            wind_adj: Some(wind_adj),
-            velocity: Some(UnitConverter::velocity_from_metric(nw.velocity_mps, units)),
-            energy: Some(UnitConverter::energy_from_metric(nw.energy_j, units)),
-            time: Some(nw.time_s),
-            lead_adj: None,
-            wind_columns: Vec::new(),
-        });
-
-        current_range += step;
-    }
-
-    match output {
-        OutputFormat::Json => {
-            let json_rows: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "range": r.range,
-                        "drop": r.drop_linear,
-                        "drop_adj": r.drop_adj,
-                        "wind_drift": r.wind_linear,
-                        "wind_adj": r.wind_adj,
-                        "velocity": r.velocity,
-                        "energy": r.energy,
-                        "time": r.time,
-                    })
-                })
-                .collect();
-            let mut json = serde_json::json!({
-                "zero_distance": zero_distance,
-                "wind_speed": wind_speed,
-                "wind_direction": wind_direction,
-                // "adjustment_unit" kept for backward compatibility (== the elevation
-                // axis, i.e. byte-identical to pre-MBA-1410 output).
-                "adjustment_unit": elev_label,
-                "distance_unit": dist_unit,
-                "velocity_unit": vel_unit,
-                "energy_unit": energy_unit,
-                "drop_unit": drop_unit,
-                "data": json_rows,
-            });
-            // Tier 2 review I2 fix: "windage_unit" is additive and must only appear when
-            // --windage-unit actually diverged from the elevation axis, matching
-            // MBA-1402's skip_serializing_if pattern -- otherwise every default-path
-            // range-table run (no --windage-unit) would gain an unconditional new key
-            // relative to the merge base.
-            if windage_unit != adjustment_unit {
-                json["windage_unit"] = serde_json::json!(wind_label);
-            }
-            if let Some(truncation) = &truncation {
-                json["truncated"] = card_truncation_json(truncation, units);
-            }
-            println!("{}", serde_json::to_string_pretty(&json)?);
-        }
-        OutputFormat::Csv => {
-            println!(
-                "range_{},drop_{},drop_{},wind_{},wind_{},velocity_{},energy_{},tof_s",
-                dist_unit,
-                drop_unit,
-                elev_label.to_lowercase(),
-                drop_unit,
-                wind_label.to_lowercase(),
-                vel_unit,
-                energy_unit
-            );
-            for r in &rows {
-                println!(
-                    "{:.0},{:.1},{:.3},{:.1},{:.2},{:.0},{:.0},{:.2}",
-                    r.range,
-                    r.drop_linear.unwrap(),
-                    r.drop_adj.unwrap(),
-                    r.wind_linear.unwrap(),
-                    r.wind_adj.unwrap(),
-                    r.velocity.unwrap(),
-                    r.energy.unwrap(),
-                    r.time.unwrap()
-                );
-            }
-        }
-        OutputFormat::Table | OutputFormat::Pdf => {
-            println!();
-            println!(
-                "Range Table (zero: {:.0} {}, {:.0} {} crosswind)",
-                zero_distance, dist_unit, wind_speed, wind_unit_label
-            );
-            println!(
-                "┌───────┬─────────┬─────────┬─────────┬─────────┬─────────┬─────────┬───────┐"
-            );
-            println!(
-                "│Range  │Drop     │Drop     │Wind     │Wind     │Vel      │Energy   │ToF    │"
-            );
-            println!("│({:>2})   │({:>2})     │({:>3})    │({:>2})     │({:>3})    │({:>3})    │({:>4})   │(s)    │",
-                     dist_unit, drop_unit, elev_label, drop_unit, wind_label, vel_unit, energy_unit);
-            println!(
-                "├───────┼─────────┼─────────┼─────────┼─────────┼─────────┼─────────┼───────┤"
-            );
-            for r in &rows {
-                println!("{}", range_table_row_line(r));
-            }
-            println!(
-                "└───────┴─────────┴─────────┴─────────┴─────────┴─────────┴─────────┴───────┘"
-            );
-        }
-    }
-
-    if let Some(truncation) = &truncation {
-        warn_card_truncated(truncation, units);
-    }
-
+            zero_set_elevation_bias_mil,
+            zero_set_windage_bias_mil,
+            sight_height,
+            zero_poi_vertical_m,
+            zero_poi_horizontal_m,
+            sight_offset_lateral_m,
+            drag,
+        },
+        station,
+        units,
+        command_format(output),
+    )?;
+    print_command_output(&output);
     Ok(())
 }
 
-/// Range Table data row, extracted (0.33.0 decision-support Task 9) so the range/drop-
-/// linear/drop-adj/wind-linear/wind-adj/velocity/energy/time column wiring is
-/// unit-testable without spinning up the whole CLI -- see `card_row_sentinel_tests` for
-/// the anti-transposition regression guard this enables (a `drop_adj`<->`wind_adj` swap
-/// here must fail that test, since the two columns sit right next to each other).
-fn range_table_row_line(r: &CardRow) -> String {
-    format!(
-        "│{:>6.0} │{:>8.1} │{:>8.3} │{:>8.1} │{:>8.2} │{:>8.0} │{:>8.0} │{:>6.2} │",
-        r.range,
-        r.drop_linear.unwrap(),
-        r.drop_adj.unwrap(),
-        r.wind_linear.unwrap(),
-        r.wind_adj.unwrap(),
-        r.velocity.unwrap(),
-        r.energy.unwrap(),
-        r.time.unwrap()
-    )
-}
-
-/// One load's CLI/profile SPEC in a `compare` run, in DISPLAY units per the session
-/// `--units`. `bc_segments_data`/`custom_drag_table` come only from saved profiles
-/// (inline `--load` specs are scalar-BC by design) and are threaded into BOTH the zero
-/// solve and the sampled runs so the zero uses the same drag physics (MBA-735).
-///
-/// Named `CompareLoadSpec` (0.33.0 decision-support Task 9) to free the name
-/// `CompareLoad` for the thin per-load `{ name, rows: Vec<CardRow> }` result type
-/// `handle_compare` builds from it.
-struct CompareLoadSpec {
-    name: String,
-    drag_model: DragModel,
-    bc: f64,
-    mass: f64,
-    velocity: f64,
-    diameter: f64,
-    bc_segments_data: Option<Vec<BCSegmentData>>,
-    custom_drag_table: Option<ballistics_engine::drag::DragTable>,
-    /// The air a load from a saved profile flies (its stored weather, each typed flag winning);
-    /// `None` for a `--load` spec, which flies the shared typed-or-default air.
-    air: Option<FlownStation>,
-}
-
-/// Parse a `--load` spec: `NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER]` (MBA-735).
-/// Follows the `--wind-segment` colon convention; all numbers are display units.
-fn parse_compare_load_spec(
-    spec: &str,
-    units: UnitSystem,
-) -> Result<CompareLoadSpec, Box<dyn Error>> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    if parts.len() != 5 && parts.len() != 6 {
-        return Err(format!(
-            "invalid --load '{spec}': expected NAME:DRAG:BC:MASS:VELOCITY[:DIAMETER] \
-             (5 or 6 colon-separated fields; NAME must not contain ':')"
-        )
-        .into());
-    }
-    let name = parts[0].trim();
-    if name.is_empty() {
-        return Err(format!("invalid --load '{spec}': NAME is empty").into());
-    }
-    let drag_model = DragModel::from_str(parts[1].trim()).ok_or_else(|| {
-        format!(
-            "invalid --load '{spec}': DRAG '{}' is not a recognized drag model \
-             (g1, g2, g5, g6, g7, g8, gi, gs, ra4)",
-            parts[1].trim()
-        )
-    })?;
-    let num = |i: usize, field: &str| -> Result<f64, Box<dyn Error>> {
-        let v: f64 = parts[i].trim().parse().map_err(|_| {
-            format!(
-                "invalid --load '{spec}': {field} '{}' is not a number",
-                parts[i]
-            )
-        })?;
-        if !v.is_finite() || v <= 0.0 {
-            return Err(format!("invalid --load '{spec}': {field} must be finite and > 0").into());
-        }
-        Ok(v)
-    };
-    let bc = num(2, "BC")?;
-    let mass = num(3, "MASS")?;
-    let velocity = num(4, "VELOCITY")?;
-    let diameter = if parts.len() == 6 {
-        num(5, "DIAMETER")?
-    } else {
-        match units {
-            UnitSystem::Imperial => 0.308,
-            UnitSystem::Metric => 7.82,
-        }
-    };
-    Ok(CompareLoadSpec {
-        name: name.to_string(),
-        drag_model,
-        bc,
-        mass,
-        velocity,
-        diameter,
-        bc_segments_data: None,
-        custom_drag_table: None,
-        air: None,
-    })
-}
-
-/// One load's air for `compare`'s note, in the run's units: `95 °F, 25.50 inHg, 90 %, 5000 ft`.
-fn air_summary(air: &FlownStation, units: UnitSystem) -> String {
-    let (temperature_unit, pressure_unit, pressure_digits, altitude_unit) = match units {
-        UnitSystem::Imperial => ("°F", "inHg", 2, "ft"),
-        UnitSystem::Metric => ("°C", "hPa", 1, "m"),
-    };
-    format!(
-        "{:.1} {temperature_unit}, {:.*} {pressure_unit}, {:.1} %, {:.0} {altitude_unit}",
-        air.temperature, pressure_digits, air.pressure, air.humidity, air.altitude
-    )
-}
-
-/// Side-by-side multi-load comparison (MBA-735): every load is zeroed independently at
-/// the shared zero distance, then run through identical wind/atmosphere; rows mirror
-/// `range-table` semantics (pure drop from a no-wind pass, drift from the wind pass).
-/// Like range-table, saved-profile bc_segments/drag_curve are not consumed here.
+/// Side-by-side multi-load comparison (MBA-735): printed by the library's `compare`, which the
+/// browser terminal runs too. A note that the loads fly different air reaches stderr before
+/// anything else, whether or not the run then succeeds.
 #[allow(clippy::too_many_arguments)] // mirrors the sibling range-table handler
 fn handle_compare(
-    loads: Vec<CompareLoadSpec>,
+    loads: Vec<CompareLoad>,
     zero_distance: f64,
     start: f64,
     end: f64,
@@ -22312,530 +22233,53 @@ fn handle_compare(
     wind_speed: f64,
     wind_direction: f64,
     adjustment_unit: AdjustmentUnit,
-    // MBA-1410: independent windage-axis unit for the Wind column (Drop stays on
-    // `adjustment_unit`, the elevation axis) — already resolved/validated by the caller.
     windage_unit: AdjustmentUnit,
     // Resolved turret click graduations for `--adjustment-unit clicks`. `compare` has no
-    // single `--profile` (it compares multiple loads, each optionally from its own saved
-    // profile), so these come ONLY from the explicit CLI flags -- never a per-load
-    // profile's own elevation_click/windage_click.
+    // single `--profile`, so these come ONLY from the explicit CLI flags.
     elevation_click: Option<ClickValue>,
     windage_click: Option<ClickValue>,
-    // MBA-1358: per-axis tracking CFs — CLI flags only (compare has no single
-    // profile), dividing every load's dial columns identically via adjustment_display.
     elevation_cf: f64,
     windage_cf: f64,
     sight_height: f64,
-    // MBA-1359: deliberate POI offset at the zero range, METERS (converted by the
-    // dispatch). Shared conditions like sight_height: applied identically to every load.
     zero_poi_vertical_m: f64,
     zero_poi_horizontal_m: f64,
-    // MBA-1396: lateral sight-mount offset, METERS; shared across loads like sight_height.
     sight_offset_lateral_m: f64,
     // The air a `--load` spec flies (`flown_profile_station` with no profile): the typed
-    // flags, else the defaults. A load from a saved profile carries its own (`load.air`): its
-    // stored weather, with each typed flag winning over the stored value.
+    // flags, else the defaults. A load from a saved profile carries its own (`load.air`).
     shared_air: &FlownStation,
     units: UnitSystem,
     output: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    // Shared conditions in metric
-    let sight_height_m = UnitConverter::sight_height_to_metric(sight_height, units);
-    let zero_distance_m = UnitConverter::distance_to_metric(zero_distance, units);
-    let wind_speed_m = UnitConverter::wind_to_metric(wind_speed, units);
-    let end_m = UnitConverter::distance_to_metric(end, units);
-
-    // The air each load flies, and the first load's (the delta baseline's), which the
-    // conditions block reports. A load that flies other air reports its own.
-    let air_of = |load: &CompareLoadSpec| -> FlownStation {
-        load.air.clone().unwrap_or_else(|| shared_air.clone())
-    };
-    let baseline_air = loads.first().map_or_else(|| shared_air.clone(), air_of);
-    let (temperature, pressure, humidity, altitude) = (
-        baseline_air.temperature,
-        baseline_air.pressure,
-        baseline_air.humidity,
-        baseline_air.altitude,
-    );
-    // Every load's air refused up front, in the CLI's words, before any solve.
-    for load in &loads {
-        let air = air_of(load);
-        refuse_cli_air(&air.metric(units), air.presence, units, air.labels())?;
-    }
-    if loads
-        .iter()
-        .any(|load| !air_of(load).same_air(&baseline_air))
-    {
-        let each: Vec<String> = loads
-            .iter()
-            .map(|load| format!("'{}' {}", load.name, air_summary(&air_of(load), units)))
-            .collect();
-        eprintln!(
-            "note: the loads fly different air, because a saved profile flies its stored weather \
-             for each of --temperature, --pressure, --humidity and --altitude not typed: {}",
-            each.join("; ")
-        );
-    }
-
-    // Thin per-load result: the shared `ranges` grid below indexes both `rows` here and
-    // every other load's `rows` identically, so `results[li].rows[ri]` is load `li` at
-    // `ranges[ri]` (used by the delta-vs-baseline JSON and the Table/CSV writers).
-    struct CompareLoad {
-        name: String,
-        rows: Vec<CardRow>,
-    }
-
-    // The shared range grid (display units)
-    let mut ranges: Vec<f64> = Vec::new();
-    let mut r = start;
-    while r <= end + 0.1 {
-        ranges.push(r);
-        r += step;
-    }
-
-    let mut results: Vec<CompareLoad> = Vec::new();
-    // Parallel to `results`/`loads` (one push per loop iteration below): CardRow has no
-    // slot for a per-load scalar like the zero angle, so it stays out-of-band here exactly
-    // as it always has, just no longer bundled into the row-collection struct.
-    let mut zero_angles_deg: Vec<f64> = Vec::new();
-    // Likewise parallel: how far each load's flight actually got (meters), so a card trimmed
-    // to the shortest column can quote the reach of the load that set it.
-    let mut reaches_m: Vec<f64> = Vec::new();
-    for load in &loads {
-        let air = air_of(load);
-        let atmosphere = air.metric(units);
-        let station_presence = air.presence;
-        let (temperature_c, pressure_hpa, humidity, altitude_m) = (
-            atmosphere.temperature,
-            atmosphere.pressure,
-            atmosphere.humidity,
-            atmosphere.altitude,
-        );
-        let velocity_m = UnitConverter::velocity_to_metric(load.velocity, units);
-        let mass_kg = UnitConverter::mass_to_metric(load.mass, units);
-        let diameter_m = UnitConverter::diameter_to_metric(load.diameter, units);
-        let drag_model_enum = load.drag_model;
-
-        let zero_inputs = BallisticInputs {
-            bc_value: load.bc,
-            bc_type: drag_model_enum,
-            bullet_mass: mass_kg,
-            muzzle_velocity: velocity_m,
-            bullet_diameter: diameter_m,
-            bullet_length: fallback_bullet_length_m(diameter_m, mass_kg),
-            sight_height: sight_height_m,
-            use_rk4: true,
-            // The zero must use the same drag physics as the trajectory runs below.
-            use_bc_segments: load.bc_segments_data.is_some(),
-            bc_segments_data: load.bc_segments_data.clone(),
-            custom_drag_table: load.custom_drag_table.clone(),
-            zero_poi_vertical_m,
-            zero_poi_horizontal_m,
-            sight_offset_lateral_m,
-            ..Default::default()
-        };
-        let zero_angle = ballistics_engine::calculate_zero_angle_with_station_presence(
-            zero_inputs,
-            zero_distance_m,
-            sight_height_m,
-            WindConditions::default(),
-            atmosphere.clone(),
-            station_presence,
-        )
-        .map_err(|e| air.labels().error(e, units))
-        .map_err(|e| format!("load '{}': zeroing failed: {e}", load.name))?;
-
-        let wind_flight = run_sampled_flight_with_station_presence(
-            velocity_m,
-            load.bc,
-            mass_kg,
-            diameter_m,
-            load.drag_model,
-            sight_height_m,
-            temperature_c,
-            pressure_hpa,
-            humidity,
-            altitude_m,
-            wind_speed_m,
+    let mut notes = Vec::new();
+    let result = compare(
+        CompareRequest {
+            loads,
+            zero_distance,
+            start,
+            end,
+            step,
+            wind_speed,
             wind_direction,
-            // MBA-1476: at least one whole grid cell past the last row asked for — see
-            // card_sample_max_range_m for why that headroom decides reachability.
-            card_sample_max_range_m(end_m),
-            // MBA-1476: the engine's own card grid, never the requested row spacing.
-            CARD_SAMPLE_INTERVAL_M,
-            zero_angle,
-            load.bc_segments_data.clone(),
-            load.custom_drag_table.clone(),
-            None,
+            adjustment_unit,
+            windage_unit,
+            elevation_click,
+            windage_click,
+            elevation_cf,
+            windage_cf,
+            sight_height,
             zero_poi_vertical_m,
             zero_poi_horizontal_m,
             sight_offset_lateral_m,
-            Some(zero_distance_m),
-            station_presence,
-        )
-        .map_err(|e| air.labels().error(e, units))
-        .map_err(|e| format!("load '{}': {e}", load.name))?;
-        let no_wind_flight = run_sampled_flight_with_station_presence(
-            velocity_m,
-            load.bc,
-            mass_kg,
-            diameter_m,
-            load.drag_model,
-            sight_height_m,
-            temperature_c,
-            pressure_hpa,
-            humidity,
-            altitude_m,
-            0.0,
-            0.0,
-            // MBA-1476: at least one whole grid cell past the last row asked for — see
-            // card_sample_max_range_m for why that headroom decides reachability.
-            card_sample_max_range_m(end_m),
-            // MBA-1476: the engine's own card grid, never the requested row spacing.
-            CARD_SAMPLE_INTERVAL_M,
-            zero_angle,
-            load.bc_segments_data.clone(),
-            load.custom_drag_table.clone(),
-            None,
-            zero_poi_vertical_m,
-            zero_poi_horizontal_m,
-            sight_offset_lateral_m,
-            Some(zero_distance_m),
-            station_presence,
-        )
-        .map_err(|e| air.labels().error(e, units))
-        .map_err(|e| format!("load '{}': {e}", load.name))?;
-
-        // Both flights feed every row, so this load can only run as far as the shorter.
-        let reach_m = wind_flight.reach_m.min(no_wind_flight.reach_m);
-
-        let mut rows: Vec<CardRow> = Vec::new();
-        for &range_display in &ranges {
-            // MBA-1476: interpolated exactly at the requested range, never the nearest
-            // sample. A range this load's flight does not span ends ITS column here; the
-            // shared range axis is trimmed to the shortest column once every load is solved.
-            let (Some(nw), Some(w)) = (
-                card_row_sample(&no_wind_flight.samples, range_display, units),
-                card_row_sample(&wind_flight.samples, range_display, units),
-            ) else {
-                if rows.is_empty() {
-                    return Err(format!(
-                        "load '{}': {}",
-                        load.name,
-                        card_no_rows_error(range_display, reach_m, units)
-                    )
-                    .into());
-                }
-                break;
-            };
-            let drop_linear = match units {
-                UnitSystem::Imperial => nw.drop_m / 0.0254,
-                UnitSystem::Metric => nw.drop_m * 1000.0,
-            };
-            let drop_yd = UnitConverter::distance_from_metric(nw.drop_m, units);
-            // MBA-1360: compare has no --zero-set (multiple loads, no single profile to
-            // look a set up in — the MBA-1358 flag-only precedent), so its bias is 0.0.
-            let drop_adj = adjustment_display(
-                drop_yd,
-                range_display,
-                adjustment_unit,
-                elevation_click,
-                0.0,
-                elevation_cf,
-            )
-            .value;
-            let wind_linear = match units {
-                UnitSystem::Imperial => w.wind_drift_m / 0.0254,
-                UnitSystem::Metric => w.wind_drift_m * 1000.0,
-            };
-            let drift_yd = UnitConverter::distance_from_metric(w.wind_drift_m, units);
-            let wind_adj = windage_adjustment_display(
-                drift_yd,
-                range_display,
-                windage_unit,
-                windage_click,
-                0.0,
-                windage_cf,
-            )
-            .value;
-            rows.push(CardRow {
-                range: range_display,
-                drop_linear: Some(drop_linear),
-                drop_adj: Some(drop_adj),
-                come_up: None,
-                wind_linear: Some(wind_linear),
-                wind_adj: Some(wind_adj),
-                velocity: Some(UnitConverter::velocity_from_metric(nw.velocity_mps, units)),
-                energy: Some(UnitConverter::energy_from_metric(nw.energy_j, units)),
-                time: Some(nw.time_s),
-                lead_adj: None,
-                wind_columns: Vec::new(),
-            });
-        }
-        zero_angles_deg.push(zero_angle.to_degrees());
-        reaches_m.push(reach_m);
-        results.push(CompareLoad {
-            name: load.name.clone(),
-            rows,
-        });
+        },
+        shared_air,
+        units,
+        command_format(output),
+        &mut notes,
+    );
+    for note in &notes {
+        eprintln!("{note}");
     }
-
-    // Every load shares one range axis — `results[li].rows[ri]` is load `li` at `ranges[ri]` —
-    // so a load whose flight ends early ends the card for all of them. Trim to the shortest
-    // column and name the load that set it (MBA-1476 follow-up).
-    let shortest = results
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, res)| res.rows.len())
-        .map(|(li, res)| (li, res.name.clone(), res.rows.len()));
-    let truncation = match shortest {
-        Some((li, name, common)) if common < ranges.len() => {
-            let last_row = ranges[common - 1];
-            ranges.truncate(common);
-            for res in &mut results {
-                res.rows.truncate(common);
-            }
-            Some((name, card_truncation(end, last_row, reaches_m[li], units)))
-        }
-        _ => None,
-    };
-
-    // MBA-1410: Drop is the elevation axis, Wind/drift the (possibly different)
-    // windage axis.
-    let elev_label = adjustment_unit_label(adjustment_unit);
-    let wind_label = adjustment_unit_label(windage_unit);
-    let (dist_unit, vel_unit, energy_unit, drop_unit, wind_unit_label) = match units {
-        UnitSystem::Imperial => ("yd", "fps", "ft-lb", "in", "mph"),
-        UnitSystem::Metric => ("m", "m/s", "J", "mm", "m/s"),
-    };
-
-    match output {
-        OutputFormat::Json => {
-            let mut json = serde_json::json!({
-                "compare": {
-                    "loads": loads.iter().zip(zero_angles_deg.iter()).map(|(l, &zero_angle_deg)| {
-                        let mut entry = serde_json::json!({
-                            "name": l.name,
-                            "drag_model": l.drag_model.to_string(),
-                            "bc": l.bc,
-                            "mass": l.mass,
-                            "velocity": l.velocity,
-                            "diameter": l.diameter,
-                            "zero_angle_deg": zero_angle_deg,
-                            "bc_segments": l.bc_segments_data.is_some(),
-                            "custom_drag_curve": l.custom_drag_table.is_some(),
-                        });
-                        // Only a load that flies other air than `conditions` (the first
-                        // load's) carries its own, so a run whose loads share one air is
-                        // byte-identical to 0.49.0.
-                        let air = air_of(l);
-                        if !air.same_air(&baseline_air) {
-                            entry["air"] = serde_json::json!({
-                                "temperature": air.temperature,
-                                "pressure": air.pressure,
-                                "humidity": air.humidity,
-                                "altitude": air.altitude,
-                            });
-                        }
-                        entry
-                    }).collect::<Vec<_>>(),
-                    "conditions": {
-                        "zero_distance": zero_distance,
-                        "wind_speed": wind_speed,
-                        "wind_direction": wind_direction,
-                        "temperature": temperature,
-                        "pressure": pressure,
-                        "humidity": humidity,
-                        "altitude": altitude,
-                        "sight_height": sight_height,
-                    },
-                    "units": {
-                        "distance": dist_unit,
-                        "drop": drop_unit,
-                        // "adjustment" kept for backward compatibility (== the elevation
-                        // axis, byte-identical to pre-MBA-1410 output).
-                        "adjustment": elev_label,
-                        "velocity": vel_unit,
-                        "energy": energy_unit,
-                        "wind_speed": wind_unit_label,
-                    },
-                    "rows": ranges.iter().enumerate().map(|(ri, &range)| {
-                        serde_json::json!({
-                            "range": range,
-                            "loads": results.iter().map(|res| {
-                                let row = &res.rows[ri];
-                                let baseline = &results[0].rows[ri];
-                                serde_json::json!({
-                                    "name": res.name,
-                                    "drop": row.drop_linear,
-                                    "drop_adj": row.drop_adj,
-                                    "drift": row.wind_linear,
-                                    "drift_adj": row.wind_adj,
-                                    "velocity": row.velocity,
-                                    "energy": row.energy,
-                                    "time": row.time,
-                                    // deltas vs load #1 (zero for the baseline itself)
-                                    "delta_drop": row.drop_linear.unwrap() - baseline.drop_linear.unwrap(),
-                                    "delta_drift": row.wind_linear.unwrap() - baseline.wind_linear.unwrap(),
-                                    "delta_velocity": row.velocity.unwrap() - baseline.velocity.unwrap(),
-                                    "delta_energy": row.energy.unwrap() - baseline.energy.unwrap(),
-                                })
-                            }).collect::<Vec<_>>(),
-                        })
-                    }).collect::<Vec<_>>(),
-                }
-            });
-            // Tier 2 review I2 fix: same additive-only-on-divergence gate as range-table's
-            // "windage_unit" -- "windage_adjustment" must not appear on the default path
-            // (no --windage-unit), matching MBA-1402's skip_serializing_if pattern.
-            if windage_unit != adjustment_unit {
-                json["compare"]["units"]["windage_adjustment"] = serde_json::json!(wind_label);
-            }
-            if let Some((name, truncation)) = &truncation {
-                let mut block = card_truncation_json(truncation, units);
-                // Which load ran out first — the other loads' columns end here only because
-                // the card has one range axis.
-                block["load"] = serde_json::json!(name);
-                json["compare"]["truncated"] = block;
-            }
-            println!("{}", serde_json::to_string_pretty(&json)?);
-        }
-        OutputFormat::Csv => {
-            // Sanitize load names for CSV headers (no commas/quotes/newlines)
-            let safe: Vec<String> = loads
-                .iter()
-                .map(|l| {
-                    l.name
-                        .chars()
-                        .map(|c| {
-                            if c == ',' || c == '"' || c == '\n' {
-                                ' '
-                            } else {
-                                c
-                            }
-                        })
-                        .collect()
-                })
-                .collect();
-            let mut header = format!("range_{dist_unit}");
-            for name in &safe {
-                header.push_str(&format!(
-                    ",{name}_drop_{drop_unit},{name}_drop_{elev_label},{name}_drift_{drop_unit},\
-                     {name}_drift_{wind_label},{name}_velocity_{vel_unit},{name}_energy_{energy_unit},\
-                     {name}_tof_s"
-                ));
-            }
-            println!("{header}");
-            for (ri, &range) in ranges.iter().enumerate() {
-                let mut line = format!("{range:.0}");
-                for res in &results {
-                    let row = &res.rows[ri];
-                    line.push_str(&format!(
-                        ",{:.2},{:.2},{:.2},{:.2},{:.0},{:.0},{:.3}",
-                        row.drop_linear.unwrap(),
-                        row.drop_adj.unwrap(),
-                        row.wind_linear.unwrap(),
-                        row.wind_adj.unwrap(),
-                        row.velocity.unwrap(),
-                        row.energy.unwrap(),
-                        row.time.unwrap()
-                    ));
-                }
-                println!("{line}");
-            }
-        }
-        OutputFormat::Pdf => {
-            return Err("PDF output is not supported for compare (use the card commands)".into());
-        }
-        OutputFormat::Table => {
-            println!("Load Comparison");
-            println!(
-                "Zero: {zero_distance:.0} {dist_unit} | Wind: {wind_speed:.0} {wind_unit_label} @ {wind_direction:.0}\u{b0} | Sight: {sight_height} {sh_unit} | Alt: {altitude:.0} {alt_unit}",
-                sh_unit = match units { UnitSystem::Imperial => "in", UnitSystem::Metric => "mm" },
-                alt_unit = match units { UnitSystem::Imperial => "ft", UnitSystem::Metric => "m" }
-            );
-            println!();
-            for (i, l) in loads.iter().enumerate() {
-                let physics_tag = match (&l.bc_segments_data, &l.custom_drag_table) {
-                    (_, Some(_)) => " [custom drag curve]",
-                    (Some(_), None) => " [BC segments]",
-                    (None, None) => "",
-                };
-                println!(
-                    "  #{num} {name}: {dm} BC {bc}, {mass} @ {vel} {vel_unit} (dia {dia}){physics_tag}",
-                    num = i + 1,
-                    name = l.name,
-                    dm = l.drag_model,
-                    bc = l.bc,
-                    mass = l.mass,
-                    vel = l.velocity,
-                    dia = l.diameter,
-                    physics_tag = physics_tag,
-                );
-            }
-            println!();
-
-            // Two-line header: load names over their [Drop Drift Vel] groups
-            let trunc = |s: &str| -> String {
-                if s.chars().count() > 26 {
-                    let t: String = s.chars().take(25).collect();
-                    format!("{t}\u{2026}")
-                } else {
-                    s.to_string()
-                }
-            };
-            let mut h1 = format!("{:>8} ", "Range");
-            let mut h2 = format!("{:>8} ", format!("({dist_unit})"));
-            for l in &loads {
-                h1.push_str(&format!("| {:^26} ", trunc(&l.name)));
-                h2.push_str(&format!("| {:>8} {:>8} {:>8} ", "Drop", "Drift", "Vel"));
-            }
-            println!("{h1}");
-            println!("{h2}");
-            let width = 9 + loads.len() * 29;
-            println!("{}", "-".repeat(width));
-            for (ri, &range) in ranges.iter().enumerate() {
-                let mut line = format!("{range:>8.0} ");
-                for res in &results {
-                    let row = &res.rows[ri];
-                    line.push_str(&format!(
-                        "| {:>8.2} {:>8.2} {:>8.0} ",
-                        row.drop_adj.unwrap(),
-                        row.wind_adj.unwrap(),
-                        row.velocity.unwrap()
-                    ));
-                }
-                println!("{line}");
-            }
-            println!("{}", "-".repeat(width));
-            // MBA-1410: byte-identical to the pre-per-axis phrasing when both axes share a
-            // unit (the default, and every run before --windage-unit existed); spells out
-            // both units only when they genuinely differ.
-            if elev_label == wind_label {
-                println!(
-                    "Drop/Drift in {elev_label} (- is down/left), Vel in {vel_unit}. \
-                     Use -o json or -o csv for linear drop/drift ({drop_unit}), energy \
-                     ({energy_unit}), time of flight, and deltas vs load #1."
-                );
-            } else {
-                println!(
-                    "Drop in {elev_label}, Drift in {wind_label} (- is down/left), Vel in {vel_unit}. \
-                     Use -o json or -o csv for linear drop/drift ({drop_unit}), energy \
-                     ({energy_unit}), time of flight, and deltas vs load #1."
-                );
-            }
-        }
-    }
-
-    if let Some((name, truncation)) = &truncation {
-        // Named, because on a multi-load card the shooter needs to know WHICH load stopped
-        // the shared range axis.
-        eprintln!(
-            "warning: load '{name}': {}",
-            truncation.message(card_distance_unit(units))
-        );
-    }
-
+    print_command_output(&result?);
     Ok(())
 }
 
@@ -22850,7 +22294,10 @@ fn handle_compare(
 /// `wind_adj`).
 #[cfg(test)]
 mod card_row_sentinel_tests {
-    use super::{come_up_drop_label_width, come_up_row_line, range_table_row_line, CardRow};
+    use super::CardRow;
+    use ballistics_engine::terminal_commands::{
+        come_up_drop_label_width, come_up_row_line, range_table_row_line,
+    };
 
     /// Every field distinct so a transposition anywhere changes the rendered string.
     fn sentinel_row() -> CardRow {
@@ -23076,10 +22523,10 @@ mod density_altitude_round_trip_tests {
                 resolve_atmosphere_for_density_altitude(da_m, None);
 
             let temp_f = temp_c * 9.0 / 5.0 + 32.0;
-            let pressure_inhg = pressure_hpa / 33.863_886_666_667; // matches pdf_dope_card::INHG_TO_HPA exactly
-                                                                   // calculate_density_altitude's own `_altitude_ft` parameter is unused (its DA model
-                                                                   // depends only on pressure and temperature) -- pass a deliberately wrong value (a
-                                                                   // large negative sentinel) to prove that at the same time.
+            let pressure_inhg = pressure_hpa / ballistics_engine::constants::HPA_PER_INHG;
+            // calculate_density_altitude's own `_altitude_ft` parameter is unused (its DA model
+            // depends only on pressure and temperature) -- pass a deliberately wrong value (a
+            // large negative sentinel) to prove that at the same time.
             let round_tripped_ft = calculate_density_altitude(-999_999.0, pressure_inhg, temp_f);
 
             assert!(
@@ -23103,7 +22550,7 @@ mod density_altitude_round_trip_tests {
                 );
 
                 let temp_f = temp_c * 9.0 / 5.0 + 32.0;
-                let pressure_inhg = pressure_hpa / 33.863_886_666_667; // matches pdf_dope_card::INHG_TO_HPA exactly
+                let pressure_inhg = pressure_hpa / ballistics_engine::constants::HPA_PER_INHG;
                 let round_tripped_ft = calculate_density_altitude(0.0, pressure_inhg, temp_f);
 
                 assert!(
@@ -23134,7 +22581,8 @@ mod profile_unit_tests {
             zero_distance: Some(91.44),
             units: "metric".to_string(),
             temperature: 15.0,
-            pressure: 1_013.207_888,
+            // 29.92 inHg, converted with the exact inch of mercury.
+            pressure: 1_013.207_481_190_027_2,
             temperature_supplied: false,
             pressure_supplied: false,
             humidity: 55.0,
@@ -23148,6 +22596,7 @@ mod profile_unit_tests {
             twist_right: Some(false),
             use_bc_segments: Some(true),
             bullet_length: Some(30.48),
+            plastic_tip_length: None,
             elevation_click: None,
             windage_click: None,
             bc_segments: None,
@@ -23760,7 +23209,11 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
+        assert!(err.contains("elevation_click"), "{err}");
+        assert!(!err.contains("--"), "the library names fields: {err}");
+        let err = optic_error_in_flags(err);
         assert!(err.contains("--elevation-click"), "{err}");
+        assert!(err.contains("--clear-turret"), "{err}");
     }
 
     /// The specific scenario the smoke test caught: a complete travel pair AND a
@@ -23777,7 +23230,8 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
-        assert!(err.contains("--elevation-click"), "{err}");
+        assert!(err.contains("elevation_click"), "{err}");
+        assert!(optic_error_in_flags(err).contains("--elevation-click"));
     }
 
     /// The save-time guarantee (MBA-1348): a dialed turret state outside its own
@@ -23805,9 +23259,9 @@ mod profile_unit_tests {
 
     /// A travel pair set on only one side is a named-field `Err`, not a silent "0.0 on
     /// the other side" guess (see `require_angular_pair`'s own doc comment for why).
-    /// Names the FLAG the user would type (MBA-1348 review fix I2) -- `--travel-up`, not
-    /// the internal `elevation_travel_up_mil` struct field the flag maps onto -- since
-    /// that mapping drops the "elevation" axis prefix and isn't otherwise mechanical.
+    /// The library names the profile fields a library caller sets; the CLI names the FLAG
+    /// its user typed -- `--travel-up`, not `elevation_travel_up_mil` -- since that mapping
+    /// drops the "elevation" axis prefix and isn't otherwise mechanical.
     #[test]
     fn optic_profile_errors_naming_the_flag_when_a_travel_pair_is_incomplete() {
         let profile = ProfileData {
@@ -23816,6 +23270,9 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
+        assert!(err.contains("elevation_travel_up_mil"), "{err}");
+        assert!(err.contains("elevation_travel_down_mil"), "{err}");
+        let err = optic_error_in_flags(err);
         assert!(err.contains("--travel-up"), "{err}");
         assert!(err.contains("--travel-down"), "{err}");
         assert!(!err.contains("elevation_travel_up_mil"), "{err}");
@@ -23833,6 +23290,9 @@ mod profile_unit_tests {
             ..metric_profile()
         };
         let err = profile.optic_profile().unwrap_err();
+        assert!(err.contains("hold_bound_down_mil"), "{err}");
+        assert!(!err.contains("--"), "{err}");
+        let err = optic_error_in_flags(err);
         assert!(err.contains("--hold-down"), "{err}");
         assert!(err.contains("--hold-right"), "{err}");
         assert!(!err.contains("hold_bound_down_mil"), "{err}");
@@ -24174,7 +23634,8 @@ mod profile_unit_tests {
     /// Under a stored qnh that default is still an omitted pressure on `dsf --saved-profile`:
     /// at 3 m it reduces into the legacy band and flies ICAO air, bit for bit what the same
     /// profile flew before the stored mode was honoured (absolute, the old rule). The default
-    /// is recognised after a unit conversion too (1013.207888 hPa is 29.92 inHg). Any other
+    /// is recognised after a unit conversion too, an earlier version's included (it stored
+    /// 29.92 inHg as 1013.207888 hPa, converted with the rounded factor). Any other
     /// stored value is a reading, marker or not, and flies as reduced.
     #[test]
     fn dsf_keeps_a_profiles_omitted_pressure_omitted_under_a_stored_qnh() {
@@ -24236,6 +23697,7 @@ mod profile_unit_tests {
     /// conversion between them; any other unmarked value, and any marked one, is a reading.
     #[test]
     fn saved_pressure_is_reading_recognises_only_the_omitted_default() {
+        use ballistics_engine::constants::{HPA_PER_INHG, PRE_0_53_HPA_PER_INHG};
         let with = |units: &str, pressure: f64, supplied: bool| ProfileData {
             units: units.to_string(),
             pressure,
@@ -24249,6 +23711,25 @@ mod profile_unit_tests {
             assert!(!reading(with("metric", 1013.25, false), target));
             assert!(!reading(with("imperial", 29.92, false), target));
             assert!(!reading(with("metric", 1_013.207_888, false), target));
+            // The defaults as this version and earlier ones converted them.
+            assert!(!reading(
+                with("metric", 29.92 * HPA_PER_INHG, false),
+                target
+            ));
+            let legacy_metric_default_inhg = 1013.25 / PRE_0_53_HPA_PER_INHG;
+            assert!(!reading(
+                with("imperial", legacy_metric_default_inhg, false),
+                target
+            ));
+            // The standard 1013.25 hPa in inHg, which the CLI flies for an omitted one.
+            assert!(!reading(
+                with(
+                    "imperial",
+                    ballistics_engine::constants::STANDARD_PRESSURE_INHG,
+                    false
+                ),
+                target
+            ));
             assert!(reading(with("metric", 1013.25, true), target));
             assert!(reading(with("imperial", 29.92, true), target));
             assert!(reading(with("metric", 1013.5, false), target));
@@ -24763,6 +24244,7 @@ mod adjustment_unit_tests {
                 twist_right: None,
                 use_bc_segments: None,
                 bullet_length: None,
+                plastic_tip_length: None,
                 elevation_click: None,
                 windage_click: None,
                 bc_segments: None,
@@ -24815,10 +24297,11 @@ mod adjustment_unit_tests {
     fn default_trajectory_header_is_stable() {
         // Pin the come-ups table header line for the default unit (Mil, imperial) so a
         // future change to the Clicks formatting branch can't silently reformat the
-        // existing MIL/MOA/SMOA/IPHY header text.
+        // existing MIL/MOA/SMOA/IPHY header text. Every column edge is `│`: the first two
+        // were an ASCII `|` until 0.51.0.
         assert_eq!(
-            come_up_header_line("yd", "MIL", "fps"),
-            "│Range (yd)|Drop (MIL)|Come-Up   │ Vel (fps)│Energy    │ Time (s) │"
+            ballistics_engine::terminal_commands::come_up_header_line("yd", "MIL", "fps"),
+            "│Range (yd)│Drop (MIL)│Come-Up   │ Vel (fps)│Energy    │ Time (s) │"
         );
     }
 }
@@ -25312,85 +24795,123 @@ mod adjustment_unit_noop_tests {
     }
 }
 
+#[cfg(test)]
+mod load_inputs_053_tests {
+    use super::*;
+
+    fn row(cells: &[(&str, &str)]) -> HashMap<String, String> {
+        cells
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_csv_row_names_its_drag_model_in_either_column_and_any_case() {
+        assert_eq!(csv_drag_model(&row(&[]), "--profile"), Ok(None));
+        for (column, cell) in [("BC_TYPE", "G7"), ("DRAG_MODEL", "g7"), ("BC_TYPE", "g7")] {
+            assert_eq!(
+                csv_drag_model(&row(&[(column, cell)]), "--profile"),
+                Ok(Some(DragModel::G7))
+            );
+        }
+        assert_eq!(
+            csv_drag_model(
+                &row(&[("DRAG_MODEL", "ra4"), ("BC_TYPE", "RA4")]),
+                "--profile"
+            ),
+            Ok(Some(DragModel::RA4))
+        );
+        let bad = csv_drag_model(&row(&[("BC_TYPE", "G4")]), "--profile").unwrap_err();
+        assert!(bad.contains("BC_TYPE = 'G4': not a drag model"), "{bad}");
+        let split = csv_drag_model(
+            &row(&[("DRAG_MODEL", "G7"), ("BC_TYPE", "G1")]),
+            "--profile",
+        )
+        .unwrap_err();
+        assert!(split.contains("disagree"), "{split}");
+        assert_eq!(
+            ProfileCsvNumbers::read(&row(&[("BC_TYPE", "G7")]))
+                .unwrap()
+                .drag_model,
+            Some(DragModel::G7)
+        );
+    }
+
+    #[test]
+    fn the_drag_model_travels_with_the_bc() {
+        assert_eq!(load_drag_model(None, None), DragModel::G1);
+        assert_eq!(load_drag_model(None, Some(DragModel::G7)), DragModel::G7);
+        assert_eq!(
+            load_drag_model(Some(DragModel::G1), Some(DragModel::G7)),
+            DragModel::G1
+        );
+        assert!(typed_bc_drag_model_note(true, false, Some(DragModel::G7)).is_some());
+        assert!(typed_bc_drag_model_note(true, true, Some(DragModel::G7)).is_none());
+        assert!(typed_bc_drag_model_note(false, false, Some(DragModel::G7)).is_none());
+        assert!(typed_bc_drag_model_note(true, false, Some(DragModel::G1)).is_none());
+        assert!(typed_bc_drag_model_note(true, false, None).is_none());
+    }
+
+    #[test]
+    fn cluster_bc_flies_only_a_single_g7_bc() {
+        assert_eq!(cluster_bc_refusal(DragModel::G7, false, false), None);
+        for model in [
+            DragModel::G1,
+            DragModel::G2,
+            DragModel::G5,
+            DragModel::G6,
+            DragModel::G8,
+            DragModel::GI,
+            DragModel::GS,
+            DragModel::RA4,
+        ] {
+            let refusal = cluster_bc_refusal(model, false, false).expect("refused");
+            assert!(refusal.contains(&format!("flies on {model}")), "{refusal}");
+        }
+        assert!(cluster_bc_refusal(DragModel::G7, true, false)
+            .unwrap()
+            .contains("BC segments"));
+        assert!(cluster_bc_refusal(DragModel::G7, false, true)
+            .unwrap()
+            .contains("drag table"));
+    }
+
+    #[test]
+    fn the_transonic_status_reads_the_least_damped_coefficient() {
+        // Negative = damped. The default transonic-high coefficient is +2: undamped.
+        assert_eq!(pitch_damping_status(1.982), "UNSTABLE");
+        assert_eq!(pitch_damping_status(-1.0), "MARGINAL");
+        assert_eq!(pitch_damping_status(-5.0).trim(), "STABLE");
+    }
+}
+
 /// MBA-1410 fold-in of an MBA-1355 backlog minor: come-ups' `--windage-click-value` was a
-/// silent no-op (no windage column exists there); it must now warn.
+/// silent no-op; it warns when the table has no Wind column for it to dial (0.53.0: a table
+/// with one dials it).
 #[cfg(test)]
 mod windage_click_value_noop_tests {
     use super::*;
 
     #[test]
-    fn warns_when_supplied() {
-        let w = windage_click_value_noop_warning(Some("0.1mil"))
-            .expect("a supplied --windage-click-value on come-ups must warn");
+    fn warns_when_supplied_without_a_wind_column() {
+        let w = windage_click_value_noop_warning(Some("0.1mil"), false)
+            .expect("a supplied --windage-click-value on come-ups without wind must warn");
         assert!(w.contains("--windage-click-value"), "{w}");
         assert!(w.contains("come-ups"), "{w}");
         assert!(w.contains("--elevation-click-value"), "{w}");
     }
 
     #[test]
-    fn silent_when_omitted() {
-        assert!(windage_click_value_noop_warning(None).is_none());
+    fn silent_when_omitted_or_dialing_the_wind_column() {
+        assert!(windage_click_value_noop_warning(None, false).is_none());
+        assert!(windage_click_value_noop_warning(Some("0.1mil"), true).is_none());
     }
 }
 
 #[cfg(test)]
 mod bc_segment_parse_tests {
     use super::*;
-
-    #[test]
-    fn resolved_bc_schedule_preserves_explicit_precedence_and_estimator_fallback() {
-        let explicit = vec![BCSegmentData {
-            velocity_min: 0.0,
-            velocity_max: 5_000.0,
-            bc_value: 0.42,
-        }];
-        let provided = resolve_velocity_bc_segments(
-            Some(&explicit),
-            true,
-            0.19,
-            0.224 * 0.0254,
-            77.0 * GRAINS_TO_KG,
-            DragModel::G7,
-        )
-        .unwrap();
-        assert_eq!(provided.len(), 1);
-        assert_eq!(provided[0].bc_value.to_bits(), 0.42_f64.to_bits());
-
-        let estimated = resolve_velocity_bc_segments(
-            None,
-            true,
-            0.19,
-            0.224 * 0.0254,
-            77.0 * GRAINS_TO_KG,
-            DragModel::G7,
-        )
-        .unwrap();
-        let expected = ballistics_engine::bc_estimation::BCSegmentEstimator::estimate_bc_segments(
-            0.19, 0.224, 77.0, "", "G7",
-        );
-        assert_eq!(estimated.len(), expected.len());
-        for (actual, expected) in estimated.iter().zip(&expected) {
-            assert_eq!(
-                actual.velocity_min.to_bits(),
-                expected.velocity_min.to_bits()
-            );
-            assert_eq!(
-                actual.velocity_max.to_bits(),
-                expected.velocity_max.to_bits()
-            );
-            assert_eq!(actual.bc_value.to_bits(), expected.bc_value.to_bits());
-        }
-
-        assert!(resolve_velocity_bc_segments(
-            None,
-            false,
-            0.19,
-            0.224 * 0.0254,
-            77.0 * GRAINS_TO_KG,
-            DragModel::G7,
-        )
-        .is_none());
-    }
 
     #[test]
     fn parses_valid_imperial_pair_as_fps() {
@@ -25404,8 +24925,8 @@ mod bc_segment_parse_tests {
     fn converts_metric_velocity_to_fps() {
         // 305 m/s -> 1000.66 fps, 427 m/s -> 1400.92 fps; BC unchanged.
         let seg = parse_bc_segment("305:427:0.15", UnitSystem::Metric).unwrap();
-        assert!((seg.velocity_min - 305.0 * 3.280_839_895).abs() < 1e-6);
-        assert!((seg.velocity_max - 427.0 * 3.280_839_895).abs() < 1e-6);
+        assert!((seg.velocity_min - 305.0 * ballistics_engine::constants::MPS_TO_FPS).abs() < 1e-6);
+        assert!((seg.velocity_max - 427.0 * ballistics_engine::constants::MPS_TO_FPS).abs() < 1e-6);
         assert!((seg.bc_value - 0.15).abs() < 1e-12);
     }
 
@@ -25464,7 +24985,7 @@ mod profile_bc_segments_and_drag_curve_consumption_tests {
         assert_eq!(slow.velocity_max, fast.velocity_min);
         // Fastest band's own velocity is its floor (extends up to/above muzzle), not a
         // midpoint or the other row's velocity.
-        let expected_floor_fps = 900.0 * 3.280_839_895;
+        let expected_floor_fps = 900.0 * ballistics_engine::constants::MPS_TO_FPS;
         assert!((fast.velocity_min - expected_floor_fps).abs() < 1e-6);
         assert!(fast.velocity_max > expected_floor_fps);
 
@@ -25490,7 +25011,7 @@ mod profile_bc_segments_and_drag_curve_consumption_tests {
         let segs = bc_segments_from_profile(&rows);
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].velocity_min, 0.0);
-        assert!(segs[0].velocity_max > 800.0 * 3.280_839_895);
+        assert!(segs[0].velocity_max > 800.0 * ballistics_engine::constants::MPS_TO_FPS);
     }
 
     #[test]
@@ -25803,7 +25324,9 @@ mod dsf_cli_tests {
             termination: ballistics_engine::trajectory_observation::TrajectoryTermination::MaxRange,
             points,
             sampled_points: None,
+            line_of_sight_crossings_m: Vec::new(),
             min_pitch_damping: None,
+            max_pitch_damping: None,
             transonic_mach: None,
             angular_state: None,
             max_yaw_angle: None,
@@ -25992,7 +25515,8 @@ fn handle_hold_corridor(
     bc: Option<f64>,
     mass: Option<f64>,
     diameter: Option<f64>,
-    drag_model: DragModel,
+    // The typed --drag-model, `None` when not typed.
+    drag_model: Option<DragModel>,
     zero_distance: Option<f64>,
     sight_height: Option<f64>,
     // The station flags as typed (`TypedStation::typed_in`).
@@ -26055,6 +25579,7 @@ fn handle_hold_corridor(
         resolve_param(velocity, &profile_data, |p| p.velocity),
         "--velocity",
     )?;
+    let bc_typed = bc.is_some();
     let bc = require(resolve_param(bc, &profile_data, |p| p.bc), "--bc")?;
     let mass = require(resolve_param(mass, &profile_data, |p| p.mass), "--mass")?;
     let diameter = require(
@@ -26062,22 +25587,22 @@ fn handle_hold_corridor(
         "--diameter",
     )?;
     let zero_distance = require(
-        zero_distance.or_else(|| profile_data.as_ref().and_then(|p| p.zero_distance)),
+        zero_distance.or_else(|| profile_data.as_ref().and_then(ProfileData::stored_zero)),
         "--zero-distance",
     )?;
     // Same fallback `trajectory --saved-profile`/`come-ups --profile` use.
     let sight_height = sight_height
         .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-        .unwrap_or(match units {
-            UnitSystem::Imperial => 2.0,
-            UnitSystem::Metric => 50.0,
-        });
+        .unwrap_or(default_sight_height(units));
     // The air flown: each reading typed, else stored in the profile, else the default; a
     // declared QNH reduces at the altitude flown (MBA-1416).
     let station = flown_profile_station(&typed, profile.as_deref(), profile_data.as_ref(), units)?;
 
     let mass_kg = UnitConverter::mass_to_metric(mass, units);
     let diameter_m = UnitConverter::diameter_to_metric(diameter, units);
+    // The drag model and drag travel with the BC they qualify, as in trajectory (0.53.0).
+    let (drag_model, load_drag) =
+        resolve_profile_flight_drag(drag_model, bc_typed, profile_data.as_ref())?;
     let request = RobustHoldRequest {
         scenarios: scenario_set,
         ranges_m,
@@ -26111,7 +25636,8 @@ fn handle_hold_corridor(
         station.labels(),
     )?;
 
-    let report = solve_robust_hold(&request).map_err(|e| station.labels().error(e, units))?;
+    let report = solve_robust_hold_with_drag(&request, &load_drag)
+        .map_err(|e| station.labels().error(e, units))?;
     print!("{}", format_robust_hold_report(&report, format, units));
     Ok(())
 }
@@ -26227,11 +25753,11 @@ fn handle_mark_to_range(
     }
     let scale = reference_mag / mag;
 
-    let (load, _, station) = load_args.resolve(&typed, zero_distance, units)?;
+    let (load, load_drag, _, station) = load_args.resolve(&typed, zero_distance, units)?;
     let max_range_m = UnitConverter::distance_to_metric(max_range, units);
     // Search a little past the requested limit so a mark landing exactly at it still
     // brackets.
-    let curve = HoldCurve::solve(&load, max_range_m * 1.02)
+    let curve = HoldCurve::solve_with_drag(&load, &load_drag, max_range_m * 1.02)
         .map_err(|e| station.labels().error(e, units))?;
 
     struct Row {
@@ -26444,10 +25970,10 @@ fn handle_bdc_match(
         );
     }
 
-    let (load, _, station) = load_args.resolve(&typed, zero_distance, units)?;
+    let (load, load_drag, _, station) = load_args.resolve(&typed, zero_distance, units)?;
     let furthest_m = pairs.iter().fold(0.0_f64, |acc, p| acc.max(p.range_m));
-    let curve =
-        HoldCurve::solve(&load, furthest_m * 1.05).map_err(|e| station.labels().error(e, units))?;
+    let curve = HoldCurve::solve_with_drag(&load, &load_drag, furthest_m * 1.05)
+        .map_err(|e| station.labels().error(e, units))?;
 
     // Solved angular drop at each mark's nominal range.
     let mut solved_mil = Vec::with_capacity(pairs.len());
@@ -26687,7 +26213,7 @@ fn handle_optimal_zero(
     // "no zero could be solved" later, and so the saved profile is read once rather than
     // once per search iteration. The zero distance handed in is a placeholder — this
     // command solves for it, and every candidate below overwrites it.
-    let (base_load, _, station) = load_args.resolve(&typed, Some(1.0), units)?;
+    let (base_load, load_drag, _, station) = load_args.resolve(&typed, Some(1.0), units)?;
 
     // Holds at every target for one candidate zero: one solve, read at each range. The
     // error says why, so the final report below can name the cause (a refused air, say)
@@ -26699,7 +26225,7 @@ fn handle_optimal_zero(
     let holds_at = |zero_m: f64| -> Result<Vec<f64>, String> {
         let mut load = base_load.clone();
         load.zero_distance_m = zero_m;
-        let curve = HoldCurve::solve(&load, curve_max_m)
+        let curve = HoldCurve::solve_with_drag(&load, &load_drag, curve_max_m)
             .map_err(|e| station.labels().error(e, units))
             .map_err(|e| e.to_string())?;
         parsed
@@ -27019,10 +26545,11 @@ fn parse_reticle_bdc_drop(token: &str, units: UnitSystem) -> Result<(f64, f64, f
 /// `reticle` dispatch (MBA-1361).
 /// `typed` is the station as typed (`TypedStation::typed_in`). Only `reticle hold --range`
 /// flies air, so only it checks a typed temperature or pressure; every other action ignores
-/// them, as before.
+/// them, as before. `drag_model_typed` says whether `reticle hold` was given `--drag-model`.
 fn handle_reticle(
     action: ReticleAction,
     typed: Result<TypedStation, String>,
+    drag_model_typed: bool,
     units: UnitSystem,
 ) -> Result<(), Box<dyn Error>> {
     match action {
@@ -27183,24 +26710,29 @@ fn handle_reticle(
                         resolve_param(velocity, &profile_data, |p| p.velocity),
                         "--velocity",
                     )?;
+                    let bc_typed = bc.is_some();
                     let bc = require(resolve_param(bc, &profile_data, |p| p.bc), "--bc")?;
                     let mass = require(resolve_param(mass, &profile_data, |p| p.mass), "--mass")?;
                     let diameter = require(
                         resolve_param(diameter, &profile_data, |p| p.diameter),
                         "--diameter",
                     )?;
+                    // The drag model and drag travel with the BC they qualify, as in
+                    // trajectory (0.53.0).
+                    let (drag_model, load_drag) = resolve_profile_flight_drag(
+                        drag_model_typed.then_some(drag_model),
+                        bc_typed,
+                        profile_data.as_ref(),
+                    )?;
                     let zero_distance = require(
                         zero_distance
-                            .or_else(|| profile_data.as_ref().and_then(|p| p.zero_distance)),
+                            .or_else(|| profile_data.as_ref().and_then(ProfileData::stored_zero)),
                         "--zero-distance",
                     )?;
                     // Same fallback `trajectory --saved-profile`/`come-ups --profile` use.
                     let sight_height = sight_height
                         .or_else(|| profile_data.as_ref().and_then(|p| p.sight_height))
-                        .unwrap_or(match units {
-                            UnitSystem::Imperial => 2.0,
-                            UnitSystem::Metric => 50.0,
-                        });
+                        .unwrap_or(default_sight_height(units));
                     // The air flown: each reading typed, else stored in the profile, else the
                     // default; a declared QNH reduces at the altitude flown (MBA-1416).
                     let station = flown_profile_station(
@@ -27243,7 +26775,7 @@ fn handle_reticle(
                         station.labels(),
                     )?;
                     let range_m = UnitConverter::distance_to_metric(range, units);
-                    let curve = HoldCurve::solve(&load, range_m * 1.05)
+                    let curve = HoldCurve::solve_with_drag(&load, &load_drag, range_m * 1.05)
                         .map_err(|e| station.labels().error(e, units))?;
                     let point = curve.at_range(range_m).ok_or_else(|| {
                         format!(
@@ -27379,7 +26911,7 @@ fn run_bc_convert(
 fn bc_convert_velocity_to_fps(value: f64, units: UnitSystem) -> f64 {
     match units {
         UnitSystem::Imperial => value,
-        UnitSystem::Metric => value * 3.280_839_895,
+        UnitSystem::Metric => value * ballistics_engine::constants::MPS_TO_FPS,
     }
 }
 
@@ -27391,46 +26923,6 @@ fn bc_convert_speed_of_sound_fps(value: Option<f64>, units: UnitSystem) -> f64 {
         },
         |value| bc_convert_velocity_to_fps(value, units),
     )
-}
-
-/// Apply a subcommand's `--pressure-type` to its `--pressure` (MBA-1416).
-///
-/// The calculator subcommands (`mpbr`, `come-ups`, `range-table`, and the rest) do not run
-/// `trajectory`'s full station-conditions resolution — they take `--pressure` as given and hand
-/// it straight to `AtmosphericConditions`. Before this, that meant they silently treated every
-/// pressure as absolute station pressure, so a weather-report barometer value entered at
-/// elevation was wrong by the ISA reduction on every command except `trajectory` and `zero`.
-///
-/// This applies just the QNH reduction, keyed off the command's own `--altitude`, so `qnh` means
-/// the same thing everywhere it is accepted. `Absolute` (and an omitted flag) returns the
-/// pressure untouched, which keeps every existing invocation byte-identical.
-///
-/// `pressure_display` and the returned pressure are in the command's display units (inHg
-/// imperial / hPa metric), the units `UnitConverter::resolve_pressure` returns. The reduction
-/// itself takes hPa: since MBA-1605 it is the altimeter-setting relation, which is not a plain
-/// ratio, so an inHg value fed to it directly would come out badly wrong. The reduction runs on
-/// the hPa value, and the display value is then scaled by the station/QNH ratio it found rather
-/// than converted back from hPa: at sea level that ratio is exactly 1, so the reading comes back
-/// bit-exact (an inHg value converted to hPa and back is not; 30.31 became 30.309999999999995),
-/// and in metric the result is exactly the library's station pressure. `altitude_display` is
-/// likewise in display units (feet imperial / meters metric) and is converted here, because
-/// feeding feet to a reduction expecting meters would be a large and completely silent error.
-fn apply_pressure_mode(
-    pressure_display: f64,
-    altitude_display: f64,
-    mode: Option<PressureReferenceMode>,
-    units: UnitSystem,
-) -> f64 {
-    match mode.unwrap_or(PressureReferenceMode::Absolute) {
-        PressureReferenceMode::Absolute => pressure_display,
-        PressureReferenceMode::Qnh => {
-            let altitude_m = UnitConverter::altitude_to_metric(altitude_display, units);
-            let qnh_hpa = UnitConverter::pressure_to_metric(pressure_display, units);
-            let station_hpa =
-                ballistics_engine::atmosphere::reduce_qnh_to_station_pressure(qnh_hpa, altitude_m);
-            pressure_display * (station_hpa / qnh_hpa)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -27695,8 +27187,11 @@ fn parse_sigma_arg(s: &str) -> Result<(InputAxis, f64), String> {
 /// the total, and the interaction remainder so the four numbers line up down the table.
 fn format_delta(d: &DeltaV1) -> String {
     format!(
-        "drop {:+9.6} m   windage {:+9.6} m   time {:+9.6} s   velocity {:+9.4} m/s",
-        d.drop_m, d.windage_m, d.time_s, d.velocity_mps
+        "drop {} m   windage {} m   time {} s   velocity {} m/s",
+        signed_fixed_w(d.drop_m, 9, 6),
+        signed_fixed_w(d.windage_m, 9, 6),
+        signed_fixed_w(d.time_s, 9, 6),
+        signed_fixed_w(d.velocity_mps, 9, 4)
     )
 }
 
@@ -28621,26 +28116,26 @@ fn render_dial_plan_table(report: &DialPlanReportV1) -> String {
             };
             let _ = writeln!(
                 out,
-                "  {axis_label}: dial {dir_word} {} clicks{revolution}; hold {:.3} mil",
+                "  {axis_label}: dial {dir_word} {} clicks{revolution}; hold {} mil",
                 instr.delta_clicks.abs(),
-                instr.hold_mil
+                fixed(instr.hold_mil, 3)
             );
         }
 
         let _ = writeln!(
             out,
-            "  residual: elevation {:.3} mil, windage {:.3} mil -> {:.3} m at {:.3} m",
-            plan.instructions[0].residual_mil,
-            plan.instructions[1].residual_mil,
-            plan.residual_linear_at_range_m,
-            report.range_m
+            "  residual: elevation {} mil, windage {} mil -> {} m at {} m",
+            fixed(plan.instructions[0].residual_mil, 3),
+            fixed(plan.instructions[1].residual_mil, 3),
+            fixed(plan.residual_linear_at_range_m, 3),
+            fixed(report.range_m, 3)
         );
 
         for v in &plan.limits_hit {
             let axis_label = dial_plan_axis_label(v.axis);
             let kind = dial_plan_limit_kind_label(v.kind);
             let available = match v.available_mil {
-                Some(a) => format!("available {a:.3} mil"),
+                Some(a) => format!("available {} mil", fixed(a, 3)),
                 None => "no data declared for this axis".to_string(),
             };
             let _ = writeln!(
@@ -28784,7 +28279,8 @@ fn handle_dial_plan(
                         windage_mil,
                     });
             let reticle_hold_bounds =
-                require_hold_bounds(hold_up, hold_down, hold_left, hold_right)?;
+                require_hold_bounds(hold_up, hold_down, hold_left, hold_right)
+                    .map_err(optic_error_in_flags)?;
             let optic = OpticProfile {
                 elevation_click: elevation_click_v,
                 windage_click: windage_click_v,
@@ -28918,15 +28414,15 @@ fn format_adaptive_card_range(range: f64) -> String {
 /// construction, not by proof -- `range-table` never calls this function at all.
 fn adaptive_card_row_line(r: &CardRow) -> String {
     format!(
-        "│{:>6} │{:>8.1} │{:>8.3} │{:>8.1} │{:>8.2} │{:>8.0} │{:>8.0} │{:>6.2} │",
+        "│{:>6} │{:>8} │{:>8} │{:>8} │{:>8} │{:>8} │{:>8} │{:>6} │",
         format_adaptive_card_range(r.range),
-        r.drop_linear.unwrap(),
-        r.drop_adj.unwrap(),
-        r.wind_linear.unwrap(),
-        r.wind_adj.unwrap(),
-        r.velocity.unwrap(),
-        r.energy.unwrap(),
-        r.time.unwrap()
+        fixed(r.drop_linear.unwrap(), 1),
+        fixed(r.drop_adj.unwrap(), 3),
+        fixed(r.wind_linear.unwrap(), 1),
+        fixed(r.wind_adj.unwrap(), 2),
+        fixed(r.velocity.unwrap(), 0),
+        fixed(r.energy.unwrap(), 0),
+        fixed(r.time.unwrap(), 2)
     )
 }
 
@@ -29063,7 +28559,8 @@ fn handle_adaptive_card(
     units: UnitSystem,
     output: OutputFormat,
 ) -> Result<(), Box<dyn Error>> {
-    let (load, profile_data, station) = load_args.resolve(&typed, zero_distance, units)?;
+    let (load, load_drag, profile_data, station) =
+        load_args.resolve(&typed, zero_distance, units)?;
 
     // Optic is OPTIONAL here (unlike dial-plan): no --profile, or a --profile with no
     // turret/click data saved, both just mean "print exact, unquantized angles."
@@ -29138,7 +28635,7 @@ fn handle_adaptive_card(
     // N-3 fixed for the budget flags. Every other refusal is about the load, not --end (air
     // that cannot exist used to read "--end 800.000 yd: atmosphere.humidity = 100: ..."), and
     // surfaces as itself.
-    let curve = HoldCurve::solve(&load, max_solve_range_m)
+    let curve = HoldCurve::solve_with_drag(&load, &load_drag, max_solve_range_m)
         .map_err(|e| station.labels().error(e, units))
         .map_err(|e| -> Box<dyn Error> {
             let dist_unit = match units {
@@ -29292,8 +28789,15 @@ fn handle_adaptive_card(
                 "│Range  │Drop     │Drop     │Wind     │Wind     │Vel      │Energy   │ToF    │"
             );
             println!(
-                "│({:>2})   │({:>2})     │({:>3})    │({:>2})     │({:>3})    │({:>3})    │({:>4})   │(s)    │",
-                dist_unit, drop_unit, unit_label, drop_unit, unit_label, vel_unit, energy_unit
+                "{}",
+                range_table_unit_line(
+                    dist_unit,
+                    drop_unit,
+                    unit_label,
+                    unit_label,
+                    vel_unit,
+                    energy_unit
+                )
             );
             println!(
                 "├───────┼─────────┼─────────┼─────────┼─────────┼─────────┼─────────┼───────┤"
@@ -29368,19 +28872,25 @@ fn handle_adaptive_card(
                 altitude_ft,
                 wind_speed_mph,
                 target_speed_mph: 0.0,
-                solver_mode: if cfg!(feature = "online") {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                },
+                solver_mode: LOCAL_SOLVER_LABEL.to_string(),
                 powder: String::new(),
                 bullet,
                 weight_gr,
                 bc: load.bc,
                 drag_model: load.drag_model.to_string(),
-                // The scalar, as before: HoldCurve::solve flies no BC ladder, so it is the
-                // BC every row of this card flew.
-                bc_label: String::new(),
+                // What the rows flew: the scalar, unless a saved profile's drag curve or BC
+                // ladder flew instead (0.53.0).
+                bc_label: {
+                    let mut flown = BallisticInputs {
+                        bc_value: load.bc,
+                        bc_type: load.drag_model,
+                        bullet_mass: load.mass_kg,
+                        bullet_diameter: load.diameter_m,
+                        ..BallisticInputs::default()
+                    };
+                    load_drag.apply_to(&mut flown);
+                    ballistics_engine::pdf_dope_card::flown_bc_label(&flown)
+                },
                 velocity_fps,
                 font_scale: 1.0,
                 bold_data: false,
@@ -29802,5 +29312,347 @@ mod profile_air_refusal_tests {
             refused > 10 && flown > 10,
             "refused {refused}, flown {flown}"
         );
+    }
+}
+
+/// Every flag that takes a number takes a negative one as its own token, as clap takes it after
+/// `=` ([`cli_command`]); every twist flag holds a twist to the one rule. Both are checked flag by
+/// flag over the whole command tree, so a flag added later is held to them too.
+#[cfg(test)]
+mod flag_value_rule_tests {
+    use super::*;
+
+    /// Run `body` on a thread with room for the whole command tree (see
+    /// `browser_station_parity_tests`).
+    fn on_a_big_stack(body: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(body)
+            .expect("spawn the probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// `(subcommand path, arg)` for every flag that takes a value, at any depth.
+    fn value_flags(command: &clap::Command, path: &str, out: &mut Vec<(String, clap::Arg)>) {
+        for arg in command.get_arguments() {
+            if arg.get_action().takes_values() && arg.get_long().is_some() {
+                out.push((path.to_string(), arg.clone()));
+            }
+        }
+        for sub in command.get_subcommands() {
+            value_flags(sub, &format!("{path} {}", sub.get_name()), out);
+        }
+    }
+
+    /// Parse `tokens` after a one-flag probe command holding `arg`'s parser and its hyphen
+    /// settings (a bare copy: the real arg's `requires` would name args the probe lacks), plus a
+    /// `--next` flag.
+    fn probe(arg: &clap::Arg, tokens: &[&str]) -> Result<clap::ArgMatches, clap::Error> {
+        let bare = clap::Arg::new("value")
+            .long("value")
+            .value_parser(arg.get_value_parser().clone())
+            .allow_negative_numbers(arg.is_allow_negative_numbers_set())
+            .allow_hyphen_values(arg.is_allow_hyphen_values_set());
+        clap::Command::new("probe")
+            .arg(bare)
+            .arg(
+                clap::Arg::new("next")
+                    .long("next")
+                    .action(clap::ArgAction::SetTrue),
+            )
+            .try_get_matches_from(std::iter::once("probe").chain(tokens.iter().copied()))
+    }
+
+    /// A flag whose parser takes a negative number after `=` and refuses text: a number flag.
+    fn takes_a_number(arg: &clap::Arg) -> bool {
+        probe(arg, &["--value=-1"]).is_ok() && probe(arg, &["--value=-q"]).is_err()
+    }
+
+    #[test]
+    fn every_number_flag_takes_a_negative_number_as_its_own_token() {
+        on_a_big_stack(|| {
+            let mut flags = Vec::new();
+            value_flags(&cli_command(), "ballistics", &mut flags);
+            let mut numbers = 0;
+            let mut refused = Vec::new();
+            let mut swallows_a_flag = Vec::new();
+            for (path, arg) in &flags {
+                if !takes_a_number(arg) {
+                    continue;
+                }
+                numbers += 1;
+                let long = arg.get_long().unwrap();
+                let fraction = probe(arg, &["--value=-1.5"]).is_ok();
+                if probe(arg, &["--value", "-1"]).is_err()
+                    || (fraction && probe(arg, &["--value", "-1.5"]).is_err())
+                {
+                    refused.push(format!("{path} --{long}"));
+                }
+                // A flag that follows a number flag missing its value is still a flag.
+                if probe(arg, &["--value", "--next"]).is_ok() {
+                    swallows_a_flag.push(format!("{path} --{long}"));
+                }
+            }
+            assert!(
+                refused.is_empty(),
+                "number flags that read a negative token as a flag: {refused:?}"
+            );
+            assert!(
+                swallows_a_flag.is_empty(),
+                "number flags that take the next flag as their value: {swallows_a_flag:?}"
+            );
+            assert!(numbers > 250, "only {numbers} number flags found");
+        });
+    }
+
+    /// Text values that can start with a negative number (a curve or sweep starting at a
+    /// negative temperature, a signed angle with its unit suffix) take it as their own token
+    /// too.
+    #[test]
+    fn a_text_value_that_starts_with_a_negative_number_is_a_value() {
+        on_a_big_stack(|| {
+            let mut flags = Vec::new();
+            value_flags(&cli_command(), "ballistics", &mut flags);
+            for (path, long, value) in [
+                (
+                    "ballistics trajectory",
+                    "powder-temp-curve",
+                    "-10:2650,20:2700",
+                ),
+                ("ballistics lead", "powder-temp-curve", "-10:2650,20:2700"),
+                ("ballistics powder", "powder-temp-curve", "-10:2650,20:2700"),
+                ("ballistics powder", "sweep", "-20:40:10"),
+                ("ballistics dial-plan", "elevation", "-50mil"),
+                ("ballistics dial-plan", "windage", "-0.5moa"),
+                ("ballistics dial-plan", "turret-elev", "-1.9mil"),
+                ("ballistics dial-plan", "turret-wind", "-2mil"),
+                ("ballistics profile save", "turret-elev", "-1.9mil"),
+                ("ballistics profile save", "turret-wind", "-2mil"),
+            ] {
+                let (_, arg) = flags
+                    .iter()
+                    .find(|(p, a)| p == path && a.get_long() == Some(long))
+                    .unwrap_or_else(|| panic!("{path} --{long} exists"));
+                assert!(
+                    probe(arg, &["--value", value]).is_ok(),
+                    "{path} --{long} {value}"
+                );
+            }
+        });
+    }
+
+    /// Every `--twist-rate` (and `stability -t`) refuses a twist of zero or less in the one
+    /// rule's words, and takes a slow metric twist (1:48" is 1219 mm).
+    #[test]
+    fn every_twist_flag_holds_a_twist_to_the_one_rule() {
+        on_a_big_stack(|| {
+            let mut flags = Vec::new();
+            value_flags(&cli_command(), "ballistics", &mut flags);
+            let twists: Vec<_> = flags
+                .iter()
+                .filter(|(_, arg)| arg.get_id().as_str() == "twist_rate")
+                .collect();
+            assert!(twists.len() >= 4, "{} twist flags", twists.len());
+            for (path, arg) in twists {
+                for bad in ["0", "-10", "NaN", "inf"] {
+                    let error = probe(arg, &["--value", bad]).unwrap_err().to_string();
+                    assert!(
+                        error.contains("twist rate must be positive and finite"),
+                        "{path} --twist-rate {bad}: {error}"
+                    );
+                }
+                assert!(probe(arg, &["--value", "1219"]).is_ok(), "{path}");
+            }
+        });
+    }
+}
+
+/// The defaults the CLI and the browser terminal share are the CLI's own: the clap default of
+/// `trajectory --max-range` is [`ballistics_engine::terminal_commands::TRAJECTORY_DEFAULT_MAX_RANGE`],
+/// which the browser terminal flies when the flag is omitted.
+#[cfg(test)]
+mod shared_default_tests {
+    use super::*;
+
+    #[test]
+    fn trajectory_max_range_default_is_the_shared_one() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let command = Cli::command();
+                let trajectory = command
+                    .find_subcommand("trajectory")
+                    .expect("trajectory exists");
+                let max_range = trajectory
+                    .get_arguments()
+                    .find(|arg| arg.get_id().as_str() == "max_range")
+                    .expect("trajectory takes --max-range");
+                let default: f64 = max_range.get_default_values()[0]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(
+                    default,
+                    ballistics_engine::terminal_commands::TRAJECTORY_DEFAULT_MAX_RANGE
+                );
+            })
+            .expect("spawn")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+}
+
+/// Acceptance of the terms in force: by their hash, never only by the version compiled in, and
+/// never silently without a check.
+#[cfg(all(test, feature = "online"))]
+mod terms_acceptance_tests {
+    use super::*;
+
+    fn record(accepted: bool, version: &str, text: &str) -> TosAcceptance {
+        TosAcceptance {
+            accepted,
+            accepted_version: version.to_string(),
+            accepted_at: "0".to_string(),
+            terms_hash: hash_tos(text),
+        }
+    }
+
+    /// The terms accepted are the terms in force: go on, without asking.
+    #[test]
+    fn the_accepted_terms_still_in_force_are_enough() {
+        let accepted = record(true, TOS_VERSION, "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&accepted), Ok("terms v1".to_string())),
+            TermsVerdict::Accepted
+        );
+        // The hash decides, not the version: the same text accepted under another label.
+        let relabelled = record(true, "2025-01-01", "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&relabelled), Ok("terms v1".to_string())),
+            TermsVerdict::Accepted
+        );
+    }
+
+    /// Terms changed on the server since they were accepted are asked again, though the
+    /// record names this release's version. Up to 0.52.0 only the version was compared, so
+    /// the record was enough.
+    #[test]
+    fn changed_terms_are_asked_again() {
+        let accepted = record(true, TOS_VERSION, "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&accepted), Ok("terms v2".to_string())),
+            TermsVerdict::Ask {
+                text: "terms v2".to_string(),
+                hash: hash_tos("terms v2"),
+                changed: true,
+            }
+        );
+        for stored in [None, Some(record(false, TOS_VERSION, "terms v2"))] {
+            assert_eq!(
+                terms_verdict(stored.as_ref(), Ok("terms v2".to_string())),
+                TermsVerdict::Ask {
+                    text: "terms v2".to_string(),
+                    hash: hash_tos("terms v2"),
+                    changed: false,
+                }
+            );
+        }
+    }
+
+    /// Terms that cannot be fetched: an acceptance of this release's terms goes on with a
+    /// warning; anything else is refused. Up to 0.52.0 a run with no acceptance at all went on
+    /// ("Proceeding with online mode...") and sent its request.
+    #[test]
+    fn terms_that_cannot_be_fetched_are_never_passed_silently() {
+        let unreachable = || Err("Failed to fetch Terms of Service: refused".to_string());
+        let reason = "Failed to fetch Terms of Service: refused".to_string();
+        let accepted = record(true, TOS_VERSION, "terms v1");
+        assert_eq!(
+            terms_verdict(Some(&accepted), unreachable()),
+            TermsVerdict::Unchecked {
+                reason: reason.clone()
+            }
+        );
+        for stored in [
+            None,
+            Some(record(false, TOS_VERSION, "terms v1")),
+            Some(record(true, "2025-01-01", "terms v1")),
+        ] {
+            assert_eq!(
+                terms_verdict(stored.as_ref(), unreachable()),
+                TermsVerdict::Unavailable {
+                    reason: reason.clone()
+                }
+            );
+        }
+    }
+
+    /// Every terms message names what the user typed: `true-velocity` is online by default and
+    /// has no `--online` flag to name.
+    #[test]
+    fn the_messages_name_only_what_was_typed() {
+        let uses = [
+            (OnlineUse::trajectory(true, false), "--online"),
+            (OnlineUse::trajectory(false, true), "--compare"),
+            (OnlineUse::trajectory(true, true), "--online and --compare"),
+            (OnlineUse::true_velocity(), "true-velocity"),
+        ];
+        for (online_use, what) in uses {
+            assert_eq!(online_use.what, what);
+        }
+        let true_velocity = OnlineUse::true_velocity();
+        let local = true_velocity.local.as_deref().unwrap();
+        assert!(!local.contains("--online"));
+        assert!(local.contains("--offline"));
+        assert_eq!(
+            true_velocity.hint(),
+            "\nHint: add --offline to calculate locally"
+        );
+        assert_eq!(
+            OnlineUse::trajectory(false, true).local.as_deref(),
+            Some("omit --compare to calculate locally")
+        );
+    }
+
+    /// The signed-in commands run online only: their terms messages name the command and give
+    /// no hint, since there is no local way to point to.
+    #[test]
+    fn a_signed_in_command_is_named_and_has_no_local_hint() {
+        for command in [
+            "recommend-powder",
+            "recommend-twist",
+            "recommend-col",
+            "calibrate-bc",
+        ] {
+            let online_use = OnlineUse::signed_in(command);
+            assert_eq!(online_use.what, command);
+            assert_eq!(online_use.local, None);
+            assert_eq!(online_use.hint(), "");
+        }
+    }
+
+    /// Only an answer a person typed at a terminal is recorded. A run with no terminal (a
+    /// script, cron, CI) or no answer refuses itself and records nothing, so it never withdraws
+    /// an acceptance on file: up to this release it recorded a refusal, and a scripted run
+    /// under changed terms wiped the acceptance of the old ones.
+    #[test]
+    fn only_an_answer_a_person_gave_is_recorded() {
+        let cases = [
+            (false, Some("y"), TermsAnswer::NoTerminal, None),
+            (false, Some("n"), TermsAnswer::NoTerminal, None),
+            (false, None, TermsAnswer::NoTerminal, None),
+            (true, None, TermsAnswer::NoAnswer, None),
+            (true, Some("y\n"), TermsAnswer::Accepted, Some(true)),
+            (true, Some(" YES \n"), TermsAnswer::Accepted, Some(true)),
+            (true, Some("n\n"), TermsAnswer::Refused, Some(false)),
+            (true, Some("\n"), TermsAnswer::Refused, Some(false)),
+        ];
+        for (terminal, line, answer, recorded) in cases {
+            let got = TermsAnswer::from_input(terminal, line);
+            assert_eq!(got, answer, "{terminal} {line:?}");
+            assert_eq!(got.recorded(), recorded, "{terminal} {line:?}");
+        }
     }
 }
