@@ -38,8 +38,7 @@ chk "RubyGems" "$(curl -s https://rubygems.org/api/v1/gems/ballistics-engine.jso
 # publishes under the `backfill` dist-tag on purpose, so a version can be present on the
 # registry without being the release. Only the release under test should be moving `latest`.
 chk "npm" "$(curl -s https://registry.npmjs.org/ballistics-engine | python3 -c 'import json,sys;print(json.load(sys.stdin)["dist-tags"]["latest"])')" "$V"
-chk "GH release assets (38 = 16 bins + 16 sha + 6 provenance)" "$(gh release view "v$V" --repo ajokela/ballistics-engine --json assets --jq '.assets|length')" "38"
-chk "GCS objects" "$(gsutil ls "gs://ballistics-releases/$V/" 2>/dev/null | wc -l | tr -d ' ')" "38"
+python3 "$(dirname "$0")/release_assets.py" remote "$V" || fail=1
 chk "live terminal badge" "$(curl -s https://ballistics.rs/sh/ | grep -o "Ballistics Engine v[0-9.]*" | head -1)" "Ballistics Engine v$V"
 chk "docs" "$(curl -sL https://docs-ballistics-rs.web.app/generated-docs/ballistics_engine/index.html | grep -coF "$V" | awk '{print ($1>0)?"yes":"no"}')" "yes"
 # The two ways to get the CLI without cargo: the install script, which installs

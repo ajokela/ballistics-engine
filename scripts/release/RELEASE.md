@@ -12,8 +12,27 @@ or a CI job. Codified from the 0.29.0/0.30.0 releases, which were driven by hand
 3. **Approve/triage**: watch the pipeline; re-run red jobs (netbsd guest-net flake
    clears on retry); run `verify-channels.sh X.Y.Z` last. Red verify = not released.
 
-Asset count alone is not proof: 38 can hide a duplicate plus a gap. Check each of
-the 16 platforms is present exactly once (16 binaries, 16 checksums, 6 provenance files).
+### Checking the release files
+
+Use a dedicated directory containing only the 16 binaries, 16 checksums and six
+BSD provenance files. From the repository root, run either check independently
+without uploading anything.
+
+```bash
+python3 scripts/release/release_assets.py local X.Y.Z "$HOME/release-X.Y.Z"
+python3 scripts/release/release_assets.py remote X.Y.Z
+```
+
+The local check rejects missing, extra or duplicate names, empty files and symlinks.
+It checks each SHA-256 record against its own binary and each provenance record
+against the binary's name, digest and size. Each BSD provenance file must also
+record a passing runtime test. The hosted build uses the same check
+on the selected platforms before upload, while each job's files are still separate.
+
+`assemble.sh` runs the local check before uploading, then compares the GitHub
+and GCS filenames with the full manifest. `verify-channels.sh` repeats the remote
+check. If a listing fails, inspect the reported names before retrying. Neither
+check deletes unexpected files.
 
 ## Platform matrix (16)
 
@@ -22,7 +41,7 @@ the 16 platforms is present exactly once (16 binaries, 16 checksums, 6 provenanc
 | GitHub-hosted CI | macos x2, linux x86_64/aarch64, windows, 3x BSD x86_64 | `build-and-release.yml` on tag |
 | **build** 10.1.1.27 cross (`CROSS_HOST`) + **validate** ARM KVM node (`VALIDATE_NODE`, default nanopct6) | 3x BSD aarch64 (+provenance) | `build-bsd-aarch64-cross.sh` **then** `validate-bsd-aarch64.sh` |
 | K3S cluster (`BSD_NODE`, default nanopct6) | 3x BSD aarch64 — *fallback* | `build-k3s-bsds.sh` / fleet runner |
-| 10.1.1.27 cross (or 10.1.1.26 native via `RISCV_MODE=native`) | linux-riscv64 | `build-riscv.sh` |
+| **10.1.1.25 native** (default; `RISCV_MODE=cross` on 10.1.1.27 is the fallback) | linux-riscv64 | `build-riscv.sh` |
 | 10.1.1.27 cross + RISC-V validation hosts | 3x BSD riscv64 (+provenance) | `build-riscv64-bsd-cross.sh` **then** `validate-riscv64.sh` |
 | 10.1.1.27 cross (`MIPS_HOST`) | linux-mips64el | `build-mips.sh` |
 | 10.1.1.27 build-server | fallback for the 8 hosted ones | `build-server-x86.sh` |
@@ -30,14 +49,27 @@ the 16 platforms is present exactly once (16 binaries, 16 checksums, 6 provenanc
 Every binary must pass a `--version == X.Y.Z` gate ON its target (or under qemu for
 MIPS). This is non-negotiable: stale binaries have shipped-adjacent twice.
 
-**Degraded-fleet defaults (2026-08-30 power outage).** `orangepi5-max` (10.1.1.10)
-and the RISC-V board (10.1.1.26) are down, so three lanes were re-pointed:
-BSD aarch64 -> `BSD_NODE=nanopct6`, and RISC-V + MIPS -> cross-compiled in Docker
-on 10.1.1.27 and gated under qemu-user. MIPS was ALWAYS cross-compiled, so only
-its host moved; RISC-V previously built natively on real silicon, so its gate now
-proves the binary self-reports correctly under emulation, NOT that it runs on real
-hardware. Restore with `RISCV_MODE=native` and `BSD_NODE=orangepi5-max` once the
-hosts are back.
+**Degraded-fleet defaults (2026-08-30 power outage) — RISC-V RESTORED 2026-11-27.**
+The outage took down `orangepi5-max` (10.1.1.10) and the RISC-V board
+(10.1.1.26), and three lanes were re-pointed: BSD aarch64 -> `BSD_NODE=nanopct6`,
+and RISC-V + MIPS -> cross-compiled in Docker on 10.1.1.27 and gated under
+qemu-user. MIPS was ALWAYS cross-compiled, so only its host moved.
+
+RISC-V is back on real silicon, but on a DIFFERENT board: **10.1.1.25**, a Milk-V
+Mars (StarFive JH7110, 4x U74 @1.5GHz, Debian, rustc 1.98.1), verified up and
+building 2026-11-27. `build-riscv.sh` and the linux lane of `validate-riscv64.sh`
+both default to it now. An unset `RISCV_MODE` selects `native`. Only `RISCV_MODE=cross`
+selects cross-compilation. An empty or unknown mode fails before any connection.
+The separate validation script uses the QEMU guest only when `RISCV64_LINUX_HOST=`
+is explicitly empty. **10.1.1.26 is still down** — it has not come back since
+2026-08-30, and it is a separate board from .25, so do not treat the two as
+interchangeable.
+
+Still open, deliberately NOT changed here: `orangepi5-max` is reachable again
+(it is a live k3s node), but `BSD_NODE`/`VALIDATE_NODE` still point at nanopct6.
+Moving them back is a judgement call, not a revert — 10.1.1.10 is both the BSD
+KVM host and the MIPS cross host, and co-scheduling a host build with its VM jobs
+is what broke netbsd in 0.27.0 (see below). Decide that lane on its own.
 
 **Golden image repaired (2026-08-31): NetBSD on nanopct6.** The NetBSD guest used
 to abort its boot at the automatic fsck — `/dev/rdk1: DIRECTORY CORRUPTED
@@ -205,8 +237,8 @@ script emits the correct `<hash>  <file>` two-space form directly.
    ```bash
    cargo package --list --locked | sort > scripts/release/packaged-files.txt
    ```
-2. Binaries -> `assemble.sh` (requires all 16 binaries and matching checksums;
-   GH release + gs://ballistics-releases/X.Y.Z/).
+2. Run `assemble.sh X.Y.Z` to check and upload the [release files](#checking-the-release-files)
+   to GitHub and `gs://ballistics-releases/X.Y.Z/`.
 3. `deploy-wasm.sh` (4 copies + both firebase sites + badge sed + live byte-verify).
 4. Docs: `cd ~/projects/ballistics/ballistics-docs-site && ./update-docs.sh`.
 5. Bindings: bump + tag ballistics-engine-py (its CI publishes to PyPI on tag);
@@ -358,8 +390,8 @@ fails the release if one does not.
   k3s-bsds + riscv + mips run back to back (~3.5 h). Do NOT "fix" this by adding
   runner slots: `orangepi5-max` is 10.1.1.10, i.e. the BSD KVM host and the MIPS
   cross-compile host are the SAME machine, and co-scheduling a host build with its
-  VM jobs is what broke netbsd in 0.27.0. Only `riscv` (10.1.1.26, separate
-  hardware) is safe to overlap, and it is ~19 min of a ~3.5 h critical path — so
+  VM jobs is what broke netbsd in 0.27.0. Only `riscv` (10.1.1.25 since
+  2026-11-27, separate hardware) is safe to overlap, and it is ~19 min of a ~3.5 h critical path — so
   the serialization costs little and buys the invariant. Plan wall clock, not
   parallelism.
 - **A partial fleet run does NOT need a rebuild.** Artifacts persist on a cluster
