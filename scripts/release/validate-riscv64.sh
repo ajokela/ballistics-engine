@@ -11,18 +11,22 @@
 # right version -- it only shows up in the arithmetic.
 #
 # Hosts (all riscv64):
-#   freebsd/openbsd/linux  QEMU guests on the emulator host, each reached through
+#   freebsd/openbsd        QEMU guests on the emulator host, each reached through
 #                          its own ~/vms/<os>-riscv64/ssh.sh wrapper, which carries
 #                          the host-guest key and known_hosts
-#   netbsd                 real silicon, a Milk-V Mars (StarFive JH7110)
+#   netbsd/linux           separate Milk-V Mars boards (Linux can opt into QEMU)
 #
-# RISCV64_LINUX_HOST promotes the linux gate from the QEMU guest to real silicon.
-# The guest runs a real riscv64 KERNEL under system emulation, which is already
-# far stronger than qemu-user -- but the CPU is still emulated, so an erratum, a
-# missing extension or a timing-dependent fault on a real chip cannot show up
-# there. Set it to a user@host with the board's rootfs, e.g. user@10.1.1.25
-# (Milk-V, Debian, riscv64gc), and the most-downloaded riscv64 asset is gated on
-# hardware instead. Unset, the guest is used exactly as before.
+# The linux gate runs on REAL SILICON by default (since 2026-11-27): user@10.1.1.25,
+# a Milk-V Mars (StarFive JH7110, riscv64gc, Debian). The QEMU guest runs a real
+# riscv64 KERNEL under system emulation, which is already far stronger than
+# qemu-user -- but the CPU is still emulated, so an erratum, a missing extension
+# or a timing-dependent fault on a real chip cannot show up there, and linux is
+# the most-downloaded riscv64 asset.
+#
+# Override with RISCV64_LINUX_HOST=user@host to use a different board. Set it to
+# the EMPTY string to fall back to the QEMU guest -- the `${VAR-default}` form
+# below (no colon) makes that an explicit, deliberate downgrade rather than
+# something an unset variable does by accident.
 set -euo pipefail
 V="${1:?usage: validate-riscv64.sh VERSION [OUTDIR] [os...]}"
 OUT="${2:-$HOME/release-$V}"
@@ -31,6 +35,8 @@ TARGETS=("$@"); [ ${#TARGETS[@]} -gt 0 ] || TARGETS=(linux freebsd netbsd openbs
 
 VMHOST="${RISCV64_VMHOST:-alex@10.1.1.12}"
 NETBSD="${RISCV64_NETBSD:-root@10.1.1.30}"
+# No colon: an unset variable takes the board, an explicitly empty one opts out.
+LINUX_HOST="${RISCV64_LINUX_HOST-user@10.1.1.25}"
 
 # The board's HPN-patched sshd advertises sntrup761x25519-sha512@openssh.com but
 # stalls mid-exchange on it: the connection hangs at SSH2_MSG_KEX_ECDH_REPLY and
@@ -53,8 +59,8 @@ remote() {
   case "$os" in
     netbsd)  "${NETBSD_SSH[@]}" "$NETBSD" "$snip" ;;
     linux)
-      if [ -n "${RISCV64_LINUX_HOST:-}" ]; then
-        "${VM_SSH[@]}" "$RISCV64_LINUX_HOST" "$snip"
+      if [ -n "$LINUX_HOST" ]; then
+        "${VM_SSH[@]}" "$LINUX_HOST" "$snip"
       else
         "${VM_SSH[@]}" "$VMHOST" "/home/alex/vms/linux-riscv64/ssh.sh   '$snip'"
       fi
@@ -135,11 +141,23 @@ for os in "${TARGETS[@]}"; do
   if [ -f "$PROV" ] && command -v jq >/dev/null 2>&1; then
     capture remote "$os" "uname -srm"
     GUEST=$(printf '%s' "$CAP_OUT" | tr -d '\r' | tail -1)
-    # netbsd is a Milk-V Mars, real silicon. The other three are TCG-emulated
-    # guests on an amd64 host -- no KVM exists for riscv64 there -- and saying
-    # so is the difference between provenance and decoration.
+    # netbsd and linux both run on real silicon now -- two Milk-V Mars boards,
+    # 10.1.1.30 (NetBSD) and 10.1.1.25 (Debian). freebsd and openbsd are still
+    # TCG-emulated guests on an amd64 host (no KVM exists for riscv64 there),
+    # and saying so is the difference between provenance and decoration.
+    #
+    # linux is conditional: it is hardware only while LINUX_HOST is set, which
+    # is the default. If someone opts back into the guest with an empty
+    # RISCV64_LINUX_HOST, this MUST follow, or the artifact ships claiming a
+    # hardware validation it never had.
     case "$os" in
       netbsd) METHOD="native-riscv64-hardware"; HOSTREF="$NETBSD" ;;
+      linux)
+        if [ -n "$LINUX_HOST" ]; then
+          METHOD="native-riscv64-hardware"; HOSTREF="$LINUX_HOST"
+        else
+          METHOD="qemu-tcg-riscv64-guest";  HOSTREF="$VMHOST"
+        fi ;;
       *)      METHOD="qemu-tcg-riscv64-guest";  HOSTREF="$VMHOST" ;;
     esac
     jq --arg method "$METHOD" --arg host "$HOSTREF" --arg guest "$GUEST" \

@@ -88,16 +88,16 @@ jobs:
         VERSION: ${{ needs.prep.outputs.version }}
       run: |
         cargo build --release --locked --target ${{ matrix.target }}
-        cp target/${{ matrix.target }}/release/ballistics ./ballistics-${VERSION}-macos-${{ matrix.arch }}
+        cp target/${{ matrix.target }}/release/ballistics "./ballistics-${VERSION}-macos-${{ matrix.arch }}"
         # Two-space, bare-filename form so `shasum -c` / `sha256sum -c` accept it.
-        shasum -a 256 ballistics-${VERSION}-macos-${{ matrix.arch }} > ballistics-${VERSION}-macos-${{ matrix.arch }}.sha256
+        shasum -a 256 "ballistics-${VERSION}-macos-${{ matrix.arch }}" > "ballistics-${VERSION}-macos-${{ matrix.arch }}.sha256"
 
     - name: Version gate
       env:
         VERSION: ${{ needs.prep.outputs.version }}
       # macos-latest runners are arm64 with Rosetta installed, so both arches execute.
       run: |
-        GOT=$(./ballistics-${VERSION}-macos-${{ matrix.arch }} --version)
+        GOT=$("./ballistics-${VERSION}-macos-${{ matrix.arch }}" --version)
         [ "$GOT" = "ballistics $VERSION" ] || { echo "::error::version gate: '$GOT' != 'ballistics $VERSION'"; exit 1; }
 
     - name: Upload artifacts
@@ -146,7 +146,7 @@ jobs:
         VERSION: ${{ needs.prep.outputs.version }}
       run: |
         cargo build --release --locked --target ${{ matrix.target }}
-        cp target/${{ matrix.target }}/release/ballistics ./ballistics-${VERSION}-linux-${{ matrix.arch }}
+        cp target/${{ matrix.target }}/release/ballistics "./ballistics-${VERSION}-linux-${{ matrix.arch }}"
 
     - name: Build with cross
       if: matrix.use_cross
@@ -154,7 +154,7 @@ jobs:
         VERSION: ${{ needs.prep.outputs.version }}
       run: |
         cross build --release --locked --target ${{ matrix.target }}
-        cp target/${{ matrix.target }}/release/ballistics ./ballistics-${VERSION}-linux-${{ matrix.arch }}
+        cp target/${{ matrix.target }}/release/ballistics "./ballistics-${VERSION}-linux-${{ matrix.arch }}"
 
     - name: Version gate
       env:
@@ -165,7 +165,7 @@ jobs:
           GOT=$("$BIN" --version)
         else
           # musl-static binary executes in any arm64 container under qemu.
-          GOT=$(docker run --rm --platform linux/arm64 -v "$PWD:/w" alpine /w/ballistics-${VERSION}-linux-aarch64 --version)
+          GOT=$(docker run --rm --platform linux/arm64 -v "$PWD:/w" alpine "/w/ballistics-${VERSION}-linux-aarch64" --version)
         fi
         [ "$GOT" = "ballistics $VERSION" ] || { echo "::error::version gate: '$GOT' != 'ballistics $VERSION'"; exit 1; }
 
@@ -174,7 +174,7 @@ jobs:
         VERSION: ${{ needs.prep.outputs.version }}
       run: |
         # Two-space, bare-filename form so `sha256sum -c` accepts it.
-        sha256sum ballistics-${VERSION}-linux-${{ matrix.arch }} > ballistics-${VERSION}-linux-${{ matrix.arch }}.sha256
+        sha256sum "ballistics-${VERSION}-linux-${{ matrix.arch }}" > "ballistics-${VERSION}-linux-${{ matrix.arch }}.sha256"
 
     - name: Upload artifacts
       uses: actions/upload-artifact@v7
@@ -502,21 +502,13 @@ jobs:
       env:
         VERSION: ${{ needs.prep.outputs.version }}
         IS_TAG: ${{ needs.prep.outputs.is_tag }}
+        PLATFORMS: ${{ github.event.inputs.platforms }}
       run: |
-        find artifacts -type f -name "ballistics-*" -exec mv {} . \; 2>/dev/null || true
-        echo "Release files:"; ls -la ballistics-* || true
-        # Every .sha256 must be in the parseable two-space form AND verify. This is the
-        # end-to-end check that the format drift (three different formats across the
-        # matrix) can never come back silently.
-        shasum -c ./*.sha256
-        # On a tag build, all 8 hosted binaries are mandatory (16 files with checksums).
+        # Check each job's original downloads so duplicate names remain visible.
         if [ "$IS_TAG" = "true" ]; then
-          COUNT=$(ls ballistics-${VERSION}-* 2>/dev/null | wc -l)
-          if [ "$COUNT" -lt 16 ]; then
-            echo "::error::expected 16 hosted release files (8 binaries + 8 checksums), found $COUNT"
-            exit 1
-          fi
+          PLATFORMS=macos,linux,windows,bsd
         fi
+        python3 scripts/release/release_assets.py local "$VERSION" artifacts --hosted "$PLATFORMS"
 
     - name: Create GitHub Release
       env:
@@ -555,8 +547,8 @@ jobs:
           gh release create "v${VERSION}" \
             --title "v${VERSION}" \
             --notes-file release-notes.md \
-            ballistics-* || \
-          gh release upload "v${VERSION}" ballistics-* --clobber
+            artifacts/*/ballistics-* || \
+          gh release upload "v${VERSION}" artifacts/*/ballistics-* --clobber
         else
           if gh release view "v${VERSION}" >/dev/null 2>&1; then
             echo "::error::release v${VERSION} already exists. A dispatch build comes from the dispatched ref, not the tag, and must never overwrite published assets. Re-run the tag workflow, or replace assets deliberately by hand."
@@ -566,5 +558,5 @@ jobs:
             --title "v${VERSION}" \
             --notes-file release-notes.md \
             --draft \
-            ballistics-*
+            artifacts/*/ballistics-*
         fi

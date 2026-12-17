@@ -30,9 +30,9 @@
 //! of an existing one is not: it is a breaking change to a published contract and the failure
 //! here is the prompt to treat it as one.
 //!
-//! `tests/test_ffi.c` remains the complementary check from the other side (it re-declares the
-//! structs field-by-field in C and is exercised by the gcc invocation in CLAUDE.md); this file
-//! is what runs in `cargo test`.
+//! `cargo test` checks the Rust declarations here. CI also runs `scripts/test-ffi.sh` to
+//! compile and run `tests/test_ffi.c` against the shared library. The C client declares
+//! the structs independently, field by field.
 
 #![cfg(feature = "ffi")]
 
