@@ -202,7 +202,17 @@ jobs:
         # --features wasm-terminal because the parity module only compiles for the full
         # command set; the minimal_surface_tests module compiles either way and runs here too.
         # chromedriver comes from the runner image, which already has Chrome.
-        run: wasm-pack test --headless --chrome -- --no-default-features --features wasm-terminal
+        # While the suite holds Chrome's main thread, the runner's synchronous
+        # request for test output can exceed ChromeDriver's 30 s script timeout.
+        # The driver then returns an error that the runner reports as a missing
+        # "chunk". Allow 240 s per script (milliseconds below) and 300 s for
+        # wasm-bindgen's separate test polling loop.
+        env:
+          WASM_BINDGEN_TEST_TIMEOUT: "300"
+        run: |
+          export WASM_BINDGEN_TEST_WEBDRIVER_JSON="$RUNNER_TEMP/wasm-webdriver.json"
+          echo '{"timeouts":{"script":240000}}' > "$WASM_BINDGEN_TEST_WEBDRIVER_JSON"
+          wasm-pack test --headless --chrome -- --no-default-features --features wasm-terminal
 
       - name: Verify the npm package still assembles
         # MBA-1434: npm publishing is automated on a v* tag, so the first time the packaging
