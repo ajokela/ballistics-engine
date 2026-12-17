@@ -17,8 +17,6 @@ jobs:
   rust-quality:
     name: Rust quality and protocol compatibility
     runs-on: ubuntu-latest
-    # 0.50.0 grew this job from ~16 to ~31 minutes (the suite now also builds the released
-    # 0.49.0 engine as a byte-identity oracle); 30 cut it off before its last two steps.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -28,7 +26,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
-          targets: wasm32-unknown-unknown
 
       # The gate that keeps the tree formatted. Without it the formatting is
       # undefined in practice: this repo went its whole life un-checked, and
@@ -97,6 +94,9 @@ jobs:
       - name: Build all targets and features
         run: cargo build --locked --all-targets --all-features
 
+      - name: Compile and run the C integration test
+        run: scripts/test-ffi.sh
+
       - name: Test all targets and features
         run: cargo test --locked --all-targets --all-features
 
@@ -118,13 +118,33 @@ jobs:
       - name: Build documentation
         run: RUSTDOCFLAGS=-Dwarnings cargo doc --locked --no-deps --all-features
 
+      - name: Verify the offline minimal-feature process protocol
+        # MBA-1331: the binary is behind the default-on `cli` feature ([[bin]]
+        # required-features), so the offline-minimal check must enable it explicitly
+        # or the spawned CARGO_BIN_EXE_ballistics does not exist (or worse, a stale
+        # all-features binary from the earlier build step gets exercised instead).
+        run: cargo test --locked --no-default-features --features cli --test solve_json_cli
+
+      # MBA-1318: the golden-reference physics validation harness. The all-features test step above
+      # already exercises it (the `validation` feature is on under --all-features), but run it
+      # explicitly so a physics regression is reported as its own named, obvious check.
+      - name: Golden-reference physics validation
+        run: cargo test --locked --features validation --test golden_physics
+
+  wasm-npm:
+    name: WASM browser tests and npm packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
       - name: Type-check the WASM surface and its tests
-        # src/wasm.rs (and wasm_tests.rs) are cfg(target_arch = "wasm32")-gated, so every host
-        # step above compiles NONE of them — a type error in the browser terminal reached main
-        # green until this step existed. This is the same check developers run locally as the
-        # fourth gate; executing the browser-gated tests would need a headless browser, so
-        # type-checking is the floor CI can hold cheaply. --no-default-features matches the
-        # wasm-pack release build (the default pdf/online features do not compile for wasm32).
+        # The native job skips wasm32 code. Match the release build by omitting the
+        # default pdf and online features, which do not compile for wasm32.
         #
         # BOTH ends of the command-gate range are checked. `wasm-terminal` is what the shipped
         # browser terminal builds (and is the only config that compiles the parity suite in
@@ -196,18 +216,15 @@ jobs:
           ./scripts/release/npm-package.sh "$V" /tmp/npm-ci
           npm pack --dry-run /tmp/npm-ci
 
-      - name: Verify the offline minimal-feature process protocol
-        # MBA-1331: the binary is behind the default-on `cli` feature ([[bin]]
-        # required-features), so the offline-minimal check must enable it explicitly
-        # or the spawned CARGO_BIN_EXE_ballistics does not exist (or worse, a stale
-        # all-features binary from the earlier build step gets exercised instead).
-        run: cargo test --locked --no-default-features --features cli --test solve_json_cli
+  release-scripts:
+    name: Release script tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
 
-      # MBA-1318: the golden-reference physics validation harness. The all-features test step above
-      # already exercises it (the `validation` feature is on under --all-features), but run it
-      # explicitly so a physics regression is reported as its own named, obvious check.
-      - name: Golden-reference physics validation
-        run: cargo test --locked --features validation --test golden_physics
+      - name: Run offline release tests
+        run: python3 -m unittest discover -s scripts/release/tests -p 'test_*.py'
 
   fuzz-smoke:
     name: Build and smoke-run every fuzz target

@@ -1131,6 +1131,12 @@ cargo build --release
 # Run tests
 cargo test
 
+# Compile and run the C integration test on Linux or macOS (requires cc and jq)
+scripts/test-ffi.sh
+
+# Check release scripts offline
+python3 -m unittest discover -s scripts/release/tests
+
 # Build documentation
 cargo doc --open
 ```
