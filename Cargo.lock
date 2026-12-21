@@ -182,7 +182,7 @@ dependencies = [
  "js-sys",
  "nalgebra",
  "ndarray",
- "ndarray-npy",
+ "ndarray-npy 0.10.0",
  "rand",
  "rand_distr",
  "serde",
@@ -210,7 +210,7 @@ dependencies = [
  "mimalloc",
  "nalgebra",
  "ndarray",
- "ndarray-npy",
+ "ndarray-npy 0.11.0",
  "printpdf",
  "rand",
  "rand_distr",
@@ -1252,6 +1252,18 @@ dependencies = [
  "num-traits",
  "py_literal",
  "zip",
+]
+
+[[package]]
+name = "ndarray-npy"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84837594eaa52f524d213d41130e52afe5a3896ea5a57468205a359f252f3e09"
+dependencies = [
+ "byteorder",
+ "ndarray",
+ "num-traits",
+ "py_literal",
 ]
 
 [[package]]
