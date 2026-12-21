@@ -42,9 +42,9 @@ dependencies = [
 
 [[package]]
 name = "allsorts-azul"
-version = "0.17.1"
+version = "0.17.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c652f26321a22e93b603f5589b07f49a99c20d53d88de889a04b45079abf25ca"
+checksum = "e13489d3bf41ff95e026d20fac3c7716de2e60d3e231c9ef089ea1bbf1a93376"
 dependencies = [
  "bitflags",
  "brotli-decompressor",
@@ -177,7 +177,7 @@ dependencies = [
  "nalgebra 0.35.0",
  "ndarray",
  "ndarray-npy",
- "printpdf 0.12.6",
+ "printpdf 0.13.4",
  "rand 0.10.3",
  "rand_distr 0.6.0",
  "serde",
@@ -200,12 +200,6 @@ dependencies = [
  "libfuzzer-sys",
  "serde_json",
 ]
-
-[[package]]
-name = "base64"
-version = "0.22.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
 name = "base64"
@@ -1109,12 +1103,13 @@ dependencies = [
 
 [[package]]
 name = "lopdf"
-version = "0.44.0"
+version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e2ec995d822e05cabc3f06d196ee43650af3fe4fe38012cacb35e0c3d113b68"
+checksum = "c6ad532ff9262dd4bfd6e085400cbb39959d48cb8d08518b01b68f77bdf6feca"
 dependencies = [
  "aes",
  "bitflags",
+ "brotli-decompressor",
  "cbc",
  "ecb",
  "encoding_rs",
@@ -1525,15 +1520,17 @@ dependencies = [
 
 [[package]]
 name = "printpdf"
-version = "0.12.6"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e75e1f6d16f80c8f34918a4cc68743d703e8ee5016fac9508e223eb8e60445a0"
+checksum = "573ea2d0865813b63320a30b716bb53e54a17f79e4f761f16360f5211261d22f"
 dependencies = [
  "allsorts-azul",
- "base64 0.22.1",
+ "base64",
+ "encoding_rs",
  "flate2",
  "getrandom 0.4.3",
- "lopdf 0.44.0",
+ "glyph-names",
+ "lopdf 0.47.0",
  "serde",
  "serde_derive",
  "serde_json",
@@ -2150,7 +2147,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cde93ff05758a36a851a398a772b0b79a82fbe3c186a46f2696baaeaf84c966b"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "cookie_store",
  "flate2",
  "log",
@@ -2170,7 +2167,7 @@ version = "0.6.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "841583fc36089d7d59419568ae157f43a5a03a2e5a81ba87c77d1596ef46e922"
 dependencies = [
- "base64 0.23.1",
+ "base64",
  "http",
  "httparse",
  "log",
