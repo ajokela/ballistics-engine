@@ -46,7 +46,8 @@ fn calculate_air_viscosity(temperature_k: f64) -> f64 {
     const S: f64 = 110.4; // Sutherland's constant for air (K)
 
     // Sutherland's formula
-    MU0 * (T0 + S) / (temperature_k + S) * (temperature_k / T0).powf(1.5)
+    let r = temperature_k / T0;
+    MU0 * (T0 + S) / (temperature_k + S) * (r * r.sqrt())
 }
 
 /// Determine flow regime based on Reynolds number
